@@ -1,0 +1,249 @@
+namespace realize
+
+/// State kept for space collapsing/discarding.
+pub enum SpaceState {
+    /// When destructive, we skip any future spaces.
+    Destructive
+    /// When supportive, we usually keep future spaces, but we discard newline
+    /// spaces if the text surrounding a newline space has no-space writing.
+    Supportive { text: str }
+    /// A current space. Spaces collapse into one with the styles of the first
+    /// space by skipping following spaces, remembering whether any space in
+    /// the group had a newline.
+    Space { prev_text: str, had_newline: bool }
+}
+
+/// What action to take for space collapsing/discarding.
+@derive(Copy, Eq)
+pub enum SpaceAction {
+    /// Invisible elements are kept, but neither contain text nor affect state.
+    Invisible
+    /// Avoid adding the current space element.
+    Skip
+    /// Discard the preceding space, but keep the current element.
+    Discard
+    /// Keep the current element and don't change any preceding spaces.
+    Keep
+}
+
+/// Run the space collapsing algorithm on `buf[start..]`.
+///
+/// This discards space elements at the edges of the range or in the vicinity
+/// of destructive elements and collapses adjacent spaces into one with the
+/// styles of the first space.
+pub fn collapse_spaces(mut buf: Vec<Pair>, start: u64) {
+    let old_len = buf.len()
+    let out: Vec<Pair> = Vec.with_capacity(old_len)
+    let prev_space: u64 = start
+    let state = SpaceState.Destructive
+
+    let i = start
+    while i < old_len {
+        let content = buf[i].content.clone()
+        let styles = buf[i].styles.clone()
+        let trans = collapse_transition(move state, content, styles)
+        let action = trans.0
+        state = trans.1
+        match action {
+            .Invisible => {}
+            .Skip => {
+                i += 1
+                continue
+            }
+            .Discard => {
+                let off = prev_space - start
+                if off < out.len() {
+                    out = remove_pair_at(move out, off)
+                }
+            }
+            .Keep => {
+                prev_space = start + out.len()
+            }
+        }
+        out.push(Pair { content: buf[i].content.clone(), styles: buf[i].styles.clone() })
+        i += 1
+    }
+
+    if state is .Space { .. } {
+        let off = prev_space - start
+        if off < out.len() {
+            out = remove_pair_at(move out, off)
+        }
+    }
+
+    buf.truncate(start)
+    for pair in move out {
+        buf.push(move pair)
+    }
+}
+
+priv fn remove_pair_at(move v: Vec<Pair>, idx: u64) -> Vec<Pair> {
+    let out: Vec<Pair> = Vec.with_capacity(if v.len() > 0 { v.len() - 1 } else { 0 })
+    for i in 0..v.len() {
+        if i != idx {
+            out.push(v[i].clone())
+        }
+    }
+    out
+}
+
+/// Whether the string before and after a space belong to a writing system that
+/// does not use spaces (codex's `discard_space_between`).
+pub fn discard_space_between(before: str, after: str) -> bool {
+    let before_no_space = false
+    for c in before.chars() {
+        before_no_space = unicode.is_no_space_writing(c)
+    }
+    if before_no_space {
+        return true
+    }
+    if after.is_empty() {
+        return false
+    }
+    let dec = std.text.decode_char(after, 0)
+    let cp: u32 = dec.c
+    unicode.is_no_space_writing(cp)
+}
+
+/// How to transition state for the space collapsing algorithm.
+pub fn collapse_transition(move state: SpaceState, content: library.Content, styles: StyleChain) -> (SpaceAction, SpaceState) {
+    if content.elem == .TagElem {
+        return (.Invisible, state)
+    }
+    if content.elem == .HElem {
+        let fractional = match content.field("amount") {
+            .Some(.Fraction(_)) => true
+            _ => false
+        }
+        let weak = false
+        match content.field("weak") {
+            .Some(.Bool(true)) => weak = true
+            _ => {}
+        }
+        if !weak {
+            match styles.resolve_prop(.HElem, "weak") {
+                .Some(.Bool(true)) => weak = true
+                _ => {}
+            }
+        }
+        if fractional || weak {
+            return for_destructive(state)
+        }
+        return (.Invisible, state)
+    }
+    if content.elem == .LinebreakElem || content.elem == .ParbreakElem || is_html_whitespace_collapsing(content) {
+        return for_destructive(state)
+    }
+    if content.elem == .SpaceElem {
+        let had_newline = false
+        match content.field("had-newline") {
+            .Some(.Bool(true)) => had_newline = true
+            _ => {}
+        }
+        if !had_newline {
+            match content.field("had_newline") {
+                .Some(.Bool(true)) => had_newline = true
+                _ => {}
+            }
+        }
+        return for_space(state, had_newline)
+    }
+    if content.elem == .TextElem {
+        let text = match content.field("text") {
+            .Some(.Str(s)) => s
+            _ => ""
+        }
+        return for_supportive(state, text)
+    }
+    for_supportive(state, "")
+}
+
+/// The state transition for a destructive element.
+priv fn for_destructive(state: SpaceState) -> (SpaceAction, SpaceState) {
+    if state is .Space { .. } {
+        (.Discard, SpaceState.Destructive)
+    } else {
+        (.Keep, SpaceState.Destructive)
+    }
+}
+
+/// The state transition for a space element.
+priv fn for_space(state: SpaceState, had_newline: bool) -> (SpaceAction, SpaceState) {
+    match state {
+        .Destructive => (.Skip, SpaceState.Destructive)
+        .Supportive { text } => {
+            (.Keep, SpaceState.Space { prev_text: text.clone(), had_newline })
+        }
+        .Space { prev_text, had_newline: prev_nl } => {
+            (.Skip, SpaceState.Space { prev_text: prev_text.clone(), had_newline: prev_nl || had_newline })
+        }
+    }
+}
+
+/// The state transition for a supportive element. `text` should be empty if
+/// this is not a textual element.
+priv fn for_supportive(state: SpaceState, text: str) -> (SpaceAction, SpaceState) {
+    match state {
+        .Space { prev_text, had_newline } => {
+            if had_newline && discard_space_between(prev_text, text) {
+                (.Discard, SpaceState.Supportive { text: text.clone() })
+            } else {
+                (.Keep, SpaceState.Supportive { text: text.clone() })
+            }
+        }
+        _ => (.Keep, SpaceState.Supportive { text: text.clone() })
+    }
+}
+
+/// Whether this HTML element collapses adjacent whitespace.
+pub fn is_html_whitespace_collapsing(content: library.Content) -> bool {
+    if content.elem != .HtmlElem {
+        return false
+    }
+    let tag = match content.field("tag") {
+        .Some(.Str(s)) => s
+        _ => match content.field("tag") {
+            .Some(other) => {
+                if library.Value.repr(other) == "\"br\"" {
+                    return true
+                }
+                ""
+            }
+            .None => ""
+        }
+    }
+    match tag {
+        "br" | "html" | "body" | "address" | "blockquote" | "dialog" | "div"
+        | "figure" | "figcaption" | "footer" | "form" | "header" | "hr" | "legend"
+        | "main" | "p" | "pre" | "search" | "article" | "aside" | "h1" | "h2"
+        | "h3" | "h4" | "h5" | "h6" | "hgroup" | "nav" | "section" | "dd"
+        | "dl" | "dt" | "menu" | "ol" | "ul" | "option" | "optgroup"
+        | "fieldset" | "details" | "summary" => true,
+        _ => false
+    }
+}
+
+/// Whether this HTML element should group into paragraphs (approximation of
+/// `typst_html::tag::should_group_into_pars`).
+pub fn should_group_into_pars(content: library.Content) -> bool {
+    if content.elem != .HtmlElem {
+        return false
+    }
+    let tag = match content.field("tag") {
+        .Some(.Str(s)) => s
+        _ => ""
+    }
+    match tag {
+        "area" | "base" | "datalist" | "head" | "link" | "meta" | "rp" | "script"
+        | "style" | "template" | "title" => false,
+        "html" | "body" | "address" | "blockquote" | "dialog" | "div" | "figure"
+        | "figcaption" | "footer" | "form" | "header" | "hr" | "legend" | "main"
+        | "p" | "pre" | "search" | "article" | "aside" | "h1" | "h2" | "h3"
+        | "h4" | "h5" | "h6" | "hgroup" | "nav" | "section" | "dd" | "dl" | "dt"
+        | "menu" | "ol" | "ul" | "li" | "table" | "thead" | "tbody" | "tfoot"
+        | "tr" | "th" | "td" | "caption" | "col" | "colgroup" | "fieldset"
+        | "details" | "summary" | "option" | "optgroup" => false,
+        "" => false,
+        _ => true
+    }
+}
