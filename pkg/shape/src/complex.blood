@@ -24,10 +24,37 @@ pub fn shp_fallback_position_by_script(script: u32) -> bool {
     if script == SHP_SCRIPT_HANGUL {
         return false
     }
+    if script == SHP_SCRIPT_KHMER {
+        return false
+    }
     true
 }
 
+pub fn shp_zero_width_marks_kind(kind: u8) -> u8 {
+    if kind == SHP_SHAPER_USE {
+        return 1u8
+    }
+    if kind == SHP_SHAPER_INDIC || kind == SHP_SHAPER_KHMER || kind == SHP_SHAPER_HANGUL
+        || kind == SHP_SHAPER_DUMBER
+    {
+        return 0u8
+    }
+    2u8
+}
+
+pub fn shp_fallback_position_by_script_kind(script: u32, kind: u8) -> bool {
+    if kind == SHP_SHAPER_DEFAULT || kind == SHP_SHAPER_ARABIC || kind == SHP_SHAPER_HEBREW {
+        return true
+    }
+    let _ = script
+    false
+}
+
 pub fn shp_normalize_buffer(sf: ShpFace, mut buf: HbBuffer) {
+    shp_normalize_buffer_kind(sf, mut buf, SHP_SHAPER_DEFAULT)
+}
+
+pub fn shp_normalize_buffer_kind(sf: ShpFace, mut buf: HbBuffer, kind: u8) {
     if buf.len == 0u64 {
         return
     }
@@ -38,7 +65,7 @@ pub fn shp_normalize_buffer(sf: ShpFace, mut buf: HbBuffer) {
     let i: u64 = 0u64
     while i < buf.len {
         let info = buf.info[i]
-        shp_norm_decompose_one(sf, info, mut raw, 0u64)
+        shp_norm_decompose_one(sf, info, mut raw, kind)
         i += 1u64
     }
     buf.info = move raw
@@ -92,7 +119,16 @@ pub fn shp_normalize_buffer(sf: ShpFace, mut buf: HbBuffer) {
             if last_cc == 0u8 || last_cc < cc {
                 let is_hangul_pair = shp_is_hangul_l_v(prev_st.codepoint, cur.codepoint)
                     || shp_is_hangul_lv_t(prev_st.codepoint, cur.codepoint)
-                if shp_compose(prev_st.codepoint, cur.codepoint) is .Some(comp) {
+                let comp_opt = if kind == SHP_SHAPER_INDIC {
+                    shp_indic_compose(prev_st.codepoint, cur.codepoint)
+                } else if kind == SHP_SHAPER_KHMER {
+                    shp_khmer_compose(prev_st.codepoint, cur.codepoint)
+                } else if kind == SHP_SHAPER_USE {
+                    shp_use_compose(prev_st.codepoint, cur.codepoint)
+                } else {
+                    shp_compose(prev_st.codepoint, cur.codepoint)
+                }
+                if comp_opt is .Some(comp) {
                     if !is_hangul_pair || sf.nominal_glyph(comp).is_some() {
                         if sf.nominal_glyph(comp).is_some() {
                             let updated = prev_st
@@ -154,59 +190,90 @@ priv fn shp_is_hangul_lv_t(a: u32, b: u32) -> bool {
         && b > 0x11A7u32 && b < 0x11C3u32
 }
 
+priv fn shp_norm_decomp_opt(kind: u8, cp: u32) -> Option<(u32, u32)> {
+    if kind == SHP_SHAPER_INDIC {
+        shp_indic_decompose(cp)
+    } else if kind == SHP_SHAPER_KHMER {
+        shp_khmer_decompose(cp)
+    } else {
+        shp_decompose(cp)
+    }
+}
+
+priv fn shp_norm_make_info(info: HbGlyphInfo, cp: u32) -> HbGlyphInfo {
+    let r = info
+    r.codepoint = cp
+    r.set_general_category(shp_general_category(cp))
+    r.set_modified_combining_class(shp_modified_combining_class(cp))
+    r
+}
+
+/// Returns number of output characters (0 = not decomposed).
+priv fn shp_norm_decompose_char(
+    sf: ShpFace,
+    info: HbGlyphInfo,
+    mut out: Vec<HbGlyphInfo>,
+    kind: u8,
+    shortest: bool,
+    depth: u64,
+) -> u64 {
+    if depth >= 16u64 {
+        return 0u64
+    }
+    let cp = info.codepoint
+    let pair = match shp_norm_decomp_opt(kind, cp) {
+        .Some(p) => p,
+        .None => return 0u64,
+    }
+    let a = pair.0
+    let b = pair.1
+    let a_glyph = sf.nominal_glyph(a).is_some()
+    let b_glyph = if b != 0u32 { sf.nominal_glyph(b).is_some() } else { false }
+    if b != 0u32 && !b_glyph {
+        return 0u64
+    }
+    if !shortest || !a_glyph {
+        let ia = shp_norm_make_info(info, a)
+        let ret = shp_norm_decompose_char(sf, ia, mut out, kind, shortest, depth + 1u64)
+        if ret != 0u64 {
+            if b != 0u32 {
+                out.push(shp_norm_make_info(info, b))
+                return ret + 1u64
+            }
+            return ret
+        }
+    }
+    if a_glyph {
+        out.push(shp_norm_make_info(info, a))
+        if b != 0u32 {
+            out.push(shp_norm_make_info(info, b))
+            return 2u64
+        }
+        return 1u64
+    }
+    0u64
+}
+
 priv fn shp_norm_decompose_one(
     sf: ShpFace,
     info: HbGlyphInfo,
     mut out: Vec<HbGlyphInfo>,
-    depth: u64,
+    kind: u8,
 ) {
     let cp = info.codepoint
-    // Variation selectors and non-decomposing glyphs pass straight through.
-    if depth >= 16u64 {
+    let no_short_circuit = kind == SHP_SHAPER_INDIC || kind == SHP_SHAPER_KHMER
+        || kind == SHP_SHAPER_USE
+    let shortest = !no_short_circuit
+    // Short-circuit supported characters when not in full-decompose mode.
+    if shortest && sf.nominal_glyph(cp).is_some() {
         out.push(info)
         return
     }
-    // If font directly contains `cp`, keep it as-is! (Matches HarfBuzz COMPOSE_DIACRITICS mode
-    // when decomposing isn't needed — wait: HarfBuzz keeps `cp` if `nominal_glyph(cp)` exists
-    // for precomposed chars, and only decomposes when missing or in decompose-first scripts!)
-    // Actually in HarfBuzz `decompose_current_character`:
-    //   if nominal_glyph(u) is Some(g) -> keep it (unless Hebrew/Arabic/Hangul special cases).
-    // Let's keep it if `nominal_glyph(cp)` exists! Wait: what about combining marks / canonical reordering?
-    // If we have `a + U+0301` (already decomposed), `a` is kept and `U+0301` is kept, then step 3 composes to `á`!
-    // If we have `á` and font has `á`, step 1 keeps `á`. If font lacks `á`, step 1 decomposes to `a + U+0301`!
-    if sf.nominal_glyph(cp).is_some() {
+    let before = out.len()
+    let n = shp_norm_decompose_char(sf, info, mut out, kind, shortest, 0u64)
+    if n == 0u64 && out.len() == before {
         out.push(info)
-        return
     }
-    if shp_decompose(cp) is .Some(pair) {
-        let a = pair.0
-        let b = pair.1
-        if b == 0u32 {
-            let ia = info
-            ia.codepoint = a
-            ia.set_general_category(shp_general_category(a))
-            ia.set_modified_combining_class(shp_modified_combining_class(a))
-            shp_norm_decompose_one(sf, ia, mut out, depth + 1u64)
-            return
-        }
-        // Only decompose if font has at least part of the decomposition.
-        let has_a = sf.nominal_glyph(a).is_some() || shp_decompose(a).is_some()
-        let has_b = sf.nominal_glyph(b).is_some() || shp_decompose(b).is_some()
-        if has_a && has_b {
-            let ia = info
-            ia.codepoint = a
-            ia.set_general_category(shp_general_category(a))
-            ia.set_modified_combining_class(shp_modified_combining_class(a))
-            shp_norm_decompose_one(sf, ia, mut out, depth + 1u64)
-            let ib = info
-            ib.codepoint = b
-            ib.set_general_category(shp_general_category(b))
-            ib.set_modified_combining_class(shp_modified_combining_class(b))
-            shp_norm_decompose_one(sf, ib, mut out, depth + 1u64)
-            return
-        }
-    }
-    out.push(info)
 }
 
 /// Merge combining marks, ZWJ sequences, Emoji modifiers, regional indicators,
@@ -322,12 +389,8 @@ pub fn shp_map_glyphs(sf: ShpFace, mut buf: HbBuffer) {
             }
         }
         if info.is_default_ignorable() && !preserve_di {
-            // Map to space_gid (or real glyph for ZWJ if font maps it, wait:
-            // TwitterColorEmoji maps U+200D in cmap to a glyph for ZWJ ligatures!).
-            let gid = match sf.nominal_glyph(cp) {
-                .Some(g) => g
-                .None => space_gid
-            }
+            // map_glyphs_fast maps via nominal glyph, falling back to .notdef (0).
+            let gid = sf.nominal_glyph(cp) ?? 0u16
             info.codepoint = gid.to_u32()
             out.push(info)
             i += 1u64
@@ -359,11 +422,13 @@ pub fn shp_map_glyphs(sf: ShpFace, mut buf: HbBuffer) {
 }
 
 /// Exact HarfBuzz `delete_glyphs_inplace` for default ignorables after GSUB.
-pub fn shp_hide_default_ignorables(mut buf: HbBuffer) {
+pub fn shp_hide_default_ignorables(sf: ShpFace, mut buf: HbBuffer) {
     if (buf.flags & SHP_BUF_FLAG_PRESERVE_DEFAULT_IGNORABLES) != 0u32 {
         return
     }
+    let space_glyph = sf.nominal_glyph(0x0020u32)
     let remove_di = (buf.flags & SHP_BUF_FLAG_REMOVE_DEFAULT_IGNORABLES) != 0u32
+        || space_glyph.is_none()
     let any_di = false
     let i: u64 = 0u64
     while i < buf.len {
@@ -429,16 +494,23 @@ pub fn shp_hide_default_ignorables(mut buf: HbBuffer) {
         buf.len = j
         return
     }
-    // Otherwise zero advances when positions exist.
+    // Otherwise replace hidden default ignorables with the invisible (space)
+    // glyph and zero their positions (HarfBuzz hide_default_ignorables).
+    let invisible = space_glyph ?? 0u16
     let z: u64 = 0u64
-    while z < buf.len && z < buf.pos.len() {
+    while z < buf.len {
         if buf.info[z].is_default_ignorable() && !buf.info[z].is_substituted() {
-            let p = buf.pos[z]
-            p.x_advance = 0i32
-            p.y_advance = 0i32
-            p.x_offset = 0i32
-            p.y_offset = 0i32
-            buf.pos[z] = p
+            let gi = buf.info[z]
+            gi.codepoint = invisible.to_u32()
+            buf.info[z] = gi
+            if z < buf.pos.len() {
+                let p = buf.pos[z]
+                p.x_advance = 0i32
+                p.y_advance = 0i32
+                p.x_offset = 0i32
+                p.y_offset = 0i32
+                buf.pos[z] = p
+            }
         }
         z += 1u64
     }
@@ -467,11 +539,15 @@ pub fn shp_set_glyph_props(sf: ShpFace, mut buf: HbBuffer) {
 }
 
 /// Zero mark advances (HarfBuzz `zero_mark_widths_by_gdef`).
-pub fn shp_zero_mark_widths_by_gdef(mut buf: HbBuffer) {
+pub fn shp_zero_mark_widths_by_gdef(mut buf: HbBuffer, adjust_offsets: bool) {
     let i: u64 = 0u64
     while i < buf.len && i < buf.pos.len() {
         if buf.info[i].is_mark() {
             let p = buf.pos[i]
+            if adjust_offsets {
+                p.x_offset -= p.x_advance
+                p.y_offset -= p.y_advance
+            }
             p.x_advance = 0i32
             p.y_advance = 0i32
             buf.pos[i] = p
@@ -480,55 +556,383 @@ pub fn shp_zero_mark_widths_by_gdef(mut buf: HbBuffer) {
     }
 }
 
-/// Fallback mark positioning (HarfBuzz `position_mark` in `ot_shape_fallback.rs`).
-pub fn shp_fallback_mark_positioning(sf: ShpFace, mut buf: HbBuffer) {
-    if buf.len == 0u64 {
-        return
+priv fn shp_zero_mark_advances(mut buf: HbBuffer, start: u64, end: u64, adjust_offsets: bool) {
+    let i = start
+    while i < end && i < buf.len && i < buf.pos.len() {
+        if buf.info[i].general_category() == SHP_GC_NON_SPACING_MARK {
+            let p = buf.pos[i]
+            if adjust_offsets {
+                p.x_offset -= p.x_advance
+                p.y_offset -= p.y_advance
+            }
+            p.x_advance = 0i32
+            p.y_advance = 0i32
+            buf.pos[i] = p
+        }
+        i += 1u64
     }
-    let has_gpos_attach = (buf.scratch_flags & SHP_SCRATCH_HAS_GPOS_ATTACHMENT) != 0u32
-    if has_gpos_attach {
-        return
+}
+
+/// Recategorize modified combining classes for fallback mark positioning
+/// (HarfBuzz `recategorize_combining_class`).
+priv fn shp_recategorize_class(cp: u32, cls: u8) -> u8 {
+    let class = cls
+    if class >= 200u8 {
+        return class
     }
-    let start: u64 = 0u64
+    if (cp & 0xFFFFFF00u32) == 0x0E00u32 {
+        if class == 0u8 {
+            if cp == 0x0E31u32 || cp == 0x0E34u32 || cp == 0x0E35u32 || cp == 0x0E36u32
+                || cp == 0x0E37u32 || cp == 0x0E47u32 || cp == 0x0E4Cu32
+                || cp == 0x0E4Du32 || cp == 0x0E4Eu32
+            {
+                class = 232u8
+            } else if cp == 0x0EB1u32 || cp == 0x0EB4u32 || cp == 0x0EB5u32
+                || cp == 0x0EB6u32 || cp == 0x0EB7u32 || cp == 0x0EBBu32
+                || cp == 0x0ECCu32 || cp == 0x0ECDu32
+            {
+                class = 230u8
+            } else if cp == 0x0EBCu32 {
+                class = 220u8
+            }
+        } else if cp == 0x0E3Au32 {
+            class = 222u8
+        }
+    }
+    // Hebrew
+    if class == 22u8 { return 220u8 } // sheva
+    if class == 15u8 { return 220u8 }
+    if class == 16u8 { return 220u8 }
+    if class == 17u8 { return 220u8 }
+    if class == 23u8 { return 220u8 } // hiriq
+    if class == 18u8 { return 220u8 }
+    if class == 19u8 { return 220u8 }
+    if class == 20u8 { return 220u8 } // patah
+    if class == 21u8 { return 220u8 } // qamats
+    if class == 24u8 { return 220u8 } // qubuts
+    if class == 25u8 { return 220u8 } // meteg
+    if class == 13u8 { return 214u8 } // rafe
+    if class == 10u8 { return 232u8 } // shin dot
+    if class == 11u8 { return 228u8 } // sin dot
+    if class == 14u8 { return 228u8 } // holam
+    if class == 26u8 { return 230u8 } // varika
+    if class == 12u8 { return class } // dagesh
+    // Arabic and Syriac
+    if class == 28u8 || class == 29u8 || class == 31u8 || class == 32u8
+        || class == 27u8 || class == 34u8 || class == 35u8 || class == 36u8
+    {
+        return 230u8
+    }
+    if class == 30u8 || class == 33u8 { return 220u8 }
+    // Thai
+    if class == 3u8 { return 222u8 }
+    if class == 107u8 { return 232u8 }
+    // Lao
+    if class == 118u8 { return 220u8 }
+    if class == 122u8 { return 230u8 }
+    // Tibetan
+    if class == 129u8 { return 220u8 }
+    if class == 132u8 { return 230u8 }
+    if class == 131u8 { return 220u8 }
+    class
+}
+
+pub fn shp_recategorize_marks(mut buf: HbBuffer) {
     let i: u64 = 0u64
-    let n = buf.len
-    while i < n {
-        if !buf.info[i].is_mark() {
-            start = i
-            i += 1u64
-            continue
+    while i < buf.len {
+        let info = buf.info[i]
+        if info.general_category() == SHP_GC_NON_SPACING_MARK {
+            let class = info.modified_combining_class()
+            let new_class = shp_recategorize_class(info.codepoint, class)
+            info.set_modified_combining_class(new_class)
+            buf.info[i] = info
         }
-        // Only apply fallback positioning when mark isn't already offset by GPOS.
-        let p = buf.pos[i]
-        if p.x_offset != 0i32 || p.y_offset != 0i32 {
-            i += 1u64
-            continue
+        i += 1u64
+    }
+}
+
+// Extents tuple layout: (x_bearing, y_bearing, width, height).
+priv fn shp_fb_position_mark(
+    sf: ShpFace,
+    direction: u8,
+    glyph: u16,
+    pos_in: HbGlyphPosition,
+    base_extents_in: (i32, i32, i32, i32),
+    combining_class: u8,
+) -> (HbGlyphPosition, (i32, i32, i32, i32)) {
+    let pos = pos_in
+    let base_extents = base_extents_in
+    let mark_extents = match sf.glyph_extents(glyph) {
+        .Some(e) => e,
+        .None => return (pos, base_extents),
+    }
+    let y_gap = sf.units_per_em.to_i32() / 16i32
+    pos.x_offset = 0i32
+    pos.y_offset = 0i32
+    let bx = base_extents.0
+    let by = base_extents.1
+    let bw = base_extents.2
+    let bh = base_extents.3
+    let mx = mark_extents.0
+    let my = mark_extents.1
+    let mw = mark_extents.2
+    let mh = mark_extents.3
+    // X positioning.
+    if (combining_class == 233u8 || combining_class == 234u8) && shp_dir_is_horizontal(direction) {
+        let fwd_w = if !shp_dir_is_backward(direction) { bw } else { 0i32 }
+        pos.x_offset += bx + fwd_w - mw / 2i32 - mx
+    } else if combining_class == 200u8 || combining_class == 218u8 || combining_class == 228u8 {
+        pos.x_offset += bx - mx
+    } else if combining_class == 216u8 || combining_class == 222u8 || combining_class == 232u8 {
+        pos.x_offset += bx + bw - mw - mx
+    } else {
+        pos.x_offset += bx + (bw - mw) / 2i32 - mx
+    }
+    let is_attached = combining_class == 200u8 || combining_class == 202u8
+        || combining_class == 214u8 || combining_class == 216u8
+    // Y positioning.
+    if combining_class == 233u8 || combining_class == 218u8 || combining_class == 220u8
+        || combining_class == 222u8 || combining_class == 200u8 || combining_class == 202u8
+    {
+        let nh = if !is_attached { bh - y_gap } else { bh }
+        pos.y_offset = by + nh - my
+        let h_final = if (y_gap > 0i32) == (pos.y_offset > 0i32) {
+            let h2 = nh - pos.y_offset
+            pos.y_offset = 0i32
+            h2 + mh
+        } else {
+            nh + mh
         }
-        // If mark's preceding non-mark base exists, shift mark back onto base.
-        if start < i {
-            let base_gid = buf.info[start].codepoint.to_u16()
-            let mark_gid = buf.info[i].codepoint.to_u16()
-            let base_adv = buf.pos[start].x_advance
-            let mark_adv = p.x_advance
-            if mark_adv > 0i32 {
-                // Zero advance and shift left by base advance (or center if extents exist).
-                p.x_advance = 0i32
-                p.y_advance = 0i32
-                if sf.glyph_extents(base_gid) is .Some(be) {
-                    if sf.glyph_extents(mark_gid) is .Some(me) {
-                        let base_center = (be.0 + be.2) / 2i32
-                        let mark_center = (me.0 + me.2) / 2i32
-                        p.x_offset = base_center - mark_center - base_adv
-                    } else {
-                        p.x_offset = -base_adv
-                    }
+        base_extents = (bx, by, bw, h_final)
+    } else if combining_class == 234u8 || combining_class == 228u8 || combining_class == 230u8
+        || combining_class == 232u8 || combining_class == 214u8 || combining_class == 216u8
+    {
+        let nby = if !is_attached { by + y_gap } else { by }
+        let nh = if !is_attached { bh - y_gap } else { bh }
+        pos.y_offset = nby - (my + mh)
+        let fby = nby
+        let fh = nh
+        if (y_gap > 0i32) != (pos.y_offset > 0i32) {
+            let correction = -pos.y_offset / 2i32
+            fby = fby + correction
+            fh = fh - correction
+            pos.y_offset = pos.y_offset + correction
+        }
+        base_extents = (bx, fby - mh, bw, fh + mh)
+    }
+    (pos, base_extents)
+}
+
+priv fn shp_fb_position_around_base(
+    sf: ShpFace,
+    mut buf: HbBuffer,
+    base: u64,
+    end: u64,
+    adjust_offsets: bool,
+    script: u32,
+) {
+    buf.unsafe_to_break(base, end)
+    let base_info = buf.info[base]
+    let base_pos = buf.pos[base]
+    let base_glyph = base_info.codepoint.to_u16()
+    let base_ext_opt = sf.glyph_extents(base_glyph)
+    if base_ext_opt is .None {
+        shp_zero_mark_advances(mut buf, base + 1u64, end, adjust_offsets)
+        return
+    }
+    let base_extents0 = base_ext_opt ?? (0i32, 0i32, 0i32, 0i32)
+    let by0 = base_extents0.1 + base_pos.y_offset
+    let base_extents = (0i32, by0, sf.glyph_h_advance(base_glyph), base_extents0.3)
+    let lig_id = base_info.lig_id().to_u32()
+    let num_lig_components = base_info.lig_num_comps().to_i32()
+    let x_offset = 0i32
+    let y_offset = 0i32
+    let fwd = !shp_dir_is_backward(buf.direction)
+    if fwd {
+        x_offset -= base_pos.x_advance
+        y_offset -= base_pos.y_advance
+    }
+    let last_lig_component: i32 = -1i32
+    let last_combining_class: u8 = 255u8
+    let component_extents = base_extents
+    let cluster_extents = base_extents
+    let horizontal_dir: u8 = 0u8
+    let i = base + 1u64
+    while i < end && i < buf.len && i < buf.pos.len() {
+        let info = buf.info[i]
+        let pos = buf.pos[i]
+        let cc = info.modified_combining_class()
+        if cc != 0u8 {
+            if num_lig_components > 1i32 {
+                let this_lig_id = info.lig_id().to_u32()
+                let raw_comp = info.lig_comp().to_i32() - 1i32
+                let this_lig_component = if lig_id == 0u32 || lig_id != this_lig_id
+                    || raw_comp >= num_lig_components
+                {
+                    num_lig_components - 1i32
                 } else {
-                    p.x_offset = -base_adv
+                    raw_comp
                 }
-                buf.pos[i] = p
+                if last_lig_component != this_lig_component {
+                    last_lig_component = this_lig_component
+                    last_combining_class = 255u8
+                    component_extents = base_extents
+                    if horizontal_dir == 0u8 {
+                        if shp_dir_is_horizontal(buf.direction) {
+                            horizontal_dir = buf.direction
+                        } else if script == SHP_SCRIPT_HEBREW || shp_is_arabic_shaper_script(script) {
+                            horizontal_dir = SHP_DIR_RTL
+                        } else {
+                            horizontal_dir = SHP_DIR_LTR
+                        }
+                    }
+                    let comp_mult = if horizontal_dir == SHP_DIR_LTR {
+                        this_lig_component
+                    } else {
+                        num_lig_components - 1i32 - this_lig_component
+                    }
+                    let cw = component_extents.2
+                    component_extents = (
+                        component_extents.0 + (comp_mult * cw) / num_lig_components,
+                        component_extents.1,
+                        cw / num_lig_components,
+                        component_extents.3,
+                    )
+                }
+            }
+            if last_combining_class != cc {
+                last_combining_class = cc
+                cluster_extents = component_extents
+            }
+            let glyph = info.codepoint.to_u16()
+            let (new_pos, new_ext) = shp_fb_position_mark(
+                sf, buf.direction, glyph, pos, cluster_extents, cc,
+            )
+            pos = new_pos
+            cluster_extents = new_ext
+            pos.x_advance = 0i32
+            pos.y_advance = 0i32
+            pos.x_offset += x_offset
+            pos.y_offset += y_offset
+            buf.pos[i] = pos
+        } else {
+            if fwd {
+                x_offset -= pos.x_advance
+                y_offset -= pos.y_advance
+            } else {
+                x_offset += pos.x_advance
+                y_offset += pos.y_advance
             }
         }
         i += 1u64
+    }
+}
+
+priv fn shp_fb_position_cluster(
+    sf: ShpFace,
+    mut buf: HbBuffer,
+    start: u64,
+    end: u64,
+    adjust_offsets: bool,
+    script: u32,
+) {
+    if end <= start + 1u64 {
+        return
+    }
+    let i = start
+    while i < end && i < buf.len {
+        if !buf.info[i].is_unicode_mark() {
+            let j = i + 1u64
+            while j < end && j < buf.len && buf.info[j].is_unicode_mark() {
+                j += 1u64
+            }
+            shp_fb_position_around_base(sf, mut buf, i, j, adjust_offsets, script)
+            i = j
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+pub fn shp_fallback_mark_positioning(
+    sf: ShpFace,
+    mut buf: HbBuffer,
+    script: u32,
+    adjust_offsets: bool,
+) {
+    let n = buf.len
+    if n == 0u64 {
+        return
+    }
+    let start: u64 = 0u64
+    let i: u64 = 1u64
+    while i < n {
+        if !buf.info[i].is_unicode_mark() {
+            shp_fb_position_cluster(sf, mut buf, start, i, adjust_offsets, script)
+            start = i
+        }
+        i += 1u64
+    }
+    shp_fb_position_cluster(sf, mut buf, start, n, adjust_offsets, script)
+}
+
+pub fn shp_setup_masks_fraction(mut buf: HbBuffer, map: ShpOtMap) {
+    if (buf.scratch_flags & SHP_SCRATCH_HAS_NON_ASCII) == 0u32 {
+        return
+    }
+    let frac_mask = map.get_1_mask(SHP_TAG_FRAC)
+    let numr_mask = map.get_1_mask(SHP_TAG_NUMR)
+    let dnom_mask = map.get_1_mask(SHP_TAG_DNOM)
+    if frac_mask == 0u32 && !(numr_mask != 0u32 && dnom_mask != 0u32) {
+        return
+    }
+    let fwd = !shp_dir_is_backward(buf.direction)
+    let pre_mask = if fwd { numr_mask | frac_mask } else { frac_mask | dnom_mask }
+    let post_mask = if fwd { frac_mask | dnom_mask } else { numr_mask | frac_mask }
+    let len = buf.len
+    let i: u64 = 0u64
+    while i < len {
+        if buf.info[i].codepoint == 0x2044u32 {
+            let start: u64 = i
+            while start > 0u64 && buf.info[start - 1u64].general_category() == SHP_GC_DECIMAL_NUMBER {
+                start -= 1u64
+            }
+            let end: u64 = i + 1u64
+            while end < len && buf.info[end].general_category() == SHP_GC_DECIMAL_NUMBER {
+                end += 1u64
+            }
+            if start == i || end == i + 1u64 {
+                if start == i {
+                    buf.unsafe_to_concat(start, start + 1u64)
+                }
+                if end == i + 1u64 {
+                    buf.unsafe_to_concat(end - 1u64, end)
+                }
+                i += 1u64
+                continue
+            }
+            buf.unsafe_to_break(start, end)
+            let k = start
+            while k < i {
+                let info = buf.info[k]
+                info.mask = info.mask | pre_mask
+                buf.info[k] = info
+                k += 1u64
+            }
+            let iinfo = buf.info[i]
+            iinfo.mask = iinfo.mask | frac_mask
+            buf.info[i] = iinfo
+            let j = i + 1u64
+            while j < end {
+                let info = buf.info[j]
+                info.mask = info.mask | post_mask
+                buf.info[j] = info
+                j += 1u64
+            }
+            i = end
+        } else {
+            i += 1u64
+        }
     }
 }
 
