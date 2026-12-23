@@ -1,0 +1,499 @@
+namespace render
+
+// ---------------------------------------------------------------------------
+// Gradient sampling and tiny-skia Pattern shader support (port of
+// typst-render/src/paint.rs, typst-library/src/visualize/gradient.rs and
+// tiny-skia shaders/pattern.rs + pipeline/highp.rs).
+// ---------------------------------------------------------------------------
+
+priv fn rrp_clamp01(x: f64) -> f64 {
+    if x < 0.0 {
+        0.0
+    } else if x > 1.0 {
+        1.0
+    } else {
+        x
+    }
+}
+
+priv fn rrp_make_color(
+    space: library.ColorSpace,
+    a: f64,
+    b: f64,
+    c: f64,
+    d: f64,
+) -> library.Color {
+    match space {
+        .Luma => library.Color.luma(a, d)
+        .Oklab => library.Color.oklab(a, b, c, d)
+        .Oklch => library.Color.oklch(a, b, c, d)
+        .LinearRgb => library.Color.linear_rgb(a, b, c, d)
+        .Srgb => library.Color.rgb(a, b, c, d)
+        .Cmyk => library.Color.cmyk(a, b, c, d)
+        .Hsl => library.Color.hsl(a, b, c, d)
+        .Hsv => library.Color.hsv(a, b, c, d)
+    }
+}
+
+// Two-color mix matching `Color::mix_iter` / `vis_mix_colors`.
+priv fn rrp_mix2(
+    c0: library.Color,
+    w0_f: f64,
+    c1: library.Color,
+    w1_f: f64,
+    space: library.ColorSpace,
+) -> library.Color {
+    let w0: f32 = w0_f.to_f32()
+    let w1: f32 = w1_f.to_f32()
+    let sumw: f32 = w0 + w1
+    if sumw <= 0.0f32 {
+        return c0
+    }
+    let hue_idx: i64 = match space {
+        .Hsl => 0i64
+        .Hsv => 0i64
+        .Oklch => 2i64
+        _ => -1i64
+    }
+    if hue_idx >= 0i64 {
+        let v0 = library.vis_color_vec4(library.vis_color_to_space(c0, space))
+        let v1 = library.vis_color_vec4(library.vis_color_to_space(c1, space))
+        let p00: f32 = v0.0.to_f32()
+        let p01: f32 = v0.1.to_f32()
+        let p02: f32 = v0.2.to_f32()
+        let p03: f32 = v0.3.to_f32()
+        let p10: f32 = v1.0.to_f32()
+        let p11: f32 = v1.1.to_f32()
+        let p12: f32 = v1.2.to_f32()
+        let p13: f32 = v1.3.to_f32()
+        let m0: f32 = (w0 * p00 + w1 * p10) / sumw
+        let m1: f32 = (w0 * p01 + w1 * p11) / sumw
+        let m2: f32 = (w0 * p02 + w1 * p12) / sumw
+        let m3: f32 = (w0 * p03 + w1 * p13) / sumw
+        let h0: f32 = if hue_idx == 0i64 { p00 } else { p02 }
+        let h1: f32 = if hue_idx == 0i64 { p10 } else { p12 }
+        if std.f32.abs(h0 - h1) > 180.0f32 {
+            let a0: f32 = if h0 < h1 { h0 + 360.0f32 } else { h0 }
+            let a1: f32 = if h0 < h1 { h1 } else { h1 + 360.0f32 }
+            let mh: f32 = (w0 * a0 + w1 * a1) / sumw
+            if hue_idx == 0i64 {
+                return rrp_make_color(
+                    space,
+                    mh.to_f64(),
+                    m1.to_f64(),
+                    m2.to_f64(),
+                    m3.to_f64(),
+                )
+            }
+            return rrp_make_color(
+                space,
+                m0.to_f64(),
+                m1.to_f64(),
+                mh.to_f64(),
+                m3.to_f64(),
+            )
+        }
+        return rrp_make_color(
+            space,
+            m0.to_f64(),
+            m1.to_f64(),
+            m2.to_f64(),
+            m3.to_f64(),
+        )
+    }
+    let v0 = library.vis_color_vec4(library.vis_color_to_space(c0, space))
+    let v1 = library.vis_color_vec4(library.vis_color_to_space(c1, space))
+    let a0: f32 = 0.0f32
+    let a1: f32 = 0.0f32
+    let a2: f32 = 0.0f32
+    let a3: f32 = 0.0f32
+    let total: f32 = 0.0f32
+    a0 = a0 + w0 * v0.0.to_f32()
+    a1 = a1 + w0 * v0.1.to_f32()
+    a2 = a2 + w0 * v0.2.to_f32()
+    a3 = a3 + w0 * v0.3.to_f32()
+    total = total + w0
+    a0 = a0 + w1 * v1.0.to_f32()
+    a1 = a1 + w1 * v1.1.to_f32()
+    a2 = a2 + w1 * v1.2.to_f32()
+    a3 = a3 + w1 * v1.3.to_f32()
+    total = total + w1
+    rrp_make_color(
+        space,
+        (a0 / total).to_f64(),
+        (a1 / total).to_f64(),
+        (a2 / total).to_f64(),
+        (a3 / total).to_f64(),
+    )
+}
+
+// Sample gradient stops (upstream `sample_stops` / library `vis_sample_stops`).
+priv fn rrp_sample_stops(
+    stops: [library.ColorStop],
+    space: library.ColorSpace,
+    t_in: f64,
+) -> library.Color {
+    let t = rrp_clamp01(t_in)
+    let n = stops.len()
+    if n == 0u64 {
+        return library.Color.black()
+    }
+    let j: u64 = 0u64
+    while j < n && stops[j].offset.get() < t {
+        j += 1u64
+    }
+    if j == 0u64 {
+        let k: u64 = 0u64
+        while k + 1u64 < n && stops[k + 1u64].offset.is_zero() {
+            k += 1u64
+        }
+        return stops[k].color
+    }
+    if j >= n {
+        return stops[n - 1u64].color
+    }
+    let c0 = stops[j - 1u64].color
+    let p0 = stops[j - 1u64].offset.get()
+    let c1 = stops[j].color
+    let p1 = stops[j].offset.get()
+    let denom = p1 - p0
+    let t2: f64 = if denom == 0.0 { 0.0 } else { (t - p0) / denom }
+    if c0.spot is .Some(_) && c1.spot is .Some(_) {
+        let w0 = library.f32q(1.0 - t2)
+        let w1 = library.f32q(t2)
+        let total = library.f32q(w0 + w1)
+        if total <= 0.0 {
+            return c0
+        }
+        let acc = library.f32q(
+            library.f32q(w0 * library.f32q(library.Color.spot_tint(c0)))
+                + library.f32q(w1 * library.f32q(library.Color.spot_tint(c1))),
+        )
+        let m0 = rrp_clamp01(library.f32q(acc / total))
+        let ca = library.Color.spot_to_colorant(c0)
+        return library.Color.spot_new(ca.name, ca.fallback, m0)
+    }
+    rrp_mix2(c0, 1.0 - t2, c1, t2, space)
+}
+
+priv fn rrp_sample_gradient(g: library.Gradient, t_in: f64) -> library.Color {
+    let t = rrp_clamp01(t_in)
+    match g {
+        .Linear { stops, space, .. } => rrp_sample_stops(stops.view_of(), space, t),
+        .Radial { stops, space, .. } => rrp_sample_stops(stops.view_of(), space, t),
+        .Conic { stops, space, .. } => rrp_sample_stops(stops.view_of(), space, t),
+    }
+}
+
+priv fn rrp_correct_aspect_ratio(
+    angle: library.Angle,
+    aspect_ratio: library.Ratio,
+) -> library.Angle {
+    let y = angle.sin() / std.f64.abs(aspect_ratio.get())
+    let x = angle.cos()
+    library.Angle.atan2(y, x).normalized()
+}
+
+// `Gradient::sample_at`, using f32 input coordinates like upstream render.
+priv fn rrp_sample_at(
+    g: library.Gradient,
+    x_in: f32,
+    y_in: f32,
+    width: f32,
+    height: f32,
+) -> library.Color {
+    let x0 = x_in / width
+    let y0 = y_in / height
+    let t: f64 = match g {
+        .Linear { angle, .. } => {
+            let aspect_f: f32 = width / height
+            let corr = rrp_correct_aspect_ratio(angle, library.Ratio.new(aspect_f.to_f64()))
+            let sin = corr.sin()
+            let cos = corr.cos()
+            let factor = std.f64.abs(sin) + std.f64.abs(cos)
+            let x = x0
+            let y = y0
+            let rad = corr.to_rad()
+            if rad > std.f64.PI / 2.0 && rad < 3.0 * std.f64.PI / 2.0 {
+                x = 1.0f32 - x
+            }
+            if rad > std.f64.PI {
+                y = 1.0f32 - y
+            }
+            (x.to_f64() * std.f64.abs(cos) + y.to_f64() * std.f64.abs(sin)) / factor
+        }
+        .Radial { center, radius, focal_center, focal_radius, .. } => {
+            let cr = radius.get()
+            let fr = focal_radius.get()
+            let zx = x0.to_f64()
+            let zy = y0.to_f64()
+            let px = center.0.get()
+            let py = center.1.get()
+            let qx = focal_center.0.get()
+            let qy = focal_center.1.get()
+            let dqx = zx - qx
+            let dqy = zy - qy
+            let dpx = zx - px
+            let dpy = zy - py
+            let hq = std.f64.sqrt(dqx * dqx + dqy * dqy)
+            if hq < fr {
+                0.0
+            } else if std.f64.sqrt(dpx * dpx + dpy * dpy) > cr {
+                1.0
+            } else {
+                let len = hq
+                let ux: f64 = if len == 0.0 { 0.0 } else { dqx / len }
+                let uy: f64 = if len == 0.0 { 0.0 } else { dqy / len }
+                let qpx = qx - px
+                let qpy = qy - py
+                let az = qpx * ux + qpy * uy
+                let rho = cr * cr - (qpx * qpx + qpy * qpy)
+                let bz = std.f64.sqrt(az * az + rho) - az
+                let den = bz - fr
+                if den == 0.0 {
+                    0.0
+                } else {
+                    (hq - fr) / den
+                }
+            }
+        }
+        .Conic { center, angle, .. } => {
+            let xr = x0.to_f64() - center.0.get()
+            let yr = y0.to_f64() - center.1.get()
+            let aspect_f: f32 = width / height
+            let sample_angle = rrp_correct_aspect_ratio(
+                library.Angle.atan2(yr, xr),
+                library.Ratio.new(aspect_f.to_f64()),
+            )
+            let combined = library.Angle.rad(std.f64.PI)
+                .add(sample_angle)
+                .sub(angle)
+                .normalized()
+            combined.to_rad() / (2.0 * std.f64.PI)
+        }
+    }
+    let tc = rrp_clamp01(t)
+    rrp_sample_gradient(g, tc)
+}
+
+// ---------------------------------------------------------------------------
+// Pattern shader (premultiplied RGBA u8 pixmap, nearest, Pad or Repeat).
+// ---------------------------------------------------------------------------
+
+pub struct RShader {
+    pub active: bool
+    pub valid: bool
+    pub pix: Vec<u32>
+    pub pw: u32
+    pub ph: u32
+    pub repeat: bool
+    pub inv: RTransform
+}
+
+pub fn rrp_shader_none() -> RShader {
+    RShader {
+        active: false
+        valid: false
+        pix: Vec.with_capacity(0u64)
+        pw: 1u32
+        ph: 1u32
+        repeat: false
+        inv: rr_identity()
+    }
+}
+
+pub fn rrp_shader_pattern(
+    move pix: Vec<u32>,
+    pw: u32,
+    ph: u32,
+    repeat: bool,
+    transform: RTransform,
+) -> RShader {
+    match rr_invert(transform) {
+        .Some(inv) => RShader {
+            active: true
+            valid: true
+            pix
+            pw
+            ph
+            repeat
+            inv
+        }
+        .None => RShader {
+            active: true
+            valid: false
+            pix: Vec.with_capacity(0u64)
+            pw: 1u32
+            ph: 1u32
+            repeat
+            inv: rr_identity()
+        },
+    }
+}
+
+priv fn rrp_ulp_sub(v: f32) -> f32 {
+    std.f32.from_bits(std.f32.to_bits(v) - 1u32)
+}
+
+// Sample the pattern at a canvas pixel center; returns premultiplied f32 RGBA.
+pub fn rrp_shader_sample(s: RShader, x: i32, y: i32) -> (f32, f32, f32, f32) {
+    if !s.active || !s.valid || s.pix.len() == 0u64 {
+        return (0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    }
+    let sx = x.to_f32() + 0.5f32
+    let sy = y.to_f32() + 0.5f32
+    let tx = sx * s.inv.sx + (sy * s.inv.kx + s.inv.tx)
+    let ty = sx * s.inv.ky + (sy * s.inv.sy + s.inv.ty)
+    let wf = s.pw.to_f32()
+    let hf = s.ph.to_f32()
+    if s.repeat {
+        let inv_w = 1.0f32 / wf
+        let inv_h = 1.0f32 / hf
+        tx = tx - std.f32.floor(tx * inv_w) * wf
+        ty = ty - std.f32.floor(ty * inv_h) * hf
+    }
+    let limx = rrp_ulp_sub(wf)
+    let limy = rrp_ulp_sub(hf)
+    let cx = std.f32.min(std.f32.max(tx, 0.0f32), limx)
+    let cy = std.f32.min(std.f32.max(ty, 0.0f32), limy)
+    let ix = std.f32.to_i32_sat(std.f32.trunc(cx))
+    let iy = std.f32.to_i32_sat(std.f32.trunc(cy))
+    let idx = iy.to_u64() * s.pw.to_u64() + ix.to_u64()
+    let c = if idx < s.pix.len() { s.pix[idx] } else { 0u32 }
+    let factor: f32 = 1.0f32 / 255.0f32
+    (
+        (c & 0xFFu32).to_f32() * factor,
+        ((c >> 8u32) & 0xFFu32).to_f32() * factor,
+        ((c >> 16u32) & 0xFFu32).to_f32() * factor,
+        ((c >> 24u32) & 0xFFu32).to_f32() * factor,
+    )
+}
+
+// Build the gradient shader (`to_sk_paint` gradient branch).
+// bbox arguments are in shape-local points; `path_ts` is the transform with
+// which the path is mapped to device pixels (tiny-skia's `shader.transform`).
+pub fn rrp_build_gradient_shader(
+    g: library.Gradient,
+    state: RState,
+    on_text: bool,
+    has_shape: bool,
+    shape_geometry: frame.Geometry,
+    bbox_min_x: f64,
+    bbox_min_y: f64,
+    bbox_w: f64,
+    bbox_h: f64,
+    path_ts: RTransform,
+) -> RShader {
+    let item_w: f64 = 0.0
+    let item_h: f64 = 0.0
+    let has_fill_transform = false
+    let shape_fill_transform = rr_identity()
+    if has_shape {
+        item_w = bbox_w
+        item_h = bbox_h
+        shape_fill_transform = rr_from_row(
+            1.0f32,
+            0.0f32,
+            0.0f32,
+            1.0f32,
+            bbox_min_x.to_f32(),
+            bbox_min_y.to_f32(),
+        )
+        has_fill_transform = true
+    }
+    // Special handling for rectangle gradient_map.
+    let gm_has = false
+    let gm_off_x: f64 = 0.0
+    let gm_off_y: f64 = 0.0
+    let gm_scale_x: f64 = 1.0
+    let gm_scale_y: f64 = 1.0
+    if has_shape {
+        match shape_geometry {
+            .Rect(size) => {
+                let rx = size.x.to_pt()
+                let ry = size.y.to_pt()
+                let ppp = state.pixel_per_pt.to_f64()
+                gm_has = true
+                if rx < 0.0 {
+                    gm_off_x = 0.0 - bbox_w * ppp
+                    gm_scale_x = -1.0
+                } else {
+                    gm_off_x = 0.0
+                    gm_scale_x = 1.0
+                }
+                if ry < 0.0 {
+                    gm_off_y = 0.0 - bbox_h * ppp
+                    gm_scale_y = -1.0
+                } else {
+                    gm_off_y = 0.0
+                    gm_scale_y = 1.0
+                }
+            }
+            _ => {}
+        }
+    }
+    let relative = match g {
+        .Linear { relative, .. } => relative,
+        .Radial { relative, .. } => relative,
+        .Conic { relative, .. } => relative,
+    }
+    let is_parent = match relative {
+        .Some(.Parent) => true
+        .Some(.Self_) => false
+        .None => on_text
+    }
+    let cw: f64 = if is_parent { state.size_x } else { item_w }
+    let ch: f64 = if is_parent { state.size_y } else { item_h }
+    let fill_transform: RTransform = if is_parent {
+        let inv_t = match rr_invert(state.transform) {
+            .Some(v) => v
+            .None => rr_identity(),
+        }
+        rr_post_concat(state.container_transform, inv_t)
+    } else if has_fill_transform {
+        shape_fill_transform
+    } else {
+        rr_identity()
+    }
+    let use_gm = !is_parent && gm_has
+    let ppp = state.pixel_per_pt
+    let wf = std.f32.ceil(std.f32.abs(cw.to_f32()) * ppp)
+    let hf = std.f32.ceil(std.f32.abs(ch.to_f32()) * ppp)
+    let wu: u32 = if wf <= 0.0f32 { 0u32 } else { std.f32.to_i32_sat(wf).to_u32() }
+    let hu: u32 = if hf <= 0.0f32 { 0u32 } else { std.f32.to_i32_sat(hf).to_u32() }
+    let minu_f = std.f32.ceil(ppp)
+    let minu: u32 = if minu_f <= 0.0f32 { 0u32 } else { std.f32.to_i32_sat(minu_f).to_u32() }
+    let gw: u32 = if wu > minu { wu } else { minu }
+    let gh: u32 = if hu > minu { hu } else { minu }
+    let gws: u32 = if gw < 1u32 { 1u32 } else { gw }
+    let ghs: u32 = if gh < 1u32 { 1u32 } else { gh }
+    let pix: Vec<u32> = Vec.with_capacity(gws.to_u64() * ghs.to_u64())
+    let gwf = gws.to_f32()
+    let ghf = ghs.to_f32()
+    let ox: f32 = if use_gm { gm_off_x.to_f32() } else { 0.0f32 }
+    let oy: f32 = if use_gm { gm_off_y.to_f32() } else { 0.0f32 }
+    let scx: f32 = if use_gm { gm_scale_x.to_f32() } else { 1.0f32 }
+    let scy: f32 = if use_gm { gm_scale_y.to_f32() } else { 1.0f32 }
+    let py: u32 = 0u32
+    while py < ghs {
+        let px: u32 = 0u32
+        while px < gws {
+            let sx = (px.to_f32() + ox) * scx
+            let sy = (py.to_f32() + oy) * scy
+            let color = rrp_sample_at(g, sx, sy, gwf, ghf)
+            pix.push(rr_color_premul_u8(color))
+            px += 1u32
+        }
+        py += 1u32
+    }
+    let sign_x: f32 = if cw < 0.0 { -1.0f32 } else { 1.0f32 }
+    let sign_y: f32 = if ch < 0.0 { -1.0f32 } else { 1.0f32 }
+    let base_ts = rr_pre_scale(
+        fill_transform,
+        sign_x / ppp,
+        sign_y / ppp,
+    )
+    // tiny-skia `Shader::transform(ts)` for patterns: post_concat(ts).
+    let final_ts = rr_post_concat(base_ts, path_ts)
+    rrp_shader_pattern(move pix, gws, ghs, false, final_ts)
+}
