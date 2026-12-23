@@ -30,6 +30,7 @@ pub const SHP_BUF_FLAG_PRESERVE_DEFAULT_IGNORABLES: u32 = 0x4u32
 pub const SHP_BUF_FLAG_REMOVE_DEFAULT_IGNORABLES: u32 = 0x8u32
 pub const SHP_BUF_FLAG_DO_NOT_INSERT_DOTTED_CIRCLE: u32 = 0x10u32
 pub const SHP_BUF_FLAG_PRODUCE_UNSAFE_TO_CONCAT: u32 = 0x40u32
+pub const SHP_BUF_FLAG_PRODUCE_SAFE_TO_INSERT_TATWEEL: u32 = 0x20u32
 
 // Glyph flags (stored in `info.mask & SHP_GLYPH_FLAG_DEFINED`).
 pub const SHP_GLYPH_FLAG_UNSAFE_TO_BREAK: u32 = 0x00000001u32
@@ -203,6 +204,24 @@ pub fn HbGlyphInfo.set_is_hidden(mut info: HbGlyphInfo, v: bool) {
     }
 }
 
+pub fn HbGlyphInfo.is_variation_selector(info: HbGlyphInfo) -> bool {
+    info.general_category() == SHP_GC_FORMAT && ((info.var1 >> 26u32) & 1u32) != 0u32
+}
+
+pub fn HbGlyphInfo.set_variation_selector(mut info: HbGlyphInfo, v: bool) {
+    if v {
+        info.set_general_category(SHP_GC_FORMAT)
+        info.var1 = info.var1 | (1u32 << 26u32)
+    } else {
+        info.set_general_category(SHP_GC_NON_SPACING_MARK)
+        info.var1 = info.var1 & (0xFFFFFFFFu32 ^ (1u32 << 26u32))
+    }
+}
+
+pub fn HbGlyphInfo.unhide(mut info: HbGlyphInfo) {
+    info.var1 = info.var1 & (0xFFFFFFFFu32 ^ (1u32 << 7u32))
+}
+
 pub fn HbGlyphInfo.is_unicode_mark(info: HbGlyphInfo) -> bool {
     shp_gc_is_mark(info.general_category())
 }
@@ -248,9 +267,17 @@ pub fn HbGlyphInfo.set_unicode_props(mut info: HbGlyphInfo, mut scratch_flags: u
                 info.var1 = info.var1 | (1u32 << 24u32)
             } else if u == 0x200Du32 {
                 info.var1 = info.var1 | (1u32 << 25u32)
+            } else if (u >= 0x180Bu32 && u <= 0x180Du32) || u == 0x180Fu32
+                || (u >= 0xE0020u32 && u <= 0xE007Fu32)
+            {
+                info.set_is_hidden(true)
             } else if u == 0x034Fu32 {
+                info.set_is_hidden(true)
                 scratch_flags = scratch_flags | SHP_SCRATCH_HAS_CGJ
             }
+        }
+        if shp_gc_is_mark(gc) {
+            info.set_is_continuation(true)
         }
         if gc == SHP_GC_SPACE_SEPARATOR {
             let sp = shp_space_fallback(u)
@@ -321,6 +348,7 @@ pub struct HbBuffer {
     pub have_output: bool
     pub have_positions: bool
     pub have_separate_output: bool
+    pub successful: bool
     pub scratch_flags: u32
     pub max_len: u64
     pub max_ops: i64
@@ -350,6 +378,7 @@ pub fn HbBuffer.new() -> HbBuffer {
         have_output: false,
         have_positions: false,
         have_separate_output: false,
+        successful: true,
         scratch_flags: 0u32,
         max_len: SHP_MAX_LEN_MIN,
         max_ops: SHP_MAX_OPS_MIN.to_i64(),
@@ -440,9 +469,17 @@ pub fn HbBuffer.init_unicode_props(mut b: HbBuffer) {
                     info.var1 = info.var1 | (1u32 << 24u32)
                 } else if u == 0x200Du32 {
                     info.var1 = info.var1 | (1u32 << 25u32)
+                } else if (u >= 0x180Bu32 && u <= 0x180Du32) || u == 0x180Fu32
+                    || (u >= 0xE0020u32 && u <= 0xE007Fu32)
+                {
+                    info.set_is_hidden(true)
                 } else if u == 0x034Fu32 {
+                    info.set_is_hidden(true)
                     sf = sf | SHP_SCRATCH_HAS_CGJ
                 }
+            }
+            if shp_gc_is_mark(gc) {
+                info.set_is_continuation(true)
             }
             if gc == SHP_GC_SPACE_SEPARATOR {
                 let sp = shp_space_fallback(u)
@@ -513,6 +550,10 @@ pub fn HbBuffer.out_get(b: HbBuffer, at: u64) -> HbGlyphInfo {
 }
 
 pub fn HbBuffer.out_push(mut b: HbBuffer, info: HbGlyphInfo) {
+    if b.out_len >= b.max_len {
+        b.successful = false
+        return
+    }
     if b.have_separate_output {
         b.out_info.push(info)
         b.out_len = b.out_info.len()
@@ -545,6 +586,10 @@ pub fn HbBuffer.copy_glyph(mut b: HbBuffer) {
 
 pub fn HbBuffer.next_glyph(mut b: HbBuffer) {
     if b.have_output {
+        if b.out_len >= b.max_len {
+            b.successful = false
+            return
+        }
         if b.have_separate_output {
             b.out_info.push(b.info[b.idx])
             b.out_len = b.out_info.len()
@@ -660,6 +705,12 @@ pub fn HbBuffer.sync(mut b: HbBuffer) {
     if !b.have_output {
         return
     }
+    if !b.successful {
+        b.have_output = false
+        b.out_len = 0u64
+        b.idx = 0u64
+        return
+    }
     while b.idx < b.len {
         b.next_glyph()
     }
@@ -667,11 +718,9 @@ pub fn HbBuffer.sync(mut b: HbBuffer) {
 }
 
 pub fn HbBuffer.unsafe_to_break_from_outbuffer(mut b: HbBuffer, start: u64, end: u64) {
-    if !b.have_output {
-        b.unsafe_to_break_impl(start, end)
-        return
-    }
-    b.set_glyph_flags_range(SHP_GLYPH_FLAG_UNSAFE_TO_BREAK, start, end, true, true)
+    b.set_glyph_flags_range(
+        SHP_GLYPH_FLAG_UNSAFE_TO_BREAK | SHP_GLYPH_FLAG_UNSAFE_TO_CONCAT,
+        start, end, true, true)
 }
 
 pub fn HbBuffer.unsafe_to_break(mut b: HbBuffer, start: u64, end: u64) {
@@ -689,53 +738,90 @@ pub fn HbBuffer.unsafe_to_concat_from_outbuffer(mut b: HbBuffer, start: u64, end
     if (b.flags & SHP_BUF_FLAG_PRODUCE_UNSAFE_TO_CONCAT) == 0u32 {
         return
     }
-    b.set_glyph_flags_range(SHP_GLYPH_FLAG_UNSAFE_TO_CONCAT, start, end, true, true)
+    b.set_glyph_flags_range(SHP_GLYPH_FLAG_UNSAFE_TO_CONCAT, start, end, false, true)
 }
 
 pub fn HbBuffer.unsafe_to_break_impl(mut b: HbBuffer, start: u64, end: u64) {
-    b.set_glyph_flags_range(SHP_GLYPH_FLAG_UNSAFE_TO_BREAK, start, end, false, false)
+    b.set_glyph_flags_range(
+        SHP_GLYPH_FLAG_UNSAFE_TO_BREAK | SHP_GLYPH_FLAG_UNSAFE_TO_CONCAT,
+        start, end, true, false)
 }
 
-priv fn shp_buf_min_max_cluster_in(b: HbBuffer, start: u64, end: u64) -> (u32, u32) {
-    let min_c: u32 = 0xFFFFFFFFu32
-    let max_c: u32 = 0u32
-    let i = start
-    let e = if end < b.len { end } else { b.len }
-    while i < e {
-        let c = b.info[i].cluster
-        if c < min_c { min_c = c }
-        if c > max_c { max_c = c }
-        i += 1u64
+pub fn HbBuffer.safe_to_insert_tatweel(mut b: HbBuffer, start: u64, end: u64) {
+    if (b.flags & SHP_BUF_FLAG_PRODUCE_SAFE_TO_INSERT_TATWEEL) == 0u32 {
+        b.unsafe_to_break(start, end)
+        return
     }
-    (min_c, max_c)
+    b.set_glyph_flags_range(SHP_GLYPH_FLAG_SAFE_TO_INSERT_TATWEEL, start, end, true, false)
 }
 
-priv fn shp_buf_min_max_cluster_out(b: HbBuffer, start: u64, end: u64) -> (u32, u32) {
-    let min_c: u32 = 0xFFFFFFFFu32
-    let max_c: u32 = 0u32
-    let i = start
-    let e = if end < b.out_len { end } else { b.out_len }
-    while i < e {
-        let c = b.out_get(i).cluster
-        if c < min_c { min_c = c }
-        if c > max_c { max_c = c }
-        i += 1u64
+priv fn shp_infos_set_flags(
+    mut b: HbBuffer,
+    out_info: bool,
+    start: u64,
+    end: u64,
+    cluster: u32,
+    mask: u32,
+) {
+    if start == end {
+        return
     }
-    (min_c, max_c)
+    let cluster_first = if out_info { b.out_get(start).cluster } else { b.info[start].cluster }
+    let cluster_last = if out_info { b.out_get(end - 1u64).cluster } else { b.info[end - 1u64].cluster }
+    if b.cluster_level == SHP_CLUSTER_CHARACTERS
+        || (cluster != cluster_first && cluster != cluster_last)
+    {
+        let i = start
+        while i < end {
+            let gi = if out_info { b.out_get(i) } else { b.info[i] }
+            if gi.cluster != cluster {
+                gi.mask = gi.mask | mask
+                if out_info { b.out_set(i, gi) } else { b.info[i] = gi }
+            }
+            i += 1u64
+        }
+        return
+    }
+    if cluster == cluster_first {
+        let i = end
+        while start < i && (if out_info { b.out_get(i - 1u64).cluster } else { b.info[i - 1u64].cluster }) != cluster_first {
+            let gi = if out_info { b.out_get(i - 1u64) } else { b.info[i - 1u64] }
+            if cluster != gi.cluster {
+                gi.mask = gi.mask | mask
+                if out_info { b.out_set(i - 1u64, gi) } else { b.info[i - 1u64] = gi }
+            }
+            i -= 1u64
+        }
+    } else {
+        let i = start
+        while i < end && (if out_info { b.out_get(i).cluster } else { b.info[i].cluster }) != cluster_last {
+            let gi = if out_info { b.out_get(i) } else { b.info[i] }
+            if cluster != gi.cluster {
+                gi.mask = gi.mask | mask
+                if out_info { b.out_set(i, gi) } else { b.info[i] = gi }
+            }
+            i += 1u64
+        }
+    }
 }
 
 pub fn HbBuffer.set_glyph_flags_range(
     mut b: HbBuffer,
     mask: u32,
-    start: u64,
-    end: u64,
+    start_in: u64,
+    end_in: u64,
     interior: bool,
     from_out: bool,
 ) {
+    if mask == 0u32 {
+        return
+    }
+    let start = start_in
+    let end = if end_in < b.len { end_in } else { b.len }
     if start >= end {
         return
     }
-    if mask == 0u32 {
+    if interior && !from_out && end < start + 2u64 {
         return
     }
     if (mask & SHP_GLYPH_FLAG_UNSAFE_TO_BREAK) != 0u32 {
@@ -744,61 +830,32 @@ pub fn HbBuffer.set_glyph_flags_range(
     if (mask & SHP_GLYPH_FLAG_UNSAFE_TO_CONCAT) != 0u32 {
         b.scratch_flags = b.scratch_flags | SHP_SCRATCH_HAS_UNSAFE_TO_CONCAT
     }
-    let _ = interior
-    if from_out && b.have_output {
-        // HarfBuzz `_set_glyph_flags` when `from_outbuffer`:
-        // Out range is [start, min(end, out_len)), in range is [idx, ...).
-        let oe = if end < b.out_len { end } else { b.out_len }
-        if b.cluster_level == SHP_CLUSTER_MONOTONE_GRAPHEMES || b.cluster_level == SHP_CLUSTER_MONOTONE_CHARACTERS {
-            let min_c: u32 = 0xFFFFFFFFu32
-            let max_c: u32 = 0u32
+    if (mask & SHP_GLYPH_FLAG_SAFE_TO_INSERT_TATWEEL) != 0u32 {
+        b.scratch_flags = b.scratch_flags | SHP_SCRATCH_HAS_SAFE_TO_INSERT_TATWEEL
+    }
+    if !from_out || !b.have_output {
+        if !interior {
             let i = start
-            while i < oe {
-                let c = b.out_get(i).cluster
-                if c < min_c { min_c = c }
-                if c > max_c { max_c = c }
+            while i < end {
+                let gi = b.info[i]
+                gi.mask = gi.mask | mask
+                b.info[i] = gi
                 i += 1u64
             }
-            if end > b.out_len {
-                let in_s = b.idx
-                let in_e = b.idx + (end - b.out_len)
-                let ie = if in_e < b.len { in_e } else { b.len }
-                let j = in_s
-                while j < ie {
-                    let c = b.info[j].cluster
-                    if c < min_c { min_c = c }
-                    if c > max_c { max_c = c }
-                    j += 1u64
-                }
-            }
-            if max_c > min_c {
-                // Only mark glyphs with cluster in [min_c, max_c) if interior, wait:
-                // Exact HB rule: set flag on all glyphs whose cluster != min_c..wait:
-                // HB checks `info[i].cluster != cluster_min`? Let's match exact HB `_unsafe_to_break_set_masked`:
-                // In HB: start cluster `c0 = info[start].cluster`, end cluster `c1 = info[end-1].cluster`,
-                // wait for monotone clusters: find cluster of `start` and `end`, mark all glyphs with cluster
-                // strictly after start's cluster and <= end's cluster?
-                // Actually let's check exact logic in buffer.mbt!
-                let i2: u64 = 0u64
-                while i2 < b.out_len {
-                    let gi = b.out_get(i2)
-                    if gi.cluster > min_c && gi.cluster <= max_c {
-                        gi.mask = gi.mask | mask
-                        b.out_set(i2, gi)
-                    }
-                    i2 += 1u64
-                }
-                let j2 = b.idx
-                while j2 < b.len {
-                    let gi = b.info[j2]
-                    if gi.cluster > min_c && gi.cluster <= max_c {
-                        gi.mask = gi.mask | mask
-                        b.info[j2] = gi
-                    }
-                    j2 += 1u64
-                }
-            }
         } else {
+            let cluster: u32 = 0xFFFFFFFFu32
+            let mut_min = cluster
+            let i = start
+            while i < end {
+                let c = b.info[i].cluster
+                if c < mut_min { mut_min = c }
+                i += 1u64
+            }
+            shp_infos_set_flags(mut b, false, start, end, mut_min, mask)
+        }
+    } else {
+        if !interior {
+            let oe = if end < b.out_len { end } else { b.out_len }
             let i = start
             while i < oe {
                 let gi = b.out_get(i)
@@ -806,44 +863,30 @@ pub fn HbBuffer.set_glyph_flags_range(
                 b.out_set(i, gi)
                 i += 1u64
             }
-        }
-        return
-    }
-    let se = if end < b.len { end } else { b.len }
-    if start + 1u64 >= se {
-        return
-    }
-    if b.cluster_level == SHP_CLUSTER_MONOTONE_GRAPHEMES || b.cluster_level == SHP_CLUSTER_MONOTONE_CHARACTERS {
-        let (min_c, max_c) = shp_buf_min_max_cluster_in(b, start, se)
-        if max_c > min_c {
-            let i: u64 = 0u64
-            while i < b.len {
-                let gi = b.info[i]
-                if gi.cluster > min_c && gi.cluster <= max_c {
-                    gi.mask = gi.mask | mask
-                    b.info[i] = gi
-                }
+            let j = b.idx
+            while j < end && j < b.len {
+                let gi = b.info[j]
+                gi.mask = gi.mask | mask
+                b.info[j] = gi
+                j += 1u64
+            }
+        } else {
+            let mut_min: u32 = 0xFFFFFFFFu32
+            let j = b.idx
+            while j < end && j < b.len {
+                let c = b.info[j].cluster
+                if c < mut_min { mut_min = c }
+                j += 1u64
+            }
+            let i = start
+            while i < b.out_len {
+                let c = b.out_get(i).cluster
+                if c < mut_min { mut_min = c }
                 i += 1u64
             }
-            if b.have_output {
-                let j: u64 = 0u64
-                while j < b.out_len {
-                    let gi = b.out_get(j)
-                    if gi.cluster > min_c && gi.cluster <= max_c {
-                        gi.mask = gi.mask | mask
-                        b.out_set(j, gi)
-                    }
-                    j += 1u64
-                }
-            }
-        }
-    } else {
-        let i = start + 1u64
-        while i < se {
-            let gi = b.info[i]
-            gi.mask = gi.mask | mask
-            b.info[i] = gi
-            i += 1u64
+            let oe = b.out_len
+            shp_infos_set_flags(mut b, true, start, oe, mut_min, mask)
+            shp_infos_set_flags(mut b, false, b.idx, end, mut_min, mask)
         }
     }
 }
@@ -967,6 +1010,30 @@ pub fn HbBuffer.reverse_range(mut b: HbBuffer, start: u64, end: u64) {
     }
 }
 
+pub fn HbBuffer.reverse_graphemes(mut b: HbBuffer) {
+    if b.len == 0u64 {
+        return
+    }
+    let merge = b.cluster_level == SHP_CLUSTER_MONOTONE_CHARACTERS
+    let start: u64 = 0u64
+    let i: u64 = 1u64
+    while i < b.len {
+        if !b.info[i].is_continuation() {
+            if merge {
+                b.merge_clusters(start, i)
+            }
+            b.reverse_range(start, i)
+            start = i
+        }
+        i += 1u64
+    }
+    if merge {
+        b.merge_clusters(start, i)
+    }
+    b.reverse_range(start, i)
+    b.reverse()
+}
+
 pub fn HbBuffer.reverse(mut b: HbBuffer) {
     b.reverse_range(0u64, b.len)
 }
@@ -994,12 +1061,21 @@ pub fn HbBuffer.sort_range_by_ccc(mut b: HbBuffer, start: u64, end: u64) {
     while i < end {
         let item = b.info[i]
         let cc = item.modified_combining_class()
-        let j = i
-        while j > start && b.info[j - 1u64].modified_combining_class() > cc {
-            b.info[j] = b.info[j - 1u64]
-            j -= 1u64
+        let j0 = i
+        while j0 > start && b.info[j0 - 1u64].modified_combining_class() > cc {
+            j0 -= 1u64
         }
-        b.info[j] = item
+        let j = j0
+        if i != j {
+            b.merge_clusters(j, i + 1u64)
+            let item_merged = b.info[i]
+            let k = i
+            while k > j {
+                b.info[k] = b.info[k - 1u64]
+                k -= 1u64
+            }
+            b.info[j] = item_merged
+        }
         i += 1u64
     }
 }
