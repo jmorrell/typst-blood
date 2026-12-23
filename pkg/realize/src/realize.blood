@@ -150,6 +150,7 @@ pub struct RealizeOutput {
     pub info: DocumentInfo
     pub fragment_kind: FragmentKind
     pub warnings: Vec<library.SourceDiagnostic>
+    pub delayed: Vec<library.SourceDiagnostic>
 }
 
 /// Realize content into a flat list of well-known, styled items.
@@ -162,6 +163,28 @@ pub fn realize_content(kind: RealizationKind, content: library.Content, styles: 
 
 /// Realize content and also return extracted document info.
 pub fn realize_with_info(kind: RealizationKind, content: library.Content, styles: StyleChain) -> Result<RealizeOutput, library.SourceError> {
+    realize_inner(kind, content, styles, .None)
+}
+
+/// Realize content with an evaluator world so user show-rule closures and
+/// `context` blocks execute during realization.
+pub fn realize_with_world(
+    kind: RealizationKind,
+    content: library.Content,
+    styles: StyleChain,
+    world: eval.EvalWorld,
+) -> Result<RealizeOutput, library.SourceError> {
+    realize_inner(kind, content, styles, .Some(world.clone()))
+}
+
+/// Realize content with an evaluator world, returning `(result, warnings, delayed)`
+/// so diagnostics emitted before a fatal error are preserved.
+pub fn realize_with_world_full(
+    kind: RealizationKind,
+    content: library.Content,
+    styles: StyleChain,
+    world: eval.EvalWorld,
+) -> (Result<RealizeOutput, library.SourceError>, Vec<library.SourceDiagnostic>, Vec<library.SourceDiagnostic>) {
     let rules = rules_for(kind)
     let s = State {
         kind
@@ -174,15 +197,66 @@ pub fn realize_with_info(kind: RealizationKind, content: library.Content, styles
         fragment_kind: .Block
         info: DocumentInfo.new()
         warnings: []
+        delayed: []
         show_depth: 0
         next_loc: 1
+        next_link_id: 1
+        world: .Some(world.clone())
+    }
+    let res = visit(mut s, content, styles)
+    if res is .Ok(_) {
+        res = finish(mut s)
+    }
+    let warnings = std.mem.replace(mut s.warnings, [])
+    let delayed = std.mem.replace(mut s.delayed, [])
+    match res {
+        .Ok(_) => {
+            let pairs = std.mem.replace(mut s.sink, [])
+            let info = std.mem.replace(mut s.info, DocumentInfo.new())
+            let out = RealizeOutput {
+                pairs
+                info
+                fragment_kind: s.fragment_kind
+                warnings: warnings.clone()
+                delayed: delayed.clone()
+            }
+            (.Ok(out), warnings, delayed)
+        }
+        .Err(e) => (.Err(e), warnings, delayed)
+    }
+}
+
+priv fn realize_inner(
+    kind: RealizationKind,
+    content: library.Content,
+    styles: StyleChain,
+    world: Option<eval.EvalWorld>,
+) -> Result<RealizeOutput, library.SourceError> {
+    let rules = rules_for(kind)
+    let s = State {
+        kind
+        rules
+        sink: []
+        groupings: []
+        outside: kind.is_document()
+        may_attach: false
+        saw_parbreak: false
+        fragment_kind: .Block
+        info: DocumentInfo.new()
+        warnings: []
+        delayed: []
+        show_depth: 0
+        next_loc: 1
+        next_link_id: 1
+        world: world.clone()
     }
     visit(mut s, content, styles)?
     finish(mut s)?
     let pairs = std.mem.replace(mut s.sink, [])
     let info = std.mem.replace(mut s.info, DocumentInfo.new())
     let warnings = std.mem.replace(mut s.warnings, [])
-    .Ok(RealizeOutput { pairs, info, fragment_kind: s.fragment_kind, warnings })
+    let delayed = std.mem.replace(mut s.delayed, [])
+    .Ok(RealizeOutput { pairs, info, fragment_kind: s.fragment_kind, warnings, delayed })
 }
 
 /// Hook for applying a user show-rule closure during realization.
@@ -342,8 +416,11 @@ struct State {
     fragment_kind: FragmentKind
     info: DocumentInfo
     warnings: Vec<library.SourceDiagnostic>
+    delayed: Vec<library.SourceDiagnostic>
     show_depth: u64
     next_loc: u64
+    next_link_id: u64
+    world: Option<eval.EvalWorld>
 }
 
 pub fn is_prepared(c: library.Content) -> bool {
@@ -431,6 +508,17 @@ priv fn visit_kind_rules(mut s: State, content: library.Content, styles: StyleCh
                 _ => {}
             }
             return .Ok(true)
+        }
+        if content.elem == .SymbolElem || content.elem == .TextElem {
+            let txt = match content.field("text") {
+                .Some(.Str(t)) => t
+                _ => ""
+            }
+            if find_regex_match_in_str(txt, styles.clone()) is .Some(m) {
+                let elems: Vec<Pair> = [Pair { content: content.clone(), styles: styles.clone() }]
+                visit_regex_match(mut s, elems, move m)?
+                return .Ok(true)
+            }
         }
         return .Ok(false)
     }
@@ -537,6 +625,12 @@ priv fn verdict(s: State, content: library.Content, styles: StyleChain) -> Optio
         r += 1
     }
 
+    if step is .None && content.elem == .ContextElem && s.world is .Some(_) {
+        step = .Some(ShowStep.BuiltinContext)
+    } else if step is .None && content.elem == .DocumentElem {
+        step = .Some(ShowStep.BuiltinDocument)
+    }
+
     if step is .None && map.is_empty() && (prepared || {
         content.label is .None
             && content.location is .None
@@ -557,6 +651,60 @@ priv struct Verdict {
 
 priv enum ShowStep {
     Recipe(library.Recipe, u64)
+    BuiltinContext
+    BuiltinDocument
+}
+
+priv fn delay_result(mut s: State, move res: Result<library.Content, library.SourceError>) -> library.Content {
+    match move res {
+        .Ok(c) => c
+        .Err(err) => {
+            for d in move err.diags {
+                s.delayed.push(move d)
+            }
+            library.Content.empty()
+        }
+    }
+}
+
+priv fn eval_func_in_realize(
+    mut s: State,
+    move func: library.Func,
+    move args: library.Args,
+    loc: Option<u64>,
+    styles: StyleChain,
+    span: syntax.Span,
+) -> Result<library.Value, library.SourceError> {
+    let .Some(world) = s.world.clone() else {
+        return .Ok(.Content(library.Content.empty()))
+    }
+    let std_scope = library.std_library_scope_with_inputs(world.inputs.clone())
+    let math_scope = library.math_library_scope()
+    let scopes = library.Scopes.new_with_math(.Some(std_scope), .Some(math_scope))
+    let ctx = library.Context {
+        location: loc
+        styles: .Some(styles.to_map())
+    }
+    let vm = eval.Vm.new(world, scopes, ctx, library.Sink.new(), [], 0)
+    let res = eval.call_func(mut vm, move func, move args, span)
+    for w in move vm.sink.warnings {
+        s.warnings.push(move w)
+    }
+    res
+}
+
+priv fn apply_context_elem(
+    mut s: State,
+    content: library.Content,
+    chained: StyleChain,
+) -> Result<library.Content, library.SourceError> {
+    let func = match content.field("func") {
+        .Some(.Func(f)) => f
+        _ => return .Ok(library.Content.empty())
+    }
+    let args = library.Args { span: content.span, items: [] }
+    let val = eval_func_in_realize(mut s, move func, move args, content.location, chained, content.span)?
+    .Ok(val.display().spanned(content.span))
 }
 
 priv fn visit_show_rules(mut s: State, content: library.Content, styles: StyleChain) -> Result<bool, library.SourceError> {
@@ -572,7 +720,7 @@ priv fn visit_show_rules(mut s: State, content: library.Content, styles: StyleCh
     let start_tag: Option<library.Content> = .None
     let end_tag: Option<library.Content> = .None
     if !v.prepared {
-        let prep = prepare(mut s, output, map.clone(), styles.clone())
+        let prep = prepare(mut s, output, map.clone(), styles.clone())?
         output = prep.0
         map = prep.1
         start_tag = prep.2
@@ -582,12 +730,24 @@ priv fn visit_show_rules(mut s: State, content: library.Content, styles: StyleCh
     match v.step {
         .Some(.Recipe(recipe, guard)) => {
             let chained = styles.chain(map.clone())
-            let result = apply_recipe(recipe.clone(), output.clone(), chained)?
-            if result.span.is_detached() {
+            let guarded_in = guard_content(move output, guard)
+            let res = apply_recipe_with_state(mut s, recipe.clone(), guarded_in, chained)
+            let result = delay_result(mut s, move res)
+            if result.span.is_detached() && !result.is_empty() {
                 result = result.spanned(recipe.span)
             }
-            result = guard_content(move result, guard)
             output = result
+        }
+        .Some(.BuiltinContext) => {
+            let chained = styles.chain(map.clone())
+            let res = apply_context_elem(mut s, output.clone(), chained)
+            output = delay_result(mut s, move res)
+        }
+        .Some(.BuiltinDocument) => {
+            let diag = library.err_at(output.span, "cannot construct a document")
+                .with_hint("use a `set document(..)` rule to configure metadata")
+            s.delayed.push(move diag)
+            output = library.Content.empty()
         }
         .None => {
             if is_empty_native_rule(output.elem) {
@@ -609,8 +769,14 @@ priv fn visit_show_rules(mut s: State, content: library.Content, styles: StyleCh
     s.outside = keep_outside
 
     s.show_depth += 1
-    if s.show_depth > 512 {
-        return .Err(library.SourceError.single(library.err_at(content.span, "maximum show rule depth exceeded")))
+    if s.show_depth > 64 {
+        s.outside = prev_outside
+        s.show_depth -= 1
+        return .Err(library.SourceError.single(
+            library.err_at(content.span, "maximum show rule depth exceeded")
+                .with_hint("maybe a show rule matches its own output")
+                .with_hint("maybe there are too deeply nested elements")
+        ))
     }
     let res = visit_styled(mut s, output, map, styles.clone())
     s.outside = prev_outside
@@ -625,7 +791,8 @@ priv fn visit_show_rules(mut s: State, content: library.Content, styles: StyleCh
     .Ok(true)
 }
 
-priv fn apply_recipe(
+priv fn apply_recipe_with_state(
+    mut s: State,
     recipe: library.Recipe,
     content: library.Content,
     chained: StyleChain,
@@ -633,7 +800,33 @@ priv fn apply_recipe(
     match recipe.transform.clone() {
         .Content(c) => .Ok(c)
         .Style(styles) => .Ok(styled_with_map(content, styles))
-        .Func(func) => apply_show_func(func, content, chained)
+        .Func(func) => {
+            if s.world is .None {
+                return apply_show_func(func, content, chained)
+            }
+            let args = library.Args {
+                span: recipe.span
+                items: [library.Arg { span: content.span, name: .None, value: .Content(content.clone()) }]
+            }
+            let val = match eval_func_in_realize(mut s, move func, move args, content.location, chained, recipe.span) {
+                .Ok(v) => v
+                .Err(e) => {
+                    if recipe.selector is .Some(_) {
+                        let diags: Vec<library.SourceDiagnostic> = Vec.with_capacity(e.diags.len())
+                        for d in move e.diags {
+                            diags.push(d.with_tracepoint(.Show(content.elem.name().clone()), content.span))
+                        }
+                        return .Err(library.SourceError { diags })
+                    }
+                    return .Err(e)
+                }
+            }
+            let out = val.display()
+            if out.span.is_detached() {
+                out = out.spanned(recipe.span)
+            }
+            .Ok(out)
+        }
     }
 }
 
@@ -642,7 +835,7 @@ priv fn prepare(
     move content: library.Content,
     move map: library.Styles,
     styles: StyleChain,
-) -> (library.Content, library.Styles, Option<library.Content>, Option<library.Content>) {
+) -> Result<(library.Content, library.Styles, Option<library.Content>, Option<library.Content>), library.SourceError> {
     let out = content
     let out_map = map
 
@@ -664,6 +857,9 @@ priv fn prepare(
     }
 
     let full = styles.chain(out_map.clone())
+    if out.elem == .GridElem || out.elem == .TableElem {
+        validate_grid(out.clone(), full.clone())?
+    }
     out = materialize_content(move out, full)
 
     let start_tag: Option<library.Content> = .None
@@ -677,7 +873,7 @@ priv fn prepare(
     }
 
     out = mark_prepared(move out)
-    (out, out_map, start_tag, end_tag)
+    .Ok((out, out_map, start_tag, end_tag))
 }
 
 priv fn styles_has_prop(styles: library.Styles, elem: library.ElemId, field: str) -> bool {
@@ -697,6 +893,40 @@ priv fn styles_has_prop(styles: library.Styles, elem: library.ElemId, field: str
 priv fn visit_styled(mut s: State, content: library.Content, local: library.Styles, outer: StyleChain) -> Result<(), library.SourceError> {
     if local.is_empty() {
         return visit(mut s, content, outer)
+    }
+
+    // Apply selectorless `show: ...` recipes directly to `content` when an
+    // evaluator world is present (in upstream Typst, `typst-eval` runs these
+    // eagerly before realization).
+    if s.world is .Some(_) {
+        let has_sel_none = false
+        for i in 0..local.items.len() {
+            if local.items[i] is .Recipe(r) && r.selector is .None {
+                has_sel_none = true
+                break
+            }
+        }
+        if has_sel_none {
+            let kept: Vec<library.Style> = []
+            let sel_none: Vec<library.Recipe> = []
+            for i in 0..local.items.len() {
+                match local.items[i].clone() {
+                    .Recipe(r) if r.selector is .None => sel_none.push(r)
+                    other => kept.push(other)
+                }
+            }
+            let cur = content.clone()
+            let chain_for_show = outer.chain(library.Styles { items: kept.clone() })
+            let idx = sel_none.len()
+            while idx > 0 {
+                idx -= 1
+                let r = sel_none[idx].clone()
+                let res = apply_recipe_with_state(mut s, r, cur, chain_for_show.clone())
+                cur = delay_result(mut s, move res)
+            }
+            let next_local = library.Styles { items: kept }
+            return visit_styled(mut s, cur, next_local, outer)
+        }
     }
 
     let full = outer.chain(local.clone())
@@ -1180,6 +1410,10 @@ priv fn finish_grouping_rule(mut s: State, rule: RuleId, start: u64) -> Result<(
 }
 
 priv fn finish_textual(mut s: State, start_in: u64) -> Result<(), library.SourceError> {
+    if visit_textual(mut s, start_in)? {
+        return .Ok(())
+    }
+
     let start = start_in
     if in_non_par_grouping(s) {
         let elems = slice_from(s.sink.clone(), start)
@@ -1205,6 +1439,268 @@ priv fn finish_textual(mut s: State, start_in: u64) -> Result<(), library.Source
             interrupted: false
             contains_neutral: false
         })
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Text / Regex show rules.
+// ---------------------------------------------------------------------------
+
+struct RegexMatch {
+    offset: u64
+    text: str
+    styles: StyleChain
+    id: u64
+    recipe: library.Recipe
+}
+
+priv fn visit_textual(mut s: State, start: u64) -> Result<bool, library.SourceError> {
+    if find_regex_match_in_elems(s, start) is .Some(m) {
+        collapse_spaces(mut s.sink, start)
+        let elems = slice_from(s.sink.clone(), start)
+        s.sink.truncate(start)
+        visit_regex_match(mut s, elems, move m)?
+        return .Ok(true)
+    }
+    .Ok(false)
+}
+
+priv fn find_regex_match_in_elems(s: State, start: u64) -> Option<RegexMatch> {
+    let buf = std.bytes.Bytes.new()
+    let base: u64 = 0
+    let leftmost: Option<RegexMatch> = .None
+    let current = StyleChain.default_chain()
+    let has_current = false
+    let state = SpaceState.Destructive
+
+    for i in start..s.sink.len() {
+        let content = s.sink[i].content.clone()
+        let styles = s.sink[i].styles.clone()
+        let trans = collapse_transition_textual(move state, content, styles.clone())
+        let action = trans.0
+        state = trans.1
+        let text = trans.2
+        match action {
+            .Invisible => continue
+            .Skip => continue
+            .Discard => {
+                if buf.len() > 0 {
+                    buf.truncate(buf.len() - 1)
+                }
+            }
+            .Keep => {}
+        }
+
+        if has_current && !chain_eq(styles.clone(), current.clone()) && buf.len() > 0 {
+            let cur_str = (try buf.to_str()).ok() ?? ""
+            leftmost = find_regex_match_in_str(cur_str, current.clone())
+            if leftmost is .Some(_) {
+                break
+            }
+            base += buf.len()
+            buf.clear()
+        }
+
+        current = styles
+        has_current = true
+        buf.push_str(text)
+    }
+
+    if leftmost is .None && buf.len() > 0 {
+        let cur_str = (try buf.to_str()).ok() ?? ""
+        leftmost = find_regex_match_in_str(cur_str, current)
+    }
+
+    match move leftmost {
+        .Some(m) => .Some(RegexMatch {
+            offset: base + m.offset
+            text: m.text
+            styles: m.styles
+            id: m.id
+            recipe: m.recipe
+        })
+        .None => .None
+    }
+}
+
+priv fn has_regex_recipe(styles: StyleChain) -> bool {
+    for style in styles.entries() {
+        if style is .Recipe(recipe) {
+            if recipe.selector is .Some(.Regex(_)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn regex_find_first(pattern: str, text: str) -> Option<(u64, u64)> {
+    let rx_val = library.Value.Dyn(.Regex(library.RegexVal { pattern: pattern.clone() }))
+    let args = library.Args {
+        span: syntax.Span.detached()
+        items: [library.Arg { span: syntax.Span.detached(), name: .None, value: rx_val }]
+    }
+    match library.call_str_func(.Fn_Str_match_, .Some(text.clone()), mut args, syntax.Span.detached()) {
+        .Ok(.Some(.Dict(d))) => {
+            let st: i64 = match d.get("start") {
+                .Some(.Int(i)) => i
+                _ => return .None
+            }
+            let en: i64 = match d.get("end") {
+                .Some(.Int(i)) => i
+                _ => return .None
+            }
+            if st < 0 || en <= st {
+                return .None
+            }
+            let su = st.to_u64()
+            let eu = en.to_u64()
+            if eu > text.len() {
+                return .None
+            }
+            .Some((su, eu))
+        }
+        _ => .None
+    }
+}
+
+priv fn find_regex_match_in_str(text: str, styles: StyleChain) -> Option<RegexMatch> {
+    if text.is_empty() || !has_regex_recipe(styles.clone()) {
+        return .None
+    }
+    let entries = styles.entries()
+    let depth: u64 = 0
+    for e in entries {
+        if e is .Recipe(_) {
+            depth += 1
+        }
+    }
+    let r: u64 = 0
+    let revoked: Vec<u64> = []
+    let best_start: u64 = 0
+    let best_end: u64 = 0
+    let best_id: u64 = 0
+    let best_recipe: Option<library.Recipe> = .None
+
+    for entry in entries {
+        match entry {
+            .Revocation(idx) => {
+                revoked.push(idx)
+                continue
+            }
+            .Property { .. } => continue
+            .Recipe(recipe) => {
+                r += 1
+                let pattern = match recipe.selector {
+                    .Some(.Regex(p)) => p
+                    _ => continue
+                }
+                let (mstart, mend) = match regex_find_first(pattern, text) {
+                    .Some(pair) => pair
+                    .None => continue
+                }
+                if best_recipe is .Some(_) && best_start <= mstart {
+                    continue
+                }
+                let index = depth - (r - 1)
+                if revoked.contains(index) {
+                    continue
+                }
+                best_start = mstart
+                best_end = mend
+                best_id = index
+                best_recipe = .Some(recipe.clone())
+            }
+        }
+    }
+
+    match move best_recipe {
+        .Some(recipe) => {
+            let sub_v: view str = text[best_start..best_end]
+            .Some(RegexMatch {
+                offset: best_start
+                text: sub_v.to_owned()
+                styles: styles.clone()
+                id: best_id
+                recipe
+            })
+        }
+        .None => .None
+    }
+}
+
+priv fn slice_textual(content: library.Content, start: u64, end: u64) -> library.Content {
+    let out = content.clone()
+    match out.field("text") {
+        .Some(.Str(s)) => {
+            let sub_v: view str = s[start..end]
+            out.set_field("text", .Str(sub_v.to_owned()))
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn visit_regex_match(mut s: State, elems: Vec<Pair>, move m: RegexMatch) -> Result<(), library.SourceError> {
+    let match_start = m.offset
+    let match_end = m.offset + m.text.len()
+    let cursor: u64 = 0
+    let pending: Option<RegexMatch> = .Some(move m)
+
+    for pair in elems {
+        let content = pair.content.clone()
+        let estyles = pair.styles.clone()
+        if content.elem == .TagElem {
+            visit(mut s, content, estyles)?
+            continue
+        }
+
+        let len: u64 = if content.elem == .TextElem || content.elem == .SymbolElem {
+            match content.field("text") {
+                .Some(.Str(t)) => t.len()
+                _ => 0
+            }
+        } else {
+            1
+        }
+        let elem_start = cursor
+        let elem_end = cursor + len
+        cursor = elem_end
+
+        if elem_end <= match_start || match_end <= elem_start {
+            visit(mut s, content, estyles)?
+            continue
+        }
+
+        if elem_start < match_start {
+            let pre = slice_textual(content, 0, match_start - elem_start)
+            visit(mut s, pre, estyles.clone())?
+        }
+
+        if pending is .Some(_) {
+            let rm_opt = std.mem.replace(mut pending, .None)
+            if rm_opt is .Some(rm) {
+                let matched_text = if match_end <= elem_end
+                    && (content.elem == .TextElem || content.elem == .SymbolElem)
+                {
+                    slice_textual(content, match_start - elem_start, match_end - elem_start)
+                } else {
+                    library.Content.text(rm.text.clone()).spanned(content.span)
+                }
+                let output = apply_recipe_with_state(mut s, rm.recipe.clone(), matched_text, rm.styles.clone())?
+                let rev_styles = library.Styles { items: [.Revocation(rm.id)] }
+                let lid = s.next_link_id
+                s.next_link_id += 1
+                let chained = rm.styles.chain_with_id(rev_styles, lid)
+                visit(mut s, output, chained)?
+            }
+        }
+
+        if elem_end > match_end {
+            let post = slice_textual(content, match_end - elem_start, len)
+            visit(mut s, post, estyles)?
+        }
     }
     .Ok(())
 }
