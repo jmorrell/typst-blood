@@ -69,7 +69,7 @@ priv fn parse_ppi(val: str) -> Option<f64> {
 priv fn print_help() needs { std.sys.Stdio } {
     emit_out(std.text.concat(syntax.version(), "\n\n"))
     emit_out(
-        "Usage:\n  typst-blood <command> [options]\n\nCommands:\n  compile <input.typ> [output.{svg,html,pdf,png}] [--format svg|html|pdf|png] [--font-path DIR] [--ppi N]\n  parse <input.typ>\n  eval <input.typ>\n  --version, -V\n  --help, -h\n\nOptions:\n  --format FORMAT     Output format (inferred from output extension by default; svg default)\n  --font-path DIR     Additional font directory (repeatable)\n  --ppi N             Pixels per inch for PNG rasterization (default: 144)\n"
+        "Usage:\n  typst-blood <command> [options]\n\nCommands:\n  compile <input.typ> [output.{svg,html,pdf,png}] [options]\n  parse <input.typ>\n  eval <input.typ> [--root DIR]\n  --version, -V\n  --help, -h\n\nOptions:\n  --format FORMAT     Output format (inferred from output extension by default; svg default)\n  --root DIR          Project root directory for relative file/asset resolution\n                      (defaults to the input file's parent directory)\n  --font-path DIR     Additional font directory, searched recursively (repeatable)\n  --ppi N             Pixels per inch for PNG rasterization (default: 144)\n"
     )
 }
 
@@ -148,13 +148,172 @@ priv fn run_parse(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
 }
 
-priv fn run_eval(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn is_font_file(name: str) -> bool {
+    let lower = ascii_lower(name)
+    lower.ends_with(".otf") || lower.ends_with(".ttf") || lower.ends_with(".ttc")
+}
+
+priv fn should_skip_root_dir(name: str) -> bool {
+    name == ".git" || name == ".blood" || name == "node_modules" || name == "_build" || name == "target"
+}
+
+priv fn strip_leading_slashes(p: str) -> str {
+    let i: u64 = 0u64
+    while i < p.len() && p.byte(i) == '/' {
+        i += 1u64
+    }
+    let v: view str = p[i..p.len()]
+    v.to_owned()
+}
+
+priv fn trim_trailing_slash(p: str) -> str {
+    let n = p.len()
+    while n > 1u64 && p.byte(n - 1u64) == '/' {
+        n -= 1u64
+    }
+    let v: view str = p[0u64..n]
+    v.to_owned()
+}
+
+priv fn input_parent_dir(input_path: str) -> str {
+    match std.path.parent_view(input_path) {
+        .Some(v) => {
+            let p = v.to_owned()
+            if p.is_empty() { ".".clone() } else { p }
+        }
+        .None => ".".clone()
+    }
+}
+
+priv fn main_virtual_path(root_dir: str, input_path: str) -> str {
+    let norm_root = trim_trailing_slash(std.path.normalize(root_dir))
+    let norm_in = std.path.normalize(input_path)
+    if norm_root == "." {
+        if !std.path.is_abs_in(std.path.host_flavor(), norm_in) && !norm_in.starts_with("..") {
+            return "/${strip_leading_slashes(norm_in)}"
+        }
+    } else if std.path.is_under_in(std.path.host_flavor(), norm_in, norm_root) {
+        let rel = std.path.relative(norm_root, norm_in)
+        if !rel.is_empty() && !rel.starts_with("..") {
+            return "/${strip_leading_slashes(rel)}"
+        }
+    }
+    let name = match std.path.file_name_view(norm_in) {
+        .Some(v) => v.to_owned()
+        .None => "main.typ".clone()
+    }
+    "/$name"
+}
+
+priv fn load_root_files_rec(
+    dir: str,
+    prefix: str,
+    skip_path: str,
+    depth: u64,
+    mut world: eval.EvalWorld,
+) needs { std.sys.Fs } {
+    if depth > 16u64 {
+        return
+    }
+    let entries = match (try std.sys.Fs.list(dir)) {
+        .Ok(es) => es
+        .Err(_) => return
+    }
+    for entry in entries {
+        let name = entry.name.clone()
+        let full = std.path.join(dir, name.clone())
+        let rel = if prefix.is_empty() {
+            name.clone()
+        } else {
+            "$prefix/$name"
+        }
+        if entry.kind is std.sys.FileKind.Dir {
+            if !should_skip_root_dir(name) {
+                load_root_files_rec(full, rel, skip_path, depth + 1u64, mut world)
+            }
+        } else if entry.kind is std.sys.FileKind.File {
+            let norm_full = std.path.normalize(full.clone())
+            if !skip_path.is_empty() && norm_full == skip_path {
+                continue
+            }
+            if is_font_file(name) {
+                continue
+            }
+            let key = "/$rel"
+            if world.files.contains(key) || world.path_to_id.contains(key) {
+                continue
+            }
+            match (try std.sys.Fs.read(full)) {
+                .Ok(bytes) => {
+                    world.add_file(key, move bytes)
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+}
+
+priv fn init_world(input_path: str, root_opt: Option<str>, output_path: str, text: str) -> (syntax.Source, eval.EvalWorld) needs { std.sys.Fs } {
+    let root_dir = match root_opt {
+        .Some(r) => r
+        .None => input_parent_dir(input_path)
+    }
+    let vpath = main_virtual_path(root_dir.clone(), input_path)
+    let world = eval.EvalWorld.from_main_at(vpath, text.clone())
+    world.root_dir = root_dir.clone()
+    let skip_norm = if output_path.is_empty() { "".clone() } else { std.path.normalize(output_path) }
+    load_root_files_rec(root_dir, "", skip_norm, 0u64, mut world)
+    let source = match world.get_source(world.main_id) {
+        .Some(s) => s
+        .None => syntax.Source.new(syntax.FileId.main_default(), text.clone())
+    }
+    (source, world)
+}
+
+priv fn run_eval(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let input: Option<str> = .None
+    let root_opt: Option<str> = .None
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--root" {
+            if i + 1u64 >= args.len() {
+                emit_err("error: --root requires a directory\n")
+                return 2
+            }
+            i += 1u64
+            root_opt = .Some(args[i].clone())
+        } else if a.starts_with("--root=") {
+            let v: view str = a[7u64..a.len()]
+            let dir = v.to_owned()
+            if dir.is_empty() {
+                emit_err("error: --root requires a directory\n")
+                return 2
+            }
+            root_opt = .Some(move dir)
+        } else if a.starts_with("--") {
+            emit_err("error: unknown option `$a`\n")
+            return 2
+        } else if input is .None {
+            input = .Some(a)
+        } else {
+            emit_err("error: unexpected argument `$a`\n")
+            return 2
+        }
+        i += 1u64
+    }
+    let path = match input {
+        .Some(p) => p
+        .None => {
+            emit_err("usage: typst-blood eval <input.typ> [--root DIR]\n")
+            return 2
+        }
+    }
     let text = match read_input(path) {
         .Some(t) => t,
         .None => return 1
     }
-    let source = syntax.Source.new(syntax.FileId.main_default(), text.clone())
-    let world = eval.EvalWorld.from_main(source.clone())
+    let (source, world) = init_world(path, root_opt, "", text)
     let (module, warnings) = match eval.eval_source(mut world, source.clone()) {
         .Ok(pair) => pair,
         .Err(e) => {
@@ -168,21 +327,38 @@ priv fn run_eval(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     0
 }
 
-priv fn load_font_dir(dir: str, mut blobs: Vec<Vec<u8>>) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn load_font_dir_rec(dir: str, depth: u64, mut blobs: Vec<Vec<u8>>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if depth > 8u64 {
+        return
+    }
     let entries = std.sys.Fs.list(dir)?
     for entry in entries {
-        if entry.kind is std.sys.FileKind.File {
-            let name = entry.name.clone()
-            if name.ends_with(".otf") || name.ends_with(".ttf") {
-                let font_path = std.path.join(dir, name)
-                let bytes = std.sys.Fs.read(font_path)?
-                blobs.push(move bytes)
-            }
+        let name = entry.name.clone()
+        let full = std.path.join(dir, name.clone())
+        if entry.kind is std.sys.FileKind.Dir {
+            load_font_dir_rec(full, depth + 1u64, mut blobs)?
+        } else if entry.kind is std.sys.FileKind.File && is_font_file(name) {
+            let bytes = std.sys.Fs.read(full)?
+            blobs.push(move bytes)
         }
     }
 }
 
-priv fn write_result(input: str, output: str, fmt: Format, data: Vec<u8>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn load_font_dir(dir: str, mut blobs: Vec<Vec<u8>>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    load_font_dir_rec(dir, 0u64, mut blobs)?
+}
+
+priv fn write_result(
+    input: str,
+    output: str,
+    fmt: Format,
+    pages: Option<u64>,
+    eval_ms: u64,
+    layout_ms: u64,
+    export_ms: u64,
+    total_ms: u64,
+    data: Vec<u8>,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let n = data.len()
     let ok: bool = try {
         std.sys.Fs.write(output, data)?
@@ -195,14 +371,19 @@ priv fn write_result(input: str, output: str, fmt: Format, data: Vec<u8>) -> u8 
         return 1
     }
     let ext = format_ext(fmt)
-    emit_out("typst-blood: compiled $input -> $output ($ext, $n bytes)\n")
+    match pages {
+        .Some(p) => emit_out("typst-blood: compiled $input -> $output ($ext, $p pages, $n bytes, eval ${eval_ms}ms, layout ${layout_ms}ms, export ${export_ms}ms, total ${total_ms}ms)\n")
+        .None => emit_out("typst-blood: compiled $input -> $output ($ext, $n bytes, eval ${eval_ms}ms, export ${export_ms}ms, total ${total_ms}ms)\n")
+    }
     0
 }
 
-priv fn run_compile(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn run_compile(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let total_timer = std.time.Timer.start()
     let input: Option<str> = .None
     let output: Option<str> = .None
     let fmt_opt: Option<Format> = .None
+    let root_opt: Option<str> = .None
     let font_dirs: Vec<str> = []
     let ppi: f64 = 144.0
     let i: u64 = 0
@@ -232,6 +413,21 @@ priv fn run_compile(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
                     return 2
                 }
             }
+        } else if a == "--root" {
+            if i + 1u64 >= args.len() {
+                emit_err("error: --root requires a directory\n")
+                return 2
+            }
+            i += 1u64
+            root_opt = .Some(args[i].clone())
+        } else if a.starts_with("--root=") {
+            let v: view str = a[7u64..a.len()]
+            let dir = v.to_owned()
+            if dir.is_empty() {
+                emit_err("error: --root requires a directory\n")
+                return 2
+            }
+            root_opt = .Some(move dir)
         } else if a == "--font-path" {
             if i + 1u64 >= args.len() {
                 emit_err("error: --font-path requires a directory\n")
@@ -291,7 +487,7 @@ priv fn run_compile(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let input_path = match input {
         .Some(p) => p,
         .None => {
-            emit_err("usage: typst-blood compile <input.typ> [output] [--format svg|html|pdf|png] [--font-path DIR] [--ppi N]\n")
+            emit_err("usage: typst-blood compile <input.typ> [output] [--format svg|html|pdf|png] [--root DIR] [--font-path DIR] [--ppi N]\n")
             return 2
         }
     }
@@ -320,8 +516,8 @@ priv fn run_compile(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         .Some(t) => t,
         .None => return 1
     }
-    let source = syntax.Source.new(syntax.FileId.main_default(), text.clone())
-    let world = eval.EvalWorld.from_main(source.clone())
+    let (source, world) = init_world(input_path, root_opt, output_path, text)
+    let eval_timer = std.time.Timer.start()
     let (module, warnings) = match eval.eval_source(mut world, source.clone()) {
         .Ok(pair) => pair,
         .Err(e) => {
@@ -329,11 +525,15 @@ priv fn run_compile(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             return 1
         }
     }
+    let eval_ms = eval_timer.elapsed_ms()
     print_diags(source, warnings)
     let content = module.content
 
     if fmt is .Html {
-        let doc = match html.convert_document(content) {
+        let export_timer = std.time.Timer.start()
+        let (doc_res, hwarnings) = html.convert_document_with_warnings_files(content, .None, world.files.clone())
+        print_diags(source, hwarnings)
+        let doc = match doc_res {
             .Ok(d) => d,
             .Err(e) => {
                 print_diags(source, e.diags)
@@ -347,7 +547,9 @@ priv fn run_compile(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
                 return 1
             }
         }
-        return write_result(input_path, output_path, fmt, std.bytes.of_str(encoded))
+        let export_ms = export_timer.elapsed_ms()
+        let total_ms = total_timer.elapsed_ms()
+        return write_result(input_path, output_path, fmt, .None, eval_ms, 0u64, export_ms, total_ms, std.bytes.of_str(encoded))
     }
 
     let font_blobs: Vec<Vec<u8>> = []
@@ -400,50 +602,47 @@ priv fn run_compile(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
     let faces: [otf.Face] = std.buf.slice(faces_buf, 0u64, std.buf.len(faces_buf))
 
+    let layout_timer = std.time.Timer.start()
+    let doc = match layout.layout_document_with_world(world, content, faces) {
+        .Ok(d) => d,
+        .Err(e) => {
+            print_diags(source, e.diags)
+            return 1
+        }
+    }
+    let layout_ms = layout_timer.elapsed_ms()
+    let page_count = doc.pages.len()
+
+    let export_timer = std.time.Timer.start()
     match fmt {
         .Svg => {
-            let doc = match layout.layout_document(content, faces) {
-                .Ok(d) => d,
-                .Err(e) => {
-                    print_diags(source, e.diags)
-                    return 1
-                }
-            }
             let out_svg = svg.export_svg_merged(doc, library.Abs.pt(10.0), faces)
-            write_result(input_path, output_path, fmt, std.bytes.of_str(out_svg))
+            let export_ms = export_timer.elapsed_ms()
+            let total_ms = total_timer.elapsed_ms()
+            write_result(input_path, output_path, fmt, .Some(page_count), eval_ms, layout_ms, export_ms, total_ms, std.bytes.of_str(out_svg))
         }
         .Pdf => {
-            let doc = match layout.layout_document(content, faces) {
-                .Ok(d) => d,
-                .Err(e) => {
-                    print_diags(source, e.diags)
-                    return 1
-                }
-            }
             let bytes = pdf.export_pdf(doc, faces)
-            write_result(input_path, output_path, fmt, bytes)
+            let export_ms = export_timer.elapsed_ms()
+            let total_ms = total_timer.elapsed_ms()
+            write_result(input_path, output_path, fmt, .Some(page_count), eval_ms, layout_ms, export_ms, total_ms, bytes)
         }
         .Png => {
-            let doc = match layout.layout_document(content, faces) {
-                .Ok(d) => d,
-                .Err(e) => {
-                    print_diags(source, e.diags)
-                    return 1
-                }
-            }
             if doc.pages.is_empty() {
                 emit_err("error: cannot render an empty document\n")
                 return 1
             }
             let pm = render.render_document(doc, ppi, faces)
             let bytes = render.encode_png(pm)
-            write_result(input_path, output_path, fmt, bytes)
+            let export_ms = export_timer.elapsed_ms()
+            let total_ms = total_timer.elapsed_ms()
+            write_result(input_path, output_path, fmt, .Some(page_count), eval_ms, layout_ms, export_ms, total_ms, bytes)
         }
         .Html => 1
     }
 }
 
-priv fn run_main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+priv fn run_main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let args = std.os.args()
     if args.is_empty() {
         emit_err("usage: typst-blood <compile|parse|eval|--version> ...\n")
@@ -466,11 +665,11 @@ priv fn run_main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         return run_parse(args[1].clone())
     }
     if cmd == "eval" {
-        if args.len() < 2u64 {
-            emit_err("usage: typst-blood eval <input.typ>\n")
-            return 2
+        let rest: Vec<str> = []
+        for i in 1..args.len() {
+            rest.push(args[i].clone())
         }
-        return run_eval(args[1].clone())
+        return run_eval(rest)
     }
     if cmd == "compile" {
         let rest: Vec<str> = []
@@ -511,4 +710,17 @@ test "cli ppi parsing" {
     assert parse_ppi("0") is .None
     assert parse_ppi("-10") is .None
     assert parse_ppi("abc") is .None
+}
+
+test "cli font extension and root path helpers" {
+    assert is_font_file("LibertinusSerif-Regular.otf")
+    assert is_font_file("DejaVuSansMono.TTF")
+    assert is_font_file("Menlo.ttc")
+    assert !is_font_file("photo.jpg")
+    assert main_virtual_path("/docs/assets", "/docs/01-magazine-essay.typ") == "/01-magazine-essay.typ"
+    assert main_virtual_path("/docs", "/docs/sub/doc.typ") == "/sub/doc.typ"
+    assert main_virtual_path(".", "notes/main.typ") == "/notes/main.typ"
+    assert should_skip_root_dir(".git")
+    assert should_skip_root_dir("_build")
+    assert !should_skip_root_dir("assets")
 }
