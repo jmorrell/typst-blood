@@ -332,7 +332,98 @@ priv fn layout_frame_natural(body: library.Content, styles: realize.StyleChain, 
     .Ok(out)
 }
 
-priv fn remap_frame_content(content: library.Content, mut next_key: u64, mut bodies: Vec<(u64, library.Content)>) -> library.Content {
+priv fn html_content_has_intro(content: library.Content) -> bool {
+    if content.elem == .RefElem || content.elem == .CounterDisplayElem || content.elem == .OutlineElem {
+        return true
+    }
+    for pair in content.fields.clone() {
+        match pair.1.clone() {
+            .Content(c) => if html_content_has_intro(c) { return true }
+            .Array(items) => {
+                for it in items.clone() {
+                    match it.clone() {
+                        .Content(c) => if html_content_has_intro(c) { return true }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn html_collect_intro(
+    content: library.Content,
+    styles: realize.StyleChain,
+    mut next_loc: u64,
+    mut elems: Vec<library.IntroElem>,
+) {
+    if content.elem == .StyledElem {
+        let local = match content.field("styles") {
+            .Some(.Styles(st)) => st
+            _ => library.Styles.new()
+        }
+        let child = match content.field("child") {
+            .Some(.Content(c)) => c
+            _ => library.Content.empty()
+        }
+        html_collect_intro(child, styles.chain(local), mut next_loc, mut elems)
+        return
+    }
+    if content.elem == .SequenceElem {
+        match content.to_sequence_children() {
+            .Some(items) => {
+                for item in items {
+                    match item {
+                        .Content(c) => html_collect_intro(c, styles.clone(), mut next_loc, mut elems)
+                        _ => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+        return
+    }
+    if content.elem == .HeadingElem || content.elem == .FigureElem || content.elem == .EquationElem || content.label is .Some(_) {
+        let mat = realize.materialize_content(content.clone(), styles.clone())
+        let loc = next_loc
+        next_loc += 1u64
+        mat = mat.located(loc)
+        let idx = elems.len()
+        elems.push(library.IntroElem {
+            loc
+            content: mat
+            page: 1u64
+            x: library.Abs.zero()
+            y: library.Abs.zero()
+            range_start: idx
+            range_end: idx + 1u64
+        })
+    }
+}
+
+priv fn html_build_frame_intro(content: library.Content) -> library.Introspector {
+    let elems: Vec<library.IntroElem> = []
+    let next_loc: u64 = 1u64
+    let base = realize.StyleChain.new(library.Styles.new())
+    html_collect_intro(content, base, mut next_loc, mut elems)
+    let pmeta: Vec<library.IntroPageMeta> = [
+        library.IntroPageMeta {
+            number: 1u64
+            numbering: .Some("1")
+            supplement: library.Content.text("page")
+        }
+    ]
+    library.Introspector.from_elems(move elems, move pmeta)
+}
+
+priv fn remap_frame_content(
+    content: library.Content,
+    enc_styles: library.Styles,
+    mut next_key: u64,
+    mut bodies: Vec<(u64, library.Content, library.Styles)>,
+) -> library.Content {
     if content.elem == .FrameElem {
         let body = match content.field("body") {
             .Some(.Content(b)) => b
@@ -347,19 +438,34 @@ priv fn remap_frame_content(content: library.Content, mut next_key: u64, mut bod
         }
         let key = next_key + 1u64
         next_key = key
-        bodies.push((content.span.raw, body2.clone()))
+        bodies.push((content.span.raw, body2.clone(), enc_styles.clone()))
         return content.clone()
+    }
+    if content.elem == .StyledElem {
+        let local = match content.field("styles") {
+            .Some(.Styles(st)) => st
+            _ => library.Styles.new()
+        }
+        let merged = enc_styles.clone()
+        merged.apply(local.clone())
+        let child = match content.field("child") {
+            .Some(.Content(c)) => c
+            _ => library.Content.empty()
+        }
+        let out = content.clone()
+        out.set_field("child", .Content(remap_frame_content(child, merged, mut next_key, mut bodies)))
+        return out
     }
     let out = content.clone()
     let new_fields: Vec<(str, library.Value)> = []
     for pair in content.fields.clone() {
         let val: library.Value = match pair.1.clone() {
-            .Content(c) => .Content(remap_frame_content(c, mut next_key, mut bodies))
+            .Content(c) => .Content(remap_frame_content(c, enc_styles.clone(), mut next_key, mut bodies))
             .Array(items) => {
                 let out_items: Vec<library.Value> = []
                 for it in items.clone() {
                     match it.clone() {
-                        .Content(c) => out_items.push(.Content(remap_frame_content(c, mut next_key, mut bodies)))
+                        .Content(c) => out_items.push(.Content(remap_frame_content(c, enc_styles.clone(), mut next_key, mut bodies)))
                         other => out_items.push(other.clone())
                     }
                 }
@@ -396,9 +502,9 @@ pub fn html_report_with(rel_path: str, tc: TestCase, prelude: library.Scope) -> 
         }
         .Ok(module) => {
             let title = find_doc_title(module.content.clone())
-            let frame_bodies: Vec<(u64, library.Content)> = []
+            let frame_bodies: Vec<(u64, library.Content, library.Styles)> = []
             let frame_key = 0u64
-            let content2 = remap_frame_content(module.content.clone(), mut frame_key, mut frame_bodies)
+            let content2 = remap_frame_content(module.content.clone(), library.Styles.new(), mut frame_key, mut frame_bodies)
             let frames: Map<u64, str> = Map.new<u64, str>()
             if !frame_bodies.is_empty() {
                 let font_data = load_svg_font_bytes()
@@ -422,28 +528,55 @@ pub fn html_report_with(rel_path: str, tc: TestCase, prelude: library.Scope) -> 
                     parse_font_face(font_data[16u64].view_of(), 0u32),
                 ]
                 let book = layout.FontBook.from_faces(fonts)
-                let fstyles = library.Styles.new()
-                fstyles.push(.Property {
-                    elem: .TargetElem
-                    field: "target"
-                    value: .Str("paged")
-                    span: syntax.Span.detached()
-                })
-                fstyles.push(.Property {
-                    elem: .TextElem
-                    field: "size"
-                    value: .Length(library.Length.pt(10.0))
-                    span: syntax.Span.detached()
-                })
-                let chain = realize.StyleChain.new(library.Styles.new()).chain(fstyles)
+                let frame_intro = html_build_frame_intro(module.content.clone())
                 for pair in frame_bodies {
+                    let fstyles = library.Styles.new()
+                    fstyles.push(.Property {
+                        elem: .TargetElem
+                        field: "target"
+                        value: .Str("paged")
+                        span: syntax.Span.detached()
+                    })
+                    fstyles.push(.Property {
+                        elem: .TextElem
+                        field: "size"
+                        value: .Length(library.Length.pt(10.0))
+                        span: syntax.Span.detached()
+                    })
+                    fstyles.apply(pair.2.clone())
+                    let chain = realize.StyleChain.new(library.Styles.new()).chain(fstyles)
+                    let body_in = pair.1.clone()
+                    if html_content_has_intro(body_in.clone()) {
+                        let (rres, _, _) = realize.realize_with_world_introspector(
+                            .LayoutFragment,
+                            body_in.clone(),
+                            chain.clone(),
+                            world.clone(),
+                            frame_intro.clone(),
+                            .None,
+                        )
+                        match rres {
+                            .Ok(rout) => {
+                                let seq: Vec<library.Value> = []
+                                for rp in rout.pairs {
+                                    if rp.content.elem != .TagElem {
+                                        seq.push(.Content(rp.content.clone()))
+                                    }
+                                }
+                                if !seq.is_empty() {
+                                    body_in = library.Content.elem(.SequenceElem, [("children", .Array(seq))], body_in.span)
+                                }
+                            }
+                            .Err(_) => {}
+                        }
+                    }
                     let markers = FrameMarkers {
                         links: Map.new<u64, str>()
                         labels: Map.new<u64, str>()
                         next_raw: 0u64
                     }
-                    let prepped = frame_prep_content(pair.1.clone(), mut markers)
-                    let svg_str = match layout_frame_natural(prepped, chain.clone(), book.clone()) {
+                    let prepped = frame_prep_content(body_in, mut markers)
+                    let svg_str = match layout_frame_natural(prepped, chain, book.clone()) {
                         .Ok(fr) => frame_to_svg(fr, 10.0, markers.links.clone(), markers.labels.clone())
                         .Err(_) => "".clone()
                     }
