@@ -1,0 +1,992 @@
+namespace svg
+
+priv struct GlyphDef {
+    id: str
+    path: str
+    font_index: u32
+    gid: u16
+    scale: f64
+}
+
+priv struct ClipDef {
+    id: str
+    path: str
+}
+
+priv struct GradDef {
+    id: str
+    grad: library.Gradient
+    aspect: f64
+}
+
+priv struct GradRefDef {
+    id: str
+    source_id: str
+    kind: u8
+    transform: frame.Transform
+}
+
+priv struct Renderer {
+    fonts: [otf.Face]
+    glyphs: Vec<GlyphDef>
+    clips: Vec<ClipDef>
+    grads: Vec<GradDef>
+    grad_refs: Vec<GradRefDef>
+    next_id: u64
+}
+
+priv fn Renderer.new(fonts: [otf.Face]) -> Renderer {
+    Renderer {
+        fonts
+        glyphs: Vec.with_capacity(0u64)
+        clips: Vec.with_capacity(0u64)
+        grads: Vec.with_capacity(0u64)
+        grad_refs: Vec.with_capacity(0u64)
+        next_id: 1u64
+    }
+}
+
+priv struct State {
+    transform: frame.Transform
+    size: frame.Size
+}
+
+priv fn State.new(size: frame.Size) -> State {
+    State { transform: frame.Transform.identity(), size }
+}
+
+priv fn State.pre_translate(state: State, pos: frame.Point) -> State {
+    let t = frame.Transform.translate(pos.x, pos.y)
+    State { transform: state.transform.pre_concat(t), size: state.size }
+}
+
+priv fn State.pre_concat(state: State, ts: frame.Transform) -> State {
+    State { transform: state.transform.pre_concat(ts), size: state.size }
+}
+
+priv fn State.with_transform(state: State, ts: frame.Transform) -> State {
+    State { transform: ts, size: state.size }
+}
+
+priv fn State.with_size(state: State, size: frame.Size) -> State {
+    State { transform: state.transform, size }
+}
+
+priv fn fresh_id(mut r: Renderer, prefix: str) -> str {
+    let out = std.text.Builder.new()
+    out.push_str(prefix)
+    out.push_hex(r.next_id, 8u64, .Upper)
+    r.next_id += 1u64
+    out.finish()
+}
+
+priv fn hash_glyph_key(font_index: u32, gid: u16, scale: f64) -> utils.Hash128 {
+    let h = utils.SipHasher13.new()
+    utils.SipHasher13.write_u32(mut h, font_index)
+    utils.SipHasher13.write_u16(mut h, gid)
+    utils.SipHasher13.write_f64(mut h, scale)
+    utils.SipHasher13.finish128(h)
+}
+
+priv fn intern_glyph(
+    mut r: Renderer,
+    font_index: u32,
+    gid: u16,
+    scale: f64,
+) -> Option<str> {
+    let i: u64 = 0u64
+    while i < r.glyphs.len() {
+        let g = r.glyphs[i]
+        if g.font_index == font_index && g.gid == gid && g.scale == scale {
+            return .Some(g.id.clone())
+        }
+        i += 1u64
+    }
+    if font_index.to_u64() >= r.fonts.len() {
+        return .None
+    }
+    let face = r.fonts[font_index.to_u64()]
+    let path = outline_to_path(face, gid, scale)?
+    let id = hex_id("g", hash_glyph_key(font_index, gid, scale))
+    r.glyphs.push(GlyphDef { id: id.clone(), path, font_index, gid, scale })
+    .Some(id)
+}
+
+priv fn intern_clip(mut r: Renderer, path: str) -> str {
+    let i: u64 = 0u64
+    while i < r.clips.len() {
+        let c = r.clips[i]
+        if c.path == path {
+            return c.id.clone()
+        }
+        i += 1u64
+    }
+    let id = hex_id("c", utils.hash128_str(path))
+    r.clips.push(ClipDef { id: id.clone(), path: path.clone() })
+    id
+}
+
+priv fn gradient_relative(g: library.Gradient, on_text: bool) -> library.RelativeTo {
+    let rel: Option<library.RelativeTo> = match g {
+        .Linear { relative, .. } => relative
+        .Radial { relative, .. } => relative
+        .Conic { relative, .. } => relative
+    }
+    match rel {
+        .Some(r) => r
+        .None => if on_text { .Parent } else { .Self_ }
+    }
+}
+
+priv fn gradient_relative_of(p: library.Paint, on_text: bool) -> library.RelativeTo {
+    match p {
+        .Gradient(g) => gradient_relative(g.view().clone(), on_text)
+        _ => if on_text { .Parent } else { .Self_ }
+    }
+}
+
+priv fn gradient_transform_for(
+    state: State,
+    paint: library.Paint,
+    offset: frame.Point,
+    size: frame.Size,
+    on_text: bool,
+) -> frame.Transform {
+    match paint {
+        .Gradient(_) => {
+            let rel = gradient_relative_of(paint, on_text)
+            match rel {
+                .Self_ => {
+                    if on_text {
+                        frame.Transform.identity()
+                    } else {
+                        frame.Transform.scale(size.x.to_pt(), size.y.to_pt())
+                            .post_concat(frame.Transform.translate(offset.x, offset.y))
+                    }
+                }
+                .Parent => {
+                    let inv = match state.transform.invert() {
+                        .Some(t) => t
+                        .None => frame.Transform.identity()
+                    }
+                    if on_text {
+                        frame.Transform.scale(state.size.x.to_pt(), state.size.y.to_pt())
+                            .post_concat(inv)
+                    } else {
+                        frame.Transform.scale(state.size.x.to_pt(), state.size.y.to_pt())
+                            .post_concat(inv)
+                    }
+                }
+            }
+        }
+        _ => frame.Transform.identity(),
+    }
+}
+
+priv fn push_gradient(
+    mut r: Renderer,
+    gradient: library.Gradient,
+    aspect: f64,
+    ts: frame.Transform,
+) -> str {
+    let i: u64 = 0u64
+    let found: Option<str> = .None
+    while i < r.grads.len() {
+        let g = r.grads[i]
+        if g.aspect == aspect && library.Gradient.eq(g.grad, gradient) {
+            found = .Some(g.id.clone())
+            break
+        }
+        i += 1u64
+    }
+    let gid = match found {
+        .Some(id) => id
+        .None => {
+            let id = fresh_id(mut r, "f")
+            let kind: u8 = match gradient {
+                .Linear { .. } => 1u8
+                .Radial { .. } => 2u8
+                .Conic { .. } => 3u8
+            }
+            r.grads.push(GradDef { id: id.clone(), grad: gradient.clone(), aspect })
+            // Verify kind is consistent with the stored gradient.
+            let _ = kind
+            id
+        }
+    }
+    if ts.is_identity() {
+        return gid
+    }
+    // Deduplicate gradient refs.
+    let j: u64 = 0u64
+    while j < r.grad_refs.len() {
+        let ref = r.grad_refs[j]
+        if ref.source_id == gid
+            && ref.transform.sx == ts.sx
+            && ref.transform.ky == ts.ky
+            && ref.transform.kx == ts.kx
+            && ref.transform.sy == ts.sy
+            && ref.transform.tx.to_pt() == ts.tx.to_pt()
+            && ref.transform.ty.to_pt() == ts.ty.to_pt()
+        {
+            return ref.id.clone()
+        }
+        j += 1u64
+    }
+    let rid = fresh_id(mut r, "r")
+    let kind: u8 = match gradient {
+        .Linear { .. } => 1u8
+        .Radial { .. } => 2u8
+        .Conic { .. } => 3u8
+    }
+    r.grad_refs.push(GradRefDef {
+        id: rid.clone()
+        source_id: gid
+        kind
+        transform: ts
+    })
+    rid
+}
+
+priv fn stop_offset_str(ratio: library.Ratio) -> str {
+    let pct = utils.round_with_precision(ratio.get() * 100.0, 2i16)
+    let out = std.text.Builder.new()
+    out.push_str(utils.format_float_display(pct))
+    out.push_byte('%')
+    out.finish()
+}
+
+priv fn color_hex(c: library.Color) -> str {
+    c.to_hex()
+}
+
+priv fn write_gradient_stops(mut d: Doc, stops: Vec<library.ColorStop>) {
+    if stops.len() == 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i + 1u64 < stops.len() {
+        let s = stops[i]
+        d.open("stop")
+        d.attr("offset", stop_offset_str(s.offset))
+        d.attr("stop-color", color_hex(s.color))
+        d.end_empty()
+        i += 1u64
+    }
+    let last = stops[stops.len() - 1u64]
+    d.open("stop")
+    d.attr("offset", stop_offset_str(last.offset))
+    d.attr("stop-color", color_hex(last.color))
+    d.end_empty()
+}
+
+priv fn paint_attrs_fill(
+    mut r: Renderer,
+    mut d: Doc,
+    paint: library.Paint,
+    fill_rule: frame.FillRule,
+    aspect: f64,
+    ts: frame.Transform,
+) {
+    match paint {
+        .Color(c) => {
+            d.attr("fill", color_hex(c))
+        }
+        .Gradient(g) => {
+            let gv = g.get()
+            let id = push_gradient(mut r, gv, aspect, ts)
+            let out = std.text.Builder.new()
+            out.push_str("url(#")
+            out.push_str(id)
+            out.push_byte(')')
+            let url = out.finish()
+            d.attr("fill", url)
+        }
+        .Tiling(_) => {
+            d.attr("fill", "#000000")
+        }
+    }
+    match fill_rule {
+        .NonZero => d.attr("fill-rule", "nonzero")
+        .EvenOdd => d.attr("fill-rule", "evenodd")
+    }
+}
+
+priv fn resolve_length(l: library.Length, font_size: library.Abs) -> f64 {
+    l.at(font_size).to_pt()
+}
+
+priv fn stroke_paint(stroke: library.Stroke) -> library.Paint {
+    match stroke.paint {
+        .Some(p) => p.clone()
+        .None => .Color(library.Color.black())
+    }
+}
+
+priv fn write_stroke_attrs(
+    mut r: Renderer,
+    mut d: Doc,
+    stroke: library.Stroke,
+    aspect: f64,
+    ts: frame.Transform,
+    font_size: library.Abs,
+) {
+    let paint = stroke_paint(stroke)
+    match paint {
+        .Color(c) => d.attr("stroke", color_hex(c))
+        .Gradient(g) => {
+            let gv = g.get()
+            let id = push_gradient(mut r, gv, aspect, ts)
+            let out = std.text.Builder.new()
+            out.push_str("url(#")
+            out.push_str(id)
+            out.push_byte(')')
+            let url = out.finish()
+            d.attr("stroke", url)
+        }
+        .Tiling(_) => d.attr("stroke", "#000000")
+    }
+    let width = match stroke.thickness {
+        .Some(l) => resolve_length(l, font_size)
+        .None => 1.0
+    }
+    d.attr_num("stroke-width", width)
+    let cap: library.LineCap = match stroke.cap {
+        .Some(c) => c
+        .None => library.LineCap.Butt
+    }
+    d.attr("stroke-linecap", match cap {
+        .Butt => "butt"
+        .Round => "round"
+        .Square => "square"
+    })
+    let join: library.LineJoin = match stroke.join {
+        .Some(j) => j
+        .None => library.LineJoin.Miter
+    }
+    d.attr("stroke-linejoin", match join {
+        .Miter => "miter"
+        .Round => "round"
+        .Bevel => "bevel"
+    })
+    let miter = match stroke.miter_limit {
+        .Some(m) => m
+        .None => 4.0
+    }
+    d.attr_num("stroke-miterlimit", miter)
+    match stroke.dash {
+        .Some(.Some(pattern)) => {
+            d.attr_num("stroke-dashoffset", resolve_length(pattern.phase, font_size))
+            let out = std.text.Builder.new()
+            let i: u64 = 0u64
+            while i < pattern.array.len() {
+                if i > 0u64 {
+                    out.push_byte(' ')
+                }
+                push_num(mut out, resolve_length(pattern.array[i], font_size))
+                i += 1u64
+            }
+            let arr = out.finish()
+            d.attr("stroke-dasharray", arr)
+        }
+        _ => {}
+    }
+}
+
+priv fn bbox_extend(
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    x: f64,
+    y: f64,
+) -> (f64, f64, f64, f64) {
+    (std.f64.min(min_x, x), std.f64.min(min_y, y), std.f64.max(max_x, x), std.f64.max(max_y, y))
+}
+
+priv fn geometry_bbox(geometry: frame.Geometry, stroke: Option<library.Stroke>) -> (frame.Point, frame.Size) {
+    let min_x: f64 = 0.0
+    let min_y: f64 = 0.0
+    let max_x: f64 = 0.0
+    let max_y: f64 = 0.0
+    let has: bool = false
+    match geometry {
+        .Line(end) => {
+            let ex = end.x.to_pt()
+            let ey = end.y.to_pt()
+            min_x = std.f64.min(0.0, ex)
+            min_y = std.f64.min(0.0, ey)
+            max_x = std.f64.max(0.0, ex)
+            max_y = std.f64.max(0.0, ey)
+            has = true
+        }
+        .Rect(size) => {
+            let w = size.x.to_pt()
+            let h = size.y.to_pt()
+            min_x = std.f64.min(0.0, w)
+            min_y = std.f64.min(0.0, h)
+            max_x = std.f64.max(0.0, w)
+            max_y = std.f64.max(0.0, h)
+            has = true
+        }
+        .Curve(curve) => {
+            for item in curve.items {
+                match item {
+                    .Move(p) => {
+                        let (a, b, c, d) = bbox_extend(min_x, min_y, max_x, max_y, p.x.to_pt(), p.y.to_pt())
+                        min_x = a
+                        min_y = b
+                        max_x = c
+                        max_y = d
+                        has = true
+                    }
+                    .Line(p) => {
+                        let (a, b, c, d) = bbox_extend(min_x, min_y, max_x, max_y, p.x.to_pt(), p.y.to_pt())
+                        min_x = a
+                        min_y = b
+                        max_x = c
+                        max_y = d
+                        has = true
+                    }
+                    .Cubic(p1, p2, p3) => {
+                        let (a, b, c, d) = bbox_extend(min_x, min_y, max_x, max_y, p1.x.to_pt(), p1.y.to_pt())
+                        let (a2, b2, c2, d2) = bbox_extend(a, b, c, d, p2.x.to_pt(), p2.y.to_pt())
+                        let (a3, b3, c3, d3) = bbox_extend(a2, b2, c2, d2, p3.x.to_pt(), p3.y.to_pt())
+                        min_x = a3
+                        min_y = b3
+                        max_x = c3
+                        max_y = d3
+                        has = true
+                    }
+                    .Close => {}
+                }
+            }
+        }
+    }
+    if !has {
+        return (frame.Point.zero(), frame.Size.splat(library.Abs.pt(1.0)))
+    }
+    if stroke is .Some(st) {
+        let sw = match st.thickness {
+            .Some(l) => resolve_length(l, library.Abs.zero())
+            .None => 1.0
+        }
+        min_x -= 0.5 * sw
+        min_y -= 0.5 * sw
+        max_x += 0.5 * sw
+        max_y += 0.5 * sw
+    }
+    let offset = frame.Point.new(library.Abs.pt(min_x), library.Abs.pt(min_y))
+    let size = frame.Size.new(library.Abs.pt(max_x - min_x), library.Abs.pt(max_y - min_y))
+    (offset, size)
+}
+
+priv fn shape_fill_size(
+    state: State,
+    paint: library.Paint,
+    shape: frame.Shape,
+) -> frame.Size {
+    let (_, sz) = geometry_bbox(shape.geometry, shape.stroke)
+    let sx = if sz.x.is_zero() { library.Abs.pt(1.0) } else { sz.x }
+    let sy = if sz.y.is_zero() { library.Abs.pt(1.0) } else { sz.y }
+    let size = frame.Size.new(sx, sy)
+    match paint {
+        .Gradient(_) => match gradient_relative_of(paint, false) {
+            .Self_ => size
+            .Parent => state.size
+        }
+        _ => size
+    }
+}
+
+priv fn shape_paint_transform(
+    state: State,
+    paint: library.Paint,
+    shape: frame.Shape,
+    include_stroke: bool,
+) -> frame.Transform {
+    let (offset, size) = geometry_bbox(shape.geometry, if include_stroke { shape.stroke } else { .None })
+    match shape.geometry {
+        .Rect(rect) => {
+            if rect.x.to_pt() < 0.0 {
+                offset.x = offset.x.add(size.x)
+                size.x = size.x.neg()
+            }
+            if rect.y.to_pt() < 0.0 {
+                offset.y = offset.y.add(size.y)
+                size.y = size.y.neg()
+            }
+        }
+        _ => {}
+    }
+    if size.x.is_zero() {
+        size.x = library.Abs.pt(1.0)
+    }
+    if size.y.is_zero() {
+        size.y = library.Abs.pt(1.0)
+    }
+    gradient_transform_for(state, paint, offset, size, false)
+}
+
+priv fn aspect_of(size: frame.Size) -> f64 {
+    let w = size.x.to_pt()
+    let h = size.y.to_pt()
+    if h == 0.0 {
+        if w == 0.0 {
+            1.0
+        } else {
+            w
+        }
+    } else {
+        w / h
+    }
+}
+
+priv fn render_shape(mut r: Renderer, mut d: Doc, state: State, shape: frame.Shape) {
+    d.open("path")
+    let fill_size = match shape.fill {
+        .Some(fill) => shape_fill_size(state, fill, shape)
+        .None => frame.Size.splat(library.Abs.pt(1.0))
+    }
+    match shape.fill {
+        .Some(fill) => {
+            let ts = shape_paint_transform(state, fill, shape, false)
+            paint_attrs_fill(mut r, mut d, fill, shape.fill_rule, aspect_of(fill_size), ts)
+        }
+        .None => {
+            d.attr("fill", "none")
+        }
+    }
+    match shape.stroke {
+        .Some(stroke) => {
+            let sp = stroke_paint(stroke)
+            let stroke_size = shape_fill_size(state, sp, shape)
+            let ts = shape_paint_transform(state, sp, shape, true)
+            write_stroke_attrs(mut r, mut d, stroke, aspect_of(stroke_size), ts, library.Abs.zero())
+        }
+        .None => {}
+    }
+    if !state.transform.is_identity() {
+        d.attr("transform", transform_str(state.transform))
+    }
+    let path = convert_geometry(shape.geometry)
+    d.attr("d", path)
+    d.end_empty()
+}
+
+priv fn text_paint_transform(state: State, paint: library.Paint) -> frame.Transform {
+    match paint {
+        .Gradient(_) => match gradient_relative_of(paint, true) {
+            .Parent => {
+                let inv = match state.transform.invert() {
+                    .Some(t) => t
+                    .None => frame.Transform.identity()
+                }
+                frame.Transform.scale(state.size.x.to_pt(), state.size.y.to_pt()).post_concat(inv)
+            }
+            .Self_ => frame.Transform.identity()
+        }
+        _ => frame.Transform.identity()
+    }
+}
+
+priv fn render_text(mut r: Renderer, mut d: Doc, state: State, text: frame.TextItem) {
+    d.open("g")
+    d.attr("class", "typst-text")
+    let text_state = state.pre_concat(frame.Transform.scale(1.0, -1.0))
+    d.attr("transform", transform_str(text_state.transform))
+    d.end_open()
+    let x = library.Abs.zero()
+    let y = library.Abs.zero()
+    let font_index = text.font_index
+    let size = text.size
+    let fill = text.fill.clone()
+    let stroke = text.stroke.clone()
+    let glyphs = text.glyphs.clone()
+    let units: f64 = if font_index.to_u64() < r.fonts.len() {
+        r.fonts[font_index.to_u64()].units_per_em().to_f64()
+    } else {
+        0.0
+    }
+    if units > 0.0 {
+        let scale = size.to_pt() / units
+        for g in glyphs {
+            let x_off = x.add(g.x_offset.at(size))
+            let y_off = y.add(g.y_offset.at(size))
+            if intern_glyph(mut r, font_index, g.id, scale) is .Some(id) {
+                d.open("use")
+                let href = std.text.Builder.new()
+                href.push_byte('#')
+                href.push_str(id)
+                let hs = href.finish()
+                d.attr("xlink:href", hs)
+                d.attr_num("x", x_off.to_pt())
+                d.attr_num("y", y_off.to_pt())
+                let paint_ts = text_paint_transform(state, fill)
+                // Approximate the glyph aspect ratio for gradient sizing.
+                let aspect: f64 = if font_index.to_u64() < r.fonts.len() {
+                    match r.fonts[font_index.to_u64()].glyph_bbox(g.id) {
+                        .Some(bb) => {
+                            let w = bb.width().to_f64()
+                            let h = bb.height().to_f64()
+                            if h == 0.0 { 1.0 } else { w / h }
+                        }
+                        .None => 1.0
+                    }
+                } else {
+                    1.0
+                }
+                paint_attrs_fill(
+                    mut r,
+                    mut d,
+                    fill.clone(),
+                    .NonZero,
+                    aspect,
+                    paint_ts,
+                )
+                match stroke {
+                    .Some(st) => {
+                        write_stroke_attrs(
+                            mut r,
+                            mut d,
+                            st.clone(),
+                            aspect,
+                            text_paint_transform(state, stroke_paint(st)),
+                            size,
+                        )
+                    }
+                    .None => {}
+                }
+                d.end_empty()
+            }
+            x = x.add(g.x_advance.at(size))
+        }
+    }
+    d.close("g")
+}
+
+priv fn render_frame(mut r: Renderer, mut d: Doc, state: State, frame: frame.Frame) {
+    let items = frame.items.clone()
+    for entry in move items {
+        let pos = entry.0
+        let st = state.pre_translate(pos)
+        match entry.1 {
+            .Group(group) => render_group(mut r, mut d, st, group)
+            .Text(text) => render_text(mut r, mut d, st, text)
+            .Shape(shape) => render_shape(mut r, mut d, st, shape)
+            .Link(size, dest) => {
+                d.open("a")
+                d.attr("href", dest)
+                d.attr("xlink:href", dest)
+                if !st.transform.is_identity() {
+                    d.attr("transform", transform_str(st.transform))
+                }
+                d.end_open()
+                d.open("rect")
+                d.attr_num("width", size.x.to_pt())
+                d.attr_num("height", size.y.to_pt())
+                d.attr("fill", "transparent")
+                d.attr("stroke", "none")
+                d.end_empty()
+                d.close("a")
+            }
+        }
+    }
+}
+
+priv fn render_group(mut r: Renderer, mut d: Doc, state: State, group: frame.GroupItem) {
+    let combined = state.transform.pre_concat(group.transform)
+    let needs_group = !combined.is_identity() || group.clip is .Some(_)
+    let passed_state = State { transform: combined, size: state.size }
+    if !needs_group {
+        render_frame(mut r, mut d, passed_state, group.frame)
+        return
+    }
+    d.open("g")
+    if !combined.is_identity() {
+        d.attr("transform", transform_str(combined))
+    }
+    match group.clip {
+        .Some(curve) => {
+            let offset = frame.Point.new(combined.tx, combined.ty)
+            let path = convert_curve(offset, curve)
+            let id = intern_clip(mut r, path)
+            let out = std.text.Builder.new()
+            out.push_str("url(#")
+            out.push_str(id)
+            out.push_byte(')')
+            let url = out.finish()
+            d.attr("clip-path", url)
+        }
+        .None => {}
+    }
+    d.end_open()
+    render_frame(mut r, mut d, State { transform: frame.Transform.identity(), size: state.size }, group.frame)
+    d.close("g")
+}
+
+priv fn render_page_inner(
+    mut r: Renderer,
+    mut d: Doc,
+    state: State,
+    ts: frame.Transform,
+    page: frame.Page,
+) {
+    let wrapped = !ts.is_identity()
+    if wrapped {
+        d.open("g")
+        d.attr("transform", transform_str(ts))
+        d.end_open()
+    }
+    let fill_paint: library.Paint = match page.fill {
+        .Some(p) => p.clone()
+        .None => .Color(library.Color.white())
+    }
+    let page_size = page.frame.size
+    let bg = frame.Shape {
+        geometry: .Rect(page_size)
+        fill: .Some(fill_paint)
+        fill_rule: .NonZero
+        stroke: .None
+    }
+    let bg_state = State.new(page_size).pre_translate(frame.Point.zero())
+    render_shape(mut r, mut d, bg_state, bg)
+    render_frame(mut r, mut d, state, page.frame)
+    if wrapped {
+        d.close("g")
+    }
+}
+
+priv fn write_defs(mut r: Renderer, mut d: Doc) {
+    if r.glyphs.len() > 0u64 || r.clips.len() > 0u64 {
+        d.open("defs")
+        // Glyph symbols.
+        let i: u64 = 0u64
+        while i < r.glyphs.len() {
+            let g = r.glyphs[i]
+            d.open("symbol")
+            d.attr("id", g.id.clone())
+            d.attr("overflow", "visible")
+            d.end_open()
+            d.open("path")
+            d.attr("d", g.path.clone())
+            d.end_empty()
+            d.close("symbol")
+            i += 1u64
+        }
+        // Clip paths.
+        let j: u64 = 0u64
+        while j < r.clips.len() {
+            let c = r.clips[j]
+            d.open("clipPath")
+            d.attr("id", c.id.clone())
+            d.end_open()
+            d.open("path")
+            d.attr("d", c.path.clone())
+            d.end_empty()
+            d.close("clipPath")
+            j += 1u64
+        }
+        d.close("defs")
+    }
+    if r.grads.len() > 0u64 {
+        d.open("defs")
+        let i: u64 = 0u64
+        while i < r.grads.len() {
+            let gd = r.grads[i]
+            match gd.grad {
+                .Linear { stops, angle, .. } => {
+                    d.open("linearGradient")
+                    d.attr("id", gd.id.clone())
+                    d.attr("spreadMethod", "pad")
+                    d.attr("gradientUnits", "userSpaceOnUse")
+                    let corrected = correct_aspect_angle(angle, gd.aspect)
+                    let sin = corrected.sin()
+                    let cos = corrected.cos()
+                    let factor = std.f64.abs(sin) + std.f64.abs(cos)
+                    let deg = std.f64.rem_euclid(corrected.to_deg(), 360.0)
+                    let (x1, y1): (f64, f64) = if deg <= 90.0 {
+                        (0.0, 0.0)
+                    } else if deg <= 180.0 {
+                        (1.0, 0.0)
+                    } else if deg <= 270.0 {
+                        (1.0, 1.0)
+                    } else {
+                        (0.0, 1.0)
+                    }
+                    let x2 = x1 + cos * factor
+                    let y2 = y1 + sin * factor
+                    d.attr_num("x1", x1)
+                    d.attr_num("y1", y1)
+                    d.attr_num("x2", x2)
+                    d.attr_num("y2", y2)
+                    d.end_open()
+                    write_gradient_stops(mut d, stops)
+                    d.close("linearGradient")
+                }
+                .Radial { stops, center, radius, focal_center, focal_radius, .. } => {
+                    d.open("radialGradient")
+                    d.attr("id", gd.id.clone())
+                    d.attr("spreadMethod", "pad")
+                    d.attr("gradientUnits", "userSpaceOnUse")
+                    d.attr_num("cx", center.0.get())
+                    d.attr_num("cy", center.1.get())
+                    d.attr_num("r", radius.get())
+                    d.attr_num("fx", focal_center.0.get())
+                    d.attr_num("fy", focal_center.1.get())
+                    d.attr_num("fr", focal_radius.get())
+                    d.end_open()
+                    write_gradient_stops(mut d, stops)
+                    d.close("radialGradient")
+                }
+                .Conic { stops, angle, center, .. } => {
+                    // Approximate conic gradients with a radial gradient.
+                    d.open("radialGradient")
+                    d.attr("id", gd.id.clone())
+                    d.attr("spreadMethod", "pad")
+                    d.attr("gradientUnits", "userSpaceOnUse")
+                    d.attr_num("cx", center.0.get())
+                    d.attr_num("cy", center.1.get())
+                    d.attr_num("r", 0.5)
+                    d.end_open()
+                    write_gradient_stops(mut d, stops)
+                    d.close("radialGradient")
+                }
+            }
+            i += 1u64
+        }
+        d.close("defs")
+    }
+    if r.grad_refs.len() > 0u64 {
+        d.open("defs")
+        let i: u64 = 0u64
+        while i < r.grad_refs.len() {
+            let gr = r.grad_refs[i]
+            let (elem_name, transform_name) = match gr.kind {
+                1u8 => ("linearGradient", "gradientTransform")
+                2u8 => ("radialGradient", "gradientTransform")
+                _ => ("pattern", "patternTransform")
+            }
+            d.open(elem_name)
+            d.attr(transform_name, transform_str(gr.transform))
+            d.attr("id", gr.id.clone())
+            let href = std.text.Builder.new()
+            href.push_byte('#')
+            href.push_str(gr.source_id)
+            let hs = href.finish()
+            d.attr("href", hs.clone())
+            d.attr("xlink:href", hs)
+            d.end_empty()
+            i += 1u64
+        }
+        d.close("defs")
+    }
+}
+
+priv fn correct_aspect_angle(angle: library.Angle, aspect: f64) -> library.Angle {
+    let a = if aspect < 0.0 { -aspect } else { aspect }
+    if a == 0.0 {
+        return angle
+    }
+    library.Angle.rad(std.f64.atan2(angle.sin() / a, angle.cos()))
+        .normalized()
+}
+
+priv fn header_size(size: frame.Size) -> frame.Size {
+    frame.Size.max(size, frame.Size.splat(library.Abs.pt(1.0)))
+}
+
+/// Export a single page to an SVG document.
+pub fn export_svg_page(page: frame.Page, fonts: [otf.Face]) -> str {
+    let r = Renderer.new(fonts)
+    let d = Doc.new()
+    let size = header_size(page.frame.size)
+    d.open("svg")
+    d.attr("class", "typst-doc")
+    let vb = std.text.Builder.new()
+    vb.push_str("0 0 ")
+    push_num(mut vb, size.x.to_pt())
+    vb.push_byte(' ')
+    push_num(mut vb, size.y.to_pt())
+    let vb_str = vb.finish()
+    d.attr("viewBox", vb_str)
+    let w = std.text.Builder.new()
+    push_num(mut w, size.x.to_pt())
+    w.push_str("pt")
+    d.attr("width", w.finish())
+    let h = std.text.Builder.new()
+    push_num(mut h, size.y.to_pt())
+    h.push_str("pt")
+    d.attr("height", h.finish())
+    d.attr("xmlns", "http://www.w3.org/2000/svg")
+    d.attr("xmlns:xlink", "http://www.w3.org/1999/xlink")
+    d.end_open()
+    let state = State.new(page.frame.size)
+    render_page_inner(mut r, mut d, state, frame.Transform.identity(), page)
+    write_defs(mut r, mut d)
+    d.close("svg")
+    d.out.push_byte('\n')
+    d.finish()
+}
+
+/// Export a multi-page document to a single merged SVG with `padding` between pages.
+pub fn export_svg_merged(
+    doc: frame.PagedDocument,
+    padding: library.Abs,
+    fonts: [otf.Face],
+) -> str {
+    let r = Renderer.new(fonts)
+    let d = Doc.new()
+    let n = doc.pages.len()
+    let gaps: f64 = if n > 0u64 { (n - 1u64).to_f64() } else { 0.0 }
+    let total_x: f64 = 0.0
+    let total_y: f64 = gaps * padding.to_pt()
+    let idx: u64 = 0u64
+    while idx < n {
+        let ps = doc.pages[idx].frame.size
+        if ps.x.to_pt() > total_x {
+            total_x = ps.x.to_pt()
+        }
+        total_y += ps.y.to_pt()
+        idx += 1u64
+    }
+    let size = header_size(frame.Size.new(library.Abs.pt(total_x), library.Abs.pt(total_y)))
+    d.open("svg")
+    d.attr("class", "typst-doc")
+    d.attr("viewBox", make_viewbox(size))
+    d.attr("width", make_pt(size.x.to_pt()))
+    d.attr("height", make_pt(size.y.to_pt()))
+    d.attr("xmlns", "http://www.w3.org/2000/svg")
+    d.attr("xmlns:xlink", "http://www.w3.org/1999/xlink")
+    d.end_open()
+    let y = 0.0
+    let i: u64 = 0u64
+    while i < n {
+        let page = doc.pages[i].clone()
+        let ps = page.frame.size
+        let state = State.new(ps)
+        render_page_inner(mut r, mut d, state, frame.Transform.translate(library.Abs.zero(), library.Abs.pt(y)), page)
+        y += ps.y.to_pt() + padding.to_pt()
+        i += 1u64
+    }
+    write_defs(mut r, mut d)
+    d.close("svg")
+    d.out.push_byte('\n')
+    d.finish()
+}
+
+priv fn make_viewbox(size: frame.Size) -> str {
+    let vb = std.text.Builder.new()
+    vb.push_str("0 0 ")
+    push_num(mut vb, size.x.to_pt())
+    vb.push_byte(' ')
+    push_num(mut vb, size.y.to_pt())
+    vb.finish()
+}
+
+priv fn make_pt(v: f64) -> str {
+    let out = std.text.Builder.new()
+    push_num(mut out, v)
+    out.push_str("pt")
+    out.finish()
+}

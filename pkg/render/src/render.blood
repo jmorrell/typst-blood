@@ -1,0 +1,579 @@
+namespace render
+
+priv fn paint_rgba(paint: library.Paint) -> (f64, f64, f64, f64) {
+    match paint {
+        .Color(c) => c.to_rgba()
+        .Gradient(g) => match g.view() {
+            .Linear { stops, .. } => {
+                if stops.len() > 0u64 {
+                    stops[0].color.to_rgba()
+                } else {
+                    (0.0, 0.0, 0.0, 1.0)
+                }
+            }
+            .Radial { stops, .. } => {
+                if stops.len() > 0u64 {
+                    stops[0].color.to_rgba()
+                } else {
+                    (0.0, 0.0, 0.0, 1.0)
+                }
+            }
+            .Conic { stops, .. } => {
+                if stops.len() > 0u64 {
+                    stops[0].color.to_rgba()
+                } else {
+                    (0.0, 0.0, 0.0, 1.0)
+                }
+            }
+        }
+        .Tiling(_) => (0.0, 0.0, 0.0, 1.0)
+    }
+}
+
+priv fn blend_paint(
+    mut pm: Pixmap,
+    x: u32,
+    y: u32,
+    paint: library.Paint,
+    alpha: f64,
+) {
+    let (r, g, b, a) = paint_rgba(paint)
+    pm.blend(x, y, r, g, b, a * alpha)
+}
+
+priv fn tp(state: frame.Transform, x: f64, y: f64) -> (f64, f64) {
+    let nx = state.sx * x + state.kx * y + state.tx.to_pt()
+    let ny = state.ky * x + state.sy * y + state.ty.to_pt()
+    (nx, ny)
+}
+
+priv fn state_scale(state: frame.Transform) -> f64 {
+    let det = state.sx * state.sy - state.kx * state.ky
+    let ad = std.f64.abs(det)
+    if ad <= 1e-12 {
+        1.0
+    } else {
+        std.f64.sqrt(ad)
+    }
+}
+
+priv fn flatten_curve(
+    mut out: Vec<Vec<(f64, f64)>>,
+    curve: frame.Curve,
+    state: frame.Transform,
+) {
+    let cur: Vec<(f64, f64)> = []
+    let cx: f64 = 0.0
+    let cy: f64 = 0.0
+    let steps: u64 = 16u64
+    for item in curve.items {
+        match item {
+            .Move(p) => {
+                if cur.len() > 0u64 {
+                    out.push(move cur.clone())
+                    cur.clear()
+                }
+                let px = p.x.to_pt()
+                let py = p.y.to_pt()
+                cur.push(tp(state, px, py))
+                cx = px
+                cy = py
+            }
+            .Line(p) => {
+                let px = p.x.to_pt()
+                let py = p.y.to_pt()
+                cur.push(tp(state, px, py))
+                cx = px
+                cy = py
+            }
+            .Cubic(a, b, c) => {
+                let ax = a.x.to_pt()
+                let ay = a.y.to_pt()
+                let bx = b.x.to_pt()
+                let by = b.y.to_pt()
+                let ex = c.x.to_pt()
+                let ey = c.y.to_pt()
+                let i: u64 = 1u64
+                while i <= steps {
+                    let t = i.to_f64() / steps.to_f64()
+                    let mt = 1.0 - t
+                    let x = mt * mt * mt * cx + 3.0 * mt * mt * t * ax + 3.0 * mt * t * t * bx + t * t * t * ex
+                    let y = mt * mt * mt * cy + 3.0 * mt * mt * t * ay + 3.0 * mt * t * t * by + t * t * t * ey
+                    cur.push(tp(state, x, y))
+                    i += 1u64
+                }
+                cx = ex
+                cy = ey
+            }
+            .Close => {
+                if cur.len() > 0u64 {
+                    let first = cur[0]
+                    cur.push(first)
+                    out.push(move cur.clone())
+                    cur.clear()
+                }
+            }
+        }
+    }
+    if cur.len() > 0u64 {
+        out.push(move cur)
+    }
+}
+
+priv fn rect_contours(width: f64, height: f64, state: frame.Transform) -> Vec<Vec<(f64, f64)>> {
+    let c: Vec<(f64, f64)> = []
+    c.push(tp(state, 0.0, 0.0))
+    c.push(tp(state, width, 0.0))
+    c.push(tp(state, width, height))
+    c.push(tp(state, 0.0, height))
+    c.push(tp(state, 0.0, 0.0))
+    let out: Vec<Vec<(f64, f64)>> = []
+    out.push(c)
+    out
+}
+
+priv fn line_contour(end_x: f64, end_y: f64, state: frame.Transform) -> Vec<Vec<(f64, f64)>> {
+    let c: Vec<(f64, f64)> = []
+    c.push(tp(state, 0.0, 0.0))
+    c.push(tp(state, end_x, end_y))
+    let out: Vec<Vec<(f64, f64)>> = []
+    out.push(c)
+    out
+}
+
+priv fn geometry_contours(geometry: frame.Geometry, state: frame.Transform) -> Vec<Vec<(f64, f64)>> {
+    match geometry {
+        .Rect(size) => rect_contours(size.x.to_pt(), size.y.to_pt(), state)
+        .Line(end) => line_contour(end.x.to_pt(), end.y.to_pt(), state)
+        .Curve(curve) => {
+            let out: Vec<Vec<(f64, f64)>> = []
+            flatten_curve(mut out, curve, state)
+            out
+        }
+    }
+}
+
+priv fn point_inside(
+    contours: Vec<Vec<(f64, f64)>>,
+    x: f64,
+    y: f64,
+    rule: frame.FillRule,
+) -> bool {
+    let winding: i64 = 0i64
+    let crossings: i64 = 0i64
+    for c in contours {
+        let n = c.len()
+        if n < 2u64 {
+            continue
+        }
+        let i: u64 = 0u64
+        while i < n {
+            let a = c[i]
+            let b = if i + 1u64 < n { c[i + 1u64] } else { c[0] }
+            let ay = a.1
+            let by = b.1
+            let crosses = (ay <= y && by > y) || (by <= y && ay > y)
+            if crosses {
+                let dy = by - ay
+                if dy != 0.0 {
+                    let x_int = a.0 + (y - ay) * (b.0 - a.0) / dy
+                    if x_int > x {
+                        if by > ay {
+                            winding += 1i64
+                        } else {
+                            winding -= 1i64
+                        }
+                        crossings += 1i64
+                    }
+                }
+            }
+            i += 1u64
+        }
+    }
+    match rule {
+        .NonZero => winding != 0i64
+        .EvenOdd => (crossings & 1i64) != 0i64
+    }
+}
+
+priv fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn fill_contours(
+    mut pm: Pixmap,
+    px_scale: f64,
+    contours: Vec<Vec<(f64, f64)>>,
+    fill_rule: frame.FillRule,
+    paint: library.Paint,
+) {
+    let min_x: f64 = std.f64.MAX
+    let min_y: f64 = std.f64.MAX
+    let max_x: f64 = std.f64.MIN
+    let max_y: f64 = std.f64.MIN
+    let any: bool = false
+    for c in contours {
+        for p in c {
+            min_x = std.f64.min(min_x, p.0)
+            min_y = std.f64.min(min_y, p.1)
+            max_x = std.f64.max(max_x, p.0)
+            max_y = std.f64.max(max_y, p.1)
+            any = true
+        }
+    }
+    if !any {
+        return
+    }
+    let wmax = pm.width.to_i64() - 1i64
+    let hmax = pm.height.to_i64() - 1i64
+    let ix0 = clamp_i64(std.f64.floor(min_x * px_scale).to_i64(), 0i64, wmax)
+    let ix1 = clamp_i64(std.f64.ceil(max_x * px_scale).to_i64(), 0i64, wmax)
+    let iy0 = clamp_i64(std.f64.floor(min_y * px_scale).to_i64(), 0i64, hmax)
+    let iy1 = clamp_i64(std.f64.ceil(max_y * px_scale).to_i64(), 0i64, hmax)
+    let py = iy0
+    while py <= iy1 {
+        let fy = (py.to_f64() + 0.5) / px_scale
+        let px = ix0
+        while px <= ix1 {
+            let fx = (px.to_f64() + 0.5) / px_scale
+            if point_inside(contours, fx, fy, fill_rule) {
+                blend_paint(mut pm, px.to_u32(), py.to_u32(), paint, 1.0)
+            }
+            px += 1i64
+        }
+        py += 1i64
+    }
+}
+
+priv fn dist_point_segment(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let dx = bx - ax
+    let dy = by - ay
+    let len2 = dx * dx + dy * dy
+    let t: f64 = if len2 == 0.0 {
+        0.0
+    } else {
+        let raw = ((px - ax) * dx + (py - ay) * dy) / len2
+        if raw < 0.0 {
+            0.0
+        } else if raw > 1.0 {
+            1.0
+        } else {
+            raw
+        }
+    }
+    let qx = ax + t * dx
+    let qy = ay + t * dy
+    let ex = px - qx
+    let ey = py - qy
+    std.f64.sqrt(ex * ex + ey * ey)
+}
+
+priv fn stroke_contours(
+    mut pm: Pixmap,
+    px_scale: f64,
+    contours: Vec<Vec<(f64, f64)>>,
+    thickness: f64,
+    paint: library.Paint,
+) {
+    if thickness <= 0.0 {
+        return
+    }
+    let radius = thickness * 0.5
+    let total = pm.width.to_u64() * pm.height.to_u64()
+    let mask: Vec<u8> = Vec.with_capacity(total)
+    let i: u64 = 0u64
+    while i < total {
+        mask.push(0u8)
+        i += 1u64
+    }
+    let wmax = pm.width.to_i64() - 1i64
+    let hmax = pm.height.to_i64() - 1i64
+    for c in contours {
+        let n = c.len()
+        if n < 2u64 {
+            continue
+        }
+        let si: u64 = 0u64
+        while si + 1u64 < n {
+            let a = c[si]
+            let b = c[si + 1u64]
+            let minx = std.f64.min(a.0, b.0) - radius
+            let maxx = std.f64.max(a.0, b.0) + radius
+            let miny = std.f64.min(a.1, b.1) - radius
+            let maxy = std.f64.max(a.1, b.1) + radius
+            let ix0 = clamp_i64(std.f64.floor(minx * px_scale - 1.0).to_i64(), 0i64, wmax)
+            let ix1 = clamp_i64(std.f64.ceil(maxx * px_scale + 1.0).to_i64(), 0i64, wmax)
+            let iy0 = clamp_i64(std.f64.floor(miny * px_scale - 1.0).to_i64(), 0i64, hmax)
+            let iy1 = clamp_i64(std.f64.ceil(maxy * px_scale + 1.0).to_i64(), 0i64, hmax)
+            let py = iy0
+            while py <= iy1 {
+                let fy = (py.to_f64() + 0.5) / px_scale
+                let px = ix0
+                while px <= ix1 {
+                    let fx = (px.to_f64() + 0.5) / px_scale
+                    if dist_point_segment(fx, fy, a.0, a.1, b.0, b.1) <= radius {
+                        let idx = (py.to_u64() * pm.width.to_u64() + px.to_u64())
+                        mask[idx] = 1u8
+                    }
+                    px += 1i64
+                }
+                py += 1i64
+            }
+            si += 1u64
+        }
+    }
+    let py: u64 = 0u64
+    while py < pm.height.to_u64() {
+        let px: u64 = 0u64
+        while px < pm.width.to_u64() {
+            let idx = py * pm.width.to_u64() + px
+            if mask[idx] != 0u8 {
+                blend_paint(mut pm, px.to_u32(), py.to_u32(), paint, 1.0)
+            }
+            px += 1u64
+        }
+        py += 1u64
+    }
+}
+
+priv fn resolve_length(l: library.Length, font_size: library.Abs) -> f64 {
+    l.at(font_size).to_pt()
+}
+
+priv fn stroke_paint(stroke: library.Stroke) -> library.Paint {
+    match stroke.paint {
+        .Some(p) => p.clone()
+        .None => .Color(library.Color.black())
+    }
+}
+
+priv fn render_shape_raster(
+    mut pm: Pixmap,
+    px_scale: f64,
+    state: frame.Transform,
+    shape: frame.Shape,
+) {
+    let contours = geometry_contours(shape.geometry, state)
+    match shape.fill {
+        .Some(fill) => fill_contours(mut pm, px_scale, contours.clone(), shape.fill_rule, fill)
+        .None => {}
+    }
+    match shape.stroke {
+        .Some(stroke) => {
+            let width = match stroke.thickness {
+                .Some(l) => resolve_length(l, library.Abs.zero())
+                .None => 1.0
+            }
+            let scaled = width * state_scale(state)
+            stroke_contours(mut pm, px_scale, contours, scaled, stroke_paint(stroke))
+        }
+        .None => {}
+    }
+}
+
+priv fn flatten_glyph(
+    face: otf.Face,
+    gid: u16,
+    scale: f64,
+    origin_x: f64,
+    origin_y: f64,
+    state: frame.Transform,
+) -> Vec<Vec<(f64, f64)>> {
+    let out: Vec<Vec<(f64, f64)>> = []
+    let cur: Vec<(f64, f64)> = []
+    let cx: f64 = 0.0
+    let cy: f64 = 0.0
+    if face.outline_glyph(gid) is .Some(glyph) {
+        for cmd in glyph.path {
+            match cmd {
+                .MoveTo { x, y } => {
+                    if cur.len() > 0u64 {
+                        out.push(move cur.clone())
+                        cur.clear()
+                    }
+                    cx = x.to_f64()
+                    cy = y.to_f64()
+                    let lx = origin_x + cx * scale
+                    let ly = origin_y - cy * scale
+                    cur.push(tp(state, lx, ly))
+                }
+                .LineTo { x, y } => {
+                    cx = x.to_f64()
+                    cy = y.to_f64()
+                    let lx = origin_x + cx * scale
+                    let ly = origin_y - cy * scale
+                    cur.push(tp(state, lx, ly))
+                }
+                .QuadTo { x1, y1, x, y } => {
+                    let qx = x1.to_f64()
+                    let qy = y1.to_f64()
+                    let ex = x.to_f64()
+                    let ey = y.to_f64()
+                    let i: u64 = 1u64
+                    while i <= 8u64 {
+                        let t = i.to_f64() / 8.0
+                        let mt = 1.0 - t
+                        let fx = mt * mt * cx + 2.0 * mt * t * qx + t * t * ex
+                        let fy = mt * mt * cy + 2.0 * mt * t * qy + t * t * ey
+                        let lx = origin_x + fx * scale
+                        let ly = origin_y - fy * scale
+                        cur.push(tp(state, lx, ly))
+                        i += 1u64
+                    }
+                    cx = ex
+                    cy = ey
+                }
+                .CurveTo { x1, y1, x2, y2, x, y } => {
+                    let ax = x1.to_f64()
+                    let ay = y1.to_f64()
+                    let bx = x2.to_f64()
+                    let by = y2.to_f64()
+                    let ex = x.to_f64()
+                    let ey = y.to_f64()
+                    let i: u64 = 1u64
+                    while i <= 12u64 {
+                        let t = i.to_f64() / 12.0
+                        let mt = 1.0 - t
+                        let fx = mt * mt * mt * cx + 3.0 * mt * mt * t * ax + 3.0 * mt * t * t * bx + t * t * t * ex
+                        let fy = mt * mt * mt * cy + 3.0 * mt * mt * t * ay + 3.0 * mt * t * t * by + t * t * t * ey
+                        let lx = origin_x + fx * scale
+                        let ly = origin_y - fy * scale
+                        cur.push(tp(state, lx, ly))
+                        i += 1u64
+                    }
+                    cx = ex
+                    cy = ey
+                }
+                .Close => {
+                    if cur.len() > 0u64 {
+                        let first = cur[0]
+                        cur.push(first)
+                        out.push(move cur.clone())
+                        cur.clear()
+                    }
+                }
+            }
+        }
+        if cur.len() > 0u64 {
+            out.push(cur)
+        }
+    }
+    out
+}
+
+priv fn render_text_raster(
+    mut pm: Pixmap,
+    px_scale: f64,
+    state: frame.Transform,
+    text: frame.TextItem,
+    fonts: [otf.Face],
+) {
+    let font_index = text.font_index
+    if font_index.to_u64() >= fonts.len() {
+        return
+    }
+    let face = fonts[font_index.to_u64()]
+    let units = face.units_per_em().to_f64()
+    if units <= 0.0 {
+        return
+    }
+    let size = text.size
+    let scale = size.to_pt() / units
+    let x = 0.0
+    let glyphs = text.glyphs.clone()
+    let fill = text.fill.clone()
+    let stroke = text.stroke.clone()
+    for g in glyphs {
+        let ox = x + g.x_offset.at(size).to_pt()
+        let oy = g.y_offset.at(size).to_pt()
+        let contours = flatten_glyph(face, g.id, scale, ox, oy, state)
+        fill_contours(mut pm, px_scale, contours.clone(), .NonZero, fill.clone())
+        match stroke {
+            .Some(st) => {
+                let width = match st.thickness {
+                    .Some(l) => resolve_length(l, size)
+                    .None => 1.0
+                }
+                let scaled = width * state_scale(state)
+                stroke_contours(mut pm, px_scale, contours, scaled, stroke_paint(st))
+            }
+            .None => {}
+        }
+        x += g.x_advance.at(size).to_pt()
+    }
+}
+
+priv fn render_frame_raster(
+    mut pm: Pixmap,
+    px_scale: f64,
+    state: frame.Transform,
+    f: frame.Frame,
+    fonts: [otf.Face],
+) {
+    let items = f.items.clone()
+    for entry in move items {
+        let pos = entry.0
+        let st = state.pre_concat(frame.Transform.translate(pos.x, pos.y))
+        match entry.1 {
+            .Shape(shape) => render_shape_raster(mut pm, px_scale, st, shape),
+            .Text(text) => render_text_raster(mut pm, px_scale, st, text, fonts),
+            .Group(group) => {
+                let combined = st.pre_concat(group.transform)
+                render_frame_raster(mut pm, px_scale, combined, group.frame, fonts)
+            }
+            .Link(_size, _dest) => {}
+        }
+    }
+}
+
+/// Rasterize a page to an RGBA8 pixmap at the given pixels-per-inch.
+pub fn render_page(page: frame.Page, ppi: f64, fonts: [otf.Face]) -> Pixmap {
+    let scale = ppi / 72.0
+    let wf = std.f64.ceil(page.frame.size.x.to_pt() * scale)
+    let hf = std.f64.ceil(page.frame.size.y.to_pt() * scale)
+    let w: u32 = if wf < 1.0 { 1u32 } else { wf.to_u32() }
+    let h: u32 = if hf < 1.0 { 1u32 } else { hf.to_u32() }
+    let pm = Pixmap.new(w, h)
+    let bg: library.Paint = match page.fill {
+        .Some(p) => p.clone()
+        .None => .Color(library.Color.white())
+    }
+    let (br, bgc, bb, ba) = paint_rgba(bg)
+    let y: u64 = 0u64
+    while y < h.to_u64() {
+        let x: u64 = 0u64
+        while x < w.to_u64() {
+            pm.blend(x.to_u32(), y.to_u32(), br, bgc, bb, ba)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    render_frame_raster(mut pm, scale, frame.Transform.identity(), page.frame, fonts)
+    pm
+}
+
+test "render page background and shape" {
+    let f = frame.Frame.new(frame.Size.new(library.Abs.pt(72.0), library.Abs.pt(72.0)))
+    let shape = frame.Shape.filled(
+        .Rect(frame.Size.new(library.Abs.pt(36.0), library.Abs.pt(36.0))),
+        .Color(library.Color.black()),
+    )
+    f.push(frame.Point.new(library.Abs.pt(18.0), library.Abs.pt(18.0)), .Shape(move shape))
+    let page = frame.Page.new(move f, .None, 1u64)
+    let fonts: [otf.Face] = []
+    let pm = render_page(page, 72.0, fonts)
+    assert pm.width == 72u32
+    assert pm.height == 72u32
+    let (r, g, b, a) = pm.pixel(0u32, 0u32)
+    assert r == 255u8 && g == 255u8 && b == 255u8 && a == 255u8
+    let (r2, g2, b2, a2) = pm.pixel(30u32, 30u32)
+    assert r2 == 0u8 && g2 == 0u8 && b2 == 0u8 && a2 == 255u8
+    let png = encode_png(pm)
+    assert png[0u64] == 0x89u8
+}
