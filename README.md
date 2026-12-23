@@ -10,11 +10,12 @@ A full, byte-identical rewrite of the **[Typst](https://github.com/typst/typst)*
 | **P1** | `syntax` (lexer, parser, green/red tree, spans, diagnostics) | **3,792 / 3,792 (100.00%)** | **Done** |
 | **P1** | `ast` (typed AST + `Lines` conversions) | **3,792 / 3,792 (100.00%)** | **Done** |
 | **P1** | `reparse` (incremental `Source::edit` / `replace`, 8 edits/case) | **3,792 / 3,792 (100.00%)** | **Done** |
-| **P2** | `eval` (VM, closures, modules, `typst-library`) | 0 / 3,792 (0.00%) | In progress |
-| **P3** | `realize` (show/set rules, grouping, introspection) | 0 / 3,792 (0.00%) | Pending |
-| **P3** | `html` (HTML export) | 0 / 508 (0.00%) | Pending |
-| **P4** | `font` / `shape` / `break` (OpenType, shaping, UAX#14/#29) | 0 / — | Pending |
-| **P4** | `paged` / `svg` / `pdf-semantic` / `render` + `wasm32` | 0 / 2,299 (0.00%) | Pending |
+| **P2** | `eval` (VM, closures, modules, `typst-library`) | **2,633 / 3,792 (69.44%)** | Hill-climbing |
+| **P3** | `realize` (show/set rules, grouping, introspection) | **1,173 / 3,792 (30.93%)** | Hill-climbing |
+| **P3** | `html` (HTML export & MathML) | **33 / 508 (6.50%)** | Hill-climbing |
+| **P4** | `font` / `shape` / `break` (OpenType, shaping, UAX#14/#9) | Built (229 unit tests passing) | Wiring runner |
+| **P4** | `svg` / `paged` / `pdf` / `render` | **6 / 2,299 (0.26%)** | Hill-climbing |
+| **P4** | `wasm32-unknown-unknown` cdylib (`typst_blood.wasm`) | **4.0 MB raw / 1.32 MB gzip-9** | Built |
 
 ## Repository Layout
 
