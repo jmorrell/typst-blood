@@ -1,0 +1,664 @@
+namespace shape
+
+// ---------------------------------------------------------------------------
+// Normalization, default ignorables, BiDi mirroring, fallback positioning
+// ---------------------------------------------------------------------------
+
+pub fn shp_has_arabic_fallback_shaper(script: u32) -> bool {
+    shp_is_arabic_shaper_script(script)
+}
+
+pub fn shp_zero_width_marks_by_script(script: u32) -> u8 {
+    // 0 = NONE, 1 = BY_GDEF_EARLY, 2 = BY_GDEF_LATE
+    if script == SHP_SCRIPT_HEBREW { return 2u8 }
+    if shp_is_arabic_shaper_script(script) { return 2u8 }
+    if script == SHP_SCRIPT_THAI || script == SHP_SCRIPT_LAO { return 2u8 }
+    if script == SHP_SCRIPT_HANGUL { return 0u8 }
+    2u8
+}
+
+pub fn shp_fallback_position_by_script(script: u32) -> bool {
+    if script == SHP_SCRIPT_THAI || script == SHP_SCRIPT_LAO {
+        return false
+    }
+    if script == SHP_SCRIPT_HANGUL {
+        return false
+    }
+    true
+}
+
+pub fn shp_normalize_buffer(sf: ShpFace, mut buf: HbBuffer) {
+    if buf.len == 0u64 {
+        return
+    }
+    // 1. Decompose each codepoint when font doesn't have it or has decomposition.
+    // HarfBuzz "always decompose" mode (default for Latin/etc.):
+    // First decompose if font lacks nominal glyph or if it's a combining-mark sequence.
+    let raw: Vec<HbGlyphInfo> = []
+    let i: u64 = 0u64
+    while i < buf.len {
+        let info = buf.info[i]
+        shp_norm_decompose_one(sf, info, mut raw, 0u64)
+        i += 1u64
+    }
+    buf.info = move raw
+    buf.len = buf.info.len()
+
+    // 2. Reorder combining marks (modified combining class), merging clusters
+    // when reordering happens (exact HarfBuzz rule!).
+    let n = buf.len
+    let start: u64 = 0u64
+    while start < n {
+        // Find contiguous run of ccc != 0.
+        if buf.info[start].modified_combining_class() == 0u8 {
+            start += 1u64
+            continue
+        }
+        let end = start + 1u64
+        while end < n && buf.info[end].modified_combining_class() != 0u8 {
+            end += 1u64
+        }
+        if end - start > 1u64 {
+            // Check if already sorted.
+            let sorted = true
+            let k = start + 1u64
+            while k < end {
+                if buf.info[k].modified_combining_class() < buf.info[k - 1u64].modified_combining_class() {
+                    sorted = false
+                    break
+                }
+                k += 1u64
+            }
+            if !sorted {
+                buf.merge_clusters(start, end)
+                buf.sort_range_by_ccc(start, end)
+            }
+        }
+        start = end
+    }
+
+    // 3. Recompose pairs when font has the composed glyph!
+    let out: Vec<HbGlyphInfo> = []
+    let starter_idx: i64 = -1i64
+    let last_cc: u8 = 0u8
+    let j: u64 = 0u64
+    while j < buf.len {
+        let cur = buf.info[j]
+        let cc = cur.modified_combining_class()
+        let composed = false
+        if starter_idx >= 0i64 {
+            let si = starter_idx.to_u64()
+            let prev_st = out[si]
+            if last_cc == 0u8 || last_cc < cc {
+                let is_hangul_pair = shp_is_hangul_l_v(prev_st.codepoint, cur.codepoint)
+                    || shp_is_hangul_lv_t(prev_st.codepoint, cur.codepoint)
+                if shp_compose(prev_st.codepoint, cur.codepoint) is .Some(comp) {
+                    if !is_hangul_pair || sf.nominal_glyph(comp).is_some() {
+                        if sf.nominal_glyph(comp).is_some() {
+                            let updated = prev_st
+                            updated.codepoint = comp
+                            let gc = shp_general_category(comp)
+                            updated.set_general_category(gc)
+                            if cur.cluster < updated.cluster {
+                                updated.cluster = cur.cluster
+                            }
+                            // Merge out clusters in monotone mode
+                            out[si] = updated
+                            composed = true
+                        }
+                    }
+                }
+            }
+        }
+        if composed {
+            // Merge any intervening marks' clusters into starter's cluster in monotone mode
+            if starter_idx >= 0i64 {
+                let si = starter_idx.to_u64()
+                let min_c = out[si].cluster
+                let m = si
+                while m < out.len() {
+                    if out[m].cluster < min_c { min_c = out[m].cluster }
+                    m += 1u64
+                }
+                let m2 = si
+                while m2 < out.len() {
+                    let gi = out[m2]
+                    gi.cluster = min_c
+                    out[m2] = gi
+                    m2 += 1u64
+                }
+            }
+            j += 1u64
+            continue
+        }
+        let new_idx = out.len().to_i64()
+        out.push(cur)
+        if cc == 0u8 {
+            starter_idx = new_idx
+            last_cc = 0u8
+        } else {
+            last_cc = cc
+        }
+        j += 1u64
+    }
+    buf.info = move out
+    buf.len = buf.info.len()
+}
+
+priv fn shp_is_hangul_l_v(a: u32, b: u32) -> bool {
+    a >= 0x1100u32 && a < 0x1113u32 && b >= 0x1161u32 && b < 0x1176u32
+}
+
+priv fn shp_is_hangul_lv_t(a: u32, b: u32) -> bool {
+    a >= 0xAC00u32 && a <= 0xD7A3u32 && (a - 0xAC00u32) % 28u32 == 0u32
+        && b > 0x11A7u32 && b < 0x11C3u32
+}
+
+priv fn shp_norm_decompose_one(
+    sf: ShpFace,
+    info: HbGlyphInfo,
+    mut out: Vec<HbGlyphInfo>,
+    depth: u64,
+) {
+    let cp = info.codepoint
+    // Variation selectors and non-decomposing glyphs pass straight through.
+    if depth >= 16u64 {
+        out.push(info)
+        return
+    }
+    // If font directly contains `cp`, keep it as-is! (Matches HarfBuzz COMPOSE_DIACRITICS mode
+    // when decomposing isn't needed — wait: HarfBuzz keeps `cp` if `nominal_glyph(cp)` exists
+    // for precomposed chars, and only decomposes when missing or in decompose-first scripts!)
+    // Actually in HarfBuzz `decompose_current_character`:
+    //   if nominal_glyph(u) is Some(g) -> keep it (unless Hebrew/Arabic/Hangul special cases).
+    // Let's keep it if `nominal_glyph(cp)` exists! Wait: what about combining marks / canonical reordering?
+    // If we have `a + U+0301` (already decomposed), `a` is kept and `U+0301` is kept, then step 3 composes to `á`!
+    // If we have `á` and font has `á`, step 1 keeps `á`. If font lacks `á`, step 1 decomposes to `a + U+0301`!
+    if sf.nominal_glyph(cp).is_some() {
+        out.push(info)
+        return
+    }
+    if shp_decompose(cp) is .Some(pair) {
+        let a = pair.0
+        let b = pair.1
+        if b == 0u32 {
+            let ia = info
+            ia.codepoint = a
+            ia.set_general_category(shp_general_category(a))
+            ia.set_modified_combining_class(shp_modified_combining_class(a))
+            shp_norm_decompose_one(sf, ia, mut out, depth + 1u64)
+            return
+        }
+        // Only decompose if font has at least part of the decomposition.
+        let has_a = sf.nominal_glyph(a).is_some() || shp_decompose(a).is_some()
+        let has_b = sf.nominal_glyph(b).is_some() || shp_decompose(b).is_some()
+        if has_a && has_b {
+            let ia = info
+            ia.codepoint = a
+            ia.set_general_category(shp_general_category(a))
+            ia.set_modified_combining_class(shp_modified_combining_class(a))
+            shp_norm_decompose_one(sf, ia, mut out, depth + 1u64)
+            let ib = info
+            ib.codepoint = b
+            ib.set_general_category(shp_general_category(b))
+            ib.set_modified_combining_class(shp_modified_combining_class(b))
+            shp_norm_decompose_one(sf, ib, mut out, depth + 1u64)
+            return
+        }
+    }
+    out.push(info)
+}
+
+/// Merge combining marks, ZWJ sequences, Emoji modifiers, regional indicators,
+/// and variation selectors with their base cluster (exact HarfBuzz `set_unicode_continuation`
+/// + `form_clusters`).
+pub fn shp_form_clusters(mut buf: HbBuffer) {
+    if buf.cluster_level == SHP_CLUSTER_CHARACTERS || buf.len <= 1u64 {
+        return
+    }
+    if buf.cluster_level == SHP_CLUSTER_MONOTONE_CHARACTERS {
+        return
+    }
+    let n = buf.len
+    let i: u64 = 0u64
+    while i < n {
+        let info = buf.info[i]
+        let gc = info.general_category()
+        let cp = info.codepoint
+        if gc == SHP_GC_LOWERCASE_LETTER
+            || gc == SHP_GC_UPPERCASE_LETTER
+            || gc == SHP_GC_TITLECASE_LETTER
+            || gc == SHP_GC_OTHER_LETTER
+            || gc == SHP_GC_SPACE_SEPARATOR
+        {
+            i += 1u64
+            continue
+        }
+        if shp_gc_is_mark(gc) {
+            info.set_is_continuation(true)
+            buf.info[i] = info
+        } else if gc == SHP_GC_MODIFIER_SYMBOL && cp >= 0x1F3FBu32 && cp <= 0x1F3FFu32 {
+            info.set_is_continuation(true)
+            buf.info[i] = info
+        } else if i != 0u64 && cp >= 0x1F1E6u32 && cp <= 0x1F1FFu32 {
+            let prev = buf.info[i - 1u64]
+            if prev.codepoint >= 0x1F1E6u32 && prev.codepoint <= 0x1F1FFu32 && !prev.is_continuation() {
+                info.set_is_continuation(true)
+                buf.info[i] = info
+            }
+        } else if info.is_zwj() {
+            info.set_is_continuation(true)
+            buf.info[i] = info
+            if i + 1u64 < n && shp_is_emoji_extended_pictographic(buf.info[i + 1u64].codepoint) {
+                let nxt = buf.info[i + 1u64]
+                nxt.set_is_continuation(true)
+                buf.info[i + 1u64] = nxt
+                i += 1u64
+            }
+        } else if (cp >= 0xFF9Eu32 && cp <= 0xFF9Fu32) || (cp >= 0xE0020u32 && cp <= 0xE007Fu32) {
+            info.set_is_continuation(true)
+            buf.info[i] = info
+        }
+        i += 1u64
+    }
+    let j: u64 = 1u64
+    let base: u64 = 0u64
+    while j < n {
+        if buf.info[j].is_continuation() {
+            buf.merge_clusters(base, j + 1u64)
+        } else {
+            base = j
+        }
+        j += 1u64
+    }
+}
+
+/// Setup masks for horizontal mirroring (BiDi) when direction is RTL.
+pub fn shp_setup_masks_mirror(mut buf: HbBuffer) {
+    if !shp_dir_is_backward(buf.direction) {
+        return
+    }
+    let i: u64 = 0u64
+    while i < buf.len {
+        let info = buf.info[i]
+        if shp_mirrored(info.codepoint) is .Some(m) {
+            info.codepoint = m
+            buf.info[i] = info
+        }
+        i += 1u64
+    }
+}
+
+/// Map Unicode codepoints to glyph IDs, keeping default ignorables (incl. ZWJ/ZWNJ)
+/// in the buffer during GSUB so emoji/complex ligatures match them, then removing
+/// them in `shp_hide_default_ignorables` (exact HarfBuzz `map_glyphs_fast` + `hide_default_ignorables`).
+pub fn shp_map_glyphs(sf: ShpFace, mut buf: HbBuffer) {
+    let space_gid = sf.nominal_glyph(0x0020u32) ?? 0u16
+    let preserve_di = (buf.flags & SHP_BUF_FLAG_PRESERVE_DEFAULT_IGNORABLES) != 0u32
+    let out: Vec<HbGlyphInfo> = []
+    let i: u64 = 0u64
+    let n = buf.len
+    while i < n {
+        let info = buf.info[i]
+        let cp = info.codepoint
+        // Handle variation selector attached to previous glyph.
+        if i + 1u64 < n && shp_is_variation_selector(buf.info[i + 1u64].codepoint) {
+            let vs = buf.info[i + 1u64].codepoint
+            if sf.variation_glyph(cp, vs) is .Some(vgid) {
+                info.codepoint = vgid.to_u32()
+                info.set_is_default_ignorable(false)
+                out.push(info)
+                i += 2u64
+                continue
+            }
+            if buf.not_found_vs_glyph is .Some(nfg) {
+                info.codepoint = (sf.nominal_glyph(cp) ?? 0u16).to_u32()
+                out.push(info)
+                let vs_info = buf.info[i + 1u64]
+                vs_info.codepoint = nfg.to_u32()
+                out.push(vs_info)
+                i += 2u64
+                continue
+            }
+        }
+        if info.is_default_ignorable() && !preserve_di {
+            // Map to space_gid (or real glyph for ZWJ if font maps it, wait:
+            // TwitterColorEmoji maps U+200D in cmap to a glyph for ZWJ ligatures!).
+            let gid = match sf.nominal_glyph(cp) {
+                .Some(g) => g
+                .None => space_gid
+            }
+            info.codepoint = gid.to_u32()
+            out.push(info)
+            i += 1u64
+            continue
+        }
+        let gid = match sf.nominal_glyph(cp) {
+            .Some(g) => {
+                // Font has a native glyph for this space: do NOT override its advance!
+                if info.space_fallback() != SHP_NOT_SPACE {
+                    info.set_space_fallback(SHP_NOT_SPACE)
+                }
+                g
+            }
+            .None => {
+                if info.space_fallback() != SHP_NOT_SPACE {
+                    space_gid
+                } else {
+                    0u16
+                }
+            }
+        }
+        info.codepoint = gid.to_u32()
+        out.push(info)
+        i += 1u64
+    }
+    buf.info = move out
+    buf.len = buf.info.len()
+    buf.content_type = SHP_CONTENT_GLYPHS
+}
+
+/// Exact HarfBuzz `delete_glyphs_inplace` for default ignorables after GSUB.
+pub fn shp_hide_default_ignorables(mut buf: HbBuffer) {
+    if (buf.flags & SHP_BUF_FLAG_PRESERVE_DEFAULT_IGNORABLES) != 0u32 {
+        return
+    }
+    let remove_di = (buf.flags & SHP_BUF_FLAG_REMOVE_DEFAULT_IGNORABLES) != 0u32
+    let any_di = false
+    let i: u64 = 0u64
+    while i < buf.len {
+        if buf.info[i].is_default_ignorable() && !buf.info[i].is_substituted() {
+            any_di = true
+            break
+        }
+        i += 1u64
+    }
+    if !any_di {
+        return
+    }
+    if remove_di {
+        let j: u64 = 0u64
+        let n = buf.len
+        let k: u64 = 0u64
+        while k < n {
+            let cur = buf.info[k]
+            if cur.is_default_ignorable() && !cur.is_substituted() {
+                let cluster = cur.cluster
+                if k + 1u64 < n && cluster == buf.info[k + 1u64].cluster {
+                    // Cluster survives; do nothing.
+                } else if j != 0u64 {
+                    if cluster < buf.info[j - 1u64].cluster {
+                        let old_c = buf.info[j - 1u64].cluster
+                        let b = j
+                        while b > 0u64 && buf.info[b - 1u64].cluster == old_c {
+                            let gi = buf.info[b - 1u64]
+                            gi.cluster = cluster
+                            buf.info[b - 1u64] = gi
+                            b -= 1u64
+                        }
+                    }
+                } else if k + 1u64 < n {
+                    // At index 0: merge cluster forward onto next glyph.
+                    if cluster < buf.info[k + 1u64].cluster {
+                        let old_c = buf.info[k + 1u64].cluster
+                        let f = k + 1u64
+                        while f < n && buf.info[f].cluster == old_c {
+                            let gi = buf.info[f]
+                            gi.cluster = cluster
+                            buf.info[f] = gi
+                            f += 1u64
+                        }
+                    }
+                }
+                k += 1u64
+                continue
+            }
+            if j != k {
+                buf.info[j] = cur
+                if buf.have_positions && k < buf.pos.len() {
+                    buf.pos[j] = buf.pos[k]
+                }
+            }
+            j += 1u64
+            k += 1u64
+        }
+        buf.info.truncate(j)
+        if buf.have_positions && buf.pos.len() > j {
+            buf.pos.truncate(j)
+        }
+        buf.len = j
+        return
+    }
+    // Otherwise zero advances when positions exist.
+    let z: u64 = 0u64
+    while z < buf.len && z < buf.pos.len() {
+        if buf.info[z].is_default_ignorable() && !buf.info[z].is_substituted() {
+            let p = buf.pos[z]
+            p.x_advance = 0i32
+            p.y_advance = 0i32
+            p.x_offset = 0i32
+            p.y_offset = 0i32
+            buf.pos[z] = p
+        }
+        z += 1u64
+    }
+}
+
+/// Populate `info.glyph_props` from GDEF glyph classes.
+/// Mirrors HarfBuzz `hb_synthesize_glyph_classes`: only synthesize from Unicode GC
+/// when the font lacks GDEF glyph classes, and never mark default ignorables as marks.
+pub fn shp_set_glyph_props(sf: ShpFace, mut buf: HbBuffer) {
+    let has_gdef = sf.has_gdef_glyph_classes()
+    let i: u64 = 0u64
+    while i < buf.len {
+        let info = buf.info[i]
+        let gid = info.codepoint.to_u16()
+        let props: u16 = if has_gdef {
+            sf.glyph_props(gid)
+        } else if info.general_category() != SHP_GC_NON_SPACING_MARK || info.is_default_ignorable() {
+            SHP_GP_BASE_GLYPH
+        } else {
+            SHP_GP_MARK
+        }
+        info.glyph_props = props
+        buf.info[i] = info
+        i += 1u64
+    }
+}
+
+/// Zero mark advances (HarfBuzz `zero_mark_widths_by_gdef`).
+pub fn shp_zero_mark_widths_by_gdef(mut buf: HbBuffer) {
+    let i: u64 = 0u64
+    while i < buf.len && i < buf.pos.len() {
+        if buf.info[i].is_mark() {
+            let p = buf.pos[i]
+            p.x_advance = 0i32
+            p.y_advance = 0i32
+            buf.pos[i] = p
+        }
+        i += 1u64
+    }
+}
+
+/// Fallback mark positioning (HarfBuzz `position_mark` in `ot_shape_fallback.rs`).
+pub fn shp_fallback_mark_positioning(sf: ShpFace, mut buf: HbBuffer) {
+    if buf.len == 0u64 {
+        return
+    }
+    let has_gpos_attach = (buf.scratch_flags & SHP_SCRATCH_HAS_GPOS_ATTACHMENT) != 0u32
+    if has_gpos_attach {
+        return
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let n = buf.len
+    while i < n {
+        if !buf.info[i].is_mark() {
+            start = i
+            i += 1u64
+            continue
+        }
+        // Only apply fallback positioning when mark isn't already offset by GPOS.
+        let p = buf.pos[i]
+        if p.x_offset != 0i32 || p.y_offset != 0i32 {
+            i += 1u64
+            continue
+        }
+        // If mark's preceding non-mark base exists, shift mark back onto base.
+        if start < i {
+            let base_gid = buf.info[start].codepoint.to_u16()
+            let mark_gid = buf.info[i].codepoint.to_u16()
+            let base_adv = buf.pos[start].x_advance
+            let mark_adv = p.x_advance
+            if mark_adv > 0i32 {
+                // Zero advance and shift left by base advance (or center if extents exist).
+                p.x_advance = 0i32
+                p.y_advance = 0i32
+                if sf.glyph_extents(base_gid) is .Some(be) {
+                    if sf.glyph_extents(mark_gid) is .Some(me) {
+                        let base_center = (be.0 + be.2) / 2i32
+                        let mark_center = (me.0 + me.2) / 2i32
+                        p.x_offset = base_center - mark_center - base_adv
+                    } else {
+                        p.x_offset = -base_adv
+                    }
+                } else {
+                    p.x_offset = -base_adv
+                }
+                buf.pos[i] = p
+            }
+        }
+        i += 1u64
+    }
+}
+
+pub fn shp_fallback_spaces(sf: ShpFace, mut buf: HbBuffer) {
+    if (buf.scratch_flags & SHP_SCRATCH_HAS_SPACE_FALLBACK) == 0u32 {
+        return
+    }
+    let horiz = shp_dir_is_horizontal(buf.direction)
+    let upem = sf.units_per_em.to_i32()
+    let i: u64 = 0u64
+    while i < buf.len && i < buf.pos.len() {
+        let info = buf.info[i]
+        if info.is_unicode_space() && !info.is_ligated() {
+            let st = info.space_fallback()
+            if st == SHP_NOT_SPACE || st == SHP_SPACE {
+                i += 1u64
+                continue
+            }
+            let p = buf.pos[i]
+            if st == SHP_SPACE_EM || st == SHP_SPACE_EM_2 || st == SHP_SPACE_EM_3
+                || st == SHP_SPACE_EM_4 || st == SHP_SPACE_EM_5
+                || st == SHP_SPACE_EM_6 || st == SHP_SPACE_EM_16
+            {
+                let d = st.to_i32()
+                let len = (upem + d / 2i32) / d
+                if horiz { p.x_advance = len } else { p.y_advance = -len }
+            } else if st == SHP_SPACE_4_EM_18 {
+                let len = (upem.to_i64() * 4i64 / 18i64).to_i32()
+                if horiz { p.x_advance = len } else { p.y_advance = -len }
+            } else if st == SHP_SPACE_FIGURE {
+                let d: u32 = 0x30u32
+                while d <= 0x39u32 {
+                    if sf.nominal_glyph(d) is .Some(g) {
+                        if horiz { p.x_advance = sf.glyph_h_advance(g) } else { p.y_advance = sf.glyph_v_advance(g) }
+                        break
+                    }
+                    d += 1u32
+                }
+            } else if st == SHP_SPACE_PUNCTUATION {
+                let pg: Option<u16> = match sf.nominal_glyph(0x2Eu32) {
+                    .Some(g) => .Some(g)
+                    .None => sf.nominal_glyph(0x2Cu32)
+                }
+                if pg is .Some(g) {
+                    if horiz { p.x_advance = sf.glyph_h_advance(g) } else { p.y_advance = sf.glyph_v_advance(g) }
+                }
+            } else if st == SHP_SPACE_NARROW {
+                if horiz { p.x_advance = p.x_advance / 2i32 } else { p.y_advance = p.y_advance / 2i32 }
+            }
+            buf.pos[i] = p
+        }
+        i += 1u64
+    }
+}
+
+/// Propagate attachment offsets from base/mark chains (HarfBuzz `propagate_attachment_offsets`).
+pub fn shp_propagate_attachment_offsets(mut buf: HbBuffer) {
+    let n = buf.len
+    let i: u64 = 0u64
+    while i < n && i < buf.pos.len() {
+        let p = buf.pos[i]
+        if p.attach_type() != 0u8 {
+            shp_propagate_one(mut buf, i, 0u64)
+        }
+        i += 1u64
+    }
+}
+
+priv fn shp_propagate_one(mut buf: HbBuffer, i: u64, depth: u64) {
+    if depth >= 16u64 || i >= buf.pos.len() {
+        return
+    }
+    let p = buf.pos[i]
+    let chain = p.attach_chain()
+    let atype = p.attach_type()
+    if chain == 0i16 || atype == 0u8 {
+        return
+    }
+    let j_signed = i.to_i64() + chain.to_i64()
+    p.set_attach_chain(0i16)
+    p.set_attach_type(0u8)
+    buf.pos[i] = p
+    if j_signed < 0i64 || j_signed.to_u64() >= buf.pos.len() {
+        return
+    }
+    let j = j_signed.to_u64()
+    shp_propagate_one(mut buf, j, depth + 1u64)
+    let parent = buf.pos[j]
+    let cur = buf.pos[i]
+    if atype == SHP_ATTACH_CURSIVE {
+        if shp_dir_is_horizontal(buf.direction) {
+            cur.y_offset += parent.y_offset
+        } else {
+            cur.x_offset += parent.x_offset
+        }
+    } else {
+        // SHP_ATTACH_MARK
+        cur.x_offset += parent.x_offset
+        cur.y_offset += parent.y_offset
+        if shp_dir_is_horizontal(buf.direction) {
+            if !shp_dir_is_backward(buf.direction) {
+                let k = j
+                while k < i {
+                    cur.x_offset -= buf.pos[k].x_advance
+                    cur.y_offset -= buf.pos[k].y_advance
+                    k += 1u64
+                }
+            } else {
+                let k = j + 1u64
+                while k <= i {
+                    cur.x_offset += buf.pos[k].x_advance
+                    cur.y_offset += buf.pos[k].y_advance
+                    k += 1u64
+                }
+            }
+        } else {
+            if !shp_dir_is_backward(buf.direction) {
+                let k = j
+                while k < i {
+                    cur.y_offset -= buf.pos[k].y_advance
+                    k += 1u64
+                }
+            } else {
+                let k = j + 1u64
+                while k <= i {
+                    cur.y_offset += buf.pos[k].y_advance
+                    k += 1u64
+                }
+            }
+        }
+    }
+    buf.pos[i] = cur
+}

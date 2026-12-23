@@ -1,0 +1,712 @@
+namespace shape
+
+// ---------------------------------------------------------------------------
+// OpenType Layout feature/lookup map (port of rustybuzz src/hb/ot_map.rs)
+// ---------------------------------------------------------------------------
+
+pub const SHP_TBL_GSUB: u64 = 0u64
+pub const SHP_TBL_GPOS: u64 = 1u64
+
+pub const SHP_FEAT_NONE: u32 = 0x00u32
+pub const SHP_FEAT_GLOBAL: u32 = 0x01u32
+pub const SHP_FEAT_HAS_FALLBACK: u32 = 0x02u32
+pub const SHP_FEAT_MANUAL_ZWNJ: u32 = 0x04u32
+pub const SHP_FEAT_MANUAL_ZWJ: u32 = 0x08u32
+pub const SHP_FEAT_GLOBAL_SEARCH: u32 = 0x10u32
+pub const SHP_FEAT_RANDOM: u32 = 0x20u32
+pub const SHP_FEAT_PER_SYLLABLE: u32 = 0x40u32
+pub const SHP_FEAT_MANUAL_JOINERS: u32 = 0x0Cu32 // MANUAL_ZWNJ | MANUAL_ZWJ
+pub const SHP_FEAT_GLOBAL_MANUAL_JOINERS: u32 = 0x0Du32
+pub const SHP_FEAT_GLOBAL_HAS_FALLBACK: u32 = 0x03u32
+
+pub const SHP_OT_MAX_BITS: u64 = 8u64
+pub const SHP_OT_MAX_VALUE: u32 = 255u32
+
+// Pause callbacks (avoid storing closures in structs — Blood closures are 2nd-class).
+pub const SHP_PAUSE_NONE: u8 = 0u8
+pub const SHP_PAUSE_ARABIC_SETUP_SYLLABLES: u8 = 1u8
+pub const SHP_PAUSE_ARABIC_CLEAR_SUBST: u8 = 2u8
+pub const SHP_PAUSE_FALLBACK_POS: u8 = 3u8
+pub const SHP_PAUSE_MARK_BASE_ZERO: u8 = 4u8
+
+@derive(Copy, Show)
+pub struct ShpFeatureMap {
+    pub tag: u32
+    pub gsub_index: i32 // -1 = none
+    pub gpos_index: i32
+    pub gsub_stage: u64
+    pub gpos_stage: u64
+    pub shift: u32
+    pub mask: u32
+    pub one_mask: u32
+    pub auto_zwnj: bool
+    pub auto_zwj: bool
+    pub random: bool
+    pub per_syllable: bool
+}
+
+@derive(Copy, Show)
+pub struct ShpLookupMap {
+    pub index: u16
+    pub auto_zwnj: bool
+    pub auto_zwj: bool
+    pub random: bool
+    pub mask: u32
+    pub per_syllable: bool
+}
+
+@derive(Copy, Show)
+pub struct ShpStageMap {
+    pub last_lookup: u64
+    pub pause_id: u8
+}
+
+pub struct ShpOtMap {
+    pub found_script_gsub: bool
+    pub found_script_gpos: bool
+    pub chosen_script_gsub: u32 // 0 = none
+    pub chosen_script_gpos: u32
+    pub global_mask: u32
+    pub features: Vec<ShpFeatureMap>
+    pub gsub_lookups: Vec<ShpLookupMap>
+    pub gpos_lookups: Vec<ShpLookupMap>
+    pub gsub_stages: Vec<ShpStageMap>
+    pub gpos_stages: Vec<ShpStageMap>
+}
+
+pub fn ShpOtMap.find_feature(m: ShpOtMap, tag: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < m.features.len() {
+        if m.features[i].tag == tag {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn ShpOtMap.get_mask(m: ShpOtMap, tag: u32) -> (u32, u32) {
+    match m.find_feature(tag) {
+        .Some(i) => (m.features[i].mask, m.features[i].shift)
+        .None => (0u32, 0u32)
+    }
+}
+
+pub fn ShpOtMap.get_1_mask(m: ShpOtMap, tag: u32) -> u32 {
+    match m.find_feature(tag) {
+        .Some(i) => m.features[i].one_mask
+        .None => 0u32
+    }
+}
+
+pub fn ShpOtMap.get_feature_index(m: ShpOtMap, table_idx: u64, tag: u32) -> i32 {
+    match m.find_feature(tag) {
+        .Some(i) => if table_idx == SHP_TBL_GSUB { m.features[i].gsub_index } else { m.features[i].gpos_index }
+        .None => -1i32
+    }
+}
+
+pub fn ShpOtMap.needs_fallback(m: ShpOtMap, tag: u32) -> bool {
+    match m.find_feature(tag) {
+        .Some(i) => m.features[i].gsub_index < 0i32 && m.features[i].gpos_index < 0i32
+        .None => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OtMapBuilder
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Show)
+priv struct ShpFeatureInfo {
+    tag: u32
+    seq: u64
+    max_value: u32
+    flags: u32
+    default_value: u32
+    gsub_stage: u64
+    gpos_stage: u64
+}
+
+@derive(Copy, Show)
+priv struct ShpStageInfo {
+    index: u64
+    pause_id: u8
+}
+
+pub struct ShpOtMapBuilder {
+    pub is_simple: bool
+    pub current_gsub_stage: u64
+    pub current_gpos_stage: u64
+    pub gsub_script_index: i32
+    pub gpos_script_index: i32
+    pub gsub_lang_index: i32 // -1 = default_langsys
+    pub gpos_lang_index: i32
+    pub gsub_chosen_script: u32
+    pub gpos_chosen_script: u32
+    pub gsub_found_script: bool
+    pub gpos_found_script: bool
+    pub gsub_langsys: Option<LangSys>
+    pub gpos_langsys: Option<LangSys>
+    pub gsub_feat_var_idx: i32 // -1 = none (index into GSUB FeatureVariations)
+    pub gpos_feat_var_idx: i32
+    features: Vec<ShpFeatureInfo>
+    gsub_stages: Vec<ShpStageInfo>
+    gpos_stages: Vec<ShpStageInfo>
+}
+
+/// Evaluate OpenType `FeatureVariations` (GSUB/GPOS v1.1) and return the
+/// byte offset of the matching `FeatureTableSubstitution` table (or 0 if none).
+pub fn shp_find_feature_var_sub_offset(lt: LayoutTable, coords: [i16]) -> u64 {
+    if coords.is_empty() || lt.data.len() < 14u64 {
+        return 0u64
+    }
+    let minor = otf.read_u16_at(lt.data, 2u64) ?? 0u16
+    if minor < 1u16 {
+        return 0u64
+    }
+    let fv_off = (otf.read_u32_at(lt.data, 10u64) ?? 0u32).to_u64()
+    if fv_off == 0u64 || fv_off + 8u64 > lt.data.len() {
+        return 0u64
+    }
+    let maj = otf.read_u16_at(lt.data, fv_off) ?? 0u16
+    if maj != 1u16 {
+        return 0u64
+    }
+    let rec_count = (otf.read_u32_at(lt.data, fv_off + 4u64) ?? 0u32).to_u64()
+    let r: u64 = 0u64
+    while r < rec_count {
+        let rec_at = fv_off + 8u64 + r * 8u64
+        if rec_at + 8u64 > lt.data.len() {
+            return 0u64
+        }
+        let cond_off = (otf.read_u32_at(lt.data, rec_at) ?? 0u32).to_u64()
+        let sub_off = (otf.read_u32_at(lt.data, rec_at + 4u64) ?? 0u32).to_u64()
+        let matched = if cond_off == 0u64 {
+            true
+        } else {
+            let cs_at = fv_off + cond_off
+            let cond_count = (otf.read_u16_at(lt.data, cs_at) ?? 0u16).to_u64()
+            let all_ok = true
+            let ci: u64 = 0u64
+            while ci < cond_count {
+                let c_rel = (otf.read_u32_at(lt.data, cs_at + 2u64 + ci * 4u64) ?? 0u32).to_u64()
+                let c_at = cs_at + c_rel
+                let fmt = otf.read_u16_at(lt.data, c_at) ?? 0u16
+                if fmt != 1u16 {
+                    all_ok = false
+                    break
+                }
+                let axis = (otf.read_u16_at(lt.data, c_at + 2u64) ?? 0u16).to_u64()
+                let lo = otf.read_i16_at(lt.data, c_at + 4u64) ?? 0i16
+                let hi = otf.read_i16_at(lt.data, c_at + 6u64) ?? 0i16
+                let coord: i16 = if axis < coords.len() { coords[axis] } else { 0i16 }
+                if coord < lo || coord > hi {
+                    all_ok = false
+                    break
+                }
+                ci += 1u64
+            }
+            all_ok
+        }
+        if matched && sub_off != 0u64 {
+            return fv_off + sub_off
+        }
+        r += 1u64
+    }
+    0u64
+}
+
+priv fn shp_lookup_feature_var_table(lt: LayoutTable, sub_tbl_off: u64, feat_idx: u16) -> Option<LayoutFeature> {
+    if sub_tbl_off == 0u64 || sub_tbl_off + 6u64 > lt.data.len() {
+        return .None
+    }
+    let maj = otf.read_u16_at(lt.data, sub_tbl_off)?
+    if maj != 1u16 {
+        return .None
+    }
+    let count = otf.read_u16_at(lt.data, sub_tbl_off + 4u64)?.to_u64()
+    let i: u64 = 0u64
+    while i < count {
+        let rec_at = sub_tbl_off + 6u64 + i * 6u64
+        let fi = otf.read_u16_at(lt.data, rec_at)?
+        if fi == feat_idx {
+            let f_rel = otf.read_u32_at(lt.data, rec_at + 2u64)?.to_u64()
+            let base = sub_tbl_off + f_rel
+            if base + 4u64 <= lt.data.len() {
+                return .Some(LayoutFeature { data: lt.data, base })
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn shp_select_script_langsys(
+    lt_opt: Option<LayoutTable>,
+    script_tags: [u32],
+    lang_tags: [u32],
+) -> (bool, u32, Option<LangSys>) {
+    let lt = match lt_opt {
+        .Some(t) => t
+        .None => return (false, 0u32, .None)
+    }
+    let found = false
+    let chosen: u32 = 0u32
+    let st_opt: Option<ScriptTable> = .None
+    // Try candidate script tags in order.
+    let i: u64 = 0u64
+    while i < script_tags.len() {
+        let stag = script_tags[i]
+        if lt.script_list.find_script(stag) is .Some(st) {
+            st_opt = .Some(st)
+            chosen = stag
+            found = true
+            break
+        }
+        i += 1u64
+    }
+    if st_opt is .None {
+        if lt.script_list.find_script(SHP_TAG_DEFAULT_SCRIPT) is .Some(st) {
+            st_opt = .Some(st)
+            chosen = SHP_TAG_DEFAULT_SCRIPT
+            found = false
+        } else if lt.script_list.find_script(0x64666C74u32) is .Some(st) {
+            st_opt = .Some(st)
+            chosen = 0x64666C74u32
+            found = false
+        } else if lt.script_list.find_script(0x6C61746Eu32) is .Some(st) {
+            st_opt = .Some(st)
+            chosen = 0x6C61746Eu32
+            found = false
+        }
+    }
+    let ls_opt: Option<LangSys> = .None
+    if st_opt is .Some(st) {
+        let j: u64 = 0u64
+        while j < lang_tags.len() {
+            if st.find_langsys(lang_tags[j]) is .Some(ls) {
+                ls_opt = .Some(ls)
+                break
+            }
+            j += 1u64
+        }
+        if ls_opt is .None {
+            if st.default_langsys() is .Some(ls) {
+                ls_opt = .Some(ls)
+            }
+        }
+    }
+    (found, chosen, ls_opt)
+}
+
+pub fn ShpOtMapBuilder.new(
+    sf: ShpFace,
+    script: u32,
+    lang: str,
+) -> ShpOtMapBuilder {
+    let (script_tags, lang_tags) = shp_tags_from_script_and_language(script, lang)
+    let (gf, gc, gls) = shp_select_script_langsys(sf.gsub, script_tags.view_of(), lang_tags.view_of())
+    let (pf, pc, pls) = shp_select_script_langsys(sf.gpos, script_tags.view_of(), lang_tags.view_of())
+    let gsub_fv: i32 = match sf.gsub {
+        .Some(lt) => shp_find_feature_var_sub_offset(lt, sf.coords.view_of()).to_i32()
+        .None => 0i32
+    }
+    let gpos_fv: i32 = match sf.gpos {
+        .Some(lt) => shp_find_feature_var_sub_offset(lt, sf.coords.view_of()).to_i32()
+        .None => 0i32
+    }
+    ShpOtMapBuilder {
+        is_simple: false,
+        current_gsub_stage: 0u64,
+        current_gpos_stage: 0u64,
+        gsub_script_index: if gc != 0u32 { 0i32 } else { -1i32 },
+        gpos_script_index: if pc != 0u32 { 0i32 } else { -1i32 },
+        gsub_lang_index: if gls.is_some() { 0i32 } else { -1i32 },
+        gpos_lang_index: if pls.is_some() { 0i32 } else { -1i32 },
+        gsub_chosen_script: gc,
+        gpos_chosen_script: pc,
+        gsub_found_script: gf,
+        gpos_found_script: pf,
+        gsub_langsys: gls,
+        gpos_langsys: pls,
+        gsub_feat_var_idx: gsub_fv,
+        gpos_feat_var_idx: gpos_fv,
+        features: [],
+        gsub_stages: [],
+        gpos_stages: [],
+    }
+}
+
+pub fn ShpOtMapBuilder.add_feature(mut b: ShpOtMapBuilder, tag: u32, flags: u32, value: u32) {
+    let default_val: u32 = if (flags & SHP_FEAT_GLOBAL) != 0u32 { value } else { 0u32 }
+    let seq = b.features.len()
+    b.features.push(ShpFeatureInfo {
+        tag,
+        seq,
+        max_value: value,
+        flags,
+        default_value: default_val,
+        gsub_stage: b.current_gsub_stage,
+        gpos_stage: b.current_gpos_stage,
+    })
+}
+
+pub fn ShpOtMapBuilder.enable_feature(mut b: ShpOtMapBuilder, tag: u32, flags: u32, value: u32) {
+    b.add_feature(tag, flags | SHP_FEAT_GLOBAL, value)
+}
+
+pub fn ShpOtMapBuilder.disable_feature(mut b: ShpOtMapBuilder, tag: u32) {
+    b.add_feature(tag, SHP_FEAT_GLOBAL, 0u32)
+}
+
+pub fn ShpOtMapBuilder.add_gsub_pause(mut b: ShpOtMapBuilder, pause_id: u8) {
+    b.gsub_stages.push(ShpStageInfo { index: b.current_gsub_stage, pause_id })
+    b.current_gsub_stage += 1u64
+}
+
+pub fn ShpOtMapBuilder.add_gpos_pause(mut b: ShpOtMapBuilder, pause_id: u8) {
+    b.gpos_stages.push(ShpStageInfo { index: b.current_gpos_stage, pause_id })
+    b.current_gpos_stage += 1u64
+}
+
+priv fn shp_find_feature_in_langsys(
+    lt: LayoutTable,
+    ls_opt: Option<LangSys>,
+    tag: u32,
+) -> i32 {
+    if ls_opt is .Some(ls) {
+        if ls.required_feature() is .Some(req) {
+            if lt.feature_list.tag_at(req) == .Some(tag) {
+                return req.to_i32()
+            }
+        }
+        let opts = ls.optional_features()
+        for fi in opts {
+            if lt.feature_list.tag_at(fi) == .Some(tag) {
+                return fi.to_i32()
+            }
+        }
+        -1i32
+    } else {
+        -1i32
+    }
+}
+
+priv fn shp_find_feature_global(lt: LayoutTable, tag: u32) -> i32 {
+    match lt.feature_list.find_feature_index(tag) {
+        .Some(i) => i.to_i32()
+        .None => -1i32
+    }
+}
+
+priv fn shp_add_lookups_for_feature(
+    lt: LayoutTable,
+    feat_var_off: u64,
+    feature_idx: i32,
+    fm: ShpFeatureMap,
+    mut out: Vec<ShpLookupMap>,
+) {
+    if feature_idx < 0i32 {
+        return
+    }
+    let fidx = feature_idx.to_u16()
+    let feat = match shp_lookup_feature_var_table(lt, feat_var_off, fidx) {
+        .Some(vf) => vf
+        .None => match lt.feature_list.feature_at(fidx) {
+            .Some(f) => f
+            .None => return
+        }
+    }
+    let idxs = feat.lookup_indices()
+    for li in idxs {
+        out.push(ShpLookupMap {
+            index: li,
+            auto_zwnj: fm.auto_zwnj,
+            auto_zwj: fm.auto_zwj,
+            random: fm.random,
+            mask: fm.mask,
+            per_syllable: fm.per_syllable,
+        })
+    }
+}
+
+priv fn shp_dedup_sort_lookups(mut lookups: Vec<ShpLookupMap>) {
+    // Sort by index ascending (and fields for determinism).
+    lookups.sort_by { a, b =>
+        if a.index != b.index {
+            a.index.cmp(b.index)
+        } else if a.mask != b.mask {
+            a.mask.cmp(b.mask)
+        } else {
+            Ordering.Equal
+        }
+    }
+    // Merge entries with the same lookup index.
+    let n = lookups.len()
+    if n <= 1u64 {
+        return
+    }
+    let w: u64 = 0u64
+    let i: u64 = 1u64
+    while i < n {
+        let prev = lookups[w]
+        let cur = lookups[i]
+        if prev.index == cur.index {
+            prev.mask = prev.mask | cur.mask
+            prev.auto_zwnj = prev.auto_zwnj && cur.auto_zwnj
+            prev.auto_zwj = prev.auto_zwj && cur.auto_zwj
+            lookups[w] = prev
+        } else {
+            w += 1u64
+            lookups[w] = cur
+        }
+        i += 1u64
+    }
+    lookups.truncate(w + 1u64)
+}
+
+priv fn shp_compile_table(
+    lt_opt: Option<LayoutTable>,
+    feat_var_off: u64,
+    ls_opt: Option<LangSys>,
+    fmaps: [ShpFeatureMap],
+    stages_in: [ShpStageInfo],
+    final_stage: u64,
+    is_gsub: bool,
+) -> (Vec<ShpLookupMap>, Vec<ShpStageMap>) {
+    let lookups: Vec<ShpLookupMap> = []
+    let stages_out: Vec<ShpStageMap> = []
+    let lt = match lt_opt {
+        .Some(t) => t
+        .None => return (lookups, stages_out)
+    }
+    // Collect required feature lookups (always stage 0, mask = global).
+    let req_idx: i32 = match ls_opt {
+        .Some(ls) => match ls.required_feature() {
+            .Some(r) => r.to_i32()
+            .None => -1i32
+        }
+        .None => -1i32
+    }
+    let req_added = false
+    let s: u64 = 0u64
+    while s <= final_stage {
+        let stage_start = lookups.len()
+        if s == 0u64 && !req_added && req_idx >= 0i32 {
+            let req_fm = ShpFeatureMap {
+                tag: 0u32,
+                gsub_index: req_idx,
+                gpos_index: req_idx,
+                gsub_stage: 0u64,
+                gpos_stage: 0u64,
+                shift: 0u32,
+                mask: 1u32,
+                one_mask: 1u32,
+                auto_zwnj: true,
+                auto_zwj: true,
+                random: false,
+                per_syllable: false,
+            }
+            shp_add_lookups_for_feature(lt, feat_var_off, req_idx, req_fm, mut lookups)
+            req_added = true
+        }
+        let fi: u64 = 0u64
+        while fi < fmaps.len() {
+            let fm = fmaps[fi]
+            let fst = if is_gsub { fm.gsub_stage } else { fm.gpos_stage }
+            let fidx = if is_gsub { fm.gsub_index } else { fm.gpos_index }
+            if fst == s && fidx >= 0i32 {
+                shp_add_lookups_for_feature(lt, feat_var_off, fidx, fm, mut lookups)
+            }
+            fi += 1u64
+        }
+        // Sort & dedup within this stage [stage_start..lookups.len()).
+        if lookups.len() > stage_start + 1u64 {
+            let sub: Vec<ShpLookupMap> = []
+            let k = stage_start
+            while k < lookups.len() {
+                sub.push(lookups[k])
+                k += 1u64
+            }
+            shp_dedup_sort_lookups(mut sub)
+            lookups.truncate(stage_start)
+            for item in sub {
+                lookups.push(item)
+            }
+        }
+        let pause_id: u8 = SHP_PAUSE_NONE
+        if s < final_stage {
+            let pi: u64 = 0u64
+            while pi < stages_in.len() {
+                if stages_in[pi].index == s {
+                    pause_id = stages_in[pi].pause_id
+                    break
+                }
+                pi += 1u64
+            }
+        }
+        stages_out.push(ShpStageMap {
+            last_lookup: lookups.len(),
+            pause_id,
+        })
+        s += 1u64
+    }
+    (lookups, stages_out)
+}
+
+pub fn ShpOtMapBuilder.compile(mut b: ShpOtMapBuilder, sf: ShpFace) -> ShpOtMap {
+    // 1. Add final pause stages conceptually (handled by <= current_*_stage).
+    // 2. Sort features by (tag, seq) and deduplicate keeping HarfBuzz merge rules.
+    let infos = b.features.clone()
+    infos.sort_by { a, c =>
+        if a.tag != c.tag {
+            a.tag.cmp(c.tag)
+        } else {
+            a.seq.cmp(c.seq)
+        }
+    }
+    let merged: Vec<ShpFeatureInfo> = []
+    let i: u64 = 0u64
+    while i < infos.len() {
+        let cur = infos[i]
+        let j = i + 1u64
+        while j < infos.len() && infos[j].tag == cur.tag {
+            let nxt = infos[j]
+            if (nxt.flags & SHP_FEAT_GLOBAL) != 0u32 {
+                cur.flags = cur.flags | SHP_FEAT_GLOBAL
+                cur.max_value = if nxt.max_value > cur.max_value { nxt.max_value } else { cur.max_value }
+                cur.default_value = nxt.default_value
+            } else {
+                cur.flags = cur.flags & (0xFFFFFFFFu32 ^ SHP_FEAT_GLOBAL)
+                cur.max_value = if nxt.max_value > cur.max_value { nxt.max_value } else { cur.max_value }
+            }
+            if nxt.gsub_stage < cur.gsub_stage { cur.gsub_stage = nxt.gsub_stage }
+            if nxt.gpos_stage < cur.gpos_stage { cur.gpos_stage = nxt.gpos_stage }
+            j += 1u64
+        }
+        merged.push(cur)
+        i = j
+    }
+
+    // 3. Allocate mask bits (bit 0..2 reserved for GLYPH_FLAG_DEFINED, bit 3 for global = 0x08?
+    // Actually in HarfBuzz: global_bit_mask = 0x80000000 (bit 31)!
+    // Bits 0..7 are reserved for GLYPH_FLAG_DEFINED (0..2) and internal bits;
+    // Feature masks allocate starting at bit 8 (or bit 3..30). Wait: HarfBuzz uses:
+    // global_mask starts with bit 31 = 0x80000000!
+    // And bits 0..7 are reserved (glyph flags live in 0..2, scratch in 3..7).
+    let next_bit: u32 = 8u32
+    let global_mask: u32 = 0x80000000u32
+    let fmaps: Vec<ShpFeatureMap> = []
+
+    for info in merged {
+        let gsub_idx: i32 = match sf.gsub {
+            .Some(lt) => {
+                let r = shp_find_feature_in_langsys(lt, b.gsub_langsys, info.tag)
+                if r < 0i32 && (info.flags & SHP_FEAT_GLOBAL_SEARCH) != 0u32 {
+                    shp_find_feature_global(lt, info.tag)
+                } else {
+                    r
+                }
+            }
+            .None => -1i32
+        }
+        let gpos_idx: i32 = match sf.gpos {
+            .Some(lt) => {
+                let r = shp_find_feature_in_langsys(lt, b.gpos_langsys, info.tag)
+                if r < 0i32 && (info.flags & SHP_FEAT_GLOBAL_SEARCH) != 0u32 {
+                    shp_find_feature_global(lt, info.tag)
+                } else {
+                    r
+                }
+            }
+            .None => -1i32
+        }
+        if gsub_idx < 0i32 && gpos_idx < 0i32 && (info.flags & SHP_FEAT_HAS_FALLBACK) == 0u32 {
+            continue
+        }
+        let is_global = (info.flags & SHP_FEAT_GLOBAL) != 0u32
+        if is_global && info.default_value == 0u32 && info.max_value <= 1u32 {
+            continue
+        }
+        let shift: u32 = 0u32
+        let mask: u32 = 0u32
+        let one_mask: u32 = 0u32
+        if is_global && info.default_value == 1u32 && info.max_value == 1u32 {
+            mask = 0x80000000u32
+            one_mask = 0x80000000u32
+            shift = 31u32
+        } else {
+            let max_v = if info.max_value > SHP_OT_MAX_VALUE { SHP_OT_MAX_VALUE } else { info.max_value }
+            let bits: u32 = 1u32
+            let cap: u32 = 2u32
+            while cap <= max_v && bits < 8u32 {
+                bits += 1u32
+                cap = cap << 1u32
+            }
+            if next_bit + bits > 31u32 {
+                // Out of mask bits: fall back to global bit if default on, else skip.
+                if info.default_value != 0u32 {
+                    mask = 0x80000000u32
+                    one_mask = 0x80000000u32
+                    shift = 31u32
+                } else {
+                    continue
+                }
+            } else {
+                shift = next_bit
+                let width_mask: u32 = (1u32 << bits) - 1u32
+                mask = width_mask << shift
+                one_mask = 1u32 << shift
+                let def_clamped = if info.default_value > width_mask { width_mask } else { info.default_value }
+                global_mask = global_mask | (def_clamped << shift)
+                next_bit += bits
+            }
+        }
+        fmaps.push(ShpFeatureMap {
+            tag: info.tag,
+            gsub_index: gsub_idx,
+            gpos_index: gpos_idx,
+            gsub_stage: info.gsub_stage,
+            gpos_stage: info.gpos_stage,
+            shift,
+            mask,
+            one_mask,
+            auto_zwnj: (info.flags & SHP_FEAT_MANUAL_ZWNJ) == 0u32,
+            auto_zwj: (info.flags & SHP_FEAT_MANUAL_ZWJ) == 0u32,
+            random: (info.flags & SHP_FEAT_RANDOM) != 0u32,
+            per_syllable: (info.flags & SHP_FEAT_PER_SYLLABLE) != 0u32,
+        })
+    }
+
+    let (gsub_lookups, gsub_stages) = shp_compile_table(
+        sf.gsub,
+        b.gsub_feat_var_idx.to_u64(),
+        b.gsub_langsys,
+        fmaps.view_of(),
+        b.gsub_stages.view_of(),
+        b.current_gsub_stage,
+        true,
+    )
+    let (gpos_lookups, gpos_stages) = shp_compile_table(
+        sf.gpos,
+        b.gpos_feat_var_idx.to_u64(),
+        b.gpos_langsys,
+        fmaps.view_of(),
+        b.gpos_stages.view_of(),
+        b.current_gpos_stage,
+        false,
+    )
+    ShpOtMap {
+        found_script_gsub: b.gsub_found_script,
+        found_script_gpos: b.gpos_found_script,
+        chosen_script_gsub: b.gsub_chosen_script,
+        chosen_script_gpos: b.gpos_chosen_script,
+        global_mask,
+        features: fmaps,
+        gsub_lookups,
+        gpos_lookups,
+        gsub_stages,
+        gpos_stages,
+    }
+}

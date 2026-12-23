@@ -1,0 +1,2221 @@
+namespace shape
+
+// ---------------------------------------------------------------------------
+// HarfBuzz-compatible OpenType shaping engine (GSUB + GPOS + OtMap + Flags)
+// ---------------------------------------------------------------------------
+
+// Feature tags used by the engine.
+pub const SHP_TAG_ABVM: u32 = 0x6162766Du32
+pub const SHP_TAG_BLWM: u32 = 0x626C776Du32
+pub const SHP_TAG_RVRN: u32 = 0x7276726Eu32
+pub const SHP_TAG_LTRA: u32 = 0x6C747261u32
+pub const SHP_TAG_LTRM: u32 = 0x6C74726Du32
+pub const SHP_TAG_RTLA: u32 = 0x72746C61u32
+pub const SHP_TAG_RTLM: u32 = 0x72746C6Du32
+pub const SHP_TAG_FRAC: u32 = 0x66726163u32
+pub const SHP_TAG_NUMR: u32 = 0x6E756D72u32
+pub const SHP_TAG_DNOM: u32 = 0x646E6F6Du32
+pub const SHP_TAG_RAND: u32 = 0x72616E64u32
+pub const SHP_TAG_TRAK: u32 = 0x7472616Bu32
+pub const SHP_TAG_VERT: u32 = 0x76657274u32
+pub const SHP_TAG_VRT2: u32 = 0x76727432u32
+pub const SHP_TAG_LIGA: u32 = 0x6C696761u32
+pub const SHP_TAG_CLIG: u32 = 0x636C6967u32
+pub const SHP_TAG_CALT: u32 = 0x63616C74u32
+pub const SHP_TAG_RCLT: u32 = 0x72636C74u32
+pub const SHP_TAG_RLIG: u32 = 0x726C6967u32
+pub const SHP_TAG_KERN: u32 = 0x6B65726Eu32
+pub const SHP_TAG_MARK: u32 = 0x6D61726Bu32
+pub const SHP_TAG_MKMK: u32 = 0x6D6B6D6Bu32
+pub const SHP_TAG_CURS: u32 = 0x63757273u32
+pub const SHP_TAG_DIST: u32 = 0x64697374u32
+
+// ---------------------------------------------------------------------------
+// Skipping helpers honoring lookup_flag, mark_filtering_set, and ZWNJ/ZWJ
+// ---------------------------------------------------------------------------
+
+priv fn shp_skip_glyph(
+    gdef: Option<ShpGdef>,
+    flag: u16,
+    mark_set: u16,
+    info: HbGlyphInfo,
+    auto_zwnj: bool,
+    auto_zwj: bool,
+) -> bool {
+    let _ = auto_zwnj
+    let _ = auto_zwj
+    if info.is_hidden() {
+        return true
+    }
+    let gid = info.codepoint.to_u16()
+    let props = info.glyph_props
+    let is_base = (props & SHP_GP_BASE_GLYPH) != 0u16
+    let is_lig = (props & SHP_GP_LIGATURE) != 0u16
+    let is_mark = (props & SHP_GP_MARK) != 0u16
+    if (flag & LOOKUP_FLAG_IGNORE_BASE_GLYPHS) != 0u16 && is_base {
+        return true
+    }
+    if (flag & LOOKUP_FLAG_IGNORE_LIGATURES) != 0u16 && is_lig {
+        return true
+    }
+    if (flag & LOOKUP_FLAG_IGNORE_MARKS) != 0u16 && is_mark {
+        return true
+    }
+    if is_mark {
+        if gdef is .Some(gd) {
+            if (flag & LOOKUP_FLAG_USE_MARK_FILTERING_SET) != 0u16 {
+                if gd.mark_glyph_sets is .Some(ms) {
+                    if !ms.contains(mark_set, gid) {
+                        return true
+                    }
+                } else {
+                    return true
+                }
+            }
+            if (flag & LOOKUP_FLAG_MARK_ATTACHMENT_TYPE_MASK) != 0u16 {
+                let want = (flag >> 8u16) & 0xFFu16
+                let attached = if gd.mark_attach_class_def is .Some(cd) {
+                    cd.class_of(gid)
+                } else {
+                    0u16
+                }
+                if attached != want {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn shp_next_in(
+    buf: HbBuffer,
+    from: u64,
+    gdef: Option<ShpGdef>,
+    lk: LayoutLookup,
+    lm: ShpLookupMap,
+) -> Option<u64> {
+    let i = from
+    while i < buf.len {
+        let gi = buf.info[i]
+        if !shp_skip_glyph(gdef, lk.flag, lk.mark_filtering_set, gi, lm.auto_zwnj, lm.auto_zwj) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn shp_prev_in(
+    buf: HbBuffer,
+    before: u64,
+    gdef: Option<ShpGdef>,
+    lk: LayoutLookup,
+    lm: ShpLookupMap,
+) -> Option<u64> {
+    let i = before
+    while i > 0u64 {
+        i -= 1u64
+        if i >= buf.len {
+            continue
+        }
+        let gi = buf.info[i]
+        if !shp_skip_glyph(gdef, lk.flag, lk.mark_filtering_set, gi, lm.auto_zwnj, lm.auto_zwj) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn shp_prev_out(
+    buf: HbBuffer,
+    before: u64,
+    gdef: Option<ShpGdef>,
+    lk: LayoutLookup,
+    lm: ShpLookupMap,
+) -> Option<u64> {
+    let i = before
+    while i > 0u64 {
+        i -= 1u64
+        if i >= buf.out_len {
+            continue
+        }
+        let gi = buf.out_get(i)
+        if !shp_skip_glyph(gdef, lk.flag, lk.mark_filtering_set, gi, lm.auto_zwnj, lm.auto_zwj) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn shp_glyph_active(info: HbGlyphInfo, lm: ShpLookupMap) -> bool {
+    (info.mask & lm.mask) != 0u32
+}
+
+priv fn shp_subtable_effective(lt_data: [u8], lk: LayoutLookup, sub_off: u64) -> (u16, u64) {
+    if lk.lookup_type == 7u16 && lt_data.len() >= sub_off + 8u64 {
+        let ext_fmt = otf.read_u16_at(lt_data, sub_off) ?? 0u16
+        if ext_fmt == 1u16 {
+            let ext_type = otf.read_u16_at(lt_data, sub_off + 2u64) ?? 0u16
+            let ext_off = otf.read_u32_at(lt_data, sub_off + 4u64) ?? 0u32
+            return (ext_type, sub_off + ext_off.to_u64())
+        }
+    }
+    (lk.lookup_type, sub_off)
+}
+
+// ---------------------------------------------------------------------------
+// Context / ChainingContext matching helpers (shared by GSUB and GPOS)
+// ---------------------------------------------------------------------------
+
+priv fn shp_match_input(
+    data: [u8],
+    buf: HbBuffer,
+    start: u64,
+    gdef: Option<ShpGdef>,
+    lk: LayoutLookup,
+    lm: ShpLookupMap,
+    count_minus1: u64,
+    kind: u8, // 0 = glyph ids, 1 = class def, 2 = coverage offsets
+    table_off: u64, // for kind 0/1: array start; for kind 2: cov array start
+    class_def_off: u64,
+    cov_base: u64,
+) -> Option<Vec<u64>> {
+    let positions: Vec<u64> = [start]
+    let cur = start
+    let cd_opt: Option<ClassDef> = if kind == 1u8 { parse_class_def(data, class_def_off) } else { .None }
+    let i: u64 = 0u64
+    while i < count_minus1 {
+        let nxt = shp_next_in(buf, cur + 1u64, gdef, lk, lm)?
+        let gid = buf.info[nxt].codepoint.to_u16()
+        let ok = if kind == 0u8 {
+            let want = otf.read_u16_at(data, table_off + i * 2u64)?
+            gid == want
+        } else if kind == 1u8 {
+            let want = otf.read_u16_at(data, table_off + i * 2u64)?
+            match cd_opt {
+                .Some(cd) => cd.class_of(gid) == want
+                .None => false
+            }
+        } else {
+            let cov_off = otf.read_u16_at(data, table_off + i * 2u64)?.to_u64()
+            match parse_coverage(data, cov_base + cov_off) {
+                .Some(cv) => cv.contains(gid)
+                .None => false
+            }
+        }
+        if !ok {
+            return .None
+        }
+        positions.push(nxt)
+        cur = nxt
+        i += 1u64
+    }
+    .Some(positions)
+}
+
+priv fn shp_match_backtrack(
+    data: [u8],
+    buf: HbBuffer,
+    from: u64,
+    gdef: Option<ShpGdef>,
+    lk: LayoutLookup,
+    lm: ShpLookupMap,
+    count: u64,
+    kind: u8,
+    table_off: u64,
+    class_def_off: u64,
+    cov_base: u64,
+    use_out: bool,
+) -> Option<u64> {
+    if count == 0u64 {
+        return .Some(from)
+    }
+    let cd_opt: Option<ClassDef> = if kind == 1u8 { parse_class_def(data, class_def_off) } else { .None }
+    let cur = from
+    let i: u64 = 0u64
+    while i < count {
+        let prev_opt = if use_out && buf.have_output {
+            shp_prev_out(buf, cur, gdef, lk, lm)
+        } else {
+            shp_prev_in(buf, cur, gdef, lk, lm)
+        }
+        let prev = prev_opt?
+        let gid = if use_out && buf.have_output {
+            buf.out_get(prev).codepoint.to_u16()
+        } else {
+            buf.info[prev].codepoint.to_u16()
+        }
+        let ok = if kind == 0u8 {
+            let want = otf.read_u16_at(data, table_off + i * 2u64)?
+            gid == want
+        } else if kind == 1u8 {
+            let want = otf.read_u16_at(data, table_off + i * 2u64)?
+            match cd_opt {
+                .Some(cd) => cd.class_of(gid) == want
+                .None => false
+            }
+        } else {
+            let cov_off = otf.read_u16_at(data, table_off + i * 2u64)?.to_u64()
+            match parse_coverage(data, cov_base + cov_off) {
+                .Some(cv) => cv.contains(gid)
+                .None => false
+            }
+        }
+        if !ok {
+            return .None
+        }
+        cur = prev
+        i += 1u64
+    }
+    .Some(cur)
+}
+
+priv fn shp_match_lookahead(
+    data: [u8],
+    buf: HbBuffer,
+    after: u64,
+    gdef: Option<ShpGdef>,
+    lk: LayoutLookup,
+    lm: ShpLookupMap,
+    count: u64,
+    kind: u8,
+    table_off: u64,
+    class_def_off: u64,
+    cov_base: u64,
+) -> Option<u64> {
+    if count == 0u64 {
+        return .Some(after)
+    }
+    let cd_opt: Option<ClassDef> = if kind == 1u8 { parse_class_def(data, class_def_off) } else { .None }
+    let cur = after
+    let i: u64 = 0u64
+    while i < count {
+        let nxt = shp_next_in(buf, cur + 1u64, gdef, lk, lm)?
+        let gid = buf.info[nxt].codepoint.to_u16()
+        let ok = if kind == 0u8 {
+            let want = otf.read_u16_at(data, table_off + i * 2u64)?
+            gid == want
+        } else if kind == 1u8 {
+            let want = otf.read_u16_at(data, table_off + i * 2u64)?
+            match cd_opt {
+                .Some(cd) => cd.class_of(gid) == want
+                .None => false
+            }
+        } else {
+            let cov_off = otf.read_u16_at(data, table_off + i * 2u64)?.to_u64()
+            match parse_coverage(data, cov_base + cov_off) {
+                .Some(cv) => cv.contains(gid)
+                .None => false
+            }
+        }
+        if !ok {
+            return .None
+        }
+        cur = nxt
+        i += 1u64
+    }
+    .Some(cur)
+}
+
+// ---------------------------------------------------------------------------
+// GSUB execution
+// ---------------------------------------------------------------------------
+
+priv struct ShpGsubState {
+    next_lig_id: u8
+}
+
+priv fn shp_alloc_lig_id(mut st: ShpGsubState) -> u8 {
+    let id = st.next_lig_id
+    st.next_lig_id = id + 1u8
+    if st.next_lig_id >= 8u8 {
+        st.next_lig_id = 1u8
+    }
+    id
+}
+
+priv fn shp_set_subst_props(mut info: HbGlyphInfo, gdef: Option<ShpGdef>, extra: u16) {
+    let gid = info.codepoint.to_u16()
+    let base_p = match gdef {
+        .Some(gd) => gd.glyph_props_of(gid)
+        .None => info.glyph_props & 0x0Eu16
+    }
+    let preserved = info.glyph_props & SHP_GP_PRESERVE
+    info.glyph_props = base_p | preserved | SHP_GP_SUBSTITUTED | extra
+}
+
+priv fn shp_apply_gsub_lookup(
+    sf: ShpFace,
+    lt: LayoutTable,
+    mut buf: HbBuffer,
+    lm: ShpLookupMap,
+    mut st: ShpGsubState,
+) {
+    let lk = match lt.lookup_list.get(lm.index) {
+        .Some(l) => l
+        .None => return
+    }
+    let is_rev = if lk.subtable_count > 0u16 {
+        match lk.subtable_offset(0u16) {
+            .Some(off) => {
+                let (et, _) = shp_subtable_effective(lt.data, lk, off)
+                et == 8u16
+            }
+            .None => false
+        }
+    } else {
+        false
+    }
+    if is_rev {
+        buf.sync()
+        if buf.len == 0u64 {
+            return
+        }
+        let i = buf.len
+        while i > 0u64 {
+            i -= 1u64
+            let _ = shp_apply_gsub_at(sf, lt, lk, mut buf, lm, i, mut st, 0u64, false)
+        }
+        return
+    }
+    buf.clear_output()
+    while buf.idx < buf.len {
+        let matched = shp_apply_gsub_at(sf, lt, lk, mut buf, lm, buf.idx, mut st, 0u64, true)
+        if !matched {
+            buf.next_glyph()
+        }
+    }
+    buf.swap_buffers()
+}
+
+priv fn shp_apply_gsub_nested(
+    sf: ShpFace,
+    lt: LayoutTable,
+    mut buf: HbBuffer,
+    lm: ShpLookupMap,
+    lookup_index: u16,
+    pos: u64,
+    mut st: ShpGsubState,
+    depth: u64,
+) -> bool {
+    let base_ops = buf.max_ops
+    if base_ops <= 0i64 {
+        return false
+    }
+    buf.max_ops = base_ops - 1i64
+    if depth > 32u64 || pos >= buf.len {
+        return false
+    }
+    let lk = match lt.lookup_list.get(lookup_index) {
+        .Some(l) => l
+        .None => return false
+    }
+    let saved_idx = buf.idx
+    buf.idx = pos
+    let ok = shp_apply_gsub_at(sf, lt, lk, mut buf, lm, pos, mut st, depth + 1u64, false)
+    buf.idx = saved_idx
+    ok
+}
+
+priv fn shp_apply_gsub_at(
+    sf: ShpFace,
+    lt: LayoutTable,
+    lk: LayoutLookup,
+    mut buf: HbBuffer,
+    lm: ShpLookupMap,
+    pos: u64,
+    mut st: ShpGsubState,
+    depth: u64,
+    buffered: bool,
+) -> bool {
+    let base_ops = buf.max_ops
+    if base_ops <= 0i64 {
+        return false
+    }
+    buf.max_ops = base_ops - 1i64
+    if depth > 32u64 || pos >= buf.len {
+        return false
+    }
+    let cur = buf.info[pos]
+    if shp_skip_glyph(sf.gdef, lk.flag, lk.mark_filtering_set, cur, lm.auto_zwnj, lm.auto_zwj) {
+        return false
+    }
+    if !shp_glyph_active(cur, lm) {
+        return false
+    }
+    let si: u64 = 0u64
+    while si < lk.subtable_count.to_u64() {
+        let raw_off = match lk.subtable_offset(si.to_u16()) {
+            .Some(o) => o
+            .None => {
+                si += 1u64
+                continue
+            }
+        }
+        let (ltype, off) = shp_subtable_effective(lt.data, lk, raw_off)
+        let ok = if ltype == 1u16 {
+            shp_gsub_single(sf, lt.data, off, mut buf, pos, buffered)
+        } else if ltype == 2u16 {
+            shp_gsub_multiple(sf, lt.data, off, mut buf, pos, buffered)
+        } else if ltype == 3u16 {
+            shp_gsub_alternate(sf, lt.data, off, mut buf, lm, pos, buffered)
+        } else if ltype == 4u16 {
+            shp_gsub_ligature(sf, lt.data, lk, lm, off, mut buf, pos, mut st, buffered)
+        } else if ltype == 5u16 {
+            shp_gsub_context(sf, lt, lk, lm, off, mut buf, pos, mut st, depth, buffered)
+        } else if ltype == 6u16 {
+            shp_gsub_chain_context(sf, lt, lk, lm, off, mut buf, pos, mut st, depth, buffered)
+        } else if ltype == 8u16 {
+            shp_gsub_reverse_chain(sf, lt.data, lk, lm, off, mut buf, pos)
+        } else {
+            false
+        }
+        if ok {
+            return true
+        }
+        si += 1u64
+    }
+    false
+}
+
+priv fn shp_gsub_single(
+    sf: ShpFace,
+    data: [u8],
+    off: u64,
+    mut buf: HbBuffer,
+    pos: u64,
+    buffered: bool,
+) -> bool {
+    let fmt = match otf.read_u16_at(data, off) { .Some(v) => v, .None => return false }
+    let cov_off = match otf.read_u16_at(data, off + 2u64) { .Some(v) => v.to_u64(), .None => return false }
+    let cov = match parse_coverage(data, off + cov_off) { .Some(c) => c, .None => return false }
+    let gid = buf.info[pos].codepoint.to_u16()
+    let idx = match cov.index(gid) { .Some(i) => i, .None => return false }
+    let repl: u16 = if fmt == 1u16 {
+        let delta = match otf.read_i16_at(data, off + 4u64) { .Some(d) => d, .None => return false }
+        let g = (gid.to_i32() + delta.to_i32()) & 0xFFFFi32
+        g.to_u16()
+    } else if fmt == 2u16 {
+        let count = match otf.read_u16_at(data, off + 4u64) { .Some(c) => c, .None => return false }
+        if idx >= count { return false }
+        match otf.read_u16_at(data, off + 6u64 + idx.to_u64() * 2u64) { .Some(r) => r, .None => return false }
+    } else {
+        return false
+    }
+    let info = buf.info[pos]
+    info.codepoint = repl.to_u32()
+    shp_set_subst_props(mut info, sf.gdef, 0u16)
+    if buffered {
+        buf.out_push(info)
+        buf.idx += 1u64
+    } else {
+        buf.info[pos] = info
+    }
+    true
+}
+
+priv fn shp_gsub_multiple(
+    sf: ShpFace,
+    data: [u8],
+    off: u64,
+    mut buf: HbBuffer,
+    pos: u64,
+    buffered: bool,
+) -> bool {
+    let fmt = match otf.read_u16_at(data, off) { .Some(v) => v, .None => return false }
+    if fmt != 1u16 { return false }
+    let cov_off = match otf.read_u16_at(data, off + 2u64) { .Some(v) => v.to_u64(), .None => return false }
+    let cov = match parse_coverage(data, off + cov_off) { .Some(c) => c, .None => return false }
+    let gid = buf.info[pos].codepoint.to_u16()
+    let idx = match cov.index(gid) { .Some(i) => i, .None => return false }
+    let count = match otf.read_u16_at(data, off + 4u64) { .Some(c) => c, .None => return false }
+    if idx >= count { return false }
+    let seq_off = match otf.read_u16_at(data, off + 6u64 + idx.to_u64() * 2u64) { .Some(o) => o.to_u64(), .None => return false }
+    let seq_at = off + seq_off
+    let gcount = match otf.read_u16_at(data, seq_at) { .Some(c) => c.to_u64(), .None => return false }
+    if gcount == 0u64 {
+        // Delete glyph.
+        if buffered {
+            buf.idx += 1u64
+        }
+        return true
+    }
+    // Enforce HarfBuzz max buffer length limit against exponential expansion bombs (e.g. gsub_3_001).
+    let cur_len = if buffered { buf.out_len + (buf.len - buf.idx) } else { buf.len }
+    if cur_len + gcount > buf.max_len {
+        return false
+    }
+    let base = buf.info[pos]
+    let lig_id = base.lig_id()
+    if buffered {
+        let k: u64 = 0u64
+        while k < gcount {
+            let rg = match otf.read_u16_at(data, seq_at + 2u64 + k * 2u64) { .Some(r) => r, .None => return false }
+            let gi = base
+            gi.codepoint = rg.to_u32()
+            gi.lig_props = ((lig_id & 7u8) << 5u8) | ((k.to_u8() + 1u8) & 0x0Fu8)
+            shp_set_subst_props(mut gi, sf.gdef, SHP_GP_MULTIPLIED)
+            buf.out_push(gi)
+            k += 1u64
+        }
+        buf.idx += 1u64
+        true
+    } else {
+        // Non-buffered nested lookup: replace in place and insert extras.
+        let r0 = match otf.read_u16_at(data, seq_at + 2u64) { .Some(r) => r, .None => return false }
+        let gi0 = base
+        gi0.codepoint = r0.to_u32()
+        shp_set_subst_props(mut gi0, sf.gdef, SHP_GP_MULTIPLIED)
+        buf.info[pos] = gi0
+        if gcount > 1u64 {
+            let k = gcount - 1u64
+            while k >= 1u64 {
+                let rk = match otf.read_u16_at(data, seq_at + 2u64 + k * 2u64) { .Some(r) => r, .None => return false }
+                let gk = base
+                gk.codepoint = rk.to_u32()
+                shp_set_subst_props(mut gk, sf.gdef, SHP_GP_MULTIPLIED)
+                let ins = pos + 1u64
+                buf.info.push(gk)
+                let sh = buf.info.len() - 1u64
+                while sh > ins {
+                    buf.info[sh] = buf.info[sh - 1u64]
+                    sh -= 1u64
+                }
+                buf.info[ins] = gk
+                buf.len = buf.info.len()
+                k -= 1u64
+            }
+        }
+        true
+    }
+}
+
+priv fn shp_gsub_alternate(
+    sf: ShpFace,
+    data: [u8],
+    off: u64,
+    mut buf: HbBuffer,
+    lm: ShpLookupMap,
+    pos: u64,
+    buffered: bool,
+) -> bool {
+    let fmt = match otf.read_u16_at(data, off) { .Some(v) => v, .None => return false }
+    if fmt != 1u16 { return false }
+    let cov_off = match otf.read_u16_at(data, off + 2u64) { .Some(v) => v.to_u64(), .None => return false }
+    let cov = match parse_coverage(data, off + cov_off) { .Some(c) => c, .None => return false }
+    let gid = buf.info[pos].codepoint.to_u16()
+    let idx = match cov.index(gid) { .Some(i) => i, .None => return false }
+    let count = match otf.read_u16_at(data, off + 4u64) { .Some(c) => c, .None => return false }
+    if idx >= count { return false }
+    let set_off = match otf.read_u16_at(data, off + 6u64 + idx.to_u64() * 2u64) { .Some(o) => o.to_u64(), .None => return false }
+    let set_at = off + set_off
+    let acount = match otf.read_u16_at(data, set_at) { .Some(c) => c.to_u64(), .None => return false }
+    if acount == 0u64 { return false }
+    // Derive 1-based alternate index from mask.
+    let val = (buf.info[pos].mask & lm.mask)
+    let shift: u32 = 0u32
+    let m = lm.mask
+    while m != 0u32 && (m & 1u32) == 0u32 {
+        m = m >> 1u32
+        shift += 1u32
+    }
+    let choice_raw = (val >> shift).to_u64()
+    if choice_raw == 0u64 { return false }
+    let choice = choice_raw - 1u64
+    if choice >= acount {
+        return false
+    }
+    let repl = match otf.read_u16_at(data, set_at + 2u64 + choice * 2u64) { .Some(r) => r, .None => return false }
+    let info = buf.info[pos]
+    info.codepoint = repl.to_u32()
+    shp_set_subst_props(mut info, sf.gdef, 0u16)
+    if buffered {
+        buf.out_push(info)
+        buf.idx += 1u64
+    } else {
+        buf.info[pos] = info
+    }
+    true
+}
+
+priv fn shp_gsub_ligature(
+    sf: ShpFace,
+    data: [u8],
+    lk: LayoutLookup,
+    lm: ShpLookupMap,
+    off: u64,
+    mut buf: HbBuffer,
+    pos: u64,
+    mut st: ShpGsubState,
+    buffered: bool,
+) -> bool {
+    let fmt = match otf.read_u16_at(data, off) { .Some(v) => v, .None => return false }
+    if fmt != 1u16 { return false }
+    let cov_off = match otf.read_u16_at(data, off + 2u64) { .Some(v) => v.to_u64(), .None => return false }
+    let cov = match parse_coverage(data, off + cov_off) { .Some(c) => c, .None => return false }
+    let gid = buf.info[pos].codepoint.to_u16()
+    let idx = match cov.index(gid) { .Some(i) => i, .None => return false }
+    let set_count = match otf.read_u16_at(data, off + 4u64) { .Some(c) => c, .None => return false }
+    if idx >= set_count { return false }
+    let set_off = match otf.read_u16_at(data, off + 6u64 + idx.to_u64() * 2u64) { .Some(o) => o.to_u64(), .None => return false }
+    let set_at = off + set_off
+    let lig_count = match otf.read_u16_at(data, set_at) { .Some(c) => c.to_u64(), .None => return false }
+    let li: u64 = 0u64
+    while li < lig_count {
+        let loff = match otf.read_u16_at(data, set_at + 2u64 + li * 2u64) { .Some(o) => o.to_u64(), .None => return false }
+        let lig_at = set_at + loff
+        let lig_glyph = match otf.read_u16_at(data, lig_at) { .Some(g) => g, .None => return false }
+        let comp_count = match otf.read_u16_at(data, lig_at + 2u64) { .Some(c) => c.to_u64(), .None => return false }
+        if comp_count == 0u64 {
+            li += 1u64
+            continue
+        }
+        let matched = true
+        let positions: Vec<u64> = [pos]
+        let cur = pos
+        let ci: u64 = 1u64
+        while ci < comp_count {
+            let want = match otf.read_u16_at(data, lig_at + 4u64 + (ci - 1u64) * 2u64) {
+                .Some(w) => w
+                .None => {
+                    matched = false
+                    break
+                }
+            }
+            let scan = cur
+            let found_pos: Option<u64> = .None
+            while true {
+                let nxt_opt = shp_next_in(buf, scan + 1u64, sf.gdef, lk, lm)
+                let nxt = match nxt_opt {
+                    .Some(n) => n
+                    .None => break
+                }
+                if buf.info[nxt].codepoint.to_u16() == want {
+                    found_pos = .Some(nxt)
+                    break
+                }
+                // SkipMaybe: default ignorables may be skipped if they don't match.
+                if buf.info[nxt].is_default_ignorable() && !(lm.auto_zwnj == false && buf.info[nxt].is_zwnj()) && !(lm.auto_zwj == false && buf.info[nxt].is_zwj()) {
+                    scan = nxt
+                    continue
+                }
+                break
+            }
+            match found_pos {
+                .Some(fp) => {
+                    positions.push(fp)
+                    cur = fp
+                }
+                .None => {
+                    matched = false
+                    break
+                }
+            }
+            ci += 1u64
+        }
+        if !matched {
+            li += 1u64
+            continue
+        }
+        let last_pos = positions[positions.len() - 1u64]
+        let span = last_pos - pos + 1u64
+        // Merge clusters across matched range.
+        if span > 1u64 {
+            buf.merge_clusters(pos, last_pos + 1u64)
+            buf.unsafe_to_break(pos, last_pos + 1u64)
+        }
+        let first_info = buf.info[pos]
+        let lig_id: u8 = if span > comp_count { shp_alloc_lig_id(mut st) } else { 0u8 }
+        first_info.codepoint = lig_glyph.to_u32()
+        if lig_id != 0u8 {
+            first_info.lig_props = (lig_id << 5u8) | SHP_LIG_IS_LIGATURE | (comp_count.to_u8() & 0x0Fu8)
+        }
+        shp_set_subst_props(mut first_info, sf.gdef, SHP_GP_LIGATED)
+        if buffered {
+            buf.out_push(first_info)
+            // Keep any skipped marks between ligature components!
+            let k = pos + 1u64
+            let p_idx: u64 = 1u64
+            let comp_num: u8 = 1u8
+            while k <= last_pos {
+                if p_idx < positions.len() && k == positions[p_idx] {
+                    p_idx += 1u64
+                    comp_num += 1u8
+                } else {
+                    let sk = buf.info[k]
+                    if lig_id != 0u8 && sk.is_mark() {
+                        sk.lig_props = (lig_id << 5u8) | (comp_num & 0x0Fu8)
+                    }
+                    buf.out_push(sk)
+                }
+                k += 1u64
+            }
+            buf.idx = last_pos + 1u64
+        } else {
+            buf.info[pos] = first_info
+            // Remove matched component glyphs in reverse order.
+            let p_idx = positions.len()
+            while p_idx > 1u64 {
+                p_idx -= 1u64
+                let rm = positions[p_idx]
+                let sh = rm
+                while sh + 1u64 < buf.len {
+                    buf.info[sh] = buf.info[sh + 1u64]
+                    sh += 1u64
+                }
+                buf.info.truncate(buf.len - 1u64)
+                buf.len = buf.info.len()
+            }
+        }
+        return true
+    }
+    false
+}
+
+priv fn shp_apply_nested_gsub_records(
+    sf: ShpFace,
+    lt: LayoutTable,
+    mut buf: HbBuffer,
+    lm: ShpLookupMap,
+    positions: [u64],
+    records_at: u64,
+    rec_count: u64,
+    mut st: ShpGsubState,
+    depth: u64,
+) {
+    let i: u64 = 0u64
+    while i < rec_count {
+        let seq_idx = match otf.read_u16_at(lt.data, records_at + i * 4u64) {
+            .Some(v) => v.to_u64()
+            .None => return
+        }
+        let lk_idx = match otf.read_u16_at(lt.data, records_at + i * 4u64 + 2u64) {
+            .Some(v) => v
+            .None => return
+        }
+        if seq_idx < positions.len() {
+            let p = positions[seq_idx]
+            let _ = shp_apply_gsub_nested(sf, lt, mut buf, lm, lk_idx, p, mut st, depth)
+        }
+        i += 1u64
+    }
+}
+
+priv fn shp_gsub_context(
+    sf: ShpFace,
+    lt: LayoutTable,
+    lk: LayoutLookup,
+    lm: ShpLookupMap,
+    off: u64,
+    mut buf: HbBuffer,
+    pos: u64,
+    mut st: ShpGsubState,
+    depth: u64,
+    buffered: bool,
+) -> bool {
+    let data = lt.data
+    let fmt = match otf.read_u16_at(data, off) { .Some(v) => v, .None => return false }
+    let gid = buf.info[pos].codepoint.to_u16()
+    if fmt == 1u16 {
+        let cov_off = match otf.read_u16_at(data, off + 2u64) { .Some(v) => v.to_u64(), .None => return false }
+        let cov = match parse_coverage(data, off + cov_off) { .Some(c) => c, .None => return false }
+        let ci = match cov.index(gid) { .Some(i) => i, .None => return false }
+        let sc = match otf.read_u16_at(data, off + 4u64) { .Some(v) => v, .None => return false }
+        if ci >= sc { return false }
+        let so = match otf.read_u16_at(data, off + 6u64 + ci.to_u64() * 2u64) { .Some(v) => v.to_u64(), .None => return false }
+        let rs = off + so
+        let rc = match otf.read_u16_at(data, rs) { .Some(v) => v.to_u64(), .None => return false }
+        let ri: u64 = 0u64
+        while ri < rc {
+            let ro = match otf.read_u16_at(data, rs + 2u64 + ri * 2u64) { .Some(v) => v.to_u64(), .None => return false }
+            let rule = rs + ro
+            let gcount = match otf.read_u16_at(data, rule) { .Some(v) => v.to_u64(), .None => return false }
+            let lcount = match otf.read_u16_at(data, rule + 2u64) { .Some(v) => v.to_u64(), .None => return false }
+            if gcount == 0u64 { ri += 1u64; continue }
+            if shp_match_input(data, buf, pos, sf.gdef, lk, lm, gcount - 1u64, 0u8, rule + 4u64, 0u64, 0u64) is .Some(positions) {
+                let end_p = positions[positions.len() - 1u64] + 1u64
+                buf.unsafe_to_break(pos, end_p)
+                if buffered {
+                    // Emit in-place via sync-style nested apply, then advance out.
+                    let saved_out = buf.out_len
+                    let _ = saved_out
+                    let rec_at = rule + 4u64 + (gcount - 1u64) * 2u64
+                    shp_apply_nested_gsub_records(sf, lt, mut buf, lm, positions.view_of(), rec_at, lcount, mut st, depth)
+                    let k = pos
+                    while k < end_p && k < buf.len {
+                        buf.out_push(buf.info[k])
+                        k += 1u64
+                    }
+                    buf.idx = if end_p < buf.len { end_p } else { buf.len }
+                } else {
+                    let rec_at = rule + 4u64 + (gcount - 1u64) * 2u64
+                    shp_apply_nested_gsub_records(sf, lt, mut buf, lm, positions.view_of(), rec_at, lcount, mut st, depth)
+                }
+                return true
+            }
+            ri += 1u64
+        }
+        false
+    } else if fmt == 2u16 {
+        let cov_off = match otf.read_u16_at(data, off + 2u64) { .Some(v) => v.to_u64(), .None => return false }
+        let cov = match parse_coverage(data, off + cov_off) { .Some(c) => c, .None => return false }
+        if !cov.contains(gid) { return false }
+        let cd_off = match otf.read_u16_at(data, off + 4u64) { .Some(v) => v.to_u64(), .None => return false }
+        let cd = match parse_class_def(data, off + cd_off) { .Some(c) => c, .None => return false }
+        let cls = cd.class_of(gid)
+        let sc = match otf.read_u16_at(data, off + 6u64) { .Some(v) => v, .None => return false }
+        if cls >= sc { return false }
+        let so = match otf.read_u16_at(data, off + 8u64 + cls.to_u64() * 2u64) { .Some(v) => v.to_u64(), .None => return false }
+        if so == 0u64 { return false }
+        let rs = off + so
+        let rc = match otf.read_u16_at(data, rs) { .Some(v) => v.to_u64(), .None => return false }
+        let ri: u64 = 0u64
+        while ri < rc {
+            let ro = match otf.read_u16_at(data, rs + 2u64 + ri * 2u64) { .Some(v) => v.to_u64(), .None => return false }
+            let rule = rs + ro
+            let gcount = match otf.read_u16_at(data, rule) { .Some(v) => v.to_u64(), .None => return false }
+            let lcount = match otf.read_u16_at(data, rule + 2u64) { .Some(v) => v.to_u64(), .None => return false }
+            if gcount == 0u64 { ri += 1u64; continue }
+            if shp_match_input(data, buf, pos, sf.gdef, lk, lm, gcount - 1u64, 1u8, rule + 4u64, off + cd_off, 0u64) is .Some(positions) {
+                let end_p = positions[positions.len() - 1u64] + 1u64
+                buf.unsafe_to_break(pos, end_p)
+                let rec_at = rule + 4u64 + (gcount - 1u64) * 2u64
+                shp_apply_nested_gsub_records(sf, lt, mut buf, lm, positions.view_of(), rec_at, lcount, mut st, depth)
+                if buffered {
+                    let k = pos
+                    while k < end_p && k < buf.len {
+                        buf.out_push(buf.info[k])
+                        k += 1u64
+                    }
+                    buf.idx = if end_p < buf.len { end_p } else { buf.len }
+                }
+                return true
+            }
+            ri += 1u64
+        }
+        false
+    } else if fmt == 3u16 {
+        let gcount = match otf.read_u16_at(data, off + 2u64) { .Some(v) => v.to_u64(), .None => return false }
+        let lcount = match otf.read_u16_at(data, off + 4u64) { .Some(v) => v.to_u64(), .None => return false }
+        if gcount == 0u64 { return false }
+        let cov0_off = match otf.read_u16_at(data, off + 6u64) { .Some(v) => v.to_u64(), .None => return false }
+        let cov0 = match parse_coverage(data, off + cov0_off) { .Some(c) => c, .None => return false }
+        if !cov0.contains(gid) { return false }
+        if shp_match_input(data, buf, pos, sf.gdef, lk, lm, gcount - 1u64, 2u8, off + 8u64, 0u64, off) is .Some(positions) {
+            let end_p = positions[positions.len() - 1u64] + 1u64
+            buf.unsafe_to_break(pos, end_p)
+            let rec_at = off + 6u64 + gcount * 2u64
+            shp_apply_nested_gsub_records(sf, lt, mut buf, lm, positions.view_of(), rec_at, lcount, mut st, depth)
+            if buffered {
+                let k = pos
+                while k < end_p && k < buf.len {
+                    buf.out_push(buf.info[k])
+                    k += 1u64
+                }
+                buf.idx = if end_p < buf.len { end_p } else { buf.len }
+            }
+            return true
+        }
+        false
+    } else {
+        false
+    }
+}
+
+priv fn shp_gsub_chain_context(
+    sf: ShpFace,
+    lt: LayoutTable,
+    lk: LayoutLookup,
+    lm: ShpLookupMap,
+    off: u64,
+    mut buf: HbBuffer,
+    pos: u64,
+    mut st: ShpGsubState,
+    depth: u64,
+    buffered: bool,
+) -> bool {
+    let data = lt.data
+    let fmt = match otf.read_u16_at(data, off) { .Some(v) => v, .None => return false }
+    let gid = buf.info[pos].codepoint.to_u16()
+    if fmt == 3u16 {
+        let bt_count = match otf.read_u16_at(data, off + 2u64) { .Some(v) => v.to_u64(), .None => return false }
+        let at_in = off + 4u64 + bt_count * 2u64
+        let in_count = match otf.read_u16_at(data, at_in) { .Some(v) => v.to_u64(), .None => return false }
+        if in_count == 0u64 { return false }
+        let cov0_off = match otf.read_u16_at(data, at_in + 2u64) { .Some(v) => v.to_u64(), .None => return false }
+        let cov0 = match parse_coverage(data, off + cov0_off) { .Some(c) => c, .None => return false }
+        if !cov0.contains(gid) { return false }
+        let at_la = at_in + 2u64 + in_count * 2u64
+        let la_count = match otf.read_u16_at(data, at_la) { .Some(v) => v.to_u64(), .None => return false }
+        let at_rec = at_la + 2u64 + la_count * 2u64
+        let rec_count = match otf.read_u16_at(data, at_rec) { .Some(v) => v.to_u64(), .None => return false }
+        let bt_start = if buffered { buf.out_len } else { pos }
+        let bt_pos = match shp_match_backtrack(data, buf, bt_start, sf.gdef, lk, lm, bt_count, 2u8, off + 4u64, 0u64, off, buffered) {
+            .Some(p) => p
+            .None => return false
+        }
+        let positions = match shp_match_input(data, buf, pos, sf.gdef, lk, lm, in_count - 1u64, 2u8, at_in + 4u64, 0u64, off) {
+            .Some(ps) => ps
+            .None => return false
+        }
+        let in_end = positions[positions.len() - 1u64]
+        let la_end = match shp_match_lookahead(data, buf, in_end, sf.gdef, lk, lm, la_count, 2u8, at_la + 2u64, 0u64, off) {
+            .Some(p) => p
+            .None => return false
+        }
+        if bt_count > 0u64 {
+            buf.unsafe_to_break_from_outbuffer(bt_pos, pos + 1u64)
+        }
+        buf.unsafe_to_break(pos, la_end + 1u64)
+        shp_apply_nested_gsub_records(sf, lt, mut buf, lm, positions.view_of(), at_rec + 2u64, rec_count, mut st, depth)
+        if buffered {
+            let end_p = in_end + 1u64
+            let k = pos
+            while k < end_p && k < buf.len {
+                buf.out_push(buf.info[k])
+                k += 1u64
+            }
+            buf.idx = if end_p < buf.len { end_p } else { buf.len }
+        }
+        true
+    } else if fmt == 1u16 || fmt == 2u16 {
+        let cov_off = match otf.read_u16_at(data, off + 2u64) { .Some(v) => v.to_u64(), .None => return false }
+        let cov = match parse_coverage(data, off + cov_off) { .Some(c) => c, .None => return false }
+        let (set_idx, bt_cd_off, in_cd_off, la_cd_off, sc_at): (u16, u64, u64, u64, u64) = if fmt == 1u16 {
+            let ci = match cov.index(gid) { .Some(i) => i, .None => return false }
+            (ci, 0u64, 0u64, 0u64, off + 4u64)
+        } else {
+            if !cov.contains(gid) { return false }
+            let bcd = match otf.read_u16_at(data, off + 4u64) { .Some(v) => off + v.to_u64(), .None => return false }
+            let icd = match otf.read_u16_at(data, off + 6u64) { .Some(v) => off + v.to_u64(), .None => return false }
+            let lcd = match otf.read_u16_at(data, off + 8u64) { .Some(v) => off + v.to_u64(), .None => return false }
+            let cd = match parse_class_def(data, icd) { .Some(c) => c, .None => return false }
+            (cd.class_of(gid), bcd, icd, lcd, off + 10u64)
+        }
+        let sc = match otf.read_u16_at(data, sc_at) { .Some(v) => v, .None => return false }
+        if set_idx >= sc { return false }
+        let so = match otf.read_u16_at(data, sc_at + 2u64 + set_idx.to_u64() * 2u64) { .Some(v) => v.to_u64(), .None => return false }
+        if so == 0u64 { return false }
+        let rs = off + so
+        let rc = match otf.read_u16_at(data, rs) { .Some(v) => v.to_u64(), .None => return false }
+        let kind: u8 = if fmt == 1u16 { 0u8 } else { 1u8 }
+        let ri: u64 = 0u64
+        while ri < rc {
+            let ro = match otf.read_u16_at(data, rs + 2u64 + ri * 2u64) { .Some(v) => v.to_u64(), .None => return false }
+            let rule = rs + ro
+            let bt_count = match otf.read_u16_at(data, rule) { .Some(v) => v.to_u64(), .None => return false }
+            let at_in = rule + 2u64 + bt_count * 2u64
+            let in_count = match otf.read_u16_at(data, at_in) { .Some(v) => v.to_u64(), .None => return false }
+            if in_count == 0u64 { ri += 1u64; continue }
+            let at_la = at_in + 2u64 + (in_count - 1u64) * 2u64
+            let la_count = match otf.read_u16_at(data, at_la) { .Some(v) => v.to_u64(), .None => return false }
+            let at_rec = at_la + 2u64 + la_count * 2u64
+            let rec_count = match otf.read_u16_at(data, at_rec) { .Some(v) => v.to_u64(), .None => return false }
+            let bt_start = if buffered { buf.out_len } else { pos }
+            if shp_match_backtrack(data, buf, bt_start, sf.gdef, lk, lm, bt_count, kind, rule + 2u64, bt_cd_off, off, buffered) is .Some(bt_pos) {
+                if shp_match_input(data, buf, pos, sf.gdef, lk, lm, in_count - 1u64, kind, at_in + 2u64, in_cd_off, off) is .Some(positions) {
+                    let in_end = positions[positions.len() - 1u64]
+                    if shp_match_lookahead(data, buf, in_end, sf.gdef, lk, lm, la_count, kind, at_la + 2u64, la_cd_off, off) is .Some(la_end) {
+                        if bt_count > 0u64 {
+                            buf.unsafe_to_break_from_outbuffer(bt_pos, pos + 1u64)
+                        }
+                        buf.unsafe_to_break(pos, la_end + 1u64)
+                        shp_apply_nested_gsub_records(sf, lt, mut buf, lm, positions.view_of(), at_rec + 2u64, rec_count, mut st, depth)
+                        if buffered {
+                            let end_p = in_end + 1u64
+                            let k = pos
+                            while k < end_p && k < buf.len {
+                                buf.out_push(buf.info[k])
+                                k += 1u64
+                            }
+                            buf.idx = if end_p < buf.len { end_p } else { buf.len }
+                        }
+                        return true
+                    }
+                }
+            }
+            ri += 1u64
+        }
+        false
+    } else {
+        false
+    }
+}
+
+priv fn shp_gsub_reverse_chain(
+    sf: ShpFace,
+    data: [u8],
+    lk: LayoutLookup,
+    lm: ShpLookupMap,
+    off: u64,
+    mut buf: HbBuffer,
+    pos: u64,
+) -> bool {
+    let fmt = match otf.read_u16_at(data, off) { .Some(v) => v, .None => return false }
+    if fmt != 1u16 { return false }
+    let cov_off = match otf.read_u16_at(data, off + 2u64) { .Some(v) => v.to_u64(), .None => return false }
+    let cov = match parse_coverage(data, off + cov_off) { .Some(c) => c, .None => return false }
+    let gid = buf.info[pos].codepoint.to_u16()
+    let ci = match cov.index(gid) { .Some(i) => i, .None => return false }
+    let bt_count = match otf.read_u16_at(data, off + 4u64) { .Some(v) => v.to_u64(), .None => return false }
+    let at_la = off + 6u64 + bt_count * 2u64
+    let la_count = match otf.read_u16_at(data, at_la) { .Some(v) => v.to_u64(), .None => return false }
+    let at_sub = at_la + 2u64 + la_count * 2u64
+    let sub_count = match otf.read_u16_at(data, at_sub) { .Some(v) => v, .None => return false }
+    if ci >= sub_count { return false }
+    let bt_pos = match shp_match_backtrack(data, buf, pos, sf.gdef, lk, lm, bt_count, 2u8, off + 6u64, 0u64, off, false) {
+        .Some(p) => p
+        .None => return false
+    }
+    let la_end = match shp_match_lookahead(data, buf, pos, sf.gdef, lk, lm, la_count, 2u8, at_la + 2u64, 0u64, off) {
+        .Some(p) => p
+        .None => return false
+    }
+    let repl = match otf.read_u16_at(data, at_sub + 2u64 + ci.to_u64() * 2u64) { .Some(v) => v, .None => return false }
+    if bt_count > 0u64 { buf.unsafe_to_break(bt_pos, pos + 1u64) }
+    if la_count > 0u64 { buf.unsafe_to_break(pos, la_end + 1u64) }
+    let info = buf.info[pos]
+    info.codepoint = repl.to_u32()
+    shp_set_subst_props(mut info, sf.gdef, 0u16)
+    buf.info[pos] = info
+    true
+}
+
+// ---------------------------------------------------------------------------
+// GPOS execution (with VariationIndex device deltas + exact unsafe_to_break)
+// ---------------------------------------------------------------------------
+
+priv fn shp_apply_val_rec(
+    data: [u8],
+    sub_base: u64,
+    at: u64,
+    fmt: u16,
+    sf: ShpFace,
+    horizontal: bool,
+    mut pos: HbGlyphPosition,
+) -> bool {
+    let p = at
+    let worked = false
+    let xp: i16 = 0i16
+    let yp: i16 = 0i16
+    let xa: i16 = 0i16
+    let ya: i16 = 0i16
+    if (fmt & 0x0001u16) != 0u16 {
+        xp = otf.read_i16_at(data, p) ?? 0i16
+        p += 2u64
+    }
+    if (fmt & 0x0002u16) != 0u16 {
+        yp = otf.read_i16_at(data, p) ?? 0i16
+        p += 2u64
+    }
+    if (fmt & 0x0004u16) != 0u16 {
+        xa = otf.read_i16_at(data, p) ?? 0i16
+        p += 2u64
+    }
+    if (fmt & 0x0008u16) != 0u16 {
+        ya = otf.read_i16_at(data, p) ?? 0i16
+        p += 2u64
+    }
+    if xp != 0i16 { pos.x_offset += xp.to_i32(); worked = true }
+    if yp != 0i16 { pos.y_offset += yp.to_i32(); worked = true }
+    if xa != 0i16 && horizontal { pos.x_advance += xa.to_i32(); worked = true }
+    if ya != 0i16 && !horizontal { pos.y_advance -= ya.to_i32(); worked = true }
+    let has_coords = !sf.coords.is_empty()
+    if (fmt & 0x0010u16) != 0u16 {
+        let dev_off = (otf.read_u16_at(data, p) ?? 0u16).to_u64()
+        if dev_off != 0u64 && has_coords {
+            pos.x_offset += shp_device_var_delta(data, sub_base + dev_off, sf.gdef, sf.coords.view_of())
+            worked = true
+        }
+        p += 2u64
+    }
+    if (fmt & 0x0020u16) != 0u16 {
+        let dev_off = (otf.read_u16_at(data, p) ?? 0u16).to_u64()
+        if dev_off != 0u64 && has_coords {
+            pos.y_offset += shp_device_var_delta(data, sub_base + dev_off, sf.gdef, sf.coords.view_of())
+            worked = true
+        }
+        p += 2u64
+    }
+    if (fmt & 0x0040u16) != 0u16 {
+        let dev_off = (otf.read_u16_at(data, p) ?? 0u16).to_u64()
+        if dev_off != 0u64 && has_coords && horizontal {
+            pos.x_advance += shp_device_var_delta(data, sub_base + dev_off, sf.gdef, sf.coords.view_of())
+            worked = true
+        }
+        p += 2u64
+    }
+    if (fmt & 0x0080u16) != 0u16 {
+        let dev_off = (otf.read_u16_at(data, p) ?? 0u16).to_u64()
+        if dev_off != 0u64 && has_coords && !horizontal {
+            pos.y_advance -= shp_device_var_delta(data, sub_base + dev_off, sf.gdef, sf.coords.view_of())
+            worked = true
+        }
+        p += 2u64
+    }
+    worked
+}
+
+priv fn shp_parse_anchor_var(data: [u8], at: u64, sf: ShpFace) -> Option<(i32, i32)> {
+    let fmt = otf.read_u16_at(data, at)?
+    if fmt < 1u16 || fmt > 3u16 {
+        return .None
+    }
+    let x = otf.read_i16_at(data, at + 2u64)?.to_i32()
+    let y = otf.read_i16_at(data, at + 4u64)?.to_i32()
+    if fmt == 3u16 && !sf.coords.is_empty() {
+        let xdev = (otf.read_u16_at(data, at + 6u64) ?? 0u16).to_u64()
+        let ydev = (otf.read_u16_at(data, at + 8u64) ?? 0u16).to_u64()
+        if xdev != 0u64 {
+            x += shp_device_var_delta(data, at + xdev, sf.gdef, sf.coords.view_of())
+        }
+        if ydev != 0u64 {
+            y += shp_device_var_delta(data, at + ydev, sf.gdef, sf.coords.view_of())
+        }
+    }
+    .Some((x, y))
+}
+
+priv fn shp_apply_gpos_lookup(
+    sf: ShpFace,
+    lt: LayoutTable,
+    mut buf: HbBuffer,
+    lm: ShpLookupMap,
+) {
+    let lk = match lt.lookup_list.get(lm.index) {
+        .Some(l) => l
+        .None => return
+    }
+    buf.idx = 0u64
+    while buf.idx < buf.len {
+        let start = buf.idx
+        let _ = shp_apply_gpos_at(sf, lt, lk, mut buf, lm, start, 0u64)
+        if buf.idx <= start {
+            buf.idx = start + 1u64
+        }
+    }
+}
+
+priv fn shp_apply_gpos_nested(
+    sf: ShpFace,
+    lt: LayoutTable,
+    mut buf: HbBuffer,
+    lm: ShpLookupMap,
+    lookup_index: u16,
+    pos: u64,
+    depth: u64,
+) -> bool {
+    if depth > 32u64 || pos >= buf.len { return false }
+    let lk = match lt.lookup_list.get(lookup_index) { .Some(l) => l, .None => return false }
+    let saved = buf.idx
+    buf.idx = pos
+    let ok = shp_apply_gpos_at(sf, lt, lk, mut buf, lm, pos, depth + 1u64)
+    buf.idx = saved
+    ok
+}
+
+priv fn shp_apply_gpos_at(
+    sf: ShpFace,
+    lt: LayoutTable,
+    lk: LayoutLookup,
+    mut buf: HbBuffer,
+    lm: ShpLookupMap,
+    pos: u64,
+    depth: u64,
+) -> bool {
+    if depth > 32u64 || pos >= buf.len { return false }
+    let cur = buf.info[pos]
+    if shp_skip_glyph(sf.gdef, lk.flag, lk.mark_filtering_set, cur, lm.auto_zwnj, lm.auto_zwj) {
+        return false
+    }
+    if !shp_glyph_active(cur, lm) {
+        return false
+    }
+    let si: u64 = 0u64
+    while si < lk.subtable_count.to_u64() {
+        let raw_off = match lk.subtable_offset(si.to_u16()) {
+            .Some(o) => o
+            .None => { si += 1u64; continue }
+        }
+        let (ltype, off) = if lk.lookup_type == 9u16 && lt.data.len() >= raw_off + 8u64 {
+            let ef = otf.read_u16_at(lt.data, raw_off) ?? 0u16
+            if ef == 1u16 {
+                let et = otf.read_u16_at(lt.data, raw_off + 2u64) ?? 0u16
+                let eo = otf.read_u32_at(lt.data, raw_off + 4u64) ?? 0u32
+                (et, raw_off + eo.to_u64())
+            } else {
+                (lk.lookup_type, raw_off)
+            }
+        } else {
+            (lk.lookup_type, raw_off)
+        }
+        let ok = if ltype == 1u16 {
+            shp_gpos_single(sf, lt.data, off, mut buf, pos)
+        } else if ltype == 2u16 {
+            shp_gpos_pair(sf, lt.data, lk, lm, off, mut buf, pos)
+        } else if ltype == 3u16 {
+            shp_gpos_cursive(sf, lt.data, lk, lm, off, mut buf, pos)
+        } else if ltype == 4u16 {
+            shp_gpos_mark_base(sf, lt.data, lk, lm, off, mut buf, pos)
+        } else if ltype == 5u16 {
+            shp_gpos_mark_lig(sf, lt.data, lk, lm, off, mut buf, pos)
+        } else if ltype == 6u16 {
+            shp_gpos_mark_mark(sf, lt.data, lk, lm, off, mut buf, pos)
+        } else if ltype == 7u16 {
+            shp_gpos_context(sf, lt, lk, lm, off, mut buf, pos, depth)
+        } else if ltype == 8u16 {
+            shp_gpos_chain_context(sf, lt, lk, lm, off, mut buf, pos, depth)
+        } else {
+            false
+        }
+        if ok {
+            return true
+        }
+        si += 1u64
+    }
+    false
+}
+
+priv fn shp_gpos_single(
+    sf: ShpFace,
+    data: [u8],
+    off: u64,
+    mut buf: HbBuffer,
+    pos: u64,
+) -> bool {
+    let fmt = match otf.read_u16_at(data, off) { .Some(v) => v, .None => return false }
+    let cov_off = match otf.read_u16_at(data, off + 2u64) { .Some(v) => v.to_u64(), .None => return false }
+    let cov = match parse_coverage(data, off + cov_off) { .Some(c) => c, .None => return false }
+    let gid = buf.info[pos].codepoint.to_u16()
+    let ci = match cov.index(gid) { .Some(i) => i, .None => return false }
+    let vfmt = match otf.read_u16_at(data, off + 4u64) { .Some(v) => v, .None => return false }
+    let v_at: u64 = if fmt == 1u16 {
+        off + 6u64
+    } else if fmt == 2u16 {
+        let count = match otf.read_u16_at(data, off + 6u64) { .Some(c) => c, .None => return false }
+        if ci >= count { return false }
+        off + 8u64 + ci.to_u64() * value_format_size(vfmt)
+    } else {
+        return false
+    }
+    let p = buf.pos[pos]
+    let _ = shp_apply_val_rec(data, off, v_at, vfmt, sf, shp_dir_is_horizontal(buf.direction), mut p)
+    buf.pos[pos] = p
+    true
+}
+
+priv fn shp_val_rec_is_empty(data: [u8], at: u64, fmt: u16) -> bool {
+    if fmt == 0u16 {
+        return true
+    }
+    let p = at
+    let i: u64 = 0u64
+    let sz = value_format_size(fmt)
+    while i < sz {
+        if (otf.read_u16_at(data, p + i) ?? 0u16) != 0u16 {
+            return false
+        }
+        i += 2u64
+    }
+    true
+}
+
+priv fn shp_gpos_pair(
+    sf: ShpFace,
+    data: [u8],
+    lk: LayoutLookup,
+    lm: ShpLookupMap,
+    off: u64,
+    mut buf: HbBuffer,
+    pos: u64,
+) -> bool {
+    let fmt = match otf.read_u16_at(data, off) { .Some(v) => v, .None => return false }
+    let cov_off = match otf.read_u16_at(data, off + 2u64) { .Some(v) => v.to_u64(), .None => return false }
+    let cov = match parse_coverage(data, off + cov_off) { .Some(c) => c, .None => return false }
+    let g1 = buf.info[pos].codepoint.to_u16()
+    let ci = match cov.index(g1) { .Some(i) => i, .None => return false }
+    let nxt = match shp_next_in(buf, pos + 1u64, sf.gdef, lk, lm) {
+        .Some(n) => n
+        .None => return false
+    }
+    let g2 = buf.info[nxt].codepoint.to_u16()
+    let vf1 = match otf.read_u16_at(data, off + 4u64) { .Some(v) => v, .None => return false }
+    let vf2 = match otf.read_u16_at(data, off + 6u64) { .Some(v) => v, .None => return false }
+    let s1 = value_format_size(vf1)
+    let s2 = value_format_size(vf2)
+    let horiz = shp_dir_is_horizontal(buf.direction)
+    if fmt == 1u16 {
+        let psc = match otf.read_u16_at(data, off + 8u64) { .Some(v) => v, .None => return false }
+        if ci >= psc { return false }
+        let pso = match otf.read_u16_at(data, off + 10u64 + ci.to_u64() * 2u64) { .Some(v) => v.to_u64(), .None => return false }
+        let ps_at = off + pso
+        let pv_count = match otf.read_u16_at(data, ps_at) { .Some(v) => v.to_u64(), .None => return false }
+        let stride = 2u64 + s1 + s2
+        // Binary search PairValueRecords by secondGlyph.
+        let found: i64 = loop (lo: u64 = 0u64, hi: u64 = pv_count) {
+            if lo >= hi { break -1i64 }
+            let mid = lo + (hi - lo) / 2u64
+            let sg = otf.read_u16_at(data, ps_at + 2u64 + mid * stride) ?? 0xFFFFu16
+            if g2 < sg { continue(lo, mid) }
+            else if g2 > sg { continue(mid + 1u64, hi) }
+            else { break mid.to_i64() }
+        }
+        if found < 0i64 {
+            return false
+        }
+        let rec_at = ps_at + 2u64 + found.to_u64() * stride + 2u64
+        let has_r1 = !shp_val_rec_is_empty(data, rec_at, vf1)
+        let has_r2 = !shp_val_rec_is_empty(data, rec_at + s1, vf2)
+        let p1 = buf.pos[pos]
+        let f1 = if has_r1 { shp_apply_val_rec(data, off, rec_at, vf1, sf, horiz, mut p1) } else { false }
+        buf.pos[pos] = p1
+        let p2 = buf.pos[nxt]
+        let f2 = if has_r2 { shp_apply_val_rec(data, off, rec_at + s1, vf2, sf, horiz, mut p2) } else { false }
+        buf.pos[nxt] = p2
+        if f1 || f2 {
+            buf.unsafe_to_break(pos, nxt + 1u64)
+        }
+        if has_r2 {
+            buf.idx = nxt + 1u64
+            buf.unsafe_to_break(pos, nxt + 1u64)
+        } else {
+            buf.idx = nxt
+        }
+        true
+    } else if fmt == 2u16 {
+        let cd1_off = match otf.read_u16_at(data, off + 8u64) { .Some(v) => v.to_u64(), .None => return false }
+        let cd2_off = match otf.read_u16_at(data, off + 10u64) { .Some(v) => v.to_u64(), .None => return false }
+        let c1_count = match otf.read_u16_at(data, off + 12u64) { .Some(v) => v.to_u64(), .None => return false }
+        let c2_count = match otf.read_u16_at(data, off + 14u64) { .Some(v) => v.to_u64(), .None => return false }
+        let cd1 = match parse_class_def(data, off + cd1_off) { .Some(c) => c, .None => return false }
+        let cd2 = match parse_class_def(data, off + cd2_off) { .Some(c) => c, .None => return false }
+        let k1 = cd1.class_of(g1).to_u64()
+        let k2 = cd2.class_of(g2).to_u64()
+        if k1 >= c1_count || k2 >= c2_count {
+            return false
+        }
+        let rec_at = off + 16u64 + (k1 * c2_count + k2) * (s1 + s2)
+        let has_r1 = !shp_val_rec_is_empty(data, rec_at, vf1)
+        let has_r2 = !shp_val_rec_is_empty(data, rec_at + s1, vf2)
+        let p1 = buf.pos[pos]
+        let f1 = if has_r1 { shp_apply_val_rec(data, off, rec_at, vf1, sf, horiz, mut p1) } else { false }
+        buf.pos[pos] = p1
+        let p2 = buf.pos[nxt]
+        let f2 = if has_r2 { shp_apply_val_rec(data, off, rec_at + s1, vf2, sf, horiz, mut p2) } else { false }
+        buf.pos[nxt] = p2
+        if f1 || f2 {
+            buf.unsafe_to_break(pos, nxt + 1u64)
+        }
+        if has_r2 {
+            buf.idx = nxt + 1u64
+            buf.unsafe_to_break(pos, nxt + 1u64)
+        } else {
+            buf.idx = nxt
+        }
+        true
+    } else {
+        false
+    }
+}
+
+priv fn shp_gpos_cursive(
+    sf: ShpFace,
+    data: [u8],
+    lk: LayoutLookup,
+    lm: ShpLookupMap,
+    off: u64,
+    mut buf: HbBuffer,
+    pos: u64,
+) -> bool {
+    let fmt = match otf.read_u16_at(data, off) { .Some(v) => v, .None => return false }
+    if fmt != 1u16 { return false }
+    let cov_off = match otf.read_u16_at(data, off + 2u64) { .Some(v) => v.to_u64(), .None => return false }
+    let cov = match parse_coverage(data, off + cov_off) { .Some(c) => c, .None => return false }
+    let g_this = buf.info[pos].codepoint.to_u16()
+    let ci_this = match cov.index(g_this) { .Some(i) => i, .None => return false }
+    let count = match otf.read_u16_at(data, off + 4u64) { .Some(v) => v, .None => return false }
+    if ci_this >= count { return false }
+    let entry_off = match otf.read_u16_at(data, off + 6u64 + ci_this.to_u64() * 4u64) { .Some(v) => v.to_u64(), .None => return false }
+    if entry_off == 0u64 { return false }
+    let prev = match shp_prev_in(buf, pos, sf.gdef, lk, lm) { .Some(p) => p, .None => return false }
+    let g_prev = buf.info[prev].codepoint.to_u16()
+    let ci_prev = match cov.index(g_prev) { .Some(i) => i, .None => return false }
+    if ci_prev >= count { return false }
+    let exit_off = match otf.read_u16_at(data, off + 6u64 + ci_prev.to_u64() * 4u64 + 2u64) { .Some(v) => v.to_u64(), .None => return false }
+    if exit_off == 0u64 { return false }
+    let (exit_x, exit_y) = match shp_parse_anchor_var(data, off + exit_off, sf) { .Some(a) => a, .None => return false }
+    let (entry_x, entry_y) = match shp_parse_anchor_var(data, off + entry_off, sf) { .Some(a) => a, .None => return false }
+    buf.unsafe_to_break(prev, pos + 1u64)
+    buf.scratch_flags = buf.scratch_flags | SHP_SCRATCH_HAS_GPOS_ATTACHMENT
+    let p_prev = buf.pos[prev]
+    let p_this = buf.pos[pos]
+    let rtl = (lk.flag & LOOKUP_FLAG_RIGHT_TO_LEFT) != 0u16
+    if buf.direction == SHP_DIR_LTR {
+        p_prev.x_advance = exit_x + p_prev.x_offset
+        let d = entry_x + p_this.x_offset
+        p_this.x_advance -= d
+        p_this.x_offset -= d
+    } else if buf.direction == SHP_DIR_RTL {
+        let d = exit_x + p_prev.x_offset
+        p_prev.x_advance -= d
+        p_prev.x_offset -= d
+        p_this.x_advance = entry_x + p_this.x_offset
+    }
+    let child = pos
+    let parent = prev
+    let x_diff = entry_x - exit_x
+    let y_diff = entry_y - exit_y
+    if rtl {
+        child = prev
+        parent = pos
+        let _ = x_diff
+        let pc = buf.pos[child]
+        if shp_dir_is_horizontal(buf.direction) {
+            pc.y_offset += entry_y - exit_y
+        }
+        pc.set_attach_type(SHP_ATTACH_CURSIVE)
+        pc.set_attach_chain((parent.to_i64() - child.to_i64()).to_i16())
+        buf.pos[child] = pc
+    } else {
+        if shp_dir_is_horizontal(buf.direction) {
+            p_this.y_offset += exit_y - entry_y
+            let _ = y_diff
+        }
+        p_this.set_attach_type(SHP_ATTACH_CURSIVE)
+        p_this.set_attach_chain((parent.to_i64() - child.to_i64()).to_i16())
+        buf.pos[prev] = p_prev
+        buf.pos[pos] = p_this
+    }
+    if rtl {
+        buf.pos[prev] = p_prev
+        buf.pos[pos] = p_this
+    }
+    true
+}
+
+priv fn shp_gpos_mark_base(
+    sf: ShpFace,
+    data: [u8],
+    lk: LayoutLookup,
+    lm: ShpLookupMap,
+    off: u64,
+    mut buf: HbBuffer,
+    pos: u64,
+) -> bool {
+    let fmt = match otf.read_u16_at(data, off) { .Some(v) => v, .None => return false }
+    if fmt != 1u16 { return false }
+    let mcov_off = match otf.read_u16_at(data, off + 2u64) { .Some(v) => v.to_u64(), .None => return false }
+    let bcov_off = match otf.read_u16_at(data, off + 4u64) { .Some(v) => v.to_u64(), .None => return false }
+    let cls_count = match otf.read_u16_at(data, off + 6u64) { .Some(v) => v.to_u64(), .None => return false }
+    let ma_off = match otf.read_u16_at(data, off + 8u64) { .Some(v) => v.to_u64(), .None => return false }
+    let ba_off = match otf.read_u16_at(data, off + 10u64) { .Some(v) => v.to_u64(), .None => return false }
+    let mcov = match parse_coverage(data, off + mcov_off) { .Some(c) => c, .None => return false }
+    let mi = match mcov.index(buf.info[pos].codepoint.to_u16()) { .Some(i) => i, .None => return false }
+    // Search backward skipping marks (and ligatures if not base) for a base glyph.
+    let base_idx_opt: Option<u64> = .None
+    let k = pos
+    while k > 0u64 {
+        k -= 1u64
+        let gi = buf.info[k]
+        if gi.is_hidden() { continue }
+        if gi.is_mark() { continue }
+        if (lk.flag & LOOKUP_FLAG_IGNORE_BASE_GLYPHS) != 0u16 && gi.is_base_glyph() { continue }
+        if (lk.flag & LOOKUP_FLAG_IGNORE_LIGATURES) != 0u16 && gi.is_ligature() { continue }
+        base_idx_opt = .Some(k)
+        break
+    }
+    let bi = match base_idx_opt { .Some(i) => i, .None => return false }
+    let bcov = match parse_coverage(data, off + bcov_off) { .Some(c) => c, .None => return false }
+    let bci = match bcov.index(buf.info[bi].codepoint.to_u16()) { .Some(i) => i, .None => return false }
+    let ma_at = off + ma_off
+    let mcount = match otf.read_u16_at(data, ma_at) { .Some(v) => v, .None => return false }
+    if mi >= mcount { return false }
+    let mrec_at = ma_at + 2u64 + mi.to_u64() * 4u64
+    let mcls = match otf.read_u16_at(data, mrec_at) { .Some(v) => v.to_u64(), .None => return false }
+    if mcls >= cls_count { return false }
+    let manch_off = match otf.read_u16_at(data, mrec_at + 2u64) { .Some(v) => v.to_u64(), .None => return false }
+    if manch_off == 0u64 { return false }
+    let ba_at = off + ba_off
+    let bcount = match otf.read_u16_at(data, ba_at) { .Some(v) => v, .None => return false }
+    if bci >= bcount { return false }
+    let banch_off = match otf.read_u16_at(data, ba_at + 2u64 + (bci.to_u64() * cls_count + mcls) * 2u64) { .Some(v) => v.to_u64(), .None => return false }
+    if banch_off == 0u64 { return false }
+    let (mx, my) = match shp_parse_anchor_var(data, ma_at + manch_off, sf) { .Some(a) => a, .None => return false }
+    let (bx, by) = match shp_parse_anchor_var(data, ba_at + banch_off, sf) { .Some(a) => a, .None => return false }
+    let _ = lm
+    buf.unsafe_to_break(bi, pos + 1u64)
+    buf.scratch_flags = buf.scratch_flags | SHP_SCRATCH_HAS_GPOS_ATTACHMENT
+    let p = buf.pos[pos]
+    p.x_offset = bx - mx
+    p.y_offset = by - my
+    p.set_attach_type(SHP_ATTACH_MARK)
+    p.set_attach_chain((bi.to_i64() - pos.to_i64()).to_i16())
+    buf.pos[pos] = p
+    true
+}
+
+priv fn shp_gpos_mark_lig(
+    sf: ShpFace,
+    data: [u8],
+    lk: LayoutLookup,
+    lm: ShpLookupMap,
+    off: u64,
+    mut buf: HbBuffer,
+    pos: u64,
+) -> bool {
+    let fmt = match otf.read_u16_at(data, off) { .Some(v) => v, .None => return false }
+    if fmt != 1u16 { return false }
+    let mcov_off = match otf.read_u16_at(data, off + 2u64) { .Some(v) => v.to_u64(), .None => return false }
+    let lcov_off = match otf.read_u16_at(data, off + 4u64) { .Some(v) => v.to_u64(), .None => return false }
+    let cls_count = match otf.read_u16_at(data, off + 6u64) { .Some(v) => v.to_u64(), .None => return false }
+    let ma_off = match otf.read_u16_at(data, off + 8u64) { .Some(v) => v.to_u64(), .None => return false }
+    let la_off = match otf.read_u16_at(data, off + 10u64) { .Some(v) => v.to_u64(), .None => return false }
+    let mcov = match parse_coverage(data, off + mcov_off) { .Some(c) => c, .None => return false }
+    let mi = match mcov.index(buf.info[pos].codepoint.to_u16()) { .Some(i) => i, .None => return false }
+    let lig_idx_opt: Option<u64> = .None
+    let k = pos
+    while k > 0u64 {
+        k -= 1u64
+        let gi = buf.info[k]
+        if gi.is_hidden() || gi.is_mark() { continue }
+        if (lk.flag & LOOKUP_FLAG_IGNORE_LIGATURES) != 0u16 && gi.is_ligature() { continue }
+        lig_idx_opt = .Some(k)
+        break
+    }
+    let li = match lig_idx_opt { .Some(i) => i, .None => return false }
+    let lcov = match parse_coverage(data, off + lcov_off) { .Some(c) => c, .None => return false }
+    let lci = match lcov.index(buf.info[li].codepoint.to_u16()) { .Some(i) => i, .None => return false }
+    let ma_at = off + ma_off
+    let mcount = match otf.read_u16_at(data, ma_at) { .Some(v) => v, .None => return false }
+    if mi >= mcount { return false }
+    let mrec_at = ma_at + 2u64 + mi.to_u64() * 4u64
+    let mcls = match otf.read_u16_at(data, mrec_at) { .Some(v) => v.to_u64(), .None => return false }
+    if mcls >= cls_count { return false }
+    let manch_off = match otf.read_u16_at(data, mrec_at + 2u64) { .Some(v) => v.to_u64(), .None => return false }
+    if manch_off == 0u64 { return false }
+    let la_at = off + la_off
+    let lcount = match otf.read_u16_at(data, la_at) { .Some(v) => v, .None => return false }
+    if lci >= lcount { return false }
+    let lig_attach_off = match otf.read_u16_at(data, la_at + 2u64 + lci.to_u64() * 2u64) { .Some(v) => v.to_u64(), .None => return false }
+    let lig_attach_at = la_at + lig_attach_off
+    let comp_count = match otf.read_u16_at(data, lig_attach_at) { .Some(v) => v.to_u64(), .None => return false }
+    if comp_count == 0u64 { return false }
+    let comp_idx: u64 = 0u64
+    let m_info = buf.info[pos]
+    let l_info = buf.info[li]
+    if l_info.lig_id() != 0u8 && m_info.lig_id() == l_info.lig_id() && m_info.lig_comp() > 0u8 {
+        let c = (m_info.lig_comp() - 1u8).to_u64()
+        comp_idx = if c < comp_count { c } else { comp_count - 1u64 }
+    } else {
+        comp_idx = comp_count - 1u64
+    }
+    let anch_off = match otf.read_u16_at(data, lig_attach_at + 2u64 + (comp_idx * cls_count + mcls) * 2u64) { .Some(v) => v.to_u64(), .None => return false }
+    if anch_off == 0u64 { return false }
+    let (mx, my) = match shp_parse_anchor_var(data, ma_at + manch_off, sf) { .Some(a) => a, .None => return false }
+    let (lx, ly) = match shp_parse_anchor_var(data, lig_attach_at + anch_off, sf) { .Some(a) => a, .None => return false }
+    let _ = lm
+    buf.unsafe_to_break(li, pos + 1u64)
+    buf.scratch_flags = buf.scratch_flags | SHP_SCRATCH_HAS_GPOS_ATTACHMENT
+    let p = buf.pos[pos]
+    p.x_offset = lx - mx
+    p.y_offset = ly - my
+    p.set_attach_type(SHP_ATTACH_MARK)
+    p.set_attach_chain((li.to_i64() - pos.to_i64()).to_i16())
+    buf.pos[pos] = p
+    true
+}
+
+priv fn shp_gpos_mark_mark(
+    sf: ShpFace,
+    data: [u8],
+    lk: LayoutLookup,
+    lm: ShpLookupMap,
+    off: u64,
+    mut buf: HbBuffer,
+    pos: u64,
+) -> bool {
+    let fmt = match otf.read_u16_at(data, off) { .Some(v) => v, .None => return false }
+    if fmt != 1u16 { return false }
+    let m1cov_off = match otf.read_u16_at(data, off + 2u64) { .Some(v) => v.to_u64(), .None => return false }
+    let m2cov_off = match otf.read_u16_at(data, off + 4u64) { .Some(v) => v.to_u64(), .None => return false }
+    let cls_count = match otf.read_u16_at(data, off + 6u64) { .Some(v) => v.to_u64(), .None => return false }
+    let m1a_off = match otf.read_u16_at(data, off + 8u64) { .Some(v) => v.to_u64(), .None => return false }
+    let m2a_off = match otf.read_u16_at(data, off + 10u64) { .Some(v) => v.to_u64(), .None => return false }
+    let m1cov = match parse_coverage(data, off + m1cov_off) { .Some(c) => c, .None => return false }
+    let m1i = match m1cov.index(buf.info[pos].codepoint.to_u16()) { .Some(i) => i, .None => return false }
+    let prev = match shp_prev_in(buf, pos, sf.gdef, lk, lm) { .Some(p) => p, .None => return false }
+    if !buf.info[prev].is_mark() { return false }
+    let m2cov = match parse_coverage(data, off + m2cov_off) { .Some(c) => c, .None => return false }
+    let m2i = match m2cov.index(buf.info[prev].codepoint.to_u16()) { .Some(i) => i, .None => return false }
+    let m1a_at = off + m1a_off
+    let m1count = match otf.read_u16_at(data, m1a_at) { .Some(v) => v, .None => return false }
+    if m1i >= m1count { return false }
+    let m1rec = m1a_at + 2u64 + m1i.to_u64() * 4u64
+    let m1cls = match otf.read_u16_at(data, m1rec) { .Some(v) => v.to_u64(), .None => return false }
+    if m1cls >= cls_count { return false }
+    let m1anch_off = match otf.read_u16_at(data, m1rec + 2u64) { .Some(v) => v.to_u64(), .None => return false }
+    if m1anch_off == 0u64 { return false }
+    let m2a_at = off + m2a_off
+    let m2count = match otf.read_u16_at(data, m2a_at) { .Some(v) => v, .None => return false }
+    if m2i >= m2count { return false }
+    let m2anch_off = match otf.read_u16_at(data, m2a_at + 2u64 + (m2i.to_u64() * cls_count + m1cls) * 2u64) { .Some(v) => v.to_u64(), .None => return false }
+    if m2anch_off == 0u64 { return false }
+    let (m1x, m1y) = match shp_parse_anchor_var(data, m1a_at + m1anch_off, sf) { .Some(a) => a, .None => return false }
+    let (m2x, m2y) = match shp_parse_anchor_var(data, m2a_at + m2anch_off, sf) { .Some(a) => a, .None => return false }
+    buf.unsafe_to_break(prev, pos + 1u64)
+    buf.scratch_flags = buf.scratch_flags | SHP_SCRATCH_HAS_GPOS_ATTACHMENT
+    let p = buf.pos[pos]
+    p.x_offset = m2x - m1x
+    p.y_offset = m2y - m1y
+    p.set_attach_type(SHP_ATTACH_MARK)
+    p.set_attach_chain((prev.to_i64() - pos.to_i64()).to_i16())
+    buf.pos[pos] = p
+    true
+}
+
+priv fn shp_apply_nested_gpos_records(
+    sf: ShpFace,
+    lt: LayoutTable,
+    mut buf: HbBuffer,
+    lm: ShpLookupMap,
+    positions: [u64],
+    records_at: u64,
+    rec_count: u64,
+    depth: u64,
+) {
+    let i: u64 = 0u64
+    while i < rec_count {
+        let seq_idx = match otf.read_u16_at(lt.data, records_at + i * 4u64) { .Some(v) => v.to_u64(), .None => return }
+        let lk_idx = match otf.read_u16_at(lt.data, records_at + i * 4u64 + 2u64) { .Some(v) => v, .None => return }
+        if seq_idx < positions.len() {
+            let _ = shp_apply_gpos_nested(sf, lt, mut buf, lm, lk_idx, positions[seq_idx], depth)
+        }
+        i += 1u64
+    }
+}
+
+priv fn shp_gpos_context(
+    sf: ShpFace,
+    lt: LayoutTable,
+    lk: LayoutLookup,
+    lm: ShpLookupMap,
+    off: u64,
+    mut buf: HbBuffer,
+    pos: u64,
+    depth: u64,
+) -> bool {
+    let data = lt.data
+    let fmt = match otf.read_u16_at(data, off) { .Some(v) => v, .None => return false }
+    let gid = buf.info[pos].codepoint.to_u16()
+    if fmt == 3u16 {
+        let gcount = match otf.read_u16_at(data, off + 2u64) { .Some(v) => v.to_u64(), .None => return false }
+        let lcount = match otf.read_u16_at(data, off + 4u64) { .Some(v) => v.to_u64(), .None => return false }
+        if gcount == 0u64 { return false }
+        let cov0_off = match otf.read_u16_at(data, off + 6u64) { .Some(v) => v.to_u64(), .None => return false }
+        let cov0 = match parse_coverage(data, off + cov0_off) { .Some(c) => c, .None => return false }
+        if !cov0.contains(gid) { return false }
+        if shp_match_input(data, buf, pos, sf.gdef, lk, lm, gcount - 1u64, 2u8, off + 8u64, 0u64, off) is .Some(positions) {
+            let end_p = positions[positions.len() - 1u64] + 1u64
+            buf.unsafe_to_break(pos, end_p)
+            shp_apply_nested_gpos_records(sf, lt, mut buf, lm, positions.view_of(), off + 6u64 + gcount * 2u64, lcount, depth)
+            buf.idx = end_p
+            return true
+        }
+        false
+    } else if fmt == 1u16 || fmt == 2u16 {
+        let cov_off = match otf.read_u16_at(data, off + 2u64) { .Some(v) => v.to_u64(), .None => return false }
+        let cov = match parse_coverage(data, off + cov_off) { .Some(c) => c, .None => return false }
+        let (set_idx, cd_off, sc_at): (u16, u64, u64) = if fmt == 1u16 {
+            let ci = match cov.index(gid) { .Some(i) => i, .None => return false }
+            (ci, 0u64, off + 4u64)
+        } else {
+            if !cov.contains(gid) { return false }
+            let cd_o = match otf.read_u16_at(data, off + 4u64) { .Some(v) => off + v.to_u64(), .None => return false }
+            let cd = match parse_class_def(data, cd_o) { .Some(c) => c, .None => return false }
+            (cd.class_of(gid), cd_o, off + 6u64)
+        }
+        let sc = match otf.read_u16_at(data, sc_at) { .Some(v) => v, .None => return false }
+        if set_idx >= sc { return false }
+        let so = match otf.read_u16_at(data, sc_at + 2u64 + set_idx.to_u64() * 2u64) { .Some(v) => v.to_u64(), .None => return false }
+        if so == 0u64 { return false }
+        let rs = off + so
+        let rc = match otf.read_u16_at(data, rs) { .Some(v) => v.to_u64(), .None => return false }
+        let kind: u8 = if fmt == 1u16 { 0u8 } else { 1u8 }
+        let ri: u64 = 0u64
+        while ri < rc {
+            let ro = match otf.read_u16_at(data, rs + 2u64 + ri * 2u64) { .Some(v) => v.to_u64(), .None => return false }
+            let rule = rs + ro
+            let gcount = match otf.read_u16_at(data, rule) { .Some(v) => v.to_u64(), .None => return false }
+            let lcount = match otf.read_u16_at(data, rule + 2u64) { .Some(v) => v.to_u64(), .None => return false }
+            if gcount == 0u64 { ri += 1u64; continue }
+            if shp_match_input(data, buf, pos, sf.gdef, lk, lm, gcount - 1u64, kind, rule + 4u64, cd_off, 0u64) is .Some(positions) {
+                let end_p = positions[positions.len() - 1u64] + 1u64
+                buf.unsafe_to_break(pos, end_p)
+                let rec_at = rule + 4u64 + (gcount - 1u64) * 2u64
+                shp_apply_nested_gpos_records(sf, lt, mut buf, lm, positions.view_of(), rec_at, lcount, depth)
+                buf.idx = end_p
+                return true
+            }
+            ri += 1u64
+        }
+        false
+    } else {
+        false
+    }
+}
+
+priv fn shp_gpos_chain_context(
+    sf: ShpFace,
+    lt: LayoutTable,
+    lk: LayoutLookup,
+    lm: ShpLookupMap,
+    off: u64,
+    mut buf: HbBuffer,
+    pos: u64,
+    depth: u64,
+) -> bool {
+    let data = lt.data
+    let fmt = match otf.read_u16_at(data, off) { .Some(v) => v, .None => return false }
+    let gid = buf.info[pos].codepoint.to_u16()
+    if fmt == 3u16 {
+        let bt_count = match otf.read_u16_at(data, off + 2u64) { .Some(v) => v.to_u64(), .None => return false }
+        let at_in = off + 4u64 + bt_count * 2u64
+        let in_count = match otf.read_u16_at(data, at_in) { .Some(v) => v.to_u64(), .None => return false }
+        if in_count == 0u64 { return false }
+        let cov0_off = match otf.read_u16_at(data, at_in + 2u64) { .Some(v) => v.to_u64(), .None => return false }
+        let cov0 = match parse_coverage(data, off + cov0_off) { .Some(c) => c, .None => return false }
+        if !cov0.contains(gid) { return false }
+        let at_la = at_in + 2u64 + in_count * 2u64
+        let la_count = match otf.read_u16_at(data, at_la) { .Some(v) => v.to_u64(), .None => return false }
+        let at_rec = at_la + 2u64 + la_count * 2u64
+        let rec_count = match otf.read_u16_at(data, at_rec) { .Some(v) => v.to_u64(), .None => return false }
+        let bt_pos = match shp_match_backtrack(data, buf, pos, sf.gdef, lk, lm, bt_count, 2u8, off + 4u64, 0u64, off, false) { .Some(p) => p, .None => return false }
+        let positions = match shp_match_input(data, buf, pos, sf.gdef, lk, lm, in_count - 1u64, 2u8, at_in + 4u64, 0u64, off) { .Some(ps) => ps, .None => return false }
+        let in_end = positions[positions.len() - 1u64]
+        let la_end = match shp_match_lookahead(data, buf, in_end, sf.gdef, lk, lm, la_count, 2u8, at_la + 2u64, 0u64, off) { .Some(p) => p, .None => return false }
+        if bt_count > 0u64 { buf.unsafe_to_break(bt_pos, pos + 1u64) }
+        buf.unsafe_to_break(pos, la_end + 1u64)
+        shp_apply_nested_gpos_records(sf, lt, mut buf, lm, positions.view_of(), at_rec + 2u64, rec_count, depth)
+        buf.idx = in_end + 1u64
+        true
+    } else if fmt == 1u16 || fmt == 2u16 {
+        let cov_off = match otf.read_u16_at(data, off + 2u64) { .Some(v) => v.to_u64(), .None => return false }
+        let cov = match parse_coverage(data, off + cov_off) { .Some(c) => c, .None => return false }
+        let (set_idx, bt_cd_off, in_cd_off, la_cd_off, sc_at): (u16, u64, u64, u64, u64) = if fmt == 1u16 {
+            let ci = match cov.index(gid) { .Some(i) => i, .None => return false }
+            (ci, 0u64, 0u64, 0u64, off + 4u64)
+        } else {
+            if !cov.contains(gid) { return false }
+            let bcd = match otf.read_u16_at(data, off + 4u64) { .Some(v) => off + v.to_u64(), .None => return false }
+            let icd = match otf.read_u16_at(data, off + 6u64) { .Some(v) => off + v.to_u64(), .None => return false }
+            let lcd = match otf.read_u16_at(data, off + 8u64) { .Some(v) => off + v.to_u64(), .None => return false }
+            let cd = match parse_class_def(data, icd) { .Some(c) => c, .None => return false }
+            (cd.class_of(gid), bcd, icd, lcd, off + 10u64)
+        }
+        let sc = match otf.read_u16_at(data, sc_at) { .Some(v) => v, .None => return false }
+        if set_idx >= sc { return false }
+        let so = match otf.read_u16_at(data, sc_at + 2u64 + set_idx.to_u64() * 2u64) { .Some(v) => v.to_u64(), .None => return false }
+        if so == 0u64 { return false }
+        let rs = off + so
+        let rc = match otf.read_u16_at(data, rs) { .Some(v) => v.to_u64(), .None => return false }
+        let kind: u8 = if fmt == 1u16 { 0u8 } else { 1u8 }
+        let ri: u64 = 0u64
+        while ri < rc {
+            let ro = match otf.read_u16_at(data, rs + 2u64 + ri * 2u64) { .Some(v) => v.to_u64(), .None => return false }
+            let rule = rs + ro
+            let bt_count = match otf.read_u16_at(data, rule) { .Some(v) => v.to_u64(), .None => return false }
+            let at_in = rule + 2u64 + bt_count * 2u64
+            let in_count = match otf.read_u16_at(data, at_in) { .Some(v) => v.to_u64(), .None => return false }
+            if in_count == 0u64 { ri += 1u64; continue }
+            let at_la = at_in + 2u64 + (in_count - 1u64) * 2u64
+            let la_count = match otf.read_u16_at(data, at_la) { .Some(v) => v.to_u64(), .None => return false }
+            let at_rec = at_la + 2u64 + la_count * 2u64
+            let rec_count = match otf.read_u16_at(data, at_rec) { .Some(v) => v.to_u64(), .None => return false }
+            if shp_match_backtrack(data, buf, pos, sf.gdef, lk, lm, bt_count, kind, rule + 2u64, bt_cd_off, off, false) is .Some(bt_pos) {
+                if shp_match_input(data, buf, pos, sf.gdef, lk, lm, in_count - 1u64, kind, at_in + 2u64, in_cd_off, off) is .Some(positions) {
+                    let in_end = positions[positions.len() - 1u64]
+                    if shp_match_lookahead(data, buf, in_end, sf.gdef, lk, lm, la_count, kind, at_la + 2u64, la_cd_off, off) is .Some(la_end) {
+                        if bt_count > 0u64 { buf.unsafe_to_break(bt_pos, pos + 1u64) }
+                        buf.unsafe_to_break(pos, la_end + 1u64)
+                        shp_apply_nested_gpos_records(sf, lt, mut buf, lm, positions.view_of(), at_rec + 2u64, rec_count, depth)
+                        buf.idx = in_end + 1u64
+                        return true
+                    }
+                }
+            }
+            ri += 1u64
+        }
+        false
+    } else {
+        false
+    }
+}
+
+priv fn shp_apply_legacy_kern_buf(sf: ShpFace, mut buf: HbBuffer, kern_mask: u32) {
+    let kt = match sf.face.kern_table() {
+        .Some(t) => t
+        .None => return
+    }
+    if buf.len < 2u64 || !shp_dir_is_horizontal(buf.direction) {
+        return
+    }
+    let i: u64 = 0u64
+    while i + 1u64 < buf.len {
+        let g1 = buf.info[i].codepoint.to_u16()
+        let g2 = buf.info[i + 1u64].codepoint.to_u16()
+        if (buf.info[i].mask & kern_mask) != 0u32 && (buf.info[i + 1u64].mask & kern_mask) != 0u32 {
+            let delta = legacy_kern_value(kt, g1, g2).to_i32()
+            if delta != 0i32 {
+                // HarfBuzz splits legacy kern evenly across left and right glyphs.
+                let k1 = delta / 2i32
+                let k2 = delta - k1
+                let p1 = buf.pos[i]
+                let p2 = buf.pos[i + 1u64]
+                p1.x_advance += k1
+                p2.x_offset += k2
+                p2.x_advance += k2
+                buf.pos[i] = p1
+                buf.pos[i + 1u64] = p2
+                buf.unsafe_to_break(i, i + 2u64)
+            }
+        }
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top-level HarfBuzz-compatible shape_buffer entrypoint
+// ---------------------------------------------------------------------------
+
+priv fn shp_collect_features(
+    sf: ShpFace,
+    target_dir: u8,
+    script: u32,
+    lang: str,
+    user_features: [Feature],
+) -> ShpOtMap {
+    let mb = ShpOtMapBuilder.new(sf, script, lang)
+    mb.enable_feature(SHP_TAG_RVRN, SHP_FEAT_NONE, 1u32)
+    mb.add_gsub_pause(SHP_PAUSE_NONE)
+    if target_dir == SHP_DIR_LTR {
+        mb.enable_feature(SHP_TAG_LTRA, SHP_FEAT_NONE, 1u32)
+        mb.enable_feature(SHP_TAG_LTRM, SHP_FEAT_NONE, 1u32)
+    } else if target_dir == SHP_DIR_RTL {
+        mb.enable_feature(SHP_TAG_RTLA, SHP_FEAT_NONE, 1u32)
+        mb.add_feature(SHP_TAG_RTLM, SHP_FEAT_NONE, 1u32)
+    }
+    mb.add_feature(SHP_TAG_FRAC, SHP_FEAT_NONE, 1u32)
+    mb.add_feature(SHP_TAG_NUMR, SHP_FEAT_NONE, 1u32)
+    mb.add_feature(SHP_TAG_DNOM, SHP_FEAT_NONE, 1u32)
+    mb.enable_feature(SHP_TAG_RAND, SHP_FEAT_RANDOM, SHP_OT_MAX_VALUE)
+    mb.enable_feature(SHP_TAG_TRAK, SHP_FEAT_HAS_FALLBACK, 1u32)
+    if shp_is_arabic_shaper_script(script) {
+        shp_arabic_collect_features(mut mb, script)
+    }
+    let common: [u32; 7] = [
+        SHP_TAG_ABVM,
+        SHP_TAG_BLWM,
+        TAG_CCMP,
+        TAG_LOCL,
+        SHP_TAG_MARK,
+        SHP_TAG_MKMK,
+        SHP_TAG_RLIG,
+    ]
+    let ci: u64 = 0u64
+    while ci < 7u64 {
+        let f = common[ci]
+        let flags: u32 = if f == SHP_TAG_MARK || f == SHP_TAG_MKMK {
+            SHP_FEAT_GLOBAL_MANUAL_JOINERS
+        } else {
+            SHP_FEAT_GLOBAL
+        }
+        mb.enable_feature(f, flags, 1u32)
+        ci += 1u64
+    }
+    if shp_dir_is_horizontal(target_dir) {
+        let horiz: [u32; 7] = [
+            SHP_TAG_CALT,
+            SHP_TAG_CLIG,
+            SHP_TAG_CURS,
+            SHP_TAG_DIST,
+            SHP_TAG_KERN,
+            SHP_TAG_LIGA,
+            SHP_TAG_RCLT,
+        ]
+        let hi: u64 = 0u64
+        while hi < 7u64 {
+            let f = horiz[hi]
+            let flags: u32 = if f == SHP_TAG_KERN {
+                SHP_FEAT_GLOBAL_HAS_FALLBACK
+            } else {
+                SHP_FEAT_GLOBAL
+            }
+            mb.enable_feature(f, flags, 1u32)
+            hi += 1u64
+        }
+    } else {
+        mb.enable_feature(SHP_TAG_VERT, SHP_FEAT_GLOBAL, 1u32)
+        mb.enable_feature(SHP_TAG_VRT2, SHP_FEAT_GLOBAL, 1u32)
+    }
+    // User features (may be global or range-scoped).
+    for uf in user_features {
+        let is_global = uf.start == 0u64 && (uf.end == 0u64 || uf.end >= 0xFFFFFFFFu64)
+        let fflags: u32 = if is_global { SHP_FEAT_GLOBAL } else { SHP_FEAT_NONE }
+        mb.add_feature(uf.tag, fflags, uf.value)
+    }
+    mb.compile(sf)
+}
+
+pub fn shp_shape_buffer(
+    sf: ShpFace,
+    mut buf: HbBuffer,
+    plan_script: u32,
+    plan_lang: str,
+    user_features: [Feature],
+) {
+    if buf.len == 0u64 {
+        return
+    }
+    buf.guess_segment_properties()
+    let target_dir = buf.direction
+    let eff_script = if plan_script != 0u32 { plan_script } else { buf.script }
+    let map = shp_collect_features(sf, target_dir, eff_script, plan_lang, user_features)
+    let gmask = map.global_mask
+
+    // 1. Initialize Unicode properties & form clusters.
+    buf.init_unicode_props()
+    shp_form_clusters(mut buf)
+
+    // 2. Ensure native direction (reverses RTL text to logical LTR? No:
+    //    For Arabic/Hebrew, native dir is RTL, so if input is RTL, stays RTL during GSUB!).
+    //    Actually in HarfBuzz: GSUB runs in **logical** order; GPOS runs in **visual** order!
+    //    So for RTL text with `target_dir == RTL`:
+    //      - GSUB runs with `buf` in logical order (0 = rightmost letter).
+    //      - Before GPOS, `buf.reverse()` puts it into visual order (0 = leftmost letter).
+    // 3. Apply masks: global mask + Arabic joining masks + user feature ranges.
+    buf.set_masks(gmask, 0xFFFFFFFFu32, 0u32, 0xFFFFFFFFu32)
+    if shp_is_arabic_shaper_script(eff_script) {
+        shp_arabic_setup_masks(mut buf, map)
+    }
+    for uf in user_features {
+        let (mask, shift) = map.get_mask(uf.tag)
+        if mask != 0u32 {
+            let cs = uf.start.to_u32()
+            let ce = shp_feature_end_u32(uf.end)
+            let val = (uf.value << shift) & mask
+            buf.set_masks(val, mask, cs, ce)
+        }
+    }
+
+    // 4. BiDi mirroring for RTL runs (only when font has mirrored glyph).
+    if shp_dir_is_backward(target_dir) {
+        let rtlm_mask = map.get_1_mask(SHP_TAG_RTLM)
+        let i: u64 = 0u64
+        while i < buf.len {
+            let info = buf.info[i]
+            if shp_mirrored(info.codepoint) is .Some(m) {
+                if sf.nominal_glyph(m).is_some() {
+                    info.codepoint = m
+                    buf.info[i] = info
+                    i += 1u64
+                    continue
+                }
+            }
+            if rtlm_mask != 0u32 {
+                info.mask = info.mask | rtlm_mask
+                buf.info[i] = info
+            }
+            i += 1u64
+        }
+    }
+
+    // 5. Normalize (decompose missing / reorder CCC / recompose available).
+    shp_normalize_buffer(sf, mut buf)
+
+    // 6. Map codepoints to glyph IDs (handling VS and REMOVE_DEFAULT_IGNORABLES).
+    shp_map_glyphs(sf, mut buf)
+
+    // 7. Assign glyph props from GDEF (or Unicode GC fallback).
+    shp_set_glyph_props(sf, mut buf)
+
+    let st = ShpGsubState { next_lig_id: 1u8 }
+    // Initialize HarfBuzz max_len / max_ops proportional to initial buffer length.
+    let ml = buf.len * SHP_MAX_LEN_FACTOR
+    buf.max_len = if ml > SHP_MAX_LEN_MIN { ml } else { SHP_MAX_LEN_MIN }
+    let mo = buf.len * SHP_MAX_OPS_FACTOR
+    buf.max_ops = (if mo > SHP_MAX_OPS_MIN { mo } else { SHP_MAX_OPS_MIN }).to_i64()
+    if sf.gsub is .Some(gsub_lt) {
+        let li: u64 = 0u64
+        while li < map.gsub_lookups.len() {
+            let lm = map.gsub_lookups[li]
+            shp_apply_gsub_lookup(sf, gsub_lt, mut buf, lm, mut st)
+            li += 1u64
+        }
+    }
+
+    // 9. Initialize positions with HVAR/VVAR-aware advances (in LOGICAL order!).
+    buf.clear_positions()
+    let horiz = shp_dir_is_horizontal(target_dir)
+    let pi: u64 = 0u64
+    while pi < buf.len {
+        let gid = buf.info[pi].codepoint.to_u16()
+        let p = HbGlyphPosition.zero()
+        if horiz {
+            p.x_advance = sf.glyph_h_advance(gid)
+        } else {
+            p.y_advance = sf.glyph_v_advance(gid)
+        }
+        buf.pos[pi] = p
+        pi += 1u64
+    }
+
+    // 10. Execute GPOS in OtMap stage/lookup order (LOGICAL order!).
+    let gpos_kern_found = map.get_feature_index(SHP_TBL_GPOS, SHP_TAG_KERN) >= 0i32
+    if sf.gpos is .Some(gpos_lt) {
+        let li: u64 = 0u64
+        while li < map.gpos_lookups.len() {
+            let lm = map.gpos_lookups[li]
+            shp_apply_gpos_lookup(sf, gpos_lt, mut buf, lm)
+            li += 1u64
+        }
+    }
+    if !gpos_kern_found {
+        let km = map.get_1_mask(SHP_TAG_KERN)
+        if km != 0u32 {
+            shp_apply_legacy_kern_buf(sf, mut buf, km)
+        }
+    }
+
+    // 11. Propagate attachment offsets & zero marks & fallback mark positioning.
+    if (buf.scratch_flags & SHP_SCRATCH_HAS_GPOS_ATTACHMENT) != 0u32 {
+        shp_propagate_attachment_offsets(mut buf)
+    }
+    if shp_zero_width_marks_by_script(eff_script) != 0u8 {
+        shp_zero_mark_widths_by_gdef(mut buf)
+    }
+    if shp_fallback_position_by_script(eff_script) {
+        shp_fallback_mark_positioning(sf, mut buf)
+    }
+    shp_fallback_spaces(sf, mut buf)
+
+    // 12. Reverse buffer into visual order AFTER GPOS when target_dir is backward.
+    if shp_dir_is_backward(target_dir) {
+        buf.reverse()
+    }
+
+    // 13. Hide / delete default ignorables AFTER reverse (exact HarfBuzz order).
+    shp_hide_default_ignorables(mut buf)
+}
+
+/// Convenience helper returning `ShapedGlyph` with flags for `shape` stage.
+@derive(Copy, Eq, Show)
+pub struct ShpFullGlyph {
+    pub glyph_id: u16
+    pub cluster: u32
+    pub flags: u32
+    pub x_advance: i32
+    pub y_advance: i32
+    pub x_offset: i32
+    pub y_offset: i32
+}
+
+pub fn shape_full(
+    face: otf.Face,
+    coords: [i16],
+    text: str,
+    dir: u8,
+    script: u32,
+    buffer_script: u32,
+    lang: str,
+    features: [Feature],
+    flags: u32,
+    cluster_level: i32,
+) -> Vec<ShpFullGlyph> {
+    let cv: Vec<i16> = Vec.with_capacity(coords.len())
+    let ci: u64 = 0u64
+    while ci < coords.len() {
+        cv.push(coords[ci])
+        ci += 1u64
+    }
+    let sf = match ShpFace.new(face.data, face.face_index, move cv) {
+        .Some(s) => s
+        .None => return []
+    }
+    let buf = HbBuffer.new()
+    buf.push_str(text)
+    buf.direction = dir
+    buf.script = buffer_script
+    buf.language = lang.clone()
+    buf.flags = flags
+    buf.cluster_level = cluster_level
+    shp_shape_buffer(sf, mut buf, script, lang, features)
+    let out: Vec<ShpFullGlyph> = Vec.with_capacity(buf.len)
+    let i: u64 = 0u64
+    while i < buf.len {
+        let gi = buf.info[i]
+        let gp = if i < buf.pos.len() { buf.pos[i] } else { HbGlyphPosition.zero() }
+        out.push(ShpFullGlyph {
+            glyph_id: gi.codepoint.to_u16(),
+            cluster: gi.cluster,
+            flags: gi.mask & SHP_GLYPH_FLAG_DEFINED,
+            x_advance: gp.x_advance,
+            y_advance: gp.y_advance,
+            x_offset: gp.x_offset,
+            y_offset: gp.y_offset,
+        })
+        i += 1u64
+    }
+    out
+}
+
+pub fn shape_codepoints_full(
+    data: [u8],
+    face_index: u32,
+    coords: [i16],
+    cps: [u32],
+    dir: u8,
+    script: u32,
+    lang: str,
+    features: [Feature],
+    flags: u32,
+    cluster_level: i32,
+    not_found_vs: Option<u16>,
+) -> Vec<ShpFullGlyph> {
+    let cv: Vec<i16> = Vec.with_capacity(coords.len())
+    let ci: u64 = 0u64
+    while ci < coords.len() {
+        cv.push(coords[ci])
+        ci += 1u64
+    }
+    let sf = match ShpFace.new(data, face_index, move cv) {
+        .Some(s) => s
+        .None => return []
+    }
+    let buf = HbBuffer.new()
+    buf.push_codepoints(cps)
+    buf.direction = dir
+    buf.script = script
+    buf.language = lang.clone()
+    buf.flags = flags
+    buf.cluster_level = cluster_level
+    buf.not_found_vs_glyph = not_found_vs
+    shp_shape_buffer(sf, mut buf, script, lang, features)
+    let out: Vec<ShpFullGlyph> = Vec.with_capacity(buf.len)
+    let i: u64 = 0u64
+    while i < buf.len {
+        let gi = buf.info[i]
+        let gp = if i < buf.pos.len() { buf.pos[i] } else { HbGlyphPosition.zero() }
+        out.push(ShpFullGlyph {
+            glyph_id: gi.codepoint.to_u16(),
+            cluster: gi.cluster,
+            flags: gi.mask & SHP_GLYPH_FLAG_DEFINED,
+            x_advance: gp.x_advance,
+            y_advance: gp.y_advance,
+            x_offset: gp.x_offset,
+            y_offset: gp.y_offset,
+        })
+        i += 1u64
+    }
+    out
+}
