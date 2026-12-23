@@ -1,0 +1,1023 @@
+namespace layout
+
+priv fn parse_angle(v: library.Value, default: library.Angle) -> library.Angle {
+    match v {
+        .Angle(a) => a
+        .Int(n) => library.Angle.deg(n.to_f64())
+        .Float(f) => library.Angle.deg(f)
+        _ => default
+    }
+}
+
+priv fn parse_axes_point(
+    v: library.Value,
+    whole_x: library.Abs,
+    whole_y: library.Abs,
+    font_size: library.Abs,
+) -> frame.Point {
+    match v {
+        .Array(items) => {
+            if items.len() >= 2u64 {
+                let x = val_abs(items[0].clone(), whole_x, font_size) ?? library.Abs.zero()
+                let y = val_abs(items[1].clone(), whole_y, font_size) ?? library.Abs.zero()
+                return frame.Point.new(x, y)
+            }
+            frame.Point.zero()
+        }
+        .Dict(d) => {
+            let x = match d.get("x") {
+                .Some(xv) => val_abs(xv, whole_x, font_size) ?? library.Abs.zero()
+                .None => library.Abs.zero()
+            }
+            let y = match d.get("y") {
+                .Some(yv) => val_abs(yv, whole_y, font_size) ?? library.Abs.zero()
+                .None => library.Abs.zero()
+            }
+            frame.Point.new(x, y)
+        }
+        .Length(l) => frame.Point.new(l.at(font_size), l.at(font_size)),
+        _ => frame.Point.zero()
+    }
+}
+
+priv fn opt_axes_value(v: library.Value) -> Option<library.Value> {
+    match v {
+        .None | .Auto => .None
+        .Array(_) | .Dict(_) => Option.Some(v.clone())
+        _ => .None
+    }
+}
+
+priv fn ellipse_curve(width: library.Abs, height: library.Abs) -> frame.Curve {
+    let w = width.to_pt()
+    let h = height.to_pt()
+    let cx = w / 2.0
+    let cy = h / 2.0
+    let rx = w / 2.0
+    let ry = h / 2.0
+    let k = 0.5522847498307936
+    let curve = frame.Curve.empty()
+    if w <= 0.0 || h <= 0.0 {
+        return curve
+    }
+    curve.push(.Move(frame.Point.new(library.Abs.pt(cx), library.Abs.zero())))
+    curve.push(.Cubic(
+        frame.Point.new(library.Abs.pt(cx + rx * k), library.Abs.zero()),
+        frame.Point.new(library.Abs.pt(w), library.Abs.pt(cy - ry * k)),
+        frame.Point.new(library.Abs.pt(w), library.Abs.pt(cy)),
+    ))
+    curve.push(.Cubic(
+        frame.Point.new(library.Abs.pt(w), library.Abs.pt(cy + ry * k)),
+        frame.Point.new(library.Abs.pt(cx + rx * k), library.Abs.pt(h)),
+        frame.Point.new(library.Abs.pt(cx), library.Abs.pt(h)),
+    ))
+    curve.push(.Cubic(
+        frame.Point.new(library.Abs.pt(cx - rx * k), library.Abs.pt(h)),
+        frame.Point.new(library.Abs.zero(), library.Abs.pt(cy + ry * k)),
+        frame.Point.new(library.Abs.zero(), library.Abs.pt(cy)),
+    ))
+    curve.push(.Cubic(
+        frame.Point.new(library.Abs.zero(), library.Abs.pt(cy - ry * k)),
+        frame.Point.new(library.Abs.pt(cx - rx * k), library.Abs.zero()),
+        frame.Point.new(library.Abs.pt(cx), library.Abs.zero()),
+    ))
+    curve.push(.Close)
+    curve
+}
+
+priv fn make_shape(
+    geometry: frame.Geometry,
+    fill: Option<library.Paint>,
+    stroke: Option<library.Stroke>,
+) -> frame.Shape {
+    frame.Shape.new(geometry.clone(), fill.clone(), .NonZero, stroke.clone())
+}
+
+priv fn draw_shape_frame(
+    mut f: frame.Frame,
+    width: library.Abs,
+    height: library.Abs,
+    outset: SidesAbs,
+    fill: Option<library.Paint>,
+    stroke: Option<library.Stroke>,
+    round: bool,
+) {
+    if fill is .None && stroke is .None {
+        return
+    }
+    let ow = width.add(outset.horizontal())
+    let oh = height.add(outset.vertical())
+    let pos = frame.Point.new(outset.left.neg(), outset.top.neg())
+    let geom: frame.Geometry = if round {
+        .Curve(ellipse_curve(ow, oh))
+    } else {
+        .Rect(frame.Size.new(ow, oh))
+    }
+    let shape = make_shape(geom, fill, stroke)
+    f.push_shape(pos, move shape)
+}
+
+priv fn resolve_shape_stroke(
+    c: library.Content,
+    styles: realize.StyleChain,
+    fill: Option<library.Paint>,
+    font_size: library.Abs,
+) -> Option<library.Stroke> {
+    let raw = cv(c, styles, "stroke")
+    match raw {
+        .None => {
+            if fill is .None {
+                .Some(default_stroke(.Color(library.Color.black()), library.Abs.pt(1.0)))
+            } else {
+                .None
+            }
+        }
+        .Some(v) => match v {
+            .None => .None
+            .Auto => {
+                if fill is .None {
+                    .Some(default_stroke(.Color(library.Color.black()), library.Abs.pt(1.0)))
+                } else {
+                    .None
+                }
+            }
+            other => {
+                if has_any_stroke(Option.Some(other.clone())) {
+                    resolve_first_stroke(Option.Some(other), font_size)
+                } else {
+                    .None
+                }
+            }
+        }
+    }
+}
+
+/// Layout a line element.
+pub fn layout_line_elem(
+    content: library.Content,
+    styles: realize.StyleChain,
+    regions: Regions,
+    book: FontBook,
+) -> Result<frame.Frame, library.SourceError> {
+    let _ = book
+    let fs = resolve_font_size(styles.clone())
+    let rw = regions.size.x
+    let rh = regions.size.y
+    let start_v = cv(content.clone(), styles.clone(), "start")
+    let end_v = cv(content.clone(), styles.clone(), "end")
+    let start = match start_v {
+        .Some(v) => parse_axes_point(v, rw, rh, fs)
+        .None => frame.Point.zero()
+    }
+    let delta = frame.Point.zero()
+    let has_end = false
+    match end_v {
+        .Some(v) => match opt_axes_value(v) {
+            .Some(ev) => {
+                let endp = parse_axes_point(ev, rw, rh, fs)
+                delta = endp.sub(start)
+                has_end = true
+            }
+            .None => {}
+        }
+        .None => {}
+    }
+    if !has_end {
+        let length = match cv(content.clone(), styles.clone(), "length") {
+            .Some(v) => val_abs(v, rw, fs) ?? library.Abs.pt(30.0)
+            .None => library.Abs.pt(30.0)
+        }
+        let angle = match cv(content.clone(), styles.clone(), "angle") {
+            .Some(v) => parse_angle(v, library.Angle.zero())
+            .None => library.Angle.zero()
+        }
+        delta = frame.Point.new(library.Abs.pt(angle.cos() * length.to_pt()), library.Abs.pt(angle.sin() * length.to_pt()))
+    }
+    let endp = start.add(delta)
+    let w = std.f64.max(0.0, std.f64.max(start.x.to_pt(), endp.x.to_pt()))
+    let h = std.f64.max(0.0, std.f64.max(start.y.to_pt(), endp.y.to_pt()))
+    let f = frame.Frame.new(frame.Size.new(library.Abs.pt(w), library.Abs.pt(h)))
+    let stroke_val = cv(content.clone(), styles.clone(), "stroke")
+    let st = match stroke_val {
+        .Some(v) => stroke_from_value(v) ?? default_stroke(.Color(library.Color.black()), library.Abs.pt(1.0))
+        .None => default_stroke(.Color(library.Color.black()), library.Abs.pt(1.0))
+    }
+    let geom = frame.Geometry.Line(delta)
+    let shape = frame.Shape.stroked(geom, move st)
+    f.push_shape(start, move shape)
+    .Ok(f)
+}
+
+/// Layout a rectangle element.
+pub fn layout_rect_elem(
+    content: library.Content,
+    styles: realize.StyleChain,
+    regions: Regions,
+    book: FontBook,
+) -> Result<frame.Frame, library.SourceError> {
+    layout_box_shape(content, styles, regions, book, false, false)
+}
+
+/// Layout a square element.
+pub fn layout_square_elem(
+    content: library.Content,
+    styles: realize.StyleChain,
+    regions: Regions,
+    book: FontBook,
+) -> Result<frame.Frame, library.SourceError> {
+    layout_box_shape(content, styles, regions, book, false, true)
+}
+
+/// Layout an ellipse element.
+pub fn layout_ellipse_elem(
+    content: library.Content,
+    styles: realize.StyleChain,
+    regions: Regions,
+    book: FontBook,
+) -> Result<frame.Frame, library.SourceError> {
+    layout_box_shape(content, styles, regions, book, true, false)
+}
+
+/// Layout a circle element.
+pub fn layout_circle_elem(
+    content: library.Content,
+    styles: realize.StyleChain,
+    regions: Regions,
+    book: FontBook,
+) -> Result<frame.Frame, library.SourceError> {
+    layout_box_shape(content, styles, regions, book, true, true)
+}
+
+priv fn layout_box_shape(
+    content: library.Content,
+    styles: realize.StyleChain,
+    regions: Regions,
+    book: FontBook,
+    round: bool,
+    quadratic: bool,
+) -> Result<frame.Frame, library.SourceError> {
+    let fs = resolve_font_size(styles.clone())
+    let rw = regions.size.x
+    let rh = regions.size.y
+    let body = resolve_opt_content(content.clone(), styles.clone(), "body")
+    let fill = resolve_paint_opt_field(content.clone(), styles.clone(), "fill")
+    let stroke = resolve_shape_stroke(content.clone(), styles.clone(), fill.clone(), fs)
+
+    let width_v = cv(content.clone(), styles.clone(), "width")
+    let height_v = cv(content.clone(), styles.clone(), "height")
+    let forced_w: Option<library.Abs> = match width_v {
+        .Some(v) => match v {
+            .Auto => .None
+            other => val_abs(other, rw, fs)
+        }
+        .None => .None
+    }
+    let forced_h: Option<library.Abs> = match height_v {
+        .Some(v) => match v {
+            .Auto => .None
+            other => val_abs(other, rh, fs)
+        }
+        .None => .None
+    }
+    let default_inset = library.Abs.pt(5.0)
+    let inset = SidesAbs.zero()
+    let frame_w = library.Abs.zero()
+    let frame_h = library.Abs.zero()
+
+    match body {
+        .Some(child) => {
+            inset = resolve_sides_val(cv(content.clone(), styles.clone(), "inset"), rw, rh, fs, default_inset)
+            let total_w = forced_w ?? rw
+            let inner_w = abs_sub_clamp(total_w, inset.horizontal())
+            let inner = layout_content_frame(child, styles.clone(), inner_w, book)?
+            let body_h = inner.size.y
+            let inner_h = forced_h ?? body_h
+            frame_w = total_w
+            frame_h = inner_h.add(inset.vertical())
+            let out = frame.Frame.new(frame.Size.new(frame_w, frame_h))
+            out.push_frame(frame.Point.new(inset.left, inset.top), move inner)
+            let outset = resolve_sides_val(cv(content.clone(), styles.clone(), "outset"), frame_w, frame_h, fs, library.Abs.zero())
+            draw_shape_frame(mut out, frame_w, frame_h, outset, fill, stroke, round)
+            return .Ok(out)
+        }
+        .None => {}
+    }
+
+    // No body: determine default shape size.
+    let def_w = library.Abs.pt(45.0)
+    let def_h = library.Abs.pt(30.0)
+    if quadratic {
+        let side: library.Abs = match forced_w {
+            .Some(w) => match forced_h {
+                .Some(h) => abs_min(w, h)
+                .None => w
+            }
+            .None => match forced_h {
+                .Some(h) => h
+                .None => {
+                    let s = abs_min(def_w, def_h)
+                    if rw.to_pt() > 0.0 { abs_min(s, rw) } else { s }
+                }
+            }
+        }
+        frame_w = side
+        frame_h = side
+    } else {
+        frame_w = match forced_w {
+            .Some(w) => w
+            .None => {
+                if rw.to_pt() > 0.0 { abs_min(def_w, rw) } else { def_w }
+            }
+        }
+        frame_h = match forced_h {
+            .Some(h) => h
+            .None => {
+                if rh.to_pt() > 0.0 { abs_min(def_h, rh) } else { def_h }
+            }
+        }
+    }
+    let out = frame.Frame.new(frame.Size.new(frame_w, frame_h))
+    let outset = resolve_sides_val(cv(content.clone(), styles.clone(), "outset"), frame_w, frame_h, fs, library.Abs.zero())
+    draw_shape_frame(mut out, frame_w, frame_h, outset, fill, stroke, round)
+    .Ok(out)
+}
+
+/// Layout a polygon element.
+pub fn layout_polygon_elem(
+    content: library.Content,
+    styles: realize.StyleChain,
+    regions: Regions,
+    book: FontBook,
+) -> Result<frame.Frame, library.SourceError> {
+    let _ = book
+    let fs = resolve_font_size(styles.clone())
+    let rw = regions.size.x
+    let rh = regions.size.y
+    let points: Vec<frame.Point> = []
+    match cv(content.clone(), styles.clone(), "vertices") {
+        .Some(.Array(items)) => {
+            for item in items {
+                points.push(parse_axes_point(item, rw, rh, fs))
+            }
+        }
+        _ => {}
+    }
+    let max_x = library.Abs.zero()
+    let max_y = library.Abs.zero()
+    for p in points.clone() {
+        max_x = abs_max(max_x, p.x)
+        max_y = abs_max(max_y, p.y)
+    }
+    let f = frame.Frame.new(frame.Size.new(max_x, max_y))
+    if points.is_empty() {
+        return .Ok(f)
+    }
+    let curve = frame.Curve.empty()
+    curve.push(.Move(points[0]))
+    for i in 1..points.len() {
+        curve.push(.Line(points[i]))
+    }
+    curve.push(.Close)
+    let fill = resolve_paint_opt_field(content.clone(), styles.clone(), "fill")
+    let stroke = resolve_shape_stroke(content.clone(), styles.clone(), fill.clone(), fs)
+    let shape = make_shape(.Curve(move curve), fill, stroke)
+    f.push_shape(frame.Point.zero(), move shape)
+    .Ok(f)
+}
+
+priv fn expand_point_max(max_x: library.Abs, max_y: library.Abs, p: frame.Point) -> (library.Abs, library.Abs) {
+    (abs_max(max_x, p.x), abs_max(max_y, p.y))
+}
+
+/// Layout a curve element.
+pub fn layout_curve_elem(
+    content: library.Content,
+    styles: realize.StyleChain,
+    regions: Regions,
+    book: FontBook,
+) -> Result<frame.Frame, library.SourceError> {
+    let _ = book
+    let fs = resolve_font_size(styles.clone())
+    let rw = regions.size.x
+    let rh = regions.size.y
+    let curve = frame.Curve.empty()
+    let max_x = library.Abs.zero()
+    let max_y = library.Abs.zero()
+    let last = frame.Point.zero()
+    let last_c = frame.Point.zero()
+    let start_p = frame.Point.zero()
+    let comps = resolve_content_children(content.clone(), styles.clone(), "components")
+    for comp in comps {
+        match comp.elem {
+            .CurveMove => {
+                let rel = resolve_bool_field(comp.clone(), styles.clone(), "relative", false)
+                let p = match comp.field("start") {
+                    .Some(v) => parse_axes_point(v, rw, rh, fs)
+                    .None => frame.Point.zero()
+                }
+                let pt = if rel { last.add(p) } else { p }
+                curve.push(.Move(pt))
+                let (nx, ny) = expand_point_max(max_x, max_y, pt)
+                max_x = nx
+                max_y = ny
+                last = pt
+                last_c = pt
+            }
+            .CurveLine => {
+                let rel = resolve_bool_field(comp.clone(), styles.clone(), "relative", false)
+                let p = match comp.field("end") {
+                    .Some(v) => parse_axes_point(v, rw, rh, fs)
+                    .None => frame.Point.zero()
+                }
+                let pt = if rel { last.add(p) } else { p }
+                curve.push(.Line(pt))
+                let (nx, ny) = expand_point_max(max_x, max_y, pt)
+                max_x = nx
+                max_y = ny
+                last = pt
+                last_c = pt
+            }
+            .CurveQuad => {
+                let rel = resolve_bool_field(comp.clone(), styles.clone(), "relative", false)
+                let endp = match comp.field("end") {
+                    .Some(v) => parse_axes_point(v, rw, rh, fs)
+                    .None => last
+                }
+                let ep = if rel { last.add(endp) } else { endp }
+                let cp = match comp.field("control") {
+                    .Some(v) => match opt_axes_value(v) {
+                        .Some(cv_) => parse_axes_point(cv_, rw, rh, fs)
+                        .None => frame.Point.new(library.Abs.pt((last.x.to_pt() + ep.x.to_pt()) / 2.0), library.Abs.pt((last.y.to_pt() + ep.y.to_pt()) / 2.0))
+                    }
+                    .None => frame.Point.new(library.Abs.pt((last.x.to_pt() + ep.x.to_pt()) / 2.0), library.Abs.pt((last.y.to_pt() + ep.y.to_pt()) / 2.0))
+                }
+                let cp_final = if rel { last.add(cp) } else { cp }
+                let c1 = frame.Point.new(
+                    library.Abs.pt((last.x.to_pt() + 2.0 * cp_final.x.to_pt()) / 3.0),
+                    library.Abs.pt((last.y.to_pt() + 2.0 * cp_final.y.to_pt()) / 3.0),
+                )
+                let c2 = frame.Point.new(
+                    library.Abs.pt((ep.x.to_pt() + 2.0 * cp_final.x.to_pt()) / 3.0),
+                    library.Abs.pt((ep.y.to_pt() + 2.0 * cp_final.y.to_pt()) / 3.0),
+                )
+                curve.push(.Cubic(c1, c2, ep))
+                let (nx, ny) = expand_point_max(max_x, max_y, ep)
+                max_x = nx
+                max_y = ny
+                let (nx2, ny2) = expand_point_max(max_x, max_y, cp_final)
+                max_x = nx2
+                max_y = ny2
+                last = ep
+                last_c = c2
+            }
+            .CurveCubic => {
+                let rel = resolve_bool_field(comp.clone(), styles.clone(), "relative", false)
+                let endp = match comp.field("end") {
+                    .Some(v) => parse_axes_point(v, rw, rh, fs)
+                    .None => last
+                }
+                let ep = if rel { last.add(endp) } else { endp }
+                let c1p = match comp.field("control-start") {
+                    .Some(v) => match opt_axes_value(v) {
+                        .Some(av) => parse_axes_point(av, rw, rh, fs)
+                        .None => last_c
+                    }
+                    .None => last_c
+                }
+                let c2p = match comp.field("control-end") {
+                    .Some(v) => match opt_axes_value(v) {
+                        .Some(av) => parse_axes_point(av, rw, rh, fs)
+                        .None => ep
+                    }
+                    .None => ep
+                }
+                let c1 = if rel { last.add(c1p) } else { c1p }
+                let c2 = if rel { last.add(c2p) } else { c2p }
+                curve.push(.Cubic(c1, c2, ep))
+                let (nx, ny) = expand_point_max(max_x, max_y, ep)
+                max_x = nx
+                max_y = ny
+                let (nx2, ny2) = expand_point_max(max_x, max_y, c1)
+                max_x = nx2
+                max_y = ny2
+                let (nx3, ny3) = expand_point_max(max_x, max_y, c2)
+                max_x = nx3
+                max_y = ny3
+                last = ep
+                last_c = frame.Point.new(
+                    library.Abs.pt(2.0 * ep.x.to_pt() - c2.x.to_pt()),
+                    library.Abs.pt(2.0 * ep.y.to_pt() - c2.y.to_pt()),
+                )
+            }
+            .CurveClose => {
+                curve.push(.Close)
+                last = start_p
+                last_c = start_p
+            }
+            _ => {}
+        }
+    }
+    let f = frame.Frame.new(frame.Size.new(max_x, max_y))
+    let fill = resolve_paint_opt_field(content.clone(), styles.clone(), "fill")
+    let stroke = resolve_shape_stroke(content.clone(), styles.clone(), fill.clone(), fs)
+    let shape = make_shape(.Curve(move curve), fill, stroke)
+    f.push_shape(frame.Point.zero(), move shape)
+    .Ok(f)
+}
+
+/// Layout a block element.
+pub fn layout_block_elem(
+    content: library.Content,
+    styles: realize.StyleChain,
+    regions: Regions,
+    book: FontBook,
+) -> Result<frame.Frame, library.SourceError> {
+    let fs = resolve_font_size(styles.clone())
+    let rw = regions.size.x
+    let rh = regions.size.y
+    let width_v = cv(content.clone(), styles.clone(), "width")
+    let height_v = cv(content.clone(), styles.clone(), "height")
+    let forced_w: Option<library.Abs> = match width_v {
+        .Some(v) => match v {
+            .Auto => .None
+            other => val_abs(other, rw, fs)
+        }
+        .None => .None
+    }
+    let forced_h: Option<library.Abs> = match height_v {
+        .Some(v) => match v {
+            .Auto => .None
+            other => val_abs(other, rh, fs)
+        }
+        .None => .None
+    }
+    let inset = resolve_sides_val(cv(content.clone(), styles.clone(), "inset"), rw, rh, fs, library.Abs.zero())
+    let total_w = forced_w ?? rw
+    let inner_w = abs_sub_clamp(total_w, inset.horizontal())
+    let body = resolve_opt_content(content.clone(), styles.clone(), "body")
+    let inner = match body {
+        .Some(b) => layout_content_frame(b, styles.clone(), inner_w, book)?
+        .None => frame.Frame.new(frame.Size.new(inner_w, library.Abs.zero()))
+    }
+    let total_h = forced_h ?? inner.size.y.add(inset.vertical())
+    let out = frame.Frame.new(frame.Size.new(total_w, total_h))
+    out.push_frame(frame.Point.new(inset.left, inset.top), move inner)
+    let fill = resolve_paint_opt_field(content.clone(), styles.clone(), "fill")
+    let stroke = resolve_shape_stroke(content.clone(), styles.clone(), fill.clone(), fs)
+    let outset = resolve_sides_val(cv(content.clone(), styles.clone(), "outset"), total_w, total_h, fs, library.Abs.zero())
+    draw_shape_frame(mut out, total_w, total_h, outset, fill, stroke, false)
+    .Ok(out)
+}
+
+/// Layout an inline/block box element.
+pub fn layout_box_elem(
+    content: library.Content,
+    styles: realize.StyleChain,
+    width: library.Abs,
+    book: FontBook,
+) -> Result<frame.Frame, library.SourceError> {
+    let fs = resolve_font_size(styles.clone())
+    let regions = Regions.new(frame.Size.new(width, library.Abs.zero()), frame.Size.new(width, library.Abs.zero()), true, false)
+    let width_v = cv(content.clone(), styles.clone(), "width")
+    let height_v = cv(content.clone(), styles.clone(), "height")
+    let forced_w: Option<library.Abs> = match width_v {
+        .Some(v) => match v {
+            .Auto => .None
+            other => val_abs(other, width, fs)
+        }
+        .None => .None
+    }
+    let forced_h: Option<library.Abs> = match height_v {
+        .Some(v) => match v {
+            .Auto => .None
+            other => val_abs(other, library.Abs.zero(), fs)
+        }
+        .None => .None
+    }
+    let inset = resolve_sides_val(cv(content.clone(), styles.clone(), "inset"), width, library.Abs.zero(), fs, library.Abs.zero())
+    let body = resolve_opt_content(content.clone(), styles.clone(), "body")
+    let inner_w = match forced_w {
+        .Some(w) => abs_sub_clamp(w, inset.horizontal())
+        .None => width
+    }
+    let inner = match body {
+        .Some(b) => layout_content_frame(b, styles.clone(), inner_w, book)?
+        .None => frame.Frame.new(frame.Size.new(library.Abs.zero(), library.Abs.zero()))
+    }
+    let total_w = forced_w ?? inner.size.x.add(inset.horizontal())
+    let total_h = forced_h ?? inner.size.y.add(inset.vertical())
+    let out = frame.Frame.new(frame.Size.new(total_w, total_h))
+    out.baseline = inner.baseline
+    out.push_frame(frame.Point.new(inset.left, inset.top), move inner)
+    let fill = resolve_paint_opt_field(content.clone(), styles.clone(), "fill")
+    let stroke = resolve_shape_stroke(content.clone(), styles.clone(), fill.clone(), fs)
+    let outset = resolve_sides_val(cv(content.clone(), styles.clone(), "outset"), total_w, total_h, fs, library.Abs.zero())
+    draw_shape_frame(mut out, total_w, total_h, outset, fill, stroke, false)
+    let _ = regions
+    .Ok(out)
+}
+
+priv fn padding_side(content: library.Content, styles: realize.StyleChain, side: str, axis: str, rest_name: str) -> Option<library.Value> {
+    match cv(content.clone(), styles.clone(), side) {
+        .Some(v) => Option.Some(v)
+        .None => match cv(content.clone(), styles.clone(), axis) {
+            .Some(v) => Option.Some(v)
+            .None => cv(content.clone(), styles.clone(), rest_name)
+        }
+    }
+}
+
+/// Layout a pad element.
+pub fn layout_pad_elem(
+    content: library.Content,
+    styles: realize.StyleChain,
+    regions: Regions,
+    book: FontBook,
+) -> Result<frame.Frame, library.SourceError> {
+    let fs = resolve_font_size(styles.clone())
+    let rw = regions.size.x
+    let rh = regions.size.y
+    let left = padding_side(content.clone(), styles.clone(), "left", "x", "rest")
+    let right = padding_side(content.clone(), styles.clone(), "right", "x", "rest")
+    let top = padding_side(content.clone(), styles.clone(), "top", "y", "rest")
+    let bottom = padding_side(content.clone(), styles.clone(), "bottom", "y", "rest")
+    let pad = SidesAbs {
+        left: side_abs_pub(left, rw, fs)
+        right: side_abs_pub(right, rw, fs)
+        top: side_abs_pub(top, rh, fs)
+        bottom: side_abs_pub(bottom, rh, fs)
+    }
+    let body = resolve_opt_content(content.clone(), styles.clone(), "body") ?? library.Content.empty()
+    let inner_w = abs_sub_clamp(rw, pad.horizontal())
+    let inner = layout_content_frame(body, styles.clone(), inner_w, book)?
+    let total_w = inner.size.x.add(pad.horizontal())
+    let total_h = inner.size.y.add(pad.vertical())
+    let out = frame.Frame.new(frame.Size.new(total_w, total_h))
+    out.baseline = inner.baseline
+    out.push_frame(frame.Point.new(pad.left, pad.top), move inner)
+    .Ok(out)
+}
+
+priv fn side_abs_pub(v: Option<library.Value>, whole: library.Abs, fs: library.Abs) -> library.Abs {
+    match v {
+        .Some(val) => val_abs(val, whole, fs) ?? library.Abs.zero()
+        .None => library.Abs.zero()
+    }
+}
+
+/// Layout an align element.
+pub fn layout_align_elem(
+    content: library.Content,
+    styles: realize.StyleChain,
+    width: library.Abs,
+    book: FontBook,
+) -> Result<frame.Frame, library.SourceError> {
+    let body = resolve_opt_content(content.clone(), styles.clone(), "body") ?? library.Content.empty()
+    let align_v = cv(content.clone(), styles.clone(), "alignment")
+    let align = match align_v {
+        .Some(v) => alignment_from_value(v) ?? library.Alignment.start()
+        .None => library.Alignment.start()
+    }
+    let local = chain_prop(styles.clone(), .AlignElem, "alignment", .Dyn(.Alignment(align)))
+    let body_f = layout_content_frame(body, local, width, book)?
+    let out = frame.Frame.new(frame.Size.new(width, body_f.size.y))
+    out.baseline = body_f.baseline
+    let hx: library.HAlign = match align.x {
+        .Some(h) => h
+        .None => .Start
+    }
+    let x = align_offset_x(hx, width, body_f.size.x)
+    let vy: library.VAlign = match align.y {
+        .Some(v) => v
+        .None => .Top
+    }
+    let y = if vy == .Top { library.Abs.zero() } else { library.Abs.zero() }
+    let _ = y
+    if x.is_zero() && body_f.size.x.to_pt() >= width.to_pt() {
+        out.push_frame(frame.Point.zero(), move body_f)
+    } else {
+        out.push_frame(frame.Point.new(x, library.Abs.zero()), move body_f)
+    }
+    .Ok(out)
+}
+
+/// Layout a move element.
+pub fn layout_move_elem(
+    content: library.Content,
+    styles: realize.StyleChain,
+    width: library.Abs,
+    height: library.Abs,
+    book: FontBook,
+) -> Result<frame.Frame, library.SourceError> {
+    let fs = resolve_font_size(styles.clone())
+    let body = resolve_opt_content(content.clone(), styles.clone(), "body") ?? library.Content.empty()
+    let body_f = layout_content_frame(body, styles.clone(), width, book)?
+    let dx = match cv(content.clone(), styles.clone(), "dx") {
+        .Some(v) => val_abs(v, width, fs) ?? library.Abs.zero()
+        .None => library.Abs.zero()
+    }
+    let dy = match cv(content.clone(), styles.clone(), "dy") {
+        .Some(v) => val_abs(v, height, fs) ?? library.Abs.zero()
+        .None => library.Abs.zero()
+    }
+    let out = frame.Frame.new(body_f.size)
+    out.baseline = body_f.baseline
+    out.push_frame(frame.Point.new(dx, dy), move body_f)
+    .Ok(out)
+}
+
+/// Layout a scale element.
+pub fn layout_scale_elem(
+    content: library.Content,
+    styles: realize.StyleChain,
+    width: library.Abs,
+    book: FontBook,
+) -> Result<frame.Frame, library.SourceError> {
+    let fs = resolve_font_size(styles.clone())
+    let body = resolve_opt_content(content.clone(), styles.clone(), "body") ?? library.Content.empty()
+    let body_f = layout_content_frame(body, styles.clone(), width, book)?
+    let factor_v = cv(content.clone(), styles.clone(), "factor")
+    let x_v = cv(content.clone(), styles.clone(), "x")
+    let y_v = cv(content.clone(), styles.clone(), "y")
+    let base_sx: Option<f64> = match factor_v {
+        .Some(v) => resolve_scale_amount(v, body_f.size.x, fs)
+        .None => .None
+    }
+    let sx = match x_v {
+        .Some(v) => match resolve_scale_amount(v, body_f.size.x, fs) {
+            .Some(f) => f
+            .None => base_sx ?? 1.0
+        }
+        .None => base_sx ?? 1.0
+    }
+    let sy = match y_v {
+        .Some(v) => match resolve_scale_amount(v, body_f.size.y, fs) {
+            .Some(f) => f
+            .None => base_sx ?? 1.0
+        }
+        .None => base_sx ?? 1.0
+    }
+    if x_v is .Some(_) && y_v is .None && factor_v is .None {
+        sy = sx
+    }
+    let reflow = resolve_bool_field(content.clone(), styles.clone(), "reflow", false)
+    let align_v = cv(content.clone(), styles.clone(), "origin")
+    let align = match align_v {
+        .Some(v) => alignment_from_value(v) ?? library.Alignment.both(.Center, .Horizon)
+        .None => library.Alignment.both(.Center, .Horizon)
+    }
+    let px = match align.x {
+        .Some(.Center) => library.Abs.pt(body_f.size.x.to_pt() / 2.0)
+        .Some(.Right) | .Some(.End) => body_f.size.x
+        _ => library.Abs.zero()
+    }
+    let py = match align.y {
+        .Some(.Horizon) => library.Abs.pt(body_f.size.y.to_pt() / 2.0)
+        .Some(.Bottom) => body_f.size.y
+        _ => library.Abs.zero()
+    }
+    let sxf = if sx == 0.0 { 1.0 } else { sx }
+    let syf = if sy == 0.0 { 1.0 } else { sy }
+    let transform = frame.Transform.translate(px, py)
+        .pre_concat(frame.Transform.scale(sxf, syf))
+        .pre_concat(frame.Transform.translate(px.neg(), py.neg()))
+    let new_w = if reflow { library.Abs.pt(body_f.size.x.to_pt() * std.f64.abs(sxf)) } else { body_f.size.x }
+    let new_h = if reflow { library.Abs.pt(body_f.size.y.to_pt() * std.f64.abs(syf)) } else { body_f.size.y }
+    let out = frame.Frame.new(frame.Size.new(new_w, new_h))
+    out.baseline = body_f.baseline
+    let group = frame.GroupItem.new(body_f, transform, .None)
+    out.push(frame.Point.zero(), .Group(move group))
+    let _ = sx
+    let _ = sy
+    .Ok(out)
+}
+
+/// Layout a rotate element.
+pub fn layout_rotate_elem(
+    content: library.Content,
+    styles: realize.StyleChain,
+    width: library.Abs,
+    book: FontBook,
+) -> Result<frame.Frame, library.SourceError> {
+    let body = resolve_opt_content(content.clone(), styles.clone(), "body") ?? library.Content.empty()
+    let body_f = layout_content_frame(body, styles.clone(), width, book)?
+    let angle = match cv(content.clone(), styles.clone(), "angle") {
+        .Some(v) => parse_angle(v, library.Angle.zero())
+        .None => library.Angle.zero()
+    }
+    let reflow = resolve_bool_field(content.clone(), styles.clone(), "reflow", false)
+    let align = match cv(content.clone(), styles.clone(), "origin") {
+        .Some(v) => alignment_from_value(v) ?? library.Alignment.both(.Center, .Horizon)
+        .None => library.Alignment.both(.Center, .Horizon)
+    }
+    let _ = align
+    let px = library.Abs.pt(body_f.size.x.to_pt() / 2.0)
+    let py = library.Abs.pt(body_f.size.y.to_pt() / 2.0)
+    let transform = frame.Transform.translate(px, py)
+        .pre_concat(frame.Transform.rotate(angle))
+        .pre_concat(frame.Transform.translate(px.neg(), py.neg()))
+    let c = std.f64.abs(angle.cos())
+    let s = std.f64.abs(angle.sin())
+    let bw = if reflow { c * body_f.size.x.to_pt() + s * body_f.size.y.to_pt() } else { body_f.size.x.to_pt() }
+    let bh = if reflow { s * body_f.size.x.to_pt() + c * body_f.size.y.to_pt() } else { body_f.size.y.to_pt() }
+    let out = frame.Frame.new(frame.Size.new(library.Abs.pt(bw), library.Abs.pt(bh)))
+    let group = frame.GroupItem.new(body_f, transform, .None)
+    out.push(frame.Point.zero(), .Group(move group))
+    .Ok(out)
+}
+
+/// Layout a stack element.
+pub fn layout_stack_elem(
+    content: library.Content,
+    styles: realize.StyleChain,
+    regions: Regions,
+    book: FontBook,
+) -> Result<frame.Frame, library.SourceError> {
+    let fs = resolve_font_size(styles.clone())
+    let dir: library.Dir = match cv(content.clone(), styles.clone(), "dir") {
+        .Some(.Dyn(.Dir(d))) => d
+        .Some(.Str(st)) => {
+            if st == "ltr" { library.Dir.LTR } else if st == "rtl" { library.Dir.RTL } else if st == "btt" { library.Dir.BTT } else { library.Dir.TTB }
+        }
+        _ => library.Dir.TTB
+    }
+    let horizontal = dir == .LTR || dir == .RTL
+    let spacing_opt: Option<library.Abs> = match cv(content.clone(), styles.clone(), "spacing") {
+        .Some(v) => match v {
+            .Auto | .None => .None
+            other => val_abs(other, if horizontal { regions.size.x } else { regions.size.y }, fs)
+        }
+        .None => .None
+    }
+    let frames: Vec<frame.Frame> = []
+    let gaps: Vec<library.Abs> = []
+    let pending = library.Abs.zero()
+    let first = true
+    let raw_children: Vec<library.Value> = match cv(content.clone(), styles.clone(), "children") {
+        .Some(.Array(items)) => items
+        _ => []
+    }
+    for item in raw_children {
+        match item {
+            .Content(child) => {
+                // Transparent spacing elements along the stack axis.
+                if !horizontal && child.elem == .VElem {
+                    let gap = layout_v_elem(child, styles.clone(), regions.size.y).size.y
+                    pending = pending.add(gap)
+                    continue
+                }
+                if horizontal && child.elem == .HElem {
+                    let gap = layout_h_elem(child, styles.clone(), regions.size.x).size.x
+                    pending = pending.add(gap)
+                    continue
+                }
+                let f = if horizontal {
+                    layout_content_frame(child, styles.clone(), regions.size.x, book)?
+                } else {
+                    layout_content_frame(child, styles.clone(), regions.size.x, book)?
+                }
+                frames.push(f)
+                let base_gap = if first {
+                    library.Abs.zero()
+                } else {
+                    pending.add(spacing_opt ?? library.Abs.zero())
+                }
+                gaps.push(base_gap)
+                pending = library.Abs.zero()
+                first = false
+            }
+            other => {
+                let span = if horizontal { regions.size.x } else { regions.size.y }
+                match val_abs(other, span, fs) {
+                    .Some(a) => pending = pending.add(a)
+                    .None => {}
+                }
+            }
+        }
+    }
+    let width = library.Abs.zero()
+    let height = library.Abs.zero()
+    if !horizontal {
+        for i in 0..frames.len() {
+            width = abs_max(width, frames[i].size.x)
+            height = height.add(gaps[i]).add(frames[i].size.y)
+        }
+    } else {
+        for i in 0..frames.len() {
+            width = width.add(gaps[i]).add(frames[i].size.x)
+            height = abs_max(height, frames[i].size.y)
+        }
+    }
+    let out = frame.Frame.new(frame.Size.new(width, height))
+    let pos = library.Abs.zero()
+    for i in 0..frames.len() {
+        let f = frames[i].clone()
+        let fw = f.size.x
+        let fh = f.size.y
+        if !horizontal {
+            pos = pos.add(gaps[i])
+            out.push_frame(frame.Point.new(library.Abs.zero(), pos), move f)
+            pos = pos.add(fh)
+        } else {
+            pos = pos.add(gaps[i])
+            out.push_frame(frame.Point.new(pos, library.Abs.zero()), move f)
+            pos = pos.add(fw)
+        }
+    }
+    .Ok(out)
+}
+
+/// Layout a place element.
+pub fn layout_place_elem(
+    content: library.Content,
+    styles: realize.StyleChain,
+    width: library.Abs,
+    height: library.Abs,
+    book: FontBook,
+) -> Result<frame.Frame, library.SourceError> {
+    let fs = resolve_font_size(styles.clone())
+    let body = resolve_opt_content(content.clone(), styles.clone(), "body") ?? library.Content.empty()
+    let body_f = layout_content_frame(body, styles.clone(), width, book)?
+    let align = match cv(content.clone(), styles.clone(), "alignment") {
+        .Some(v) => alignment_from_value(v) ?? library.Alignment.start()
+        .None => library.Alignment.start()
+    }
+    let dx = match cv(content.clone(), styles.clone(), "dx") {
+        .Some(v) => val_abs(v, width, fs) ?? library.Abs.zero()
+        .None => library.Abs.zero()
+    }
+    let dy = match cv(content.clone(), styles.clone(), "dy") {
+        .Some(v) => val_abs(v, height, fs) ?? library.Abs.zero()
+        .None => library.Abs.zero()
+    }
+    let hx: library.HAlign = match align.x { .Some(h) => h, .None => .Start }
+    let x = align_offset_x(hx, width, body_f.size.x).add(dx)
+    let out = frame.Frame.new(frame.Size.new(width, body_f.size.y))
+    out.baseline = body_f.baseline
+    out.push_frame(frame.Point.new(x, dy), move body_f)
+    .Ok(out)
+}
+
+/// Layout a hide element (hidden content still occupies space).
+pub fn layout_hide_elem(
+    content: library.Content,
+    styles: realize.StyleChain,
+    width: library.Abs,
+    book: FontBook,
+) -> Result<frame.Frame, library.SourceError> {
+    let body = resolve_opt_content(content.clone(), styles.clone(), "body") ?? library.Content.empty()
+    let body_f = layout_content_frame(body, styles.clone(), width, book)?
+    let hidden = resolve_bool_field(content.clone(), styles.clone(), "hidden", true)
+    if !hidden {
+        return .Ok(body_f)
+    }
+    let out = frame.Frame.new(body_f.size)
+    out.baseline = body_f.baseline
+    .Ok(out)
+}
+
+/// Layout an `h` spacing element.
+pub fn layout_h_elem(
+    content: library.Content,
+    styles: realize.StyleChain,
+    width: library.Abs,
+) -> frame.Frame {
+    let fs = resolve_font_size(styles.clone())
+    let amount = match cv(content.clone(), styles.clone(), "amount") {
+        .Some(v) => val_spacing(v, width, fs, library.Abs.zero()),
+        .None => library.Abs.zero()
+    }
+    frame.Frame.new(frame.Size.new(amount, library.Abs.zero()))
+}
+
+/// Layout a `v` spacing element.
+pub fn layout_v_elem(
+    content: library.Content,
+    styles: realize.StyleChain,
+    height: library.Abs,
+) -> frame.Frame {
+    let fs = resolve_font_size(styles.clone())
+    let amount = match cv(content.clone(), styles.clone(), "amount") {
+        .Some(v) => val_spacing(v, height, fs, library.Abs.zero()),
+        .None => library.Abs.zero()
+    }
+    frame.Frame.new(frame.Size.new(library.Abs.zero(), amount))
+}
+
+test "shape primitives produce frames" {
+    let styles = realize.StyleChain.default_chain()
+    let book = FontBook.empty()
+    let regions = Regions.new(frame.Size.new(library.Abs.pt(200.0), library.Abs.pt(200.0)), frame.Size.new(library.Abs.pt(200.0), library.Abs.pt(200.0)), false, false)
+    let rect = library.Content.elem(.RectElem, [
+        ("width", .Relative(library.Rel.from_length(library.Length.pt(50.0)))),
+        ("height", .Relative(library.Rel.from_length(library.Length.pt(20.0)))),
+        ("fill", .Color(library.Color.gray())),
+    ], syntax.Span.detached())
+    let f = layout_rect_elem(rect, styles.clone(), regions, book).unwrap_or(frame.Frame.zero())
+    assert f.size.x.to_pt() == 50.0
+    assert f.size.y.to_pt() == 20.0
+    assert f.items.len() >= 1u64
+    let line = library.Content.elem(.LineElem, [], syntax.Span.detached())
+    let fl = layout_line_elem(line, styles, regions, book).unwrap_or(frame.Frame.zero())
+    assert fl.size.x.to_pt() > 0.0
+}
