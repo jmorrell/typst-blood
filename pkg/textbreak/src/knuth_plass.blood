@@ -1,0 +1,429 @@
+namespace textbreak
+
+/// Default hyphenation penalty (matches Typst's DEFAULT_HYPH_COST).
+pub const HYPHEN_PENALTY: f64 = 135.0
+/// Extra penalty when breaking after a hyphenation on the previous line.
+pub const CONSECUTIVE_FLAGGED_PENALTY: f64 = 135.0
+/// Demerit penalty for jumping more than one fitness class.
+pub const FITNESS_PENALTY: f64 = 3000.0
+/// Maximum badness clamp.
+pub const MAX_BADNESS: f64 = 1000000.0
+/// Penalties at or above this value prohibit a break.
+pub const PROHIBITED_PENALTY: f64 = 10000.0
+
+/// An item in a Knuth-Plass paragraph stream.
+@derive(Copy)
+pub enum BreakItem {
+    Box { width: f64 }
+    Glue { width: f64, stretch: f64, shrink: f64 }
+    Penalty { width: f64, penalty: f64, flagged: bool }
+}
+
+pub fn item_box(width: f64) -> BreakItem {
+    .Box { width }
+}
+
+pub fn item_glue(width: f64, stretch: f64, shrink: f64) -> BreakItem {
+    .Glue { width, stretch, shrink }
+}
+
+pub fn item_penalty(width: f64, penalty: f64, flagged: bool) -> BreakItem {
+    .Penalty { width, penalty, flagged }
+}
+
+/// Knuth-Plass badness: 100 * |ratio|^3, clamped, with overfull lines maxed.
+pub fn badness(ratio: f64) -> f64 {
+    if ratio < -1.0 {
+        return MAX_BADNESS
+    }
+    let r = std.f64.abs(ratio)
+    let b = 100.0 * r * r * r
+    if b > MAX_BADNESS { MAX_BADNESS } else { b }
+}
+
+/// Map a stretch ratio to one of four fitness classes.
+pub fn fitness_class(ratio: f64) -> u8 {
+    if ratio < -0.5 {
+        0u8
+    } else if ratio < 0.5 {
+        1u8
+    } else if ratio < 1.0 {
+        2u8
+    } else {
+        3u8
+    }
+}
+
+/// Demerits for a single line (Typst style squared cost).
+pub fn line_demerits(ratio: f64, penalty: f64, consecutive_flagged: bool) -> f64 {
+    let p = if consecutive_flagged { penalty + CONSECUTIVE_FLAGGED_PENALTY } else { penalty }
+    let c = 1.0 + badness(ratio) + p
+    c * c
+}
+
+@derive(Copy)
+priv struct Bp {
+    idx: u64
+    next_start: u64
+    width: f64
+    penalty: f64
+    flagged: bool
+    is_end: bool
+}
+
+@derive(Copy)
+priv struct LineMeasure {
+    width: f64
+    stretch: f64
+    shrink: f64
+}
+
+priv fn collect_breaks(items: [BreakItem]) -> Vec<Bp> {
+    let bps: Vec<Bp> = []
+    let n = items.len()
+    if n == 0 {
+        return bps
+    }
+    let end_added: bool = false
+    let i: u64 = 0
+    while i < n {
+        match items[i] {
+            .Glue { .. } => {
+                if i > 0 && items[i - 1] is .Box && i + 1 < n {
+                    bps.push(Bp {
+                        idx: i
+                        next_start: i + 1
+                        width: 0.0
+                        penalty: 0.0
+                        flagged: false
+                        is_end: false
+                    })
+                }
+            }
+            .Penalty { width, penalty, flagged } => {
+                if penalty < PROHIBITED_PENALTY {
+                    if i + 1 < n {
+                        bps.push(Bp {
+                            idx: i
+                            next_start: i + 1
+                            width
+                            penalty
+                            flagged
+                            is_end: false
+                        })
+                    } else {
+                        bps.push(Bp {
+                            idx: i
+                            next_start: n
+                            width
+                            penalty
+                            flagged
+                            is_end: true
+                        })
+                        end_added = true
+                    }
+                }
+            }
+            .Box { .. } => {}
+        }
+        i += 1
+    }
+    if !end_added {
+        bps.push(Bp {
+            idx: n
+            next_start: n
+            width: 0.0
+            penalty: 0.0
+            flagged: false
+            is_end: true
+        })
+    }
+    bps
+}
+
+priv fn measure_line(items: [BreakItem], start: u64, bp: Bp) -> LineMeasure {
+    let e = bp.idx
+    if bp.is_end {
+        while e > start {
+            if items[e - 1] is .Glue {
+                e -= 1
+            } else {
+                break
+            }
+        }
+    }
+    let w: f64 = 0.0
+    let st: f64 = 0.0
+    let sh: f64 = 0.0
+    let i = start
+    while i < e {
+        match items[i] {
+            .Box { width } => {
+                w += width
+            }
+            .Glue { width, stretch, shrink } => {
+                w += width
+                st += stretch
+                sh += shrink
+            }
+            .Penalty { .. } => {}
+        }
+        i += 1
+    }
+    w += bp.width
+    LineMeasure { width: w, stretch: st, shrink: sh }
+}
+
+priv fn ratio_for(m: LineMeasure, line_width: f64) -> f64 {
+    let ratio: f64 = 0.0
+    if m.width > line_width {
+        let delta = line_width - m.width
+        if m.shrink > 0.0 {
+            ratio = delta / m.shrink
+        } else {
+            ratio = -2.0
+        }
+    } else if m.width < line_width {
+        let delta = line_width - m.width
+        if m.stretch > 0.0 {
+            ratio = delta / m.stretch
+        } else {
+            ratio = 10.0
+        }
+    } else {
+        ratio = 0.0
+    }
+    if ratio > 10.0 { ratio = 10.0 }
+    if ratio < -2.0 { ratio = -2.0 }
+    ratio
+}
+
+/// First-fit greedy line breaking. Always takes the longest fitting line.
+pub fn break_lines_greedy(items: [BreakItem], line_width: f64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let n = items.len()
+    if n == 0 {
+        return out
+    }
+    let bps = collect_breaks(items)
+    let start: u64 = 0
+    while start < n {
+        let chosen: u64 = 0
+        let has_chosen = false
+        let j: u64 = 0
+        while j < bps.len() {
+            let bp = bps[j]
+            if bp.idx < start {
+                j += 1
+                continue
+            }
+            let lm = measure_line(items, start, bp)
+            let fits = lm.width <= line_width + 1e-9
+            if fits {
+                chosen = j
+                has_chosen = true
+                if bp.is_end {
+                    break
+                }
+            } else {
+                if !has_chosen {
+                    chosen = j
+                    has_chosen = true
+                }
+                break
+            }
+            j += 1
+        }
+        if !has_chosen {
+            break
+        }
+        let chosen_bp = bps[chosen]
+        out.push(chosen_bp.idx)
+        let next = chosen_bp.next_start
+        if chosen_bp.is_end || next <= start {
+            break
+        }
+        start = next
+    }
+    out
+}
+
+@derive(Copy)
+priv struct OptState {
+    pred: u64
+    total: f64
+    fitness: u8
+    flagged: bool
+    end_idx: u64
+    next_start: u64
+}
+
+/// Knuth-Plass dynamic-programming optimal line breaking.
+pub fn break_lines_optimal(items: [BreakItem], line_width: f64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let n = items.len()
+    if n == 0 {
+        return out
+    }
+    let bps = collect_breaks(items)
+    let states: Vec<OptState> = []
+    states.push(OptState {
+        pred: 0
+        total: 0.0
+        fitness: 1u8
+        flagged: false
+        end_idx: 0
+        next_start: 0
+    })
+
+    let j: u64 = 0
+    while j < bps.len() {
+        let bp = bps[j]
+        let found = false
+        let best_total: f64 = 0.0
+        let best_pred: u64 = 0
+        let best_fit: u8 = 1u8
+        let p: u64 = 0
+        while p < states.len() {
+            let st = states[p]
+            if bp.idx < st.next_start {
+                p += 1
+                continue
+            }
+            if bp.is_end && st.next_start >= n {
+                p += 1
+                continue
+            }
+            let lm = measure_line(items, st.next_start, bp)
+            let ratio = ratio_for(lm, line_width)
+            let consecutive = st.flagged && bp.flagged
+            let dem = line_demerits(ratio, bp.penalty, consecutive)
+            let fc = fitness_class(ratio)
+            let diff = if fc > st.fitness { fc - st.fitness } else { st.fitness - fc }
+            if diff > 1u8 {
+                dem += FITNESS_PENALTY
+            }
+            let total = st.total + dem
+            if !found || total < best_total {
+                found = true
+                best_total = total
+                best_pred = p
+                best_fit = fc
+            }
+            p += 1
+        }
+        if found {
+            states.push(OptState {
+                pred: best_pred
+                total: best_total
+                fitness: best_fit
+                flagged: bp.flagged
+                end_idx: bp.idx
+                next_start: bp.next_start
+            })
+        } else {
+            states.push(OptState {
+                pred: 0
+                total: MAX_BADNESS * MAX_BADNESS
+                fitness: 1u8
+                flagged: bp.flagged
+                end_idx: bp.idx
+                next_start: bp.next_start
+            })
+        }
+        j += 1
+    }
+
+    if states.len() <= 1 {
+        return out
+    }
+    let idx = states.len() - 1
+    while idx != 0 {
+        let st = states[idx]
+        out.push(st.end_idx)
+        idx = st.pred
+    }
+    out.reverse()
+    out
+}
+
+test "knuth_plass badness fitness demerits" {
+    assert badness(0.0) == 0.0
+    assert badness(1.0) == 100.0
+    assert badness(10.0) == 100000.0
+    assert badness(-2.0) == MAX_BADNESS
+    assert fitness_class(-0.75) == 0u8
+    assert fitness_class(0.0) == 1u8
+    assert fitness_class(0.6) == 2u8
+    assert fitness_class(2.0) == 3u8
+    let d1 = line_demerits(0.0, 0.0, false)
+    let d2 = line_demerits(0.0, HYPHEN_PENALTY, false)
+    let d3 = line_demerits(0.0, HYPHEN_PENALTY, true)
+    assert d1 == 1.0
+    assert d2 > d1
+    assert d3 > d2
+}
+
+test "knuth_plass greedy and optimal on simple paragraph" {
+    let items = [
+        item_box(5.0),
+        item_glue(1.0, 1.0, 1.0),
+        item_box(5.0)
+    ]
+    let g = break_lines_greedy(items, 8.0)
+    let o = break_lines_optimal(items, 8.0)
+    assert g.len() == 2
+    assert g[0] == 1u64 && g[1] == 3u64
+    assert o.len() == 2
+    assert o[0] == 1u64 && o[1] == 3u64
+
+    let exact = [
+        item_box(4.0),
+        item_glue(1.0, 1.0, 1.0),
+        item_box(4.0)
+    ]
+    let ge = break_lines_greedy(exact, 9.0)
+    assert ge.len() == 1
+    assert ge[0] == 3u64
+    let oe = break_lines_optimal(exact, 9.0)
+    assert oe.len() == 1
+    assert oe[0] == 3u64
+}
+
+test "knuth_plass optimal balances lines better than greedy" {
+    // Four 3-unit boxes with 1-unit glue, line width 12.
+    // Greedy fits three boxes on line 1 (width 11) leaving a very loose runt
+    // of one box; optimal splits 2+2 (width 7 each) for lower total demerits.
+    let items = [
+        item_box(3.0),
+        item_glue(1.0, 1.0, 0.0),
+        item_box(3.0),
+        item_glue(1.0, 1.0, 0.0),
+        item_box(3.0),
+        item_glue(1.0, 1.0, 0.0),
+        item_box(3.0)
+    ]
+    let g = break_lines_greedy(items, 12.0)
+    let o = break_lines_optimal(items, 12.0)
+    assert g.len() == 2
+    assert g[0] == 5u64 && g[1] == 7u64
+    assert o.len() == 2
+    assert o[0] == 3u64 && o[1] == 7u64
+}
+
+test "knuth_plass hyphen penalty items" {
+    let items = [
+        item_box(4.0),
+        item_penalty(0.5, HYPHEN_PENALTY, true),
+        item_box(5.0),
+        item_glue(1.0, 1.0, 1.0),
+        item_box(4.0)
+    ]
+    let g = break_lines_greedy(items, 9.0)
+    let o = break_lines_optimal(items, 9.0)
+    assert g.len() >= 2
+    assert o.len() >= 2
+    // Both should be able to break at the penalty (index 1) or space glue.
+    assert g[g.len() - 1] == 5u64
+    assert o[o.len() - 1] == 5u64
+}
