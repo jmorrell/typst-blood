@@ -61,6 +61,116 @@ priv fn esc(s: str) -> str {
     out.finish()
 }
 
+@overflow(wrap)
+priv fn big_mul_add_small(mut a: [u32; 40], m: u64, add: u64) {
+    let carry: u64 = add
+    let i: u64 = 0u64
+    while i < 40u64 {
+        let v = a[i].to_u64() * m + carry
+        a[i] = (v & 0xFFFFFFFFu64).to_u32()
+        carry = v >> 32u64
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn big_shift_left(a: [u32; 40], k: u64) -> [u32; 40] {
+    let out: [u32; 40] = [0u32; 40]
+    if k == 0u64 {
+        return a
+    }
+    let words = k / 32u64
+    let bits = (k % 32u64).to_u32()
+    let i: u64 = 0u64
+    while i < 40u64 {
+        if i + words < 40u64 {
+            let v = a[i]
+            if bits == 0u32 {
+                out[i + words] = v
+            } else {
+                out[i + words] = out[i + words] | (v << bits)
+                if i + words + 1u64 < 40u64 {
+                    out[i + words + 1u64] = out[i + words + 1u64] | (v >> (32u32 - bits))
+                }
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn big_ge(a: [u32; 40], b: [u32; 40]) -> bool {
+    let i: u64 = 40u64
+    while i > 0u64 {
+        i -= 1u64
+        if a[i] != b[i] {
+            return a[i] > b[i]
+        }
+    }
+    true
+}
+
+// Whether |x| (an f32 widened to f64) is >= the midpoint between the
+// decimal string `s` (plain notation, magnitude) and the same string with
+// its last digit incremented by one.
+priv fn float_ge_last_digit_midpoint(x: f32, s: str) -> bool {
+    let n = s.len()
+    let negative = n > 0u64 && s.byte(0u64) == '-'
+    let start: u64 = if negative { 1u64 } else { 0u64 }
+    let a: [u32; 40] = [0u32; 40]
+    let d: u64 = 0u64
+    let seen_dot = false
+    let i: u64 = start
+    while i < n {
+        let c = s.byte(i)
+        if c == '.' {
+            seen_dot = true
+        } else {
+            big_mul_add_small(mut a, 10u64, (c - '0').to_u64())
+            if seen_dot {
+                d += 1u64
+            }
+        }
+        i += 1u64
+    }
+    // Exact magnitude of f32 x: M * 2^E.
+    let bits = x.to_bits() & 0x7FFFFFFFu32
+    let exp = (bits >> 23u32) & 0xFFu32
+    let mant = (bits & 0x7FFFFFu32).to_u64()
+    let m: u64 = if exp == 0u32 { mant } else { mant | 0x800000u64 }
+    let e: i32 = if exp == 0u32 {
+        -149i32
+    } else {
+        exp.to_i32() - 127i32 - 23i32
+    }
+    // L = 2 * M * 10^d * 2^max(E,0)
+    // R = (2*A + 1) * 2^max(-E,0)
+    let l: [u32; 40] = [0u32; 40]
+    l[0u64] = m.to_u32()
+    big_mul_add_small(mut l, 2u64, 0u64)
+    let j: u64 = 0u64
+    while j < d {
+        big_mul_add_small(mut l, 10u64, 0u64)
+        j += 1u64
+    }
+    let r: [u32; 40] = [0u32; 40]
+    let r2: [u32; 40] = a
+    r[0u64] = r2[0u64]
+    let k: u64 = 1u64
+    while k < 40u64 {
+        r[k] = r2[k]
+        k += 1u64
+    }
+    big_mul_add_small(mut r, 2u64, 1u64)
+    if e >= 0i32 {
+        let l2 = big_shift_left(l, e.to_u64())
+        return big_ge(l2, r)
+    } else {
+        let r2s = big_shift_left(r, (0i32 - e).to_u64())
+        return big_ge(l, r2s)
+    }
+}
+
 priv fn f32_display(x: f32) -> str {
     let v = x.to_f64()
     let s = utils.format_float_display(v)
@@ -69,18 +179,20 @@ priv fn f32_display(x: f32) -> str {
         return s
     }
     let last = s.byte(n - 1u64)
-    if last != '2' {
+    if last < '0' || last >= '8' || ((last - '0') % 2u8) != 0u8 {
         return s
     }
     let head: view str = s[0..n - 1u64]
     let cand = std.text.Builder.new()
     cand.push_str(head)
-    cand.push_byte('3')
+    cand.push_byte(last + 1u8)
     let cs = cand.finish()
     match (try std.num.parse_f64(cs.clone())) {
         .Ok(p) => {
             if std.f64.to_bits(p) == std.f64.to_bits(v) {
-                return cs
+                if float_ge_last_digit_midpoint(x, s.clone()) {
+                    return cs
+                }
             }
         }
         .Err(_) => {}
@@ -273,7 +385,8 @@ priv fn path_string(o: otf.GlyphOutline) -> str {
     b.finish()
 }
 
-pub fn dump_metrics(mut out: std.text.Builder, face: otf.Face) {
+pub fn dump_metrics(mut out: std.text.Builder, vf: otf.VarFace, cache: otf.VarCache) {
+    let face = vf.face
     out.push_str("number_of_glyphs ")
     out.push_u64(face.number_of_glyphs().to_u64())
     out.push_byte('\n')
@@ -284,46 +397,46 @@ pub fn dump_metrics(mut out: std.text.Builder, face: otf.Face) {
     out.push_str(font_rect(.Some(face.global_bounding_box())))
     out.push_byte('\n')
     out.push_str("hmetrics ")
-    out.push_i64(face.ascender().to_i64())
+    out.push_i64(cache.ascender(vf).to_i64())
     out.push_byte(' ')
-    out.push_i64(face.descender().to_i64())
+    out.push_i64(cache.descender(vf).to_i64())
     out.push_byte(' ')
-    out.push_i64(face.height().to_i64())
+    out.push_i64(cache.height(vf).to_i64())
     out.push_byte(' ')
-    out.push_i64(face.line_gap().to_i64())
+    out.push_i64(cache.line_gap(vf).to_i64())
     out.push_byte('\n')
     out.push_str("typographic ")
-    out.push_str(opt_i16(face.typographic_ascender()))
+    out.push_str(opt_i16(cache.typographic_ascender(vf)))
     out.push_byte(' ')
-    out.push_str(opt_i16(face.typographic_descender()))
+    out.push_str(opt_i16(cache.typographic_descender(vf)))
     out.push_byte(' ')
-    out.push_str(opt_i16(face.typographic_line_gap()))
+    out.push_str(opt_i16(cache.typographic_line_gap(vf)))
     out.push_byte('\n')
     out.push_str("vmetrics ")
-    out.push_str(opt_i16(face.vertical_ascender()))
+    out.push_str(opt_i16(cache.vertical_ascender(vf)))
     out.push_byte(' ')
-    out.push_str(opt_i16(face.vertical_descender()))
+    out.push_str(opt_i16(cache.vertical_descender(vf)))
     out.push_byte(' ')
-    out.push_str(opt_i16(face.vertical_height()))
+    out.push_str(opt_i16(cache.vertical_height(vf)))
     out.push_byte(' ')
-    out.push_str(opt_i16(face.vertical_line_gap()))
+    out.push_str(opt_i16(cache.vertical_line_gap(vf)))
     out.push_byte('\n')
     out.push_str("x_height ")
-    out.push_str(opt_i16(face.x_height()))
+    out.push_str(opt_i16(cache.x_height(vf)))
     out.push_str(" capital_height ")
-    out.push_str(opt_i16(face.capital_height()))
+    out.push_str(opt_i16(cache.capital_height(vf)))
     out.push_byte('\n')
     out.push_str("underline ")
-    out.push_str(line_metrics(face.underline_metrics()))
+    out.push_str(line_metrics(cache.underline_metrics(vf)))
     out.push_byte('\n')
     out.push_str("strikeout ")
-    out.push_str(line_metrics(face.strikeout_metrics()))
+    out.push_str(line_metrics(cache.strikeout_metrics(vf)))
     out.push_byte('\n')
     out.push_str("subscript ")
-    out.push_str(script_metrics(face.subscript_metrics()))
+    out.push_str(script_metrics(cache.subscript_metrics(vf)))
     out.push_byte('\n')
     out.push_str("superscript ")
-    out.push_str(script_metrics(face.superscript_metrics()))
+    out.push_str(script_metrics(cache.superscript_metrics(vf)))
     out.push_byte('\n')
 }
 
@@ -584,15 +697,15 @@ pub fn dump_cff(mut out: std.text.Builder, face: otf.Face) {
     out.push_byte('\n')
 }
 
-pub fn dump_glyphs(mut out: std.text.Builder, face: otf.Face, label: str) {
-    let cache = otf.FaceCache.load(face)
+pub fn dump_glyphs(mut out: std.text.Builder, vf: otf.VarFace, label: str, cache: otf.VarCache) {
+    let face = vf.face
     let count = face.number_of_glyphs().to_u64()
     let block = std.text.Builder.new()
     let block_start: u64 = 0u64
     let gid: u64 = 0u64
     while gid < count {
         let g = gid.to_u16()
-        let outline = cache.outline(g)
+        let outline = cache.outline(vf, g)
         let bbox: Option<otf.Rect> = match outline {
             .Some(o) => Option.Some(o.bbox)
             .None => Option.None
@@ -642,27 +755,27 @@ pub fn dump_glyphs(mut out: std.text.Builder, face: otf.Face, label: str) {
         line.push_str("glyph ")
         line.push_u64(gid)
         line.push_str(" adv ")
-        match cache.hor_advance(g) {
+        match cache.hor_advance(vf, g) {
             .Some(v) => line.push_u64(v.to_u64())
             .None => line.push_byte('-')
         }
         line.push_str(" vadv ")
-        match cache.ver_advance(g) {
+        match cache.ver_advance(vf, g) {
             .Some(v) => line.push_u64(v.to_u64())
             .None => line.push_byte('-')
         }
         line.push_str(" lsb ")
-        match cache.hor_bearing(g) {
+        match cache.hor_bearing(vf, g) {
             .Some(v) => line.push_i64(v.to_i64())
             .None => line.push_byte('-')
         }
         line.push_str(" tsb ")
-        match cache.ver_bearing(g) {
+        match cache.ver_bearing(vf, g) {
             .Some(v) => line.push_i64(v.to_i64())
             .None => line.push_byte('-')
         }
         line.push_str(" yorg ")
-        match cache.y_origin(g) {
+        match cache.y_origin(vf, g) {
             .Some(v) => line.push_i64(v.to_i64())
             .None => line.push_byte('-')
         }
@@ -1381,20 +1494,21 @@ pub struct TypstMetrics {
     pub sup: Option<(f64, f64, f64, f64)>,
 }
 
-pub fn typst_metrics(face: otf.Face) -> TypstMetrics {
+pub fn typst_metrics(vf: otf.VarFace, cache: otf.VarCache) -> TypstMetrics {
+    let face = vf.face
     let upem = face.units_per_em().to_f64()
-    let asc = em_units((face.typographic_ascender() ?? face.ascender()).to_f64(), upem)
-    let cap = match face.capital_height() {
+    let asc = em_units((cache.typographic_ascender(vf) ?? cache.ascender(vf)).to_f64(), upem)
+    let cap = match cache.capital_height(vf) {
         .Some(h) => if h > 0i16 { em_units(h.to_f64(), upem) } else { asc }
         .None => asc
     }
-    let xh = match face.x_height() {
+    let xh = match cache.x_height(vf) {
         .Some(h) => if h > 0i16 { em_units(h.to_f64(), upem) } else { asc }
         .None => asc
     }
-    let desc = em_units((face.typographic_descender() ?? face.descender()).to_f64(), upem)
-    let strike = face.strikeout_metrics()
-    let under = face.underline_metrics()
+    let desc = em_units((cache.typographic_descender(vf) ?? cache.descender(vf)).to_f64(), upem)
+    let strike = cache.strikeout_metrics(vf)
+    let under = cache.underline_metrics(vf)
     let strike_pos = match strike {
         .Some(s) => em_units(s.position.to_f64(), upem)
         .None => 0.25
@@ -1418,7 +1532,7 @@ pub fn typst_metrics(face: otf.Face) -> TypstMetrics {
         }
     }
     let over_pos = cap + 0.1
-    let sub: Option<(f64, f64, f64, f64)> = match face.subscript_metrics() {
+    let sub: Option<(f64, f64, f64, f64)> = match cache.subscript_metrics(vf) {
         .Some(m) => Option.Some((
             em_units(m.x_size.to_f64(), upem),
             em_units(m.y_size.to_f64(), upem),
@@ -1427,7 +1541,7 @@ pub fn typst_metrics(face: otf.Face) -> TypstMetrics {
         ))
         .None => Option.None
     }
-    let sup: Option<(f64, f64, f64, f64)> = match face.superscript_metrics() {
+    let sup: Option<(f64, f64, f64, f64)> = match cache.superscript_metrics(vf) {
         .Some(m) => Option.Some((
             em_units(m.x_size.to_f64(), upem),
             em_units(m.y_size.to_f64(), upem),
@@ -1453,9 +1567,14 @@ pub fn typst_metrics(face: otf.Face) -> TypstMetrics {
     }
 }
 
-priv fn dump_typst_instance(mut out: std.text.Builder, face: otf.Face, info: TypstInfo) {
-    let cache = otf.FaceCache.load(face)
-    let m = typst_metrics(face)
+priv fn dump_typst_instance(
+    mut out: std.text.Builder,
+    vf: otf.VarFace,
+    cache: otf.VarCache,
+    info: TypstInfo,
+) {
+    let face = vf.face
+    let m = typst_metrics(vf, cache)
     out.push_str("typst metrics ")
     out.push_str(f64s(m.upem))
     out.push_str(" asc ")
@@ -1506,7 +1625,7 @@ priv fn dump_typst_instance(mut out: std.text.Builder, face: otf.Face, info: Typ
     }
     out.push_byte('\n')
     // Math constants.
-    let math = typst_math_constants(face, info, m)
+    let math = typst_math_constants(face, vf, cache, info, m)
     out.push_str("typst math ")
     out.push_i64(math.scale_down)
     out.push_byte(' ')
@@ -1525,17 +1644,17 @@ priv fn dump_typst_instance(mut out: std.text.Builder, face: otf.Face, info: Typ
     let gid: u64 = 0u64
     while gid < lim {
         let g = gid.to_u16()
-        match cache.hor_advance(g) {
+        match cache.hor_advance(vf, g) {
             .Some(v) => adv.push_str(f64s(em_units(v.to_f64(), m.upem)))
             .None => adv.push_byte('-')
         }
         adv.push_byte(':')
-        match cache.ver_advance(g) {
+        match cache.ver_advance(vf, g) {
             .Some(v) => adv.push_str(f64s(em_units(v.to_f64(), m.upem)))
             .None => adv.push_byte('-')
         }
         adv.push_byte(':')
-        let obbox: Option<otf.Rect> = match cache.outline(g) {
+        let obbox: Option<otf.Rect> = match cache.outline(vf, g) {
             .Some(o) => Option.Some(o.bbox)
             .None => Option.None
         }
@@ -1612,10 +1731,16 @@ priv fn math_const_value(c: otf.MathConstants, index: u64, upem: f64) -> f64 {
     em_units(mv.value.to_f64(), upem)
 }
 
-pub fn typst_math_constants(face: otf.Face, info: TypstInfo, m: TypstMetrics) -> TypstMath {
-        let math_thick = 5.0 / 18.0
+pub fn typst_math_constants(
+    face: otf.Face,
+    vf: otf.VarFace,
+    cache: otf.VarCache,
+    info: TypstInfo,
+    m: TypstMetrics,
+) -> TypstMath {
+    let math_thick = 5.0 / 18.0
     let space_width = match face.glyph_index(32u32) {
-        .Some(id) => match face.glyph_hor_advance(id) {
+        .Some(id) => match cache.hor_advance(vf, id) {
             .Some(units) => em_units(units.to_f64(), m.upem)
             .None => math_thick
         }
@@ -1787,7 +1912,1078 @@ priv fn cov_has(cov: [u32], cp: u32) -> bool {
     false
 }
 
-pub fn dump_typst(mut out: std.text.Builder, face: otf.Face) {
+
+priv fn push_rgb_str(mut b: std.text.Builder, c: otf.RgbaColor) {
+    b.push_u64(c.red.to_u64())
+    b.push_byte(',')
+    b.push_u64(c.green.to_u64())
+    b.push_byte(',')
+    b.push_u64(c.blue.to_u64())
+    b.push_byte(',')
+    b.push_u64(c.alpha.to_u64())
+}
+
+priv fn colr_extend_name(e: u8) -> str {
+    if e == 1u8 { "repeat" } else if e == 2u8 { "reflect" } else { "pad" }
+}
+
+priv fn colr_composite_name(m: u8) -> str {
+    match m {
+        0u8 => "Clear"
+        1u8 => "Source"
+        2u8 => "Destination"
+        3u8 => "SourceOver"
+        4u8 => "DestinationOver"
+        5u8 => "SourceIn"
+        6u8 => "DestinationIn"
+        7u8 => "SourceOut"
+        8u8 => "DestinationOut"
+        9u8 => "SourceAtop"
+        10u8 => "DestinationAtop"
+        11u8 => "Xor"
+        12u8 => "Plus"
+        13u8 => "Screen"
+        14u8 => "Overlay"
+        15u8 => "Darken"
+        16u8 => "Lighten"
+        17u8 => "ColorDodge"
+        18u8 => "ColorBurn"
+        19u8 => "HardLight"
+        20u8 => "SoftLight"
+        21u8 => "Difference"
+        22u8 => "Exclusion"
+        23u8 => "Multiply"
+        24u8 => "Hue"
+        25u8 => "Saturation"
+        26u8 => "Color"
+        27u8 => "Luminosity"
+        _ => "Clear"
+    }
+}
+
+priv fn colr_blend_svg(m: u8) -> str {
+    match m {
+        13u8 => "screen"
+        14u8 => "overlay"
+        15u8 => "darken"
+        16u8 => "lighten"
+        17u8 => "color-dodge"
+        18u8 => "color-burn"
+        19u8 => "hard-light"
+        20u8 => "soft-light"
+        21u8 => "difference"
+        22u8 => "exclusion"
+        23u8 => "multiply"
+        24u8 => "hue"
+        25u8 => "saturation"
+        26u8 => "color"
+        27u8 => "luminosity"
+        _ => "normal"
+    }
+}
+
+priv fn colr_push_stops(mut b: std.text.Builder, extend: u8, stops: [otf.ColrStop]) {
+    b.push_str(colr_extend_name(extend))
+    for st in stops {
+        b.push_byte(' ')
+        push_rgb_str(mut b, st.color)
+        b.push_byte('@')
+        b.push_str(ff(st.offset))
+    }
+}
+
+priv fn record_colr_events(mut b: std.text.Builder, events: [otf.ColrEvent]) {
+    for ev in events {
+        match ev {
+            .OutlineGlyph(gid) => {
+                b.push_str("outline ")
+                b.push_u64(gid.to_u64())
+                b.push_byte(';')
+            }
+            .Solid(c) => {
+                b.push_str("solid ")
+                push_rgb_str(mut b, c)
+                b.push_byte(';')
+            }
+            .Linear { x0, y0, x1, y1, x2, y2, extend, stops } => {
+                b.push_str("linear ")
+                b.push_str(ff(x0))
+                b.push_byte(' ')
+                b.push_str(ff(y0))
+                b.push_byte(' ')
+                b.push_str(ff(x1))
+                b.push_byte(' ')
+                b.push_str(ff(y1))
+                b.push_byte(' ')
+                b.push_str(ff(x2))
+                b.push_byte(' ')
+                b.push_str(ff(y2))
+                b.push_byte(' ')
+                colr_push_stops(mut b, extend, stops.view_of())
+                b.push_byte(';')
+            }
+            .Radial { x0, y0, r0, r1, x1, y1, extend, stops } => {
+                b.push_str("radial ")
+                b.push_str(ff(x0))
+                b.push_byte(' ')
+                b.push_str(ff(y0))
+                b.push_byte(' ')
+                b.push_str(ff(r0))
+                b.push_byte(' ')
+                b.push_str(ff(r1))
+                b.push_byte(' ')
+                b.push_str(ff(x1))
+                b.push_byte(' ')
+                b.push_str(ff(y1))
+                b.push_byte(' ')
+                colr_push_stops(mut b, extend, stops.view_of())
+                b.push_byte(';')
+            }
+            .Sweep { center_x, center_y, start_angle, end_angle, extend, stops } => {
+                b.push_str("sweep ")
+                b.push_str(ff(center_x))
+                b.push_byte(' ')
+                b.push_str(ff(center_y))
+                b.push_byte(' ')
+                b.push_str(ff(start_angle))
+                b.push_byte(' ')
+                b.push_str(ff(end_angle))
+                b.push_byte(' ')
+                colr_push_stops(mut b, extend, stops.view_of())
+                b.push_byte(';')
+            }
+            .PushClip => b.push_str("clip;")
+            .PushClipBox { x_min, y_min, x_max, y_max } => {
+                b.push_str("clipbox ")
+                b.push_str(ff(x_min))
+                b.push_byte(' ')
+                b.push_str(ff(y_min))
+                b.push_byte(' ')
+                b.push_str(ff(x_max))
+                b.push_byte(' ')
+                b.push_str(ff(y_max))
+                b.push_byte(';')
+            }
+            .PopClip => b.push_str("popclip;")
+            .PushLayer(mode) => {
+                b.push_str("layer ")
+                b.push_str(colr_composite_name(mode))
+                b.push_byte(';')
+            }
+            .PopLayer => b.push_str("poplayer;")
+            .PushTransform(t) => {
+                b.push_str("transform ")
+                b.push_str(ff(t.a))
+                b.push_byte(' ')
+                b.push_str(ff(t.b))
+                b.push_byte(' ')
+                b.push_str(ff(t.c))
+                b.push_byte(' ')
+                b.push_str(ff(t.d))
+                b.push_byte(' ')
+                b.push_str(ff(t.e))
+                b.push_byte(' ')
+                b.push_str(ff(t.f))
+                b.push_byte(';')
+            }
+            .PopTransform => b.push_str("poptransform;")
+        }
+    }
+}
+
+priv fn dump_colr(mut out: std.text.Builder, vf: otf.VarFace, cache: otf.VarCache) {
+    let colr = match cache.colr {
+        .Some(c) => c
+        .None => return
+    }
+    let palettes = colr.cpal.palettes()
+    out.push_str("colr palettes ")
+    out.push_u64(palettes.to_u64())
+    out.push_byte('\n')
+    let count = vf.face.number_of_glyphs().to_u64()
+    let block = std.text.Builder.new()
+    let block_start: u64 = 0u64
+    let fg = otf.RgbaColor.new(1u8, 2u8, 3u8, 255u8)
+    let gid: u64 = 0u64
+    while gid < count {
+        let g = gid.to_u16()
+        let line = std.text.Builder.new()
+        let ev_opt = colr.paint_events(g, 0u16, fg)
+        match ev_opt {
+            .Some(events) => {
+                line.push_str("true ")
+                record_colr_events(mut line, events.view_of())
+            }
+            .None => line.push_str("false ")
+        }
+        let lstr = line.finish()
+        if is_sample(gid, count) {
+            out.push_str("colr glyph ")
+            out.push_u64(gid)
+            out.push_byte(' ')
+            out.push_str(lstr.clone())
+            out.push_byte('\n')
+        }
+        block.push_str(lstr)
+        block.push_byte('\n')
+        if (gid + 1u64) % 256u64 == 0u64 || gid + 1u64 == count {
+            out.push_str("colr glyphs ")
+            out.push_u64(block_start)
+            out.push_str("..")
+            out.push_u64(gid)
+            out.push_str(" fnv ")
+            out.push_str(hex16(fnv_str(block.finish())))
+            out.push_byte('\n')
+            block = std.text.Builder.new()
+            block_start = gid + 1u64
+        }
+        gid += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rust `Display` for f32 (shortest round-trip f32 digits, plain notation).
+
+priv fn rust_f32_raw_to_plain(raw_in: str) -> str {
+    let n = raw_in.len()
+    let negative = n > 0u64 && raw_in.byte(0u64) == '-'
+    let start: u64 = if negative { 1u64 } else { 0u64 }
+    let epos = n
+    let i: u64 = start
+    while i < n {
+        if raw_in.byte(i) == 'e' {
+            epos = i
+            break
+        }
+        i += 1u64
+    }
+    let exp: i64 = 0i64
+    if epos < n {
+        let p = epos + 1u64
+        let eneg = false
+        if p < n && raw_in.byte(p) == '-' {
+            eneg = true
+            p += 1u64
+        } else if p < n && raw_in.byte(p) == '+' {
+            p += 1u64
+        }
+        let q = p
+        while q < n {
+            exp = exp * 10i64 + (raw_in.byte(q) - '0').to_i64()
+            q += 1u64
+        }
+        if eneg { exp = 0i64 - exp }
+    }
+    let digits_b = std.text.Builder.new()
+    let int_len: u64 = 0u64
+    let seen_dot = false
+    let k: u64 = start
+    while k < epos {
+        let c = raw_in.byte(k)
+        if c == '.' {
+            seen_dot = true
+        } else {
+            digits_b.push_byte(c)
+            if !seen_dot {
+                int_len += 1u64
+            }
+        }
+        k += 1u64
+    }
+    let digits = digits_b.finish()
+    let nd = digits.len()
+    let point: i64 = int_len.to_i64() + exp
+    let out = std.text.Builder.new()
+    if negative { out.push_byte('-') }
+    if point <= 0i64 {
+        out.push_str("0.")
+        let zeros = (0i64 - point).to_u64()
+        let z: u64 = 0u64
+        while z < zeros {
+            out.push_byte('0')
+            z += 1u64
+        }
+        out.push_str(digits)
+    } else if point >= nd.to_i64() {
+        out.push_str(digits)
+        let zeros = (point - nd.to_i64()).to_u64()
+        let z: u64 = 0u64
+        while z < zeros {
+            out.push_byte('0')
+            z += 1u64
+        }
+    } else {
+        let split = point.to_u64()
+        out.push_str(digits[0u64..split])
+        out.push_byte('.')
+        out.push_str(digits[split..nd])
+    }
+    let s0 = out.finish()
+    let m = s0.len()
+    if !std.text.contains(s0.clone(), ".") {
+        return s0
+    }
+    let end = m
+    while end > 0u64 && s0.byte(end - 1u64) == '0' {
+        end -= 1u64
+    }
+    if end > 0u64 && s0.byte(end - 1u64) == '.' {
+        end -= 1u64
+    }
+    let fin = std.text.Builder.new()
+    fin.push_str(s0[0u64..end])
+    fin.finish()
+}
+
+priv fn rust_f32(x: f32) -> str {
+    let bits = x.to_bits()
+    let exp = (bits >> 23u32) & 0xFFu32
+    let mant = bits & 0x7FFFFFu32
+    let neg = (bits >> 31u32) != 0u32
+    if exp == 0xFFu32 {
+        if mant != 0u32 {
+            return "NaN"
+        }
+        if neg { return "-inf" }
+        return "inf"
+    }
+    if exp == 0u32 && mant == 0u32 {
+        if neg { return "-0" }
+        return "0"
+    }
+    let raw: str = ""
+    raw.push_f32_shortest(x)
+    let s0 = rust_f32_raw_to_plain(raw)
+    let n = s0.len()
+    if n == 0u64 || !s0.contains(".") {
+        return s0
+    }
+    let last = s0.byte(n - 1u64)
+    if last < '0' || last >= '8' || ((last - '0') % 2u8) != 0u8 {
+        return s0
+    }
+    let head: view str = s0[0u64..n - 1u64]
+    let cand = std.text.Builder.new()
+    cand.push_str(head)
+    cand.push_byte(last + 1u8)
+    let cs = cand.finish()
+    match (try std.num.parse_f64(cs.clone())) {
+        .Ok(p64) => {
+            if p64.to_f32().to_bits() == x.to_bits() {
+                if float_ge_last_digit_midpoint(x, s0.clone()) {
+                    return cs
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    s0
+}
+
+// ---------------------------------------------------------------------------
+// COLR -> SVG generation matching typst_library::text::font::color.
+
+priv struct SvgWriter {
+    out: str
+    state: u8
+    tags: Vec<str>
+    children: Vec<bool>
+}
+
+priv fn SvgWriter.new() -> SvgWriter {
+    SvgWriter {
+        out: "",
+        state: 0u8,
+        tags: Vec.with_capacity(0u64),
+        children: Vec.with_capacity(0u64),
+    }
+}
+
+priv fn svg_indent(mut w: SvgWriter, depth: u64) {
+    let i: u64 = 0u64
+    while i < depth {
+        w.out.push("    ")
+        i += 1u64
+    }
+}
+
+priv fn svg_start_element(mut w: SvgWriter, tag: str) {
+    if w.state == 2u8 {
+        let n = w.children.len()
+        if n > 0u64 {
+            w.children[n - 1u64] = true
+        }
+        w.out.push_byte('>')
+        w.state = 1u8
+    }
+    if w.state != 0u8 {
+        w.out.push_byte('\n')
+    }
+    svg_indent(mut w, w.tags.len())
+    w.out.push_byte('<')
+    w.out.push(tag.clone())
+    w.tags.push(tag.clone())
+    w.children.push(false)
+    w.state = 2u8
+}
+
+priv fn svg_write_attr(mut w: SvgWriter, name: str, value: str) {
+    w.out.push_byte(' ')
+    w.out.push(name)
+    w.out.push("=\"")
+    let i: u64 = 0u64
+    while i < value.len() {
+        let b = value.byte(i)
+        if b == '"' {
+            w.out.push("&quot;")
+        } else {
+            w.out.push_byte(b)
+        }
+        i += 1u64
+    }
+    w.out.push_byte('"')
+}
+
+priv fn svg_end_element(mut w: SvgWriter) {
+    let n = w.tags.len()
+    if n == 0u64 {
+        return
+    }
+    let tag = w.tags[n - 1u64].clone()
+    let has_children = w.children[n - 1u64]
+    w.tags.truncate(n - 1u64)
+    w.children.truncate(n - 1u64)
+    if has_children {
+        w.out.push_byte('\n')
+        svg_indent(mut w, w.tags.len())
+        w.out.push("</")
+        w.out.push(tag)
+        w.out.push_byte('>')
+    } else {
+        w.out.push("/>")
+    }
+    w.state = 1u8
+}
+
+priv struct SvgPainter {
+    w: SvgWriter
+    path_buf: str
+    gradient_index: u64
+    clip_path_index: u64
+    transform: otf.CTransform
+    outline_transform: otf.CTransform
+    transforms_stack: Vec<otf.CTransform>
+}
+
+
+// tiny-skia-path Transform (row form sx ky kx sy tx ty), as f32.
+@derive(Copy)
+priv struct SkTransform {
+    sx: f32
+    ky: f32
+    kx: f32
+    sy: f32
+    tx: f32
+    ty: f32
+}
+
+priv fn sk_identity() -> SkTransform {
+    SkTransform { sx: 1.0f32, ky: 0.0f32, kx: 0.0f32, sy: 1.0f32, tx: 0.0f32, ty: 0.0f32 }
+}
+
+priv fn sk_from_ct(t: otf.CTransform) -> SkTransform {
+    SkTransform { sx: t.a, ky: t.b, kx: t.c, sy: t.d, tx: t.e, ty: t.f }
+}
+
+priv fn sk_to_ct(s: SkTransform) -> otf.CTransform {
+    otf.CTransform { a: s.sx, b: s.ky, c: s.kx, d: s.sy, e: s.tx, f: s.ty }
+}
+
+priv fn sk_is_identity(s: SkTransform) -> bool {
+    s.sx == 1.0f32 && s.ky == 0.0f32 && s.kx == 0.0f32 && s.sy == 1.0f32 && s.tx == 0.0f32 && s.ty == 0.0f32
+}
+
+priv fn sk_has_scale(s: SkTransform) -> bool {
+    s.sx != 1.0f32 || s.sy != 1.0f32
+}
+
+priv fn sk_has_skew(s: SkTransform) -> bool {
+    s.kx != 0.0f32 || s.ky != 0.0f32
+}
+
+priv fn sk_has_translate(s: SkTransform) -> bool {
+    s.tx != 0.0f32 || s.ty != 0.0f32
+}
+
+priv fn sk_is_scale_translate(s: SkTransform) -> bool {
+    (sk_has_scale(s) || sk_has_translate(s)) && !sk_has_skew(s)
+}
+
+priv fn f32_is_fin(v: f32) -> bool {
+    !v.is_nan() && !v.is_infinite()
+}
+
+priv fn sk_is_finite(s: SkTransform) -> bool {
+    f32_is_fin(s.sx) && f32_is_fin(s.ky) && f32_is_fin(s.kx)
+        && f32_is_fin(s.sy) && f32_is_fin(s.tx) && f32_is_fin(s.ty)
+}
+
+priv fn dcross64(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    a * b - c * d
+}
+
+priv fn sk_invert(s: SkTransform) -> Option<SkTransform> {
+    if sk_is_identity(s) {
+        return .Some(s)
+    }
+    if sk_is_scale_translate(s) {
+        if sk_has_scale(s) {
+            let inv_x: f32 = 1.0f32 / s.sx
+            let inv_y: f32 = 1.0f32 / s.sy
+            return .Some(SkTransform {
+                sx: inv_x,
+                ky: 0.0f32,
+                kx: 0.0f32,
+                sy: inv_y,
+                tx: (0.0f32 - s.tx) * inv_x,
+                ty: (0.0f32 - s.ty) * inv_y,
+            })
+        }
+        return .Some(SkTransform {
+            sx: 1.0f32,
+            ky: 0.0f32,
+            kx: 0.0f32,
+            sy: 1.0f32,
+            tx: 0.0f32 - s.tx,
+            ty: 0.0f32 - s.ty,
+        })
+    }
+    let det: f64 = dcross64(s.sx.to_f64(), s.sy.to_f64(), s.kx.to_f64(), s.ky.to_f64())
+    let nearly_zero: f32 = 1.0f32 / 4096.0f32
+    let tolerance: f32 = nearly_zero * nearly_zero * nearly_zero
+    if std.f32.abs(det.to_f32()) <= tolerance {
+        return .None
+    }
+    let inv_det: f64 = 1.0f64 / det
+    let txd = dcross64(s.kx.to_f64(), s.ty.to_f64(), s.sy.to_f64(), s.tx.to_f64()) * inv_det
+    let tyd = dcross64(s.ky.to_f64(), s.tx.to_f64(), s.sx.to_f64(), s.ty.to_f64()) * inv_det
+    let inv = SkTransform {
+        sx: (s.sy.to_f64() * inv_det).to_f32(),
+        ky: (0.0f64 - s.ky.to_f64() * inv_det).to_f32(),
+        kx: (0.0f64 - s.kx.to_f64() * inv_det).to_f32(),
+        sy: (s.sx.to_f64() * inv_det).to_f32(),
+        tx: txd.to_f32(),
+        ty: tyd.to_f32(),
+    }
+    if sk_is_finite(inv) { .Some(inv) } else { .None }
+}
+
+priv fn sk_mul_add_mul(a: f32, b: f32, c: f32, d: f32) -> f32 {
+    (a.to_f64() * b.to_f64() + c.to_f64() * d.to_f64()).to_f32()
+}
+
+priv fn sk_pre_concat(a: SkTransform, b: SkTransform) -> SkTransform {
+    if sk_is_identity(a) {
+        return b
+    }
+    if sk_is_identity(b) {
+        return a
+    }
+    if !sk_has_skew(a) && !sk_has_skew(b) {
+        return SkTransform {
+            sx: a.sx * b.sx,
+            ky: 0.0f32,
+            kx: 0.0f32,
+            sy: a.sy * b.sy,
+            tx: a.sx * b.tx + a.tx,
+            ty: a.sy * b.ty + a.ty,
+        }
+    }
+    SkTransform {
+        sx: sk_mul_add_mul(a.sx, b.sx, a.kx, b.ky),
+        ky: sk_mul_add_mul(a.ky, b.sx, a.sy, b.ky),
+        kx: sk_mul_add_mul(a.sx, b.kx, a.kx, b.sy),
+        sy: sk_mul_add_mul(a.ky, b.kx, a.sy, b.sy),
+        tx: sk_mul_add_mul(a.sx, b.tx, a.kx, b.ty) + a.tx,
+        ty: sk_mul_add_mul(a.ky, b.tx, a.sy, b.ty) + a.ty,
+    }
+}
+
+priv fn svg_paint_transform(outline: otf.CTransform, transform: otf.CTransform) -> otf.CTransform {
+    let ot = sk_from_ct(outline)
+    let gt = sk_from_ct(transform)
+    let inv = sk_invert(ot) ?? sk_identity()
+    let res = sk_pre_concat(inv, gt)
+    sk_to_ct(res)
+}
+
+priv fn svg_write_transform_attr(mut w: SvgWriter, name: str, ts: otf.CTransform) {
+    if otf.ctransform_is_default(ts) {
+        return
+    }
+    let b = std.text.Builder.new()
+    b.push_str("matrix(")
+    b.push_str(rust_f32(ts.a))
+    b.push_byte(' ')
+    b.push_str(rust_f32(ts.b))
+    b.push_byte(' ')
+    b.push_str(rust_f32(ts.c))
+    b.push_byte(' ')
+    b.push_str(rust_f32(ts.d))
+    b.push_byte(' ')
+    b.push_str(rust_f32(ts.e))
+    b.push_byte(' ')
+    b.push_str(rust_f32(ts.f))
+    b.push_byte(')')
+    svg_write_attr(mut w, name, b.finish())
+}
+
+priv fn svg_color_attr_value(c: otf.RgbaColor) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("rgb(")
+    b.push_u64(c.red.to_u64())
+    b.push_str(", ")
+    b.push_u64(c.green.to_u64())
+    b.push_str(", ")
+    b.push_u64(c.blue.to_u64())
+    b.push_byte(')')
+    b.finish()
+}
+
+priv fn svg_write_gradient_stops(mut w: SvgWriter, stops: [otf.ColrStop]) {
+    for st in stops {
+        svg_start_element(mut w, "stop")
+        svg_write_attr(mut w, "offset", rust_f32(st.offset))
+        svg_write_attr(mut w, "stop-color", svg_color_attr_value(st.color))
+        svg_write_attr(mut w, "stop-opacity", rust_f32(st.color.alpha.to_f32() / 255.0f32))
+        svg_end_element(mut w)
+    }
+}
+
+priv fn svg_paint_solid(mut p: SvgPainter, color: otf.RgbaColor) {
+    svg_start_element(mut p.w, "path")
+    svg_write_attr(mut p.w, "fill", svg_color_attr_value(color))
+    svg_write_attr(mut p.w, "fill-opacity", rust_f32(color.alpha.to_f32() / 255.0f32))
+    svg_write_transform_attr(mut p.w, "transform", p.outline_transform)
+    svg_write_attr(mut p.w, "d", p.path_buf.clone())
+    svg_end_element(mut p.w)
+}
+
+priv fn svg_paint_linear(
+    mut p: SvgPainter,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    extend: u8,
+    stops: [otf.ColrStop],
+) {
+    let gb = std.text.Builder.new()
+    gb.push_str("lg")
+    gb.push_u64(p.gradient_index)
+    let gid = gb.finish()
+    p.gradient_index += 1u64
+    let gt = svg_paint_transform(p.outline_transform, p.transform)
+    svg_start_element(mut p.w, "linearGradient")
+    svg_write_attr(mut p.w, "id", gid.clone())
+    svg_write_attr(mut p.w, "x1", rust_f32(x0))
+    svg_write_attr(mut p.w, "y1", rust_f32(y0))
+    svg_write_attr(mut p.w, "x2", rust_f32(x1))
+    svg_write_attr(mut p.w, "y2", rust_f32(y1))
+    svg_write_attr(mut p.w, "gradientUnits", "userSpaceOnUse")
+    svg_write_attr(mut p.w, "spreadMethod", colr_extend_name(extend))
+    svg_write_transform_attr(mut p.w, "gradientTransform", gt)
+    svg_write_gradient_stops(mut p.w, stops)
+    svg_end_element(mut p.w)
+    svg_start_element(mut p.w, "path")
+    let fb = std.text.Builder.new()
+    fb.push_str("url(#")
+    fb.push_str(gid)
+    fb.push_byte(')')
+    svg_write_attr(mut p.w, "fill", fb.finish())
+    svg_write_transform_attr(mut p.w, "transform", p.outline_transform)
+    svg_write_attr(mut p.w, "d", p.path_buf.clone())
+    svg_end_element(mut p.w)
+}
+
+priv fn svg_paint_radial(
+    mut p: SvgPainter,
+    x0: f32,
+    y0: f32,
+    r0: f32,
+    x1: f32,
+    y1: f32,
+    r1: f32,
+    extend: u8,
+    stops: [otf.ColrStop],
+) {
+    let gb = std.text.Builder.new()
+    gb.push_str("rg")
+    gb.push_u64(p.gradient_index)
+    let gid = gb.finish()
+    p.gradient_index += 1u64
+    let gt = svg_paint_transform(p.outline_transform, p.transform)
+    svg_start_element(mut p.w, "radialGradient")
+    svg_write_attr(mut p.w, "id", gid.clone())
+    svg_write_attr(mut p.w, "cx", rust_f32(x1))
+    svg_write_attr(mut p.w, "cy", rust_f32(y1))
+    svg_write_attr(mut p.w, "r", rust_f32(r1))
+    svg_write_attr(mut p.w, "fr", rust_f32(r0))
+    svg_write_attr(mut p.w, "fx", rust_f32(x0))
+    svg_write_attr(mut p.w, "fy", rust_f32(y0))
+    svg_write_attr(mut p.w, "gradientUnits", "userSpaceOnUse")
+    svg_write_attr(mut p.w, "spreadMethod", colr_extend_name(extend))
+    svg_write_transform_attr(mut p.w, "gradientTransform", gt)
+    svg_write_gradient_stops(mut p.w, stops)
+    svg_end_element(mut p.w)
+    svg_start_element(mut p.w, "path")
+    let fb = std.text.Builder.new()
+    fb.push_str("url(#")
+    fb.push_str(gid)
+    fb.push_byte(')')
+    svg_write_attr(mut p.w, "fill", fb.finish())
+    svg_write_transform_attr(mut p.w, "transform", p.outline_transform)
+    svg_write_attr(mut p.w, "d", p.path_buf.clone())
+    svg_end_element(mut p.w)
+}
+
+priv fn svg_clip_with_path(mut p: SvgPainter, path: str) {
+    let cb = std.text.Builder.new()
+    cb.push_str("cp")
+    cb.push_u64(p.clip_path_index)
+    let cid = cb.finish()
+    p.clip_path_index += 1u64
+    svg_start_element(mut p.w, "clipPath")
+    svg_write_attr(mut p.w, "id", cid.clone())
+    svg_start_element(mut p.w, "path")
+    svg_write_transform_attr(mut p.w, "transform", p.outline_transform)
+    svg_write_attr(mut p.w, "d", path)
+    svg_end_element(mut p.w)
+    svg_end_element(mut p.w)
+    svg_start_element(mut p.w, "g")
+    let fb = std.text.Builder.new()
+    fb.push_str("url(#")
+    fb.push_str(cid)
+    fb.push_byte(')')
+    svg_write_attr(mut p.w, "clip-path", fb.finish())
+}
+
+priv fn svg_push_clip_box(mut p: SvgPainter, x_min: f32, y_min: f32, x_max: f32, y_max: f32) {
+    let b = std.text.Builder.new()
+    b.push_str("M ")
+    b.push_str(rust_f32(x_min))
+    b.push_byte(' ')
+    b.push_str(rust_f32(y_min))
+    b.push_str(" L ")
+    b.push_str(rust_f32(x_max))
+    b.push_byte(' ')
+    b.push_str(rust_f32(y_min))
+    b.push_str(" L ")
+    b.push_str(rust_f32(x_max))
+    b.push_byte(' ')
+    b.push_str(rust_f32(y_max))
+    b.push_str(" L ")
+    b.push_str(rust_f32(x_min))
+    b.push_byte(' ')
+    b.push_str(rust_f32(y_max))
+    b.push_str(" Z")
+    svg_clip_with_path(mut p, b.finish())
+}
+
+priv fn svg_push_transform(mut p: SvgPainter, t: otf.CTransform) {
+    p.transforms_stack.push(p.transform)
+    p.transform = otf.ctransform_combine(p.transform, t)
+}
+
+priv fn svg_pop_transform(mut p: SvgPainter) {
+    let n = p.transforms_stack.len()
+    if n > 0u64 {
+        p.transform = p.transforms_stack[n - 1u64]
+        p.transforms_stack.truncate(n - 1u64)
+    }
+}
+
+priv fn svg_end_document(move w: SvgWriter) -> str {
+    while w.tags.len() > 0u64 {
+        svg_end_element(mut w)
+    }
+    w.out.push_byte('\n')
+    w.out
+}
+
+priv fn svg_outline_path(vf: otf.VarFace, cache: otf.VarCache, gid: u16, p: SvgPainter) -> (bool, str) {
+    match cache.outline(vf, gid) {
+        .Some(o) => {
+            let b = std.text.Builder.new()
+            for cmd in o.path {
+                match cmd {
+                    .MoveTo { x, y } => {
+                        b.push_str("M ")
+                        b.push_str(rust_f32(x))
+                        b.push_byte(' ')
+                        b.push_str(rust_f32(y))
+                        b.push_byte(' ')
+                    }
+                    .LineTo { x, y } => {
+                        b.push_str("L ")
+                        b.push_str(rust_f32(x))
+                        b.push_byte(' ')
+                        b.push_str(rust_f32(y))
+                        b.push_byte(' ')
+                    }
+                    .QuadTo { x1, y1, x, y } => {
+                        b.push_str("Q ")
+                        b.push_str(rust_f32(x1))
+                        b.push_byte(' ')
+                        b.push_str(rust_f32(y1))
+                        b.push_byte(' ')
+                        b.push_str(rust_f32(x))
+                        b.push_byte(' ')
+                        b.push_str(rust_f32(y))
+                        b.push_byte(' ')
+                    }
+                    .CurveTo { x1, y1, x2, y2, x, y } => {
+                        b.push_str("C ")
+                        b.push_str(rust_f32(x1))
+                        b.push_byte(' ')
+                        b.push_str(rust_f32(y1))
+                        b.push_byte(' ')
+                        b.push_str(rust_f32(x2))
+                        b.push_byte(' ')
+                        b.push_str(rust_f32(y2))
+                        b.push_byte(' ')
+                        b.push_str(rust_f32(x))
+                        b.push_byte(' ')
+                        b.push_str(rust_f32(y))
+                        b.push_byte(' ')
+                    }
+                    .Close => b.push_str("Z ")
+                }
+            }
+            let raw = b.finish()
+            let n = raw.len()
+            let trimmed = if n > 0u64 {
+                raw[0u64..n - 1u64].clone()
+            } else {
+                ""
+            }
+            let _ = p
+            (true, trimmed)
+        }
+        .None => (false, "")
+    }
+}
+
+priv fn colr_svg_from_events(
+    face: otf.Face,
+    vf: otf.VarFace,
+    cache: otf.VarCache,
+    move events: Vec<otf.ColrEvent>,
+) -> Option<str> {
+    let bbox = face.global_bounding_box()
+    let width = bbox.width().to_f64()
+    let height = bbox.height().to_f64()
+    let x_min = bbox.x_min.to_f64()
+    let y_max = bbox.y_max.to_f64()
+    let tx = 0.0f64 - x_min
+    let ty = 0.0f64 - y_max
+    let p = SvgPainter {
+        w: SvgWriter.new(),
+        path_buf: "",
+        gradient_index: 1u64,
+        clip_path_index: 1u64,
+        transform: otf.ctransform_default(),
+        outline_transform: otf.ctransform_default(),
+        transforms_stack: [otf.ctransform_default()],
+    }
+    svg_start_element(mut p.w, "svg")
+    svg_write_attr(mut p.w, "xmlns", "http://www.w3.org/2000/svg")
+    svg_write_attr(mut p.w, "xmlns:xlink", "http://www.w3.org/1999/xlink")
+    svg_write_attr(mut p.w, "width", f64s(width))
+    svg_write_attr(mut p.w, "height", f64s(height))
+    let vb = std.text.Builder.new()
+    vb.push_str("0 0 ")
+    vb.push_str(f64s(width))
+    vb.push_byte(' ')
+    vb.push_str(f64s(height))
+    svg_write_attr(mut p.w, "viewBox", vb.finish())
+    svg_start_element(mut p.w, "g")
+    let tb = std.text.Builder.new()
+    tb.push_str("matrix(1 0 0 -1 0 0) matrix(1 0 0 1 ")
+    tb.push_str(f64s(tx))
+    tb.push_byte(' ')
+    tb.push_str(f64s(ty))
+    tb.push_byte(')')
+    svg_write_attr(mut p.w, "transform", tb.finish())
+    for ev in move events {
+        match ev {
+            .OutlineGlyph(gid) => {
+                p.path_buf = ""
+                let res = svg_outline_path(vf, cache, gid, p)
+                if res.0 {
+                    p.path_buf = res.1
+                    p.outline_transform = p.transform
+                }
+            }
+            .Solid(c) => svg_paint_solid(mut p, c)
+            .Linear { x0, y0, x1, y1, extend, stops, .. } => {
+                svg_paint_linear(mut p, x0, y0, x1, y1, extend, stops.view_of())
+            }
+            .Radial { x0, y0, r0, x1, y1, r1, extend, stops } => {
+                svg_paint_radial(mut p, x0, y0, r0, x1, y1, r1, extend, stops.view_of())
+            }
+            .Sweep { .. } => {}
+            .PushClip => svg_clip_with_path(mut p, p.path_buf.clone())
+            .PushClipBox { x_min: bx0, y_min: by0, x_max: bx1, y_max: by1 } => {
+                svg_push_clip_box(mut p, bx0, by0, bx1, by1)
+            }
+            .PopClip => svg_end_element(mut p.w)
+            .PushLayer(mode) => {
+                svg_start_element(mut p.w, "g")
+                let sb = std.text.Builder.new()
+                sb.push_str("mix-blend-mode: ")
+                sb.push_str(colr_blend_svg(mode))
+                sb.push_str("; isolation: isolate")
+                svg_write_attr(mut p.w, "style", sb.finish())
+            }
+            .PopLayer => svg_end_element(mut p.w)
+            .PushTransform(t) => svg_push_transform(mut p, t)
+            .PopTransform => svg_pop_transform(mut p)
+        }
+    }
+    svg_end_element(mut p.w)
+    .Some(svg_end_document(move p.w))
+}
+
+@derive(Copy)
+pub struct AxisValue2 {
+    pub tag: u32
+    pub value: f32
+}
+
+priv fn find_axis_by_tag(axes: [otf.VariationAxis], tag: u32) -> Option<otf.VariationAxis> {
+    let i: u64 = 0u64
+    while i < axes.len() {
+        if axes[i].tag == tag {
+            return .Some(axes[i])
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn clamp_axis_value(ax: otf.VariationAxis, v: f32) -> AxisValue2 {
+    let x = if v < ax.min_value {
+        ax.min_value
+    } else if v > ax.max_value {
+        ax.max_value
+    } else {
+        v
+    }
+    AxisValue2 { tag: ax.tag, value: x }
+}
+
+pub fn resolve_variations(
+    axes: [otf.VariationAxis],
+    style: u8,
+    weight: i64,
+    stretch: i64,
+    size_pt: f32,
+) -> Vec<AxisValue2> {
+    let vars: Vec<AxisValue2> = []
+    let ital = find_axis_by_tag(axes, 0x6974616Cu32)
+    let slnt = find_axis_by_tag(axes, 0x736C6E74u32)
+    if style != 0u8 && (ital.is_some() || slnt.is_some()) {
+        if (style == 1u8 && ital is .Some(_)) || (style == 2u8 && ital is .Some(_) && slnt is .None) {
+            if ital is .Some(ax) {
+                let v = if ax.max_value < 1.0f32 { ax.max_value } else { 1.0f32 }
+                vars.push(clamp_axis_value(ax, v))
+            }
+        } else if (style == 2u8 && slnt is .Some(_)) || (style == 1u8 && ital is .None && slnt is .Some(_)) {
+            if slnt is .Some(ax) {
+                if ax.min_value < 0.0f32 {
+                    vars.push(clamp_axis_value(ax, ax.min_value))
+                } else if ax.max_value > 0.0f32 {
+                    vars.push(clamp_axis_value(ax, ax.max_value))
+                }
+            }
+        }
+    }
+    if find_axis_by_tag(axes, 0x77647468u32) is .Some(ax) {
+        let ratio = stretch.to_f64() / 1000.0
+        let v = ratio.to_f32() * 100.0f32
+        vars.push(clamp_axis_value(ax, v))
+    }
+    if find_axis_by_tag(axes, 0x77676874u32) is .Some(ax) {
+        vars.push(clamp_axis_value(ax, weight.to_f32()))
+    }
+    if find_axis_by_tag(axes, 0x6F70737Au32) is .Some(ax) {
+        vars.push(clamp_axis_value(ax, size_pt))
+    }
+    // Normalized: stable sort by tag, later duplicates win.
+    let i: u64 = 1u64
+    while i < vars.len() {
+        let key = vars[i]
+        let j: u64 = i
+        while j > 0u64 && vars[j - 1u64].tag > key.tag {
+            vars[j] = vars[j - 1u64]
+            j -= 1u64
+        }
+        vars[j] = key
+        i += 1u64
+    }
+    vars
+}
+
+pub fn variations_string(vars: [AxisValue2]) -> str {
+    let b = std.text.Builder.new()
+    let first = true
+    for v in vars {
+        if !first {
+            b.push_byte(',')
+        }
+        b.push_str(esc(otf.tag_string(v.tag)))
+        b.push_byte('=')
+        b.push_str(ff(v.value))
+        first = false
+    }
+    b.finish()
+}
+
+priv fn instantiate_variations(vf: otf.VarFace, vars: [AxisValue2]) -> otf.VarFace {
+    let inst = vf.fresh()
+    for v in vars {
+        let _ = inst.set_variation(v.tag, v.value)
+    }
+    inst
+}
+
+priv fn dump_variant_set(
+    mut out: std.text.Builder,
+    vf: otf.VarFace,
+    cache: otf.VarCache,
+    info: TypstInfo,
+    label: str,
+    style: u8,
+    weight: i64,
+    stretch: i64,
+) {
+    for pt in [6.0f64, 11.0f64, 72.0f64] {
+        let vars = resolve_variations(info.axes.view_of(), style, weight, stretch, pt.to_f32())
+        let inst = instantiate_variations(vf, vars.view_of())
+        out.push_str("typst instance ")
+        out.push_str(label)
+        out.push_byte(' ')
+        out.push_str(f64s(pt))
+        out.push_byte(' ')
+        out.push_str(variations_string(vars.view_of()))
+        out.push_byte('\n')
+        dump_typst_instance(mut out, inst, cache, info)
+    }
+}
+
+pub fn dump_typst(mut out: std.text.Builder, vf: otf.VarFace, cache: otf.VarCache) {
+    let face = vf.face
     let info = match typst_info(face) {
         .Some(i) => i
         .None => {
@@ -1827,7 +3023,17 @@ pub fn dump_typst(mut out: std.text.Builder, face: otf.Face) {
         .None => out.push_byte('-')
     }
     out.push_byte('\n')
-    // Axes (todo)
+    for axis in info.axes {
+        out.push_str("typst axis ")
+        out.push_str(esc(otf.tag_string(axis.tag)))
+        out.push_byte(' ')
+        out.push_str(ff(axis.min_value))
+        out.push_byte(' ')
+        out.push_str(ff(axis.max_value))
+        out.push_byte(' ')
+        out.push_str(ff(axis.def_value))
+        out.push_byte('\n')
+    }
     let cov = std.text.Builder.new()
     for c in info.coverage {
         cov.push_u64(c.to_u64())
@@ -1847,9 +3053,24 @@ pub fn dump_typst(mut out: std.text.Builder, face: otf.Face) {
     out.push_str(" probe ")
     out.push_str(hex16(fnv_str(probe.finish())))
     out.push_byte('\n')
-    out.push_str("typst instance default \n")
-    dump_typst_instance(mut out, face, info)
-    dump_color_frames(mut out, face, info)
+    let def_vars = resolve_variations(
+        info.axes.view_of(),
+        info.style,
+        info.weight,
+        info.stretch,
+        11.0f32,
+    )
+    let def_inst = instantiate_variations(vf, def_vars.view_of())
+    out.push_str("typst instance default ")
+    out.push_str(variations_string(def_vars.view_of()))
+    out.push_byte('\n')
+    dump_typst_instance(mut out, def_inst, cache, info)
+    dump_color_frames(mut out, vf, cache, info)
+    if info.flag_variable {
+        dump_variant_set(mut out, vf, cache, info, "bold", 0u8, 700i64, 1000i64)
+        dump_variant_set(mut out, vf, cache, info, "light-italic-condensed", 1u8, 300i64, 750i64)
+        dump_variant_set(mut out, vf, cache, info, "black-oblique-expanded", 2u8, 900i64, 1250i64)
+    }
 }
 
 priv fn png_size(data: [u8]) -> (f64, f64) {
@@ -1871,7 +3092,7 @@ priv fn abs_pt_str(v: f64) -> str {
     utils.format_float_display(v)
 }
 
-priv fn should_outline_face(face: otf.Face, cache: otf.FaceCache, g: u16) -> bool {
+priv fn should_outline_face(face: otf.Face, g: u16) -> bool {
     let has_outline = face.table(otf.TAG_GLYF).is_some()
         || face.table(otf.TAG_CFF).is_some()
         || face.table_named("CFF2").is_some()
@@ -1889,19 +3110,23 @@ priv fn should_outline_face(face: otf.Face, cache: otf.FaceCache, g: u16) -> boo
     if face.svg_document(g) is .Some(_) {
         return false
     }
-    let _ = cache
     true
 }
 
-priv fn dump_color_frames(mut out: std.text.Builder, face: otf.Face, info: TypstInfo) {
-    let cache = otf.FaceCache.load(face)
+priv fn dump_color_frames(
+    mut out: std.text.Builder,
+    vf: otf.VarFace,
+    cache: otf.VarCache,
+    info: TypstInfo,
+) {
+    let face = vf.face
     let count = face.number_of_glyphs().to_u64()
     let text = std.text.Builder.new()
     let n: u64 = 0u64
     let gid: u64 = 0u64
     while gid < count {
         let g = gid.to_u16()
-        if should_outline_face(face, cache, g) {
+        if should_outline_face(face, g) {
             gid += 1u64
             continue
         }
@@ -1946,8 +3171,36 @@ priv fn dump_color_frames(mut out: std.text.Builder, face: otf.Face, info: Typst
             resolved = true
         }
         if !resolved && face.is_color_glyph(g) {
-            // COLR glyph handling implemented below if available.
-            resolved = false
+            if cache.colr is .Some(colr) {
+                let fg = otf.RgbaColor.new(0u8, 0u8, 0u8, 255u8)
+                match colr.paint_events(g, 0u16, fg) {
+                    .Some(events) => {
+                        match colr_svg_from_events(face, vf, cache, move events) {
+                            .Some(svg_str) => {
+                                let bbox = face.global_bounding_box()
+                                line.push_u64(gid)
+                                line.push_byte(' ')
+                                line.push_str(abs_pt_str(upem_f))
+                                line.push_str(" svg ")
+                                line.push_str(abs_pt_str(bbox.x_min.to_f64()))
+                                line.push_byte(' ')
+                                line.push_str(abs_pt_str(0.0f64 - bbox.y_max.to_f64()))
+                                line.push_byte(' ')
+                                line.push_str(abs_pt_str(bbox.width().to_f64()))
+                                line.push_byte(' ')
+                                line.push_str(abs_pt_str(bbox.height().to_f64()))
+                                line.push_byte(' ')
+                                line.push_u64(svg_str.len())
+                                line.push_byte(' ')
+                                line.push_str(hex16(fnv_str(svg_str.clone())))
+                                resolved = true
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
         }
         if !resolved && face.svg_document(g) is .Some(_) {
             resolved = false
@@ -2014,13 +3267,15 @@ pub fn dump_face(mut out: std.text.Builder, index: u64, data: [u8], face_index: 
     out.push_str(" fnv ")
     out.push_str(hex16(fnv_bytes(data)))
     out.push_byte('\n')
-    let face = match otf.Face.parse(data, face_index) {
+    let vf = match otf.VarFace.parse(data, face_index) {
         .Some(f) => f
         .None => {
             out.push_str("error parse failed\n")
             return
         }
     }
+    let face = vf.face.clone()
+    let cache = otf.VarCache.load(vf)
     for rec in face.tables {
         out.push_str("table ")
         out.push_str(esc(otf.tag_string(rec.tag)))
@@ -2032,7 +3287,7 @@ pub fn dump_face(mut out: std.text.Builder, index: u64, data: [u8], face_index: 
         out.push_u64(rec.len.to_u64())
         out.push_byte('\n')
     }
-    dump_metrics(mut out, face)
+    dump_metrics(mut out, vf, cache)
     out.push_str("permissions ")
     out.push_str(permissions_name(face.permissions()))
     out.push_byte('\n')
@@ -2109,10 +3364,63 @@ pub fn dump_face(mut out: std.text.Builder, index: u64, data: [u8], face_index: 
     dump_cmap(mut out, face)
     dump_kern(mut out, face)
     dump_cff(mut out, face)
-    dump_glyphs(mut out, face, "")
+    dump_glyphs(mut out, vf, "", cache)
     dump_layout(mut out, face)
     dump_math(mut out, face)
-    dump_typst(mut out, face)
+    dump_colr(mut out, vf, cache)
+    dump_typst(mut out, vf, cache)
+    for axis in vf.axes {
+        out.push_str("axis ")
+        out.push_str(esc(otf.tag_string(axis.tag)))
+        out.push_str(" min ")
+        out.push_str(ff(axis.min_value))
+        out.push_str(" def ")
+        out.push_str(ff(axis.def_value))
+        out.push_str(" max ")
+        out.push_str(ff(axis.max_value))
+        out.push_str(" name_id ")
+        out.push_u64(axis.name_id.to_u64())
+        out.push_str(" hidden ")
+        out.push_bool(axis.hidden)
+        out.push_byte('\n')
+    }
+    if face.is_variable() {
+        dump_variation_instance(mut out, vf, cache, "min", 0u8)
+        dump_variation_instance(mut out, vf, cache, "max", 1u8)
+        dump_variation_instance(mut out, vf, cache, "mid", 2u8)
+    }
+}
+
+priv fn dump_variation_instance(
+    mut out: std.text.Builder,
+    vf: otf.VarFace,
+    cache: otf.VarCache,
+    label: str,
+    kind: u8,
+) {
+    let inst = vf.fresh()
+    for axis in vf.axes {
+        let val = if kind == 0u8 {
+            axis.min_value
+        } else if kind == 1u8 {
+            axis.max_value
+        } else {
+            (axis.def_value + axis.max_value) / 2.0f32
+        }
+        let _ = inst.set_variation(axis.tag, val)
+    }
+    out.push_str("instance ")
+    out.push_str(label)
+    out.push_str(" coords")
+    let i: u64 = 0u64
+    while i < inst.coords.len() {
+        out.push_byte(' ')
+        out.push_i64(inst.coords[i].to_i64())
+        i += 1u64
+    }
+    out.push_byte('\n')
+    dump_metrics(mut out, inst, cache)
+    dump_glyphs(mut out, inst, label, cache)
 }
 
 priv fn json_str_field(line: str, key: str) -> str {

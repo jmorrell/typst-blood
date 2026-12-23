@@ -1,0 +1,1404 @@
+namespace otf
+
+// Glyph Variations (gvar) table implementation, ported from ttf-parser 0.25.1.
+
+pub struct GvarTable {
+    pub axis_count: u16
+    pub shared_tuple_records: Vec<i16>
+    pub offsets_short: Option<Vec<u16>>
+    pub offsets_long: Option<Vec<u32>>
+    pub glyphs_start: u64
+    pub data: Vec<u8>
+}
+
+pub fn parse_gvar(data: [u8]) -> Option<GvarTable> {
+    if read_u32_at(data, 0u64)? != 0x00010000u32 {
+        return .None
+    }
+    let axis_count = read_u16_at(data, 4u64)?
+    if axis_count == 0u16 {
+        return .None
+    }
+    let shared_tuple_count = read_u16_at(data, 6u64)?
+    let shared_tuples_offset = read_u32_at(data, 8u64)?.to_u64()
+    let glyph_count = read_u16_at(data, 12u64)?
+    let flags = read_u16_at(data, 14u64)?
+    let glyphs_off = read_u32_at(data, 16u64)?.to_u64()
+    let total_tuples = (shared_tuple_count.to_u64() * axis_count.to_u64())
+    if total_tuples > 0xFFFFu64 {
+        return .None
+    }
+    let tuple_data = slice_at(data, shared_tuples_offset, total_tuples * 2u64)?
+    let shared = Vec.with_capacity(total_tuples)
+    let ti: u64 = 0u64
+    while ti < total_tuples {
+        shared.push(read_i16_at(tuple_data, ti * 2u64)?)
+        ti += 1u64
+    }
+    let _ = slice_from(data, glyphs_off)?
+    let offsets_count = glyph_count.to_u64() + 1u64
+    let offsets_short: Option<Vec<u16>> = .None
+    let offsets_long: Option<Vec<u32>> = .None
+    let is_long = (flags & 1u16) == 1u16
+    if is_long {
+        let arr = Vec.with_capacity(offsets_count)
+        let oi: u64 = 0u64
+        while oi < offsets_count {
+            arr.push(read_u32_at(data, 20u64 + oi * 4u64)?)
+            oi += 1u64
+        }
+        offsets_long = .Some(arr)
+    } else {
+        let arr = Vec.with_capacity(offsets_count)
+        let oi: u64 = 0u64
+        while oi < offsets_count {
+            arr.push(read_u16_at(data, 20u64 + oi * 2u64)?)
+            oi += 1u64
+        }
+        offsets_short = .Some(arr)
+    }
+    .Some(GvarTable {
+        axis_count,
+        shared_tuple_records: shared,
+        offsets_short,
+        offsets_long,
+        glyphs_start: glyphs_off,
+        data: std.slice.to_vec(data),
+    })
+}
+
+pub fn Face.gvar(f: Face) -> Option<GvarTable> {
+    let data = f.table(TAG_GVAR)?
+    parse_gvar(data)
+}
+
+// ---------------------------------------------------------------------------
+// glyf simple outline streaming parser (ttf-parser compatible).
+
+@derive(Copy)
+priv struct EndpointsIter {
+    data: [u8]
+    count: u64
+    index: u16
+    left: u16
+}
+
+priv fn endpoints_new(data: [u8], count: u64) -> Option<EndpointsIter> {
+    if count == 0u64 {
+        return .None
+    }
+    let left = read_u16_at(data, 0u64)?
+    .Some(EndpointsIter { data, count, index: 1u16, left })
+}
+
+priv fn EndpointsIter.next(mut e: EndpointsIter) -> bool {
+    if e.left == 0u16 {
+        let idx = e.index.to_u64()
+        if idx < e.count {
+            let end = read_u16_at(e.data, idx * 2u64) ?? 0u16
+            let prev = read_u16_at(e.data, (idx - 1u64) * 2u64) ?? 0u16
+            let l0 = if end >= prev { end - prev } else { 0u16 }
+            e.left = if l0 >= 1u16 { l0 - 1u16 } else { 0u16 }
+        }
+        if e.index < 65535u16 {
+            e.index += 1u16
+        }
+        true
+    } else {
+        e.left -= 1u16
+        false
+    }
+}
+
+@derive(Copy)
+priv struct FlagsIter {
+    data: [u8]
+    pos: u64
+    repeats: u8
+    flags: u8
+}
+
+priv fn FlagsIter.new(data: [u8]) -> FlagsIter {
+    FlagsIter { data, pos: 0u64, repeats: 0u8, flags: 0u8 }
+}
+
+priv fn FlagsIter.next(mut f: FlagsIter) -> u8 {
+    if f.repeats == 0u8 {
+        let b = read_u8_at(f.data, f.pos) ?? 0u8
+        if f.pos < f.data.len() {
+            f.pos += 1u64
+        }
+        f.flags = b
+        if (b & 0x08u8) != 0u8 {
+            let rb = read_u8_at(f.data, f.pos) ?? 0u8
+            if f.pos < f.data.len() {
+                f.pos += 1u64
+            }
+            f.repeats = rb
+        }
+    } else {
+        f.repeats -= 1u8
+    }
+    f.flags
+}
+
+@derive(Copy)
+priv struct CoordsIter {
+    data: [u8]
+    pos: u64
+    prev: i16
+}
+
+priv fn CoordsIter.new(data: [u8]) -> CoordsIter {
+    CoordsIter { data, pos: 0u64, prev: 0i16 }
+}
+
+priv fn CoordsIter.next(mut c: CoordsIter, is_short: bool, same_or_positive: bool) -> i16 {
+    let n: i16 = if is_short {
+        let mag = read_u8_at(c.data, c.pos) ?? 0u8
+        if c.pos < c.data.len() {
+            c.pos += 1u64
+        }
+        let v = mag.to_i16()
+        if !same_or_positive { 0i16 - v } else { v }
+    } else if !same_or_positive {
+        let v = read_i16_at(c.data, c.pos) ?? 0i16
+        if c.data.len() >= c.pos + 2u64 {
+            c.pos += 2u64
+        }
+        v
+    } else {
+        0i16
+    }
+    c.prev = wrap_i16_add(c.prev, n)
+    c.prev
+}
+
+@derive(Copy)
+pub struct GvarPoint {
+    pub x: i16
+    pub y: i16
+    pub on_curve: bool
+    pub last: bool
+}
+
+@derive(Copy)
+priv struct GlyphPointsIter {
+    endpoints: EndpointsIter
+    flags: FlagsIter
+    x_coords: CoordsIter
+    y_coords: CoordsIter
+    pub points_left: u16
+}
+
+priv fn GlyphPointsIter.empty() -> GlyphPointsIter {
+    GlyphPointsIter {
+        endpoints: EndpointsIter { data: slice_at([], 0u64, 0u64) ?? [], count: 0u64, index: 0u16, left: 0u16 },
+        flags: FlagsIter.new([]),
+        x_coords: CoordsIter.new([]),
+        y_coords: CoordsIter.new([]),
+        points_left: 0u16,
+    }
+}
+
+priv fn GlyphPointsIter.dup(p: GlyphPointsIter) -> GlyphPointsIter {
+    GlyphPointsIter {
+        endpoints: EndpointsIter {
+            data: p.endpoints.data,
+            count: p.endpoints.count,
+            index: p.endpoints.index,
+            left: p.endpoints.left,
+        },
+        flags: FlagsIter {
+            data: p.flags.data,
+            pos: p.flags.pos,
+            repeats: p.flags.repeats,
+            flags: p.flags.flags,
+        },
+        x_coords: CoordsIter { data: p.x_coords.data, pos: p.x_coords.pos, prev: p.x_coords.prev },
+        y_coords: CoordsIter { data: p.y_coords.data, pos: p.y_coords.pos, prev: p.y_coords.prev },
+        points_left: p.points_left,
+    }
+}
+
+priv fn GlyphPointsIter.current_contour(p: GlyphPointsIter) -> u16 {
+    if p.endpoints.index == 0u16 {
+        0u16
+    } else {
+        p.endpoints.index - 1u16
+    }
+}
+
+priv fn GlyphPointsIter.next(mut p: GlyphPointsIter) -> Option<GvarPoint> {
+    if p.points_left == 0u16 {
+        return .None
+    }
+    p.points_left -= 1u16
+    let last = EndpointsIter.next(mut p.endpoints)
+    let fl = FlagsIter.next(mut p.flags)
+    let x = CoordsIter.next(mut p.x_coords, (fl & 0x02u8) != 0u8, (fl & 0x10u8) != 0u8)
+    let y = CoordsIter.next(mut p.y_coords, (fl & 0x04u8) != 0u8, (fl & 0x20u8) != 0u8)
+    .Some(GvarPoint {
+        x,
+        y,
+        on_curve: (fl & 0x01u8) != 0u8,
+        last,
+    })
+}
+
+priv fn gvar_resolve_coords_len(data: [u8], start: u64, points_total: u16) -> Option<(u64, u64, u64)> {
+    let flags_left = points_total.to_i32()
+    let pos = start
+    let x_len: u64 = 0u64
+    let y_len: u64 = 0u64
+    while flags_left > 0i32 {
+        let flags = read_u8_at(data, pos)?
+        pos += 1u64
+        let repeats: i32 = if (flags & 0x08u8) != 0u8 {
+            let r = read_u8_at(data, pos)?
+            pos += 1u64
+            r.to_i32() + 1i32
+        } else {
+            1i32
+        }
+        if repeats > flags_left {
+            return .None
+        }
+        let rp = repeats.to_u64()
+        if (flags & 0x02u8) != 0u8 {
+            x_len += rp
+        } else if (flags & 0x10u8) == 0u8 {
+            x_len += rp * 2u64
+        }
+        if (flags & 0x04u8) != 0u8 {
+            y_len += rp
+        } else if (flags & 0x20u8) == 0u8 {
+            y_len += rp * 2u64
+        }
+        flags_left -= repeats
+    }
+    .Some((pos, x_len, y_len))
+}
+
+priv fn parse_gvar_simple_outline(data: [u8], contours: u16) -> Option<GlyphPointsIter> {
+    if contours == 0u16 {
+        return .None
+    }
+    let c64 = contours.to_u64()
+    let endpoints_len = c64 * 2u64
+    let endpoints_data = slice_at(data, 0u64, endpoints_len)?
+    let last_ep = read_u16_at(endpoints_data, (c64 - 1u64) * 2u64)?
+    if last_ep == 65535u16 {
+        return .None
+    }
+    let points_total = last_ep + 1u16
+    if points_total == 1u16 {
+        return .Some(GlyphPointsIter.empty())
+    }
+    let pos0 = endpoints_len
+    let instr_len = read_u16_at(data, pos0)?.to_u64()
+    let flags_offset = pos0 + 2u64 + instr_len
+    if flags_offset > data.len() {
+        return .None
+    }
+    let (x_offset, x_len, y_len) = gvar_resolve_coords_len(data, flags_offset, points_total)?
+    let y_offset = x_offset + x_len
+    let y_end = y_offset + y_len
+    if y_end > data.len() {
+        return .None
+    }
+    let endpoints = endpoints_new(endpoints_data, c64)?
+    let flags_data = slice_at(data, flags_offset, x_offset - flags_offset)?
+    let x_data = slice_at(data, x_offset, x_len)?
+    let y_data = slice_at(data, y_offset, y_len)?
+    .Some(GlyphPointsIter {
+        endpoints,
+        flags: FlagsIter.new(flags_data),
+        x_coords: CoordsIter.new(x_data),
+        y_coords: CoordsIter.new(y_data),
+        points_left: points_total,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Packed points and deltas.
+
+@derive(Copy)
+priv struct PackedPointsIter {
+    start: u64
+    len: u64
+    offset: u64
+    state: u8
+    points_left: u8
+}
+
+priv fn PackedPointsIter.dup(p: PackedPointsIter) -> PackedPointsIter {
+    PackedPointsIter {
+        start: p.start,
+        len: p.len,
+        offset: p.offset,
+        state: p.state,
+        points_left: p.points_left,
+    }
+}
+
+// Returns None on error; outer Some(None) means "no points".
+priv fn packed_points_new(mut s: Reader) -> Option<Option<PackedPointsIter>> {
+    let b1 = s.u8()?
+    let count: u16 = b1.to_u16()
+    if (b1 & 0x80u8) != 0u8 {
+        let b2 = s.u8()?
+        count = ((b1 & 0x7Fu8).to_u16() << 8u16) | b2.to_u16()
+    }
+    if count == 0u16 {
+        return .Some(.None)
+    }
+    let start_pos = s.pos
+    let i: u16 = 0u16
+    while i < count {
+        let control = s.u8()?
+        let rc0: u16 = (control & 0x7Fu8).to_u16()
+        let run_count: u16 = rc0 + 1u16
+        let words = (control & 0x80u8) != 0u8
+        let need: u64 = if words { 2u64 } else { 1u64 } * run_count.to_u64()
+        if !s.skip(need) {
+            return .None
+        }
+        if i > 65535u16 - run_count {
+            i = 65535u16
+        } else {
+            i += run_count
+        }
+    }
+    if i == 0u16 {
+        return .Some(.None)
+    }
+    if i > count {
+        return .None
+    }
+    let data_len = s.pos - start_pos
+    if data_len > 65535u64 {
+        return .None
+    }
+    .Some(.Some(PackedPointsIter {
+        start: start_pos,
+        len: data_len,
+        offset: 0u64,
+        state: 0u8,
+        points_left: 0u8,
+    }))
+}
+
+priv fn PackedPointsIter.next(mut p: PackedPointsIter, data: [u8]) -> Option<u16> {
+    if p.offset >= p.len {
+        return .None
+    }
+    let at = p.start + p.offset
+    if p.state == 0u8 {
+        let control = read_u8_at(data, at)?
+        p.offset += 1u64
+        p.points_left = (control & 0x7Fu8) + 1u8
+        p.state = if (control & 0x80u8) != 0u8 { 2u8 } else { 1u8 }
+        PackedPointsIter.next(mut p, data)
+    } else if p.state == 2u8 {
+        let v = read_u16_at(data, at)?
+        p.offset += 2u64
+        if p.points_left > 0u8 { p.points_left -= 1u8 }
+        if p.points_left == 0u8 { p.state = 0u8 }
+        .Some(v)
+    } else {
+        let v = read_u8_at(data, at)?
+        p.offset += 1u64
+        if p.points_left > 0u8 { p.points_left -= 1u8 }
+        if p.points_left == 0u8 { p.state = 0u8 }
+        .Some(v.to_u16())
+    }
+}
+
+priv fn PackedPointsIter.count(p: PackedPointsIter, data: [u8]) -> u64 {
+    let it = PackedPointsIter.dup(p)
+    let n: u64 = 0u64
+    while PackedPointsIter.next(mut it, data) is .Some(_) {
+        n += 1u64
+    }
+    n
+}
+
+@derive(Copy)
+priv struct SetPointsIter {
+    iter: PackedPointsIter
+    unref_count: u16
+}
+
+priv fn SetPointsIter.new(p: PackedPointsIter, data: [u8]) -> SetPointsIter {
+    let it = PackedPointsIter.dup(p)
+    let unref = PackedPointsIter.next(mut it, data) ?? 0u16
+    SetPointsIter { iter: it, unref_count: unref }
+}
+
+priv fn SetPointsIter.dup(s: SetPointsIter) -> SetPointsIter {
+    SetPointsIter { iter: PackedPointsIter.dup(s.iter), unref_count: s.unref_count }
+}
+
+priv fn SetPointsIter.restart(s: SetPointsIter, data: [u8]) -> SetPointsIter {
+    let it = PackedPointsIter.dup(s.iter)
+    it.offset = 0u64
+    it.state = 0u8
+    it.points_left = 0u8
+    SetPointsIter.new(it, data)
+}
+
+priv fn SetPointsIter.next(mut s: SetPointsIter, data: [u8]) -> bool {
+    if s.unref_count != 0u16 {
+        s.unref_count -= 1u16
+        return false
+    }
+    if PackedPointsIter.next(mut s.iter, data) is .Some(unref) {
+        s.unref_count = unref
+        if s.unref_count != 0u16 {
+            s.unref_count -= 1u16
+        }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct RunState {
+    data_offset: u64
+    state: u8
+    run_deltas_left: u8
+}
+
+priv fn run_state_default() -> RunState {
+    RunState { data_offset: 0u64, state: 0u8, run_deltas_left: 0u8 }
+}
+
+priv fn RunState.dup(r: RunState) -> RunState {
+    RunState { data_offset: r.data_offset, state: r.state, run_deltas_left: r.run_deltas_left }
+}
+
+priv fn RunState.next(
+    mut r: RunState,
+    data: [u8],
+    start: u64,
+    len: u64,
+    scalar: f32,
+) -> Option<f32> {
+    if r.state == 0u8 {
+        if r.data_offset >= len {
+            return .None
+        }
+        let control = read_u8_at(data, start + r.data_offset)?
+        r.data_offset += 1u64
+        r.run_deltas_left = (control & 0x3Fu8) + 1u8
+        r.state = if (control & 0x80u8) != 0u8 {
+            1u8
+        } else if (control & 0x40u8) != 0u8 {
+            3u8
+        } else {
+            2u8
+        }
+        RunState.next(mut r, data, start, len, scalar)
+    } else {
+        let at = start + r.data_offset
+        let delta: f32 = if r.state == 3u8 {
+            let v = read_i16_at(data, at)?
+            r.data_offset += 2u64
+            v.to_f32() * scalar
+        } else if r.state == 1u8 {
+            0.0f32
+        } else {
+            let v = read_u8_at(data, at)?.to_i8()
+            r.data_offset += 1u64
+            v.to_f32() * scalar
+        }
+        if r.run_deltas_left > 0u8 {
+            r.run_deltas_left -= 1u8
+        }
+        if r.run_deltas_left == 0u8 {
+            r.state = 0u8
+        }
+        .Some(delta)
+    }
+}
+
+@derive(Copy)
+priv struct PackedDeltasIter {
+    start: u64
+    len: u64
+    x_run: RunState
+    y_run: RunState
+    total_count: u16
+    scalar: f32
+}
+
+priv fn PackedDeltasIter.dup(p: PackedDeltasIter) -> PackedDeltasIter {
+    PackedDeltasIter {
+        start: p.start,
+        len: p.len,
+        x_run: RunState.dup(p.x_run),
+        y_run: RunState.dup(p.y_run),
+        total_count: p.total_count,
+        scalar: p.scalar,
+    }
+}
+
+priv fn PackedDeltasIter.new(
+    scalar: f32,
+    count: u16,
+    start: u64,
+    len: u64,
+    data: [u8],
+) -> PackedDeltasIter {
+    let xr = run_state_default()
+    let yr = run_state_default()
+    let it = PackedDeltasIter {
+        start,
+        len,
+        x_run: xr,
+        y_run: yr,
+        total_count: count,
+        scalar,
+    }
+    let n: u64 = 0u64
+    while n < count.to_u64() {
+        let _ = RunState.next(mut it.y_run, data, start, len, scalar)
+        n += 1u64
+    }
+    it
+}
+
+priv fn PackedDeltasIter.restart(p: PackedDeltasIter, data: [u8]) -> PackedDeltasIter {
+    PackedDeltasIter.new(p.scalar, p.total_count, p.start, p.len, data)
+}
+
+priv fn PackedDeltasIter.next(mut p: PackedDeltasIter, data: [u8]) -> Option<(f32, f32)> {
+    let x = RunState.next(mut p.x_run, data, p.start, p.len, p.scalar)?
+    let y = RunState.next(mut p.y_run, data, p.start, p.len, p.scalar)?
+    .Some((x, y))
+}
+
+@derive(Copy)
+priv struct PointAndDelta {
+    x: i16
+    y: i16
+    x_delta: f32
+    y_delta: f32
+}
+
+@derive(Copy)
+pub struct GvarDeltaPoint {
+    pub x: f32
+    pub y: f32
+}
+
+@derive(Copy)
+priv struct VariationTuple {
+    set_points: Option<SetPointsIter>
+    deltas: PackedDeltasIter
+    prev_point: Option<PointAndDelta>
+}
+
+pub struct PhantomValues {
+    pub left: GvarDeltaPoint
+    pub right: GvarDeltaPoint
+    pub top: GvarDeltaPoint
+    pub bottom: GvarDeltaPoint
+}
+
+priv fn parse_tuple_variation_header(
+    coords: [i16],
+    shared: [i16],
+    mut s: Reader,
+) -> Option<(f32, bool, u16)> {
+    let serialized_data_size = s.u16()?
+    let tuple_index_raw = s.u16()?
+    let has_embedded = (tuple_index_raw & 0x8000u16) != 0u16
+    let has_intermediate = (tuple_index_raw & 0x4000u16) != 0u16
+    let has_private_points = (tuple_index_raw & 0x2000u16) != 0u16
+    let tuple_index = tuple_index_raw & 0x0FFFu16
+    let axis_count = coords.len()
+    let peaks = Vec.with_capacity(axis_count)
+    if has_embedded {
+        let ai: u64 = 0u64
+        while ai < axis_count {
+            peaks.push(s.i16()?)
+            ai += 1u64
+        }
+    } else {
+        let start = tuple_index.to_u64() * axis_count
+        let ai: u64 = 0u64
+        while ai < axis_count {
+            if start + ai >= shared.len() {
+                return .None
+            }
+            peaks.push(shared[start + ai])
+            ai += 1u64
+        }
+    }
+    let starts = Vec.with_capacity(axis_count)
+    let ends = Vec.with_capacity(axis_count)
+    if has_intermediate {
+        let ai: u64 = 0u64
+        while ai < axis_count {
+            starts.push(s.i16()?)
+            ai += 1u64
+        }
+        let aj: u64 = 0u64
+        while aj < axis_count {
+            ends.push(s.i16()?)
+            aj += 1u64
+        }
+    }
+    let scalar: f32 = 1.0f32
+    let ai: u64 = 0u64
+    while ai < axis_count {
+        let v = coords[ai]
+        let peak = peaks[ai]
+        if peak == 0i16 || v == peak {
+            ai += 1u64
+            continue
+        }
+        if has_intermediate {
+            let start = starts[ai]
+            let end = ends[ai]
+            if start > peak || peak > end || (start < 0i16 && end > 0i16 && peak != 0i16) {
+                ai += 1u64
+                continue
+            }
+            if v < start || v > end {
+                return .Some((0.0f32, has_private_points, serialized_data_size))
+            }
+            if v < peak {
+                if peak != start {
+                    let num = (v.to_i32() - start.to_i32()).to_f32()
+                    let den = (peak.to_i32() - start.to_i32()).to_f32()
+                    scalar = scalar * (num / den)
+                }
+            } else if peak != end {
+                let num = (end.to_i32() - v.to_i32()).to_f32()
+                let den = (end.to_i32() - peak.to_i32()).to_f32()
+                scalar = scalar * (num / den)
+            }
+        } else {
+            let lo = if peak < 0i16 { peak } else { 0i16 }
+            let hi = if peak > 0i16 { peak } else { 0i16 }
+            if v == 0i16 || v < lo || v > hi {
+                return .Some((0.0f32, has_private_points, serialized_data_size))
+            }
+            scalar = scalar * (v.to_f32() / peak.to_f32())
+        }
+        ai += 1u64
+    }
+    .Some((scalar, has_private_points, serialized_data_size))
+}
+
+priv fn gvar_parse_variation_tuples(
+    count: u16,
+    coords: [i16],
+    shared: [i16],
+    shared_point_numbers: Option<PackedPointsIter>,
+    points_len: u16,
+    mut main_s: Reader,
+    mut serialized_s: Reader,
+    gd: [u8],
+) -> Option<Vec<VariationTuple>> {
+    let tuples = Vec.with_capacity(count.to_u64())
+    let ti: u64 = 0u64
+    while ti < count.to_u64() {
+        let hdr = parse_tuple_variation_header(coords, shared, mut main_s)?
+        let scalar = hdr.0
+        let has_private = hdr.1
+        let serialized_data_len = hdr.2.to_u64()
+        if !(scalar > 0.0f32) {
+            if !serialized_s.skip(serialized_data_len) {
+                return .None
+            }
+            ti += 1u64
+            continue
+        }
+        let serialized_data_start = serialized_s.pos
+        let point_numbers: Option<PackedPointsIter> = if has_private {
+            let res = packed_points_new(mut serialized_s)?
+            res
+        } else {
+            match shared_point_numbers {
+                .Some(p) => .Some(PackedPointsIter.dup(p))
+                .None => .None
+            }
+        }
+        let deltas_count: u16 = match point_numbers {
+            .Some(p) => {
+                let c = PackedPointsIter.count(p, gd)
+                if c > 65535u64 {
+                    return .None
+                }
+                c.to_u16()
+            }
+            .None => points_len
+        }
+        let used = serialized_s.pos - serialized_data_start
+        if used > serialized_data_len {
+            return .None
+        }
+        let left = serialized_data_len - used
+        if slice_at(gd, serialized_s.pos, left) is .None {
+            return .None
+        }
+        let dstart = serialized_s.pos
+        if !serialized_s.skip(left) {
+            return .None
+        }
+        let deltas = PackedDeltasIter.new(scalar, deltas_count, dstart, left, gd)
+        let set_points: Option<SetPointsIter> = match point_numbers {
+            .Some(p) => .Some(SetPointsIter.new(p, gd))
+            .None => .None
+        }
+        tuples.push(VariationTuple {
+            set_points,
+            deltas,
+            prev_point: .None,
+        })
+        ti += 1u64
+    }
+    .Some(tuples)
+}
+
+priv fn gvar_parse_variation_data(
+    coords: [i16],
+    shared: [i16],
+    points_len: u16,
+    gd: [u8],
+    start: u64,
+    end: u64,
+) -> Option<Vec<VariationTuple>> {
+    if end < start + 4u64 || end > gd.len() {
+        return .None
+    }
+    let head = read_u16_at(gd, start)?
+    let data_offset = read_u16_at(gd, start + 2u64)?.to_u64()
+    let has_shared = (head & 0x8000u16) != 0u16
+    let count = head & 0x0FFFu16
+    if count == 0u16 {
+        return .None
+    }
+    if start + data_offset > end {
+        return .None
+    }
+    let main_s = Reader.at(gd, start + 4u64)
+    let serialized_s = Reader.at(gd, start + data_offset)
+    let shared_point_numbers: Option<PackedPointsIter> = .None
+    if has_shared {
+        let res = packed_points_new(mut serialized_s)?
+        shared_point_numbers = res
+    }
+    let total = points_len.to_u64() + 4u64
+    if total > 65535u64 {
+        return .None
+    }
+    gvar_parse_variation_tuples(
+        count,
+        coords,
+        shared,
+        shared_point_numbers,
+        total.to_u16(),
+        mut main_s,
+        mut serialized_s,
+        gd,
+    )
+}
+
+pub fn GvarTable.parse_variation_data(
+    g: GvarTable,
+    gid: u16,
+    coords: [i16],
+    points_len: u16,
+) -> Option<Vec<VariationTuple>> {
+    if coords.len() != g.axis_count.to_u64() {
+        return .None
+    }
+    if gid == 65535u16 {
+        return .None
+    }
+    let next_gid = gid + 1u16
+    let start: u64 = 0u64
+    let end: u64 = 0u64
+    if g.offsets_long is .Some(arr) {
+        if next_gid.to_u64() >= arr.len() {
+            return .None
+        }
+        start = arr[gid.to_u64()].to_u64()
+        end = arr[next_gid.to_u64()].to_u64()
+    } else if g.offsets_short is .Some(arr) {
+        if next_gid.to_u64() >= arr.len() {
+            return .None
+        }
+        start = arr[gid.to_u64()].to_u64() * 2u64
+        end = arr[next_gid.to_u64()].to_u64() * 2u64
+    } else {
+        return .None
+    }
+    if start == end {
+        let empty: Vec<VariationTuple> = Vec.with_capacity(0u64)
+        return .Some(empty)
+    }
+    if start > end {
+        return .None
+    }
+    let abs_start = g.glyphs_start + start
+    let abs_end = g.glyphs_start + end
+    if abs_end > g.data.len() {
+        return .None
+    }
+    gvar_parse_variation_data(
+        coords,
+        g.shared_tuple_records.view_of(),
+        points_len,
+        g.data.view_of(),
+        abs_start,
+        abs_end,
+    )
+}
+
+priv fn infer_delta(
+    prev_point: i16,
+    target_point: i16,
+    next_point: i16,
+    prev_delta: f32,
+    next_delta: f32,
+) -> f32 {
+    let minp = if prev_point < next_point { prev_point } else { next_point }
+    let maxp = if prev_point > next_point { prev_point } else { next_point }
+    if prev_point == next_point {
+        if prev_delta == next_delta {
+            prev_delta
+        } else {
+            0.0f32
+        }
+    } else if target_point <= minp {
+        if prev_point < next_point {
+            prev_delta
+        } else {
+            next_delta
+        }
+    } else if target_point >= maxp {
+        if prev_point > next_point {
+            prev_delta
+        } else {
+            next_delta
+        }
+    } else {
+        let target_sub = target_point.to_i32() - prev_point.to_i32()
+        let next_sub = next_point.to_i32() - prev_point.to_i32()
+        if target_sub < -32768i32 || target_sub > 32767i32 || next_sub < -32768i32 || next_sub > 32767i32 {
+            return 0.0f32
+        }
+        let d = target_sub.to_f32() / next_sub.to_f32()
+        (1.0f32 - d) * prev_delta + d * next_delta
+    }
+}
+
+priv fn infer_deltas(
+    tuple_prev: Option<PointAndDelta>,
+    tuple_deltas: PackedDeltasIter,
+    points_set_in: SetPointsIter,
+    points_in: GlyphPointsIter,
+    all_points_in: GlyphPointsIter,
+    curr_point: GvarPoint,
+    data: [u8],
+) -> (f32, f32) {
+    let current_contour = GlyphPointsIter.current_contour(points_in)
+    if curr_point.last && current_contour != 0u16 {
+        current_contour -= 1u16
+    }
+    let prev: Option<PointAndDelta> = match tuple_prev {
+        .Some(p) => .Some(p)
+        .None => {
+            let last_point: Option<PointAndDelta> = .None
+            let deltas = PackedDeltasIter.dup(tuple_deltas)
+            let pts = GlyphPointsIter.dup(points_in)
+            let set = SetPointsIter.dup(points_set_in)
+            while GlyphPointsIter.next(mut pts) is .Some(point) {
+                let is_set = SetPointsIter.next(mut set, data)
+                if is_set {
+                    if PackedDeltasIter.next(mut deltas, data) is .Some(d) {
+                        last_point = .Some(PointAndDelta {
+                            x: point.x,
+                            y: point.y,
+                            x_delta: d.0,
+                            y_delta: d.1,
+                        })
+                    }
+                }
+                if point.last {
+                    break
+                }
+            }
+            match last_point {
+                .Some(p) => .Some(p)
+                .None => return (0.0f32, 0.0f32),
+            }
+        }
+    }
+    let prev_point = match prev {
+        .Some(p) => p
+        .None => return (0.0f32, 0.0f32),
+    }
+    let next: Option<PointAndDelta> = {
+        if !curr_point.last {
+            let deltas = PackedDeltasIter.dup(tuple_deltas)
+            let pts = GlyphPointsIter.dup(points_in)
+            let set = SetPointsIter.dup(points_set_in)
+            let found: Option<PointAndDelta> = .None
+            while GlyphPointsIter.next(mut pts) is .Some(point) {
+                let is_set = SetPointsIter.next(mut set, data)
+                if is_set {
+                    if PackedDeltasIter.next(mut deltas, data) is .Some(d) {
+                        found = .Some(PointAndDelta {
+                            x: point.x,
+                            y: point.y,
+                            x_delta: d.0,
+                            y_delta: d.1,
+                        })
+                    }
+                    break
+                }
+                if point.last {
+                    break
+                }
+            }
+            found
+        } else {
+            .None
+        }
+    }
+    let next_point = next
+    if next_point is .None {
+        let all_points = GlyphPointsIter.dup(all_points_in)
+        let deltas = PackedDeltasIter.restart(tuple_deltas, data)
+        let points_set = SetPointsIter.restart(points_set_in, data)
+        let contour = 0u16
+        while GlyphPointsIter.next(mut all_points) is .Some(point) {
+            let is_set = SetPointsIter.next(mut points_set, data)
+            if contour != current_contour {
+                if is_set {
+                    let _ = PackedDeltasIter.next(mut deltas, data)
+                }
+                contour = GlyphPointsIter.current_contour(all_points)
+                continue
+            }
+            if is_set {
+                let d = PackedDeltasIter.next(mut deltas, data) ?? (0.0f32, 0.0f32)
+                next_point = .Some(PointAndDelta {
+                    x: point.x,
+                    y: point.y,
+                    x_delta: d.0,
+                    y_delta: d.1,
+                })
+                break
+            }
+            if point.last {
+                break
+            }
+        }
+    }
+    let np = match next_point {
+        .Some(p) => p
+        .None => return (0.0f32, 0.0f32),
+    }
+    let dx = infer_delta(
+        prev_point.x,
+        curr_point.x,
+        np.x,
+        prev_point.x_delta,
+        np.x_delta,
+    )
+    let dy = infer_delta(
+        prev_point.y,
+        curr_point.y,
+        np.y,
+        prev_point.y_delta,
+        np.y_delta,
+    )
+    (dx, dy)
+}
+
+priv fn tuples_apply(
+    mut tuples: Vec<VariationTuple>,
+    all_points: GlyphPointsIter,
+    points: GlyphPointsIter,
+    point: GvarPoint,
+    data: [u8],
+) -> Option<GvarDeltaPoint> {
+    let x0 = point.x.to_f32()
+    let y0 = point.y.to_f32()
+    let ti: u64 = 0u64
+    while ti < tuples.len() {
+        let t = tuples[ti]
+        match t.set_points {
+            .Some(sp0) => {
+                let sp = SetPointsIter.dup(sp0)
+                let is_set = SetPointsIter.next(mut sp, data)
+                if is_set {
+                    if PackedDeltasIter.next(mut t.deltas, data) is .Some(d) {
+                        t.prev_point = .Some(PointAndDelta {
+                            x: point.x,
+                            y: point.y,
+                            x_delta: d.0,
+                            y_delta: d.1,
+                        })
+                        x0 += d.0
+                        y0 += d.1
+                    } else {
+                        let pd = infer_deltas(
+                            t.prev_point,
+                            PackedDeltasIter.dup(t.deltas),
+                            SetPointsIter.dup(sp),
+                            GlyphPointsIter.dup(points),
+                            GlyphPointsIter.dup(all_points),
+                            point, data,
+                        )
+                        x0 += pd.0
+                        y0 += pd.1
+                    }
+                } else {
+                    let pd = infer_deltas(
+                        t.prev_point,
+                        PackedDeltasIter.dup(t.deltas),
+                        SetPointsIter.dup(sp),
+                        GlyphPointsIter.dup(points),
+                        GlyphPointsIter.dup(all_points),
+                        point, data,
+                    )
+                    x0 += pd.0
+                    y0 += pd.1
+                }
+                t.set_points = .Some(sp)
+                if point.last {
+                    t.prev_point = .None
+                }
+            }
+            .None => {
+                if PackedDeltasIter.next(mut t.deltas, data) is .Some(d) {
+                    x0 += d.0
+                    y0 += d.1
+                }
+            }
+        }
+        tuples[ti] = t
+        ti += 1u64
+    }
+    .Some(GvarDeltaPoint { x: x0, y: y0 })
+}
+
+priv fn tuples_apply_null(mut tuples: Vec<VariationTuple>, data: [u8]) -> Option<GvarDeltaPoint> {
+    let x0 = 0.0f32
+    let y0 = 0.0f32
+    let ti: u64 = 0u64
+    while ti < tuples.len() {
+        let t = tuples[ti]
+        match t.set_points {
+            .Some(sp0) => {
+                let sp = SetPointsIter.dup(sp0)
+                let is_set = SetPointsIter.next(mut sp, data)
+                if is_set {
+                    if PackedDeltasIter.next(mut t.deltas, data) is .Some(d) {
+                        x0 += d.0
+                        y0 += d.1
+                    }
+                }
+                t.set_points = .Some(sp)
+            }
+            .None => {
+                if PackedDeltasIter.next(mut t.deltas, data) is .Some(d) {
+                    x0 += d.0
+                    y0 += d.1
+                }
+            }
+        }
+        tuples[ti] = t
+        ti += 1u64
+    }
+    .Some(GvarDeltaPoint { x: x0, y: y0 })
+}
+
+// ---------------------------------------------------------------------------
+// Composite glyph iteration.
+
+@derive(Copy)
+priv struct CompositeInfo {
+    glyph_id: u16
+    a: f32
+    b: f32
+    c: f32
+    d: f32
+    e: f32
+    f: f32
+    flags: u16
+}
+
+@derive(Copy)
+priv struct CompositeIter {
+    data: [u8]
+    pos: u64
+    done: bool
+}
+
+priv fn CompositeIter.new(data: [u8]) -> CompositeIter {
+    CompositeIter { data, pos: 0u64, done: false }
+}
+
+priv fn CompositeIter.dup(c: CompositeIter) -> CompositeIter {
+    CompositeIter { data: c.data, pos: c.pos, done: c.done }
+}
+
+priv fn CompositeIter.next(mut c: CompositeIter) -> Option<CompositeInfo> {
+    if c.done {
+        return .None
+    }
+    let flags = read_u16_at(c.data, c.pos)?
+    let glyph_id = read_u16_at(c.data, c.pos + 2u64)?
+    c.pos += 4u64
+    let a = 1.0f32
+    let b = 0.0f32
+    let cc = 0.0f32
+    let d = 1.0f32
+    let e = 0.0f32
+    let f = 0.0f32
+    if (flags & 0x0002u16) != 0u16 {
+        if (flags & 0x0001u16) != 0u16 {
+            e = read_i16_at(c.data, c.pos)?.to_f32()
+            f = read_i16_at(c.data, c.pos + 2u64)?.to_f32()
+            c.pos += 4u64
+        } else {
+            e = read_u8_at(c.data, c.pos)?.to_i8().to_f32()
+            f = read_u8_at(c.data, c.pos + 1u64)?.to_i8().to_f32()
+            c.pos += 2u64
+        }
+    }
+    if (flags & 0x0080u16) != 0u16 {
+        a = read_i16_at(c.data, c.pos)?.to_f32() / 16384.0f32
+        b = read_i16_at(c.data, c.pos + 2u64)?.to_f32() / 16384.0f32
+        cc = read_i16_at(c.data, c.pos + 4u64)?.to_f32() / 16384.0f32
+        d = read_i16_at(c.data, c.pos + 6u64)?.to_f32() / 16384.0f32
+        c.pos += 8u64
+    } else if (flags & 0x0040u16) != 0u16 {
+        a = read_i16_at(c.data, c.pos)?.to_f32() / 16384.0f32
+        d = read_i16_at(c.data, c.pos + 2u64)?.to_f32() / 16384.0f32
+        c.pos += 4u64
+    } else if (flags & 0x0008u16) != 0u16 {
+        let s = read_i16_at(c.data, c.pos)?.to_f32() / 16384.0f32
+        a = s
+        d = s
+        c.pos += 2u64
+    }
+    if (flags & 0x0020u16) == 0u16 {
+        c.done = true
+    }
+    .Some(CompositeInfo { glyph_id, a, b, c: cc, d, e, f, flags })
+}
+
+priv fn glyph_outline_points(glyf: [u8], loca: Loca, gid: u16) -> Option<u16> {
+    let range = loca.glyph_range(gid)?
+    let data = slice_at(glyf, range.0.to_u64(), (range.1 - range.0).to_u64())?
+    if data.len() < 10u64 {
+        return .None
+    }
+    let n = read_i16_at(data, 0u64)?
+    if n > 0i16 {
+        let pts = parse_gvar_simple_outline(slice_from(data, 10u64)?, n.to_u16())?
+        .Some(pts.points_left)
+    } else if n < 0i16 {
+        let it = CompositeIter.new(slice_from(data, 10u64)?)
+        let count: u64 = 0u64
+        while CompositeIter.next(mut it) is .Some(_) {
+            count += 1u64
+            if count > 65535u64 {
+                return .None
+            }
+        }
+        .Some(count.to_u16())
+    } else {
+        .None
+    }
+}
+
+pub fn GvarTable.phantom_points(
+    g: GvarTable,
+    glyf: [u8],
+    loca: Loca,
+    gid: u16,
+    coords: [i16],
+) -> Option<PhantomValues> {
+    let outline_points = glyph_outline_points(glyf, loca, gid) ?? 0u16
+    let tuples = g.parse_variation_data(gid, coords, outline_points)?
+    let t = tuples
+    let skip: u64 = 0u64
+    while skip < outline_points.to_u64() {
+        if tuples_apply_null(mut t, g.data.view_of()) is .None {
+            return .None
+        }
+        skip += 1u64
+    }
+    let left = match tuples_apply_null(mut t, g.data.view_of()) {
+        .Some(v) => v
+        .None => return .None,
+    }
+    let right = match tuples_apply_null(mut t, g.data.view_of()) {
+        .Some(v) => v
+        .None => return .None,
+    }
+    let top = match tuples_apply_null(mut t, g.data.view_of()) {
+        .Some(v) => v
+        .None => return .None,
+    }
+    let bottom = match tuples_apply_null(mut t, g.data.view_of()) {
+        .Some(v) => v
+        .None => return .None,
+    }
+    .Some(PhantomValues { left, right, top, bottom })
+}
+
+priv fn affine_translate(tx: f32, ty: f32) -> Affine {
+    Affine { a: 1.0f32, b: 0.0f32, c: 0.0f32, d: 1.0f32, e: tx, f: ty }
+}
+
+priv fn var_outline_impl(
+    g: GvarTable,
+    glyf: [u8],
+    loca: Loca,
+    gid: u16,
+    coords: [i16],
+    depth: u8,
+    ts: Affine,
+    mut sink: OutlineSink,
+) -> bool {
+    if depth >= 32u8 {
+        return false
+    }
+    let range = match loca.glyph_range(gid) {
+        .Some(r) => r
+        .None => return false,
+    }
+    let data = match slice_at(glyf, range.0.to_u64(), (range.1 - range.0).to_u64()) {
+        .Some(d) => d
+        .None => return false,
+    }
+    if data.len() < 10u64 {
+        return false
+    }
+    let n = read_i16_at(data, 0u64) ?? 0i16
+    let tail = match slice_from(data, 10u64) {
+        .Some(d) => d
+        .None => return false,
+    }
+    if n > 0i16 {
+        let glyph_points = match parse_gvar_simple_outline(tail, n.to_u16()) {
+            .Some(p) => p
+            .None => return false,
+        }
+        let all_points = match parse_gvar_simple_outline(tail, n.to_u16()) {
+            .Some(p) => p
+            .None => return false,
+        }
+        let points_len = glyph_points.points_left
+        let tuples = match g.parse_variation_data(gid, coords, points_len) {
+            .Some(v) => v
+            .None => return false,
+        }
+        let cs = ContourState {
+            ts,
+            first_on: .None,
+            first_off: .None,
+            last_off: .None,
+        }
+        let done = false
+        while !done {
+            let opt = GlyphPointsIter.next(mut glyph_points)
+            if opt is .None {
+                break
+            }
+            let point = opt ?? GvarPoint { x: 0i16, y: 0i16, on_curve: false, last: false }
+            let p = match tuples_apply(
+                mut tuples,
+                GlyphPointsIter.dup(all_points),
+                GlyphPointsIter.dup(glyph_points),
+                point,
+                g.data.view_of(),
+            ) {
+                .Some(v) => v
+                .None => return false,
+            }
+            push_point(
+                mut sink,
+                mut cs,
+                p.x,
+                p.y,
+                point.on_curve,
+                point.last,
+            )
+        }
+        return true
+    }
+    if n < 0i16 {
+        let comps = CompositeIter.new(tail)
+        let count: u64 = 0u64
+        let cc = CompositeIter.dup(comps)
+        while CompositeIter.next(mut cc) is .Some(_) {
+            count += 1u64
+        }
+        let tuples = match g.parse_variation_data(gid, coords, count.to_u16()) {
+            .Some(v) => v
+            .None => return false,
+        }
+        while CompositeIter.next(mut comps) is .Some(comp) {
+            let t = match tuples_apply_null(mut tuples, g.data.view_of()) {
+                .Some(v) => v
+                .None => return false,
+            }
+            let transform = ts
+            if (comp.flags & 0x0002u16) != 0u16 {
+                transform = affine_combine(transform, affine_translate(t.x, t.y))
+            }
+            let child_ts = affine_combine(
+                transform,
+                Affine {
+                    a: comp.a,
+                    b: comp.b,
+                    c: comp.c,
+                    d: comp.d,
+                    e: comp.e,
+                    f: comp.f,
+                },
+            )
+            let _ = var_outline_impl(
+                g,
+                glyf,
+                loca,
+                comp.glyph_id,
+                coords,
+                depth + 1u8,
+                child_ts,
+                mut sink,
+            )
+        }
+        return true
+    }
+    false
+}
+
+pub fn GvarTable.outline_glyph(
+    g: GvarTable,
+    glyf: [u8],
+    loca: Loca,
+    gid: u16,
+    coords: [i16],
+) -> Option<GlyphOutline> {
+    let sink = sink_new()
+    let _ = var_outline_impl(g, glyf, loca, gid, coords, 0u8, affine_identity(), mut sink)
+    if sink_is_default(sink) {
+        return .None
+    }
+    let bbox = sink_to_rect(sink)?
+    .Some(GlyphOutline { bbox, path: sink.path })
+}

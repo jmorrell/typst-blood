@@ -1,0 +1,511 @@
+namespace otf
+
+// CFF2 table parser and charstring interpreter (port of ttf-parser 0.25.1).
+
+pub struct Cff2Table {
+    pub global_subrs: Vec<Vec<u8>>
+    pub local_subrs: Vec<Vec<u8>>
+    pub char_strings: Vec<Vec<u8>>
+    pub store: Option<ItemVariationStore>
+}
+
+priv fn cff2_read_index(data: [u8]) -> Option<(Vec<Vec<u8>>, u64)> {
+    if data.len() < 4u64 {
+        return .None
+    }
+    let count = read_u32_at(data, 0u64)?
+    if count == 0u32 {
+        let empty: Vec<Vec<u8>> = Vec.with_capacity(0u64)
+        return .Some((empty, 4u64))
+    }
+    let offset_size = read_u8_at(data, 4u64)?
+    if offset_size < 1u8 || offset_size > 4u8 {
+        return .None
+    }
+    let count64 = count.to_u64()
+    let offsets_count = count64 + 1u64
+    let offsets_at = 5u64
+    let offsets_len = offsets_count * offset_size.to_u64()
+    if offsets_at > data.len() || offsets_len > data.len() - offsets_at {
+        return .None
+    }
+    let offsets = Vec.with_capacity(offsets_count)
+    let i: u64 = 0u64
+    while i < offsets_count {
+        let at = offsets_at + i * offset_size.to_u64()
+        let v: u32 = if offset_size == 1u8 {
+            read_u8_at(data, at)?.to_u32()
+        } else if offset_size == 2u8 {
+            read_u16_at(data, at)?.to_u32()
+        } else if offset_size == 3u8 {
+            read_u24_at(data, at)?
+        } else {
+            read_u32_at(data, at)?
+        }
+        offsets.push(v)
+        i += 1u64
+    }
+    let last_raw = offsets[offsets_count - 1u64]
+    if last_raw == 0u32 {
+        return .None
+    }
+    let data_start = offsets_at + offsets_len
+    let data_len = (last_raw - 1u32).to_u64()
+    if data_start > data.len() || data_len > data.len() - data_start {
+        return .None
+    }
+    let objects: Vec<Vec<u8>> = Vec.with_capacity(count64)
+    let j: u64 = 0u64
+    while j < count64 {
+        let a_raw = offsets[j]
+        let b_raw = offsets[j + 1u64]
+        if a_raw == 0u32 || b_raw < a_raw {
+            return .None
+        }
+        let a = (a_raw - 1u32).to_u64()
+        let b = (b_raw - 1u32).to_u64()
+        if b > data_len || a > b {
+            return .None
+        }
+        let obj_slice = data[data_start + a..data_start + b]
+        objects.push(std.slice.to_vec(obj_slice))
+        j += 1u64
+    }
+    .Some((objects, data_start + data_len))
+}
+
+priv fn cff2_f32_to_usize(v: f64) -> Option<u64> {
+    if v.is_nan() || v.is_infinite() || v < 0.0f64 || v > 2147483647.0f64 {
+        return .None
+    }
+    .Some(v.to_u64())
+}
+
+priv fn cff2_opt_first_u64(ops: Vec<f64>) -> Option<u64> {
+    if ops.len() < 1u64 {
+        return .None
+    }
+    cff2_f32_to_usize(ops[0])
+}
+
+priv struct Cff2Top {
+    char_strings_offset: u64
+    font_dict_index_offset: Option<u64>
+    variation_store_offset: Option<u64>
+}
+
+priv fn cff2_parse_top_dict(data: [u8]) -> Option<Cff2Top> {
+    let entries = cff_parse_dict(data)?
+    let cs_off = 0u64
+    let fd_off: Option<u64> = .None
+    let var_off: Option<u64> = .None
+    for ent in move entries {
+        let op = ent.0
+        let ops = ent.1
+        if op == 17u16 {
+            cs_off = cff2_opt_first_u64(ops)?
+        } else if op == 1236u16 {
+            fd_off = cff2_opt_first_u64(ops)
+        } else if op == 24u16 {
+            var_off = cff2_opt_first_u64(ops)
+        }
+    }
+    if cs_off == 0u64 {
+        return .None
+    }
+    .Some(Cff2Top {
+        char_strings_offset: cs_off,
+        font_dict_index_offset: fd_off,
+        variation_store_offset: var_off,
+    })
+}
+
+priv fn cff2_parse_font_dict(data: [u8]) -> Option<(u64, u64)> {
+    let entries = cff_parse_dict(data)?
+    for ent in move entries {
+        if ent.0 == 18u16 {
+            let ops = ent.1
+            if ops.len() == 2u64 {
+                let len = cff2_f32_to_usize(ops[0])?
+                let start = cff2_f32_to_usize(ops[1])?
+                return .Some((start, start + len))
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn cff2_parse_private_dict(data: [u8]) -> Option<u64> {
+    let entries = cff_parse_dict(data)?
+    for ent in move entries {
+        if ent.0 == 19u16 {
+            let ops = ent.1
+            if ops.len() == 1u64 {
+                return cff2_f32_to_usize(ops[0])
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn parse_cff2(data: [u8]) -> Option<Cff2Table> {
+    if data.len() < 5u64 {
+        return .None
+    }
+    let major = data[0u64]
+    let header_size = data[2u64]
+    let top_dict_length = read_u16_at(data, 3u64)?
+    if major != 2u8 {
+        return .None
+    }
+    let top_at: u64 = if header_size.to_u64() > 5u64 {
+        header_size.to_u64()
+    } else {
+        5u64
+    }
+    let top_dict_data = slice_at(data, top_at, top_dict_length.to_u64())?
+    let top = cff2_parse_top_dict(top_dict_data)?
+    let global_start = top_at + top_dict_length.to_u64()
+    let global_res = cff2_read_index(slice_from(data, global_start)?)?
+    let empty: Vec<Vec<u8>> = Vec.with_capacity(0u64)
+    let global_subrs = global_res.0
+    let cs_res = cff2_read_index(slice_from(data, top.char_strings_offset)?)?
+    let char_strings = cs_res.0
+    let store: Option<ItemVariationStore> = .None
+    if top.variation_store_offset is .Some(off) {
+        if off + 2u64 > data.len() {
+            return .None
+        }
+        let st = parse_item_variation_store(slice_from(data, off + 2u64)?)?
+        store = .Some(st)
+    }
+    let local_subrs = empty
+    if top.font_dict_index_offset is .Some(off) {
+        let fd_res = cff2_read_index(slice_from(data, off)?)?
+        for fd in fd_res.0 {
+            if cff2_parse_font_dict(fd.view_of()) is .Some(range) {
+                if range.0 > range.1 || range.1 > data.len() {
+                    return .None
+                }
+                let priv_data = slice_at(data, range.0, range.1 - range.0)?
+                if cff2_parse_private_dict(priv_data) is .Some(subr_off) {
+                    let start = range.0 + subr_off
+                    if start <= data.len() {
+                        if cff2_read_index(slice_from(data, start)?) is .Some(lr) {
+                            local_subrs = lr.0
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    }
+    .Some(Cff2Table {
+        global_subrs,
+        local_subrs,
+        char_strings,
+        store,
+    })
+}
+
+pub fn Face.cff2(f: Face) -> Option<Cff2Table> {
+    let data = f.table(TAG_CFF2)?
+    parse_cff2(data)
+}
+
+priv struct Cff2State {
+    st: CffState
+    scalars: Vec<f32>
+    had_vsindex: bool
+    had_blend: bool
+    stems_len: u32
+}
+
+priv fn cff2_update_scalars(mut ctx: Cff2State, c: Cff2Table, index: u16, coords: [i16]) -> bool {
+    ctx.scalars.clear()
+    let store = match c.store {
+        .Some(s) => s
+        .None => return false,
+    }
+    let indices = match store_region_indices(store, index) {
+        .Some(v) => v
+        .None => return false,
+    }
+    for ridx in indices {
+        if ctx.scalars.len() >= 64u64 {
+            return false
+        }
+        let sc = evaluate_region(store, ridx, coords)
+        ctx.scalars.push(sc)
+    }
+    true
+}
+
+priv fn cff2_exec(
+    c: Cff2Table,
+    coords: [i16],
+    data: [u8],
+    depth: u8,
+    mut ctx: Cff2State,
+) -> bool {
+    let r = Reader.new(data)
+    while !r.is_empty() {
+        let op = match r.u8() {
+            .Some(v) => v
+            .None => return false,
+        }
+        if op == 0u8 || op == 2u8 || op == 9u8 || op == 11u8 || op == 13u8 || op == 14u8 || op == 17u8 {
+            return false
+        } else if op == 1u8 || op == 3u8 || op == 18u8 || op == 23u8 {
+            ctx.stems_len += (ctx.st.stack.len() / 2u64).to_u32()
+            ctx.st.stack.clear()
+        } else if op == 4u8 {
+            if !cff_cs_vmove_to(mut ctx.st, 0u64) {
+                return false
+            }
+        } else if op == 5u8 {
+            if !cff_cs_line_to(mut ctx.st) {
+                return false
+            }
+        } else if op == 6u8 {
+            if !cff_cs_hline_to(mut ctx.st) {
+                return false
+            }
+        } else if op == 7u8 {
+            if !cff_cs_vline_to(mut ctx.st) {
+                return false
+            }
+        } else if op == 8u8 {
+            if !cff_cs_curve_to(mut ctx.st) {
+                return false
+            }
+        } else if op == 10u8 {
+            if ctx.st.stack.len() == 0u64 {
+                return false
+            }
+            if depth == 10u8 {
+                return false
+            }
+            let raw = cff_pop(mut ctx.st)
+            let bias = cff_subr_bias(c.local_subrs.len())
+            let idx32 = f32_as_i32_rs(raw) + bias
+            if idx32 < 0i32 {
+                return false
+            }
+            let idxu = idx32.to_u32().to_u64()
+            if idxu >= c.local_subrs.len() {
+                return false
+            }
+            let sub_vec: Vec<u8> = c.local_subrs[idxu].clone()
+            let ok = cff2_exec(c, coords, sub_vec.view_of(), depth + 1u8, mut ctx)
+            if !ok {
+                return false
+            }
+        } else if op == 12u8 {
+            let op2 = match r.u8() {
+                .Some(v) => v
+                .None => return false,
+            }
+            if op2 == 34u8 {
+                if !cff_cs_hflex(mut ctx.st) {
+                    return false
+                }
+            } else if op2 == 35u8 {
+                if !cff_cs_flex(mut ctx.st) {
+                    return false
+                }
+            } else if op2 == 36u8 {
+                if !cff_cs_hflex1(mut ctx.st) {
+                    return false
+                }
+            } else if op2 == 37u8 {
+                if !cff_cs_flex1(mut ctx.st) {
+                    return false
+                }
+            } else {
+                return false
+            }
+        } else if op == 15u8 {
+            if ctx.had_blend || ctx.had_vsindex {
+                return false
+            }
+            if ctx.st.stack.len() != 1u64 {
+                return false
+            }
+            let raw = cff_pop(mut ctx.st)
+            let index = match try_u16_from_f32(raw) {
+                .Some(v) => v
+                .None => return false,
+            }
+            if !cff2_update_scalars(mut ctx, c, index, coords) {
+                return false
+            }
+            ctx.had_vsindex = true
+            ctx.st.stack.clear()
+        } else if op == 16u8 {
+            ctx.had_blend = true
+            let raw_n = cff_pop(mut ctx.st)
+            let n = match try_u16_from_f32(raw_n) {
+                .Some(v) => v.to_u64()
+                .None => return false,
+            }
+            let k = ctx.scalars.len()
+            let len = n * (k + 1u64)
+            if ctx.st.stack.len() < len {
+                return false
+            }
+            let start = ctx.st.stack.len() - len
+            let ii: i64 = n.to_i64() - 1i64
+            while ii >= 0i64 {
+                let iu = ii.to_u64()
+                let j: u64 = 0u64
+                while j < k {
+                    let delta = cff_pop(mut ctx.st)
+                    let sc = ctx.scalars[k - j - 1u64]
+                    let dst = start + iu
+                    ctx.st.stack[dst] = ctx.st.stack[dst] + delta * sc
+                    j += 1u64
+                }
+                ii -= 1i64
+            }
+        } else if op == 19u8 || op == 20u8 {
+            ctx.stems_len += (ctx.st.stack.len() / 2u64).to_u32()
+            let nbytes = ((ctx.stems_len + 7u32) >> 3u32).to_u64()
+            if !r.skip(nbytes) {
+                return false
+            }
+            ctx.st.stack.clear()
+        } else if op == 21u8 {
+            if !cff_cs_move_to(mut ctx.st, 0u64) {
+                return false
+            }
+        } else if op == 22u8 {
+            if !cff_cs_hmove_to(mut ctx.st, 0u64) {
+                return false
+            }
+        } else if op == 24u8 {
+            if !cff_cs_curve_line(mut ctx.st) {
+                return false
+            }
+        } else if op == 25u8 {
+            if !cff_cs_line_curve(mut ctx.st) {
+                return false
+            }
+        } else if op == 26u8 {
+            if !cff_cs_vv_curve(mut ctx.st) {
+                return false
+            }
+        } else if op == 27u8 {
+            if !cff_cs_hh_curve(mut ctx.st) {
+                return false
+            }
+        } else if op == 28u8 {
+            let n = match r.i16() {
+                .Some(v) => v
+                .None => return false,
+            }
+            if !cff_push(mut ctx.st, n.to_f32()) {
+                return false
+            }
+        } else if op == 29u8 {
+            if ctx.st.stack.len() == 0u64 {
+                return false
+            }
+            if depth == 10u8 {
+                return false
+            }
+            let raw = cff_pop(mut ctx.st)
+            let bias = cff_subr_bias(c.global_subrs.len())
+            let idx32 = f32_as_i32_rs(raw) + bias
+            if idx32 < 0i32 {
+                return false
+            }
+            let idxu = idx32.to_u32().to_u64()
+            if idxu >= c.global_subrs.len() {
+                return false
+            }
+            let sub_vec: Vec<u8> = c.global_subrs[idxu].clone()
+            let ok = cff2_exec(c, coords, sub_vec.view_of(), depth + 1u8, mut ctx)
+            if !ok {
+                return false
+            }
+        } else if op == 30u8 {
+            if !cff_cs_vh_curve(mut ctx.st) {
+                return false
+            }
+        } else if op == 31u8 {
+            if !cff_cs_hv_curve(mut ctx.st) {
+                return false
+            }
+        } else if op >= 32u8 && op <= 246u8 {
+            let n = op.to_i32() - 139i32
+            if !cff_push(mut ctx.st, n.to_f32()) {
+                return false
+            }
+        } else if op >= 247u8 && op <= 250u8 {
+            let b1 = match r.u8() {
+                .Some(v) => v
+                .None => return false,
+            }
+            let n = (op.to_i32() - 247i32) * 256i32 + b1.to_i32() + 108i32
+            if !cff_push(mut ctx.st, n.to_f32()) {
+                return false
+            }
+        } else if op >= 251u8 && op <= 254u8 {
+            let b1 = match r.u8() {
+                .Some(v) => v
+                .None => return false,
+            }
+            let n = (0i32 - (op.to_i32() - 251i32)) * 256i32 - b1.to_i32() - 108i32
+            if !cff_push(mut ctx.st, n.to_f32()) {
+                return false
+            }
+        } else if op == 255u8 {
+            let raw = match r.i32() {
+                .Some(v) => v
+                .None => return false,
+            }
+            if !cff_push(mut ctx.st, raw.to_f32() / 65536.0f32) {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Cff2Table.outline_glyph(c: Cff2Table, coords: [i16], gid: u16) -> Option<GlyphOutline> {
+    let idx = gid.to_u64()
+    if idx >= c.char_strings.len() {
+        return .None
+    }
+    let data_vec: Vec<u8> = c.char_strings[idx].clone()
+    let data: [u8] = data_vec.view_of()
+    let st = cff_state_new_dummy(gid)
+    let ctx = Cff2State {
+        st,
+        scalars: Vec.with_capacity(0u64),
+        had_vsindex: false,
+        had_blend: false,
+        stems_len: 0u32,
+    }
+    if !cff2_update_scalars(mut ctx, c, 0u16, coords) {
+        return .None
+    }
+    if !cff2_exec(c, coords, data, 0u8, mut ctx) {
+        return .None
+    }
+    let s = ctx.st
+    if cff_state_bbox_default(s) {
+        return .None
+    }
+    let x0 = f32_to_i16(s.bbox_min_x)?
+    let y0 = f32_to_i16(s.bbox_min_y)?
+    let x1 = f32_to_i16(s.bbox_max_x)?
+    let y1 = f32_to_i16(s.bbox_max_y)?
+    let bbox = Rect.new(x0, y0, x1, y1)
+    .Some(GlyphOutline { bbox, path: s.path })
+}
