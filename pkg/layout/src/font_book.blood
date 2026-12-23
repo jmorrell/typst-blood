@@ -97,31 +97,271 @@ pub fn FontBook.face_at(b: FontBook, index: u32) -> Option<otf.Face> from { b } 
 
 
 
-priv fn family_rank(entry: FontEntry, families: Vec<str>) -> Option<u64> {
-    let lower = font_ascii_lower(entry.family.clone())
+priv fn fb_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn fb_eq_ascii_ci(a: str, b: str) -> bool {
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if fb_lower_byte(a.byte(i)) != fb_lower_byte(b.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn fb_stretch_from_width_class(wc: u16) -> u16 {
+    if wc == 1u16 { 500u16 }
+    else if wc == 2u16 { 625u16 }
+    else if wc == 3u16 { 750u16 }
+    else if wc == 4u16 { 875u16 }
+    else if wc == 6u16 { 1125u16 }
+    else if wc == 7u16 { 1250u16 }
+    else if wc == 8u16 { 1500u16 }
+    else if wc == 9u16 { 2000u16 }
+    else { 1000u16 }
+}
+
+priv fn fb_style_kind_of(face: otf.Face) -> u8 {
+    if face.is_oblique() {
+        2u8
+    } else if face.is_italic() {
+        1u8
+    } else {
+        0u8
+    }
+}
+
+priv fn fb_family_rank(entry: FontEntry, families: Vec<str>) -> Option<u64> {
     for i in 0..families.len() {
-        let wanted = font_ascii_lower(families[i].clone())
-        if lower == wanted {
+        if fb_eq_ascii_ci(entry.family, families[i]) {
             return .Some(i)
         }
     }
     .None
 }
 
-priv fn weight_distance(a: u16, b: u16) -> u64 {
-    if a >= b {
-        (a - b).to_u64()
+priv fn fb_abs_diff_u16(a: u16, b: u16) -> u64 {
+    if a >= b { (a - b).to_u64() } else { (b - a).to_u64() }
+}
+
+/// CSS Fonts 4 stretch distance penalty (lower is better).
+priv fn fb_stretch_penalty(entry_stretch: u16, want_stretch: u16) -> u64 {
+    if entry_stretch == want_stretch {
+        return 0u64
+    }
+    let dist = fb_abs_diff_u16(entry_stretch, want_stretch)
+    if want_stretch <= 1000u16 {
+        if entry_stretch < want_stretch { dist } else { 10000u64 + dist }
     } else {
-        (b - a).to_u64()
+        if entry_stretch > want_stretch { dist } else { 10000u64 + dist }
     }
 }
 
-priv fn style_score(entry: FontEntry, weight: u16, italic: bool) -> u64 {
-    let score = weight_distance(entry.weight, weight)
-    if entry.italic != italic {
-        score += 10000u64
+/// Typst / CSS Fonts 4 style distance penalty (0 = exact, 1..3 = fallback).
+priv fn fb_style_penalty(entry_style: u8, want_style: u8) -> u64 {
+    if entry_style == want_style {
+        return 0u64
     }
-    score
+    if want_style == 1u8 {
+        if entry_style == 2u8 { 1u64 } else { 2u64 }
+    } else if want_style == 2u8 {
+        if entry_style == 1u8 { 1u64 } else { 2u64 }
+    } else {
+        if entry_style == 2u8 { 1u64 } else { 2u64 }
+    }
+}
+
+/// CSS Fonts 4 weight distance penalty (lower is better).
+priv fn fb_weight_penalty(entry_weight: u16, want_weight: u16) -> u64 {
+    if entry_weight == want_weight {
+        return 0u64
+    }
+    let dist = fb_abs_diff_u16(entry_weight, want_weight)
+    if want_weight >= 400u16 && want_weight <= 500u16 {
+        // Prefer weights in [want, 500], then < want descending, then > 500 ascending.
+        if entry_weight >= want_weight && entry_weight <= 500u16 {
+            dist
+        } else if entry_weight < want_weight {
+            1000u64 + dist
+        } else {
+            2000u64 + dist
+        }
+    } else if want_weight < 400u16 {
+        if entry_weight < want_weight { dist } else { 1000u64 + dist }
+    } else {
+        if entry_weight > want_weight { dist } else { 1000u64 + dist }
+    }
+}
+
+priv fn fb_entry_score(entry: FontEntry, want_weight: u16, want_style: u8, want_stretch: u16) -> u64 {
+    let estyle = fb_style_kind_of(entry.face)
+    let estretch = fb_stretch_from_width_class(entry.face.width_number())
+    let sp = fb_stretch_penalty(estretch, want_stretch)
+    let stp = fb_style_penalty(estyle, want_style)
+    let wp = fb_weight_penalty(entry.weight, want_weight)
+    sp * 100000000u64 + stp * 100000u64 + wp
+}
+
+priv fn fb_face_has_glyph(entry: FontEntry, cp: u32) -> bool {
+    match entry.face.glyph_index(cp) {
+        .Some(gid) => gid != 0u16
+        .None => false
+    }
+}
+
+pub fn FontBook.has_glyph(b: FontBook, index: u32, cp: u32) -> bool {
+    let i = index.to_u64()
+    if i >= b.faces.len() {
+        return false
+    }
+    fb_face_has_glyph(b.faces[i], cp)
+}
+
+/// Select the best-matching font face index for the requested families, weight,
+/// style kind (0 = normal, 1 = italic, 2 = oblique), and CSS stretch (1000 = 100%).
+pub fn FontBook.select_font_variant(
+    b: FontBook,
+    families: Vec<str>,
+    weight: u16,
+    style_kind: u8,
+    stretch: u16,
+) -> Option<u32> {
+    if b.faces.is_empty() {
+        return .None
+    }
+    if families.is_empty() {
+        let best_idx: u64 = 0u64
+        let best_score = fb_entry_score(b.faces[0], weight, style_kind, stretch)
+        let i: u64 = 1u64
+        while i < b.faces.len() {
+            let sc = fb_entry_score(b.faces[i], weight, style_kind, stretch)
+            if sc < best_score {
+                best_idx = i
+                best_score = sc
+            }
+            i += 1u64
+        }
+        return .Some(best_idx.to_u32())
+    }
+    let found = false
+    let best_idx: u64 = 0u64
+    let best_rank: u64 = 1000000u64
+    let best_score: u64 = 1000000000000000u64
+    let i: u64 = 0u64
+    while i < b.faces.len() {
+        let entry = b.faces[i]
+        match fb_family_rank(entry, families) {
+            .Some(rank) => {
+                let score = fb_entry_score(entry, weight, style_kind, stretch)
+                if !found || rank < best_rank || (rank == best_rank && score < best_score) {
+                    found = true
+                    best_idx = i
+                    best_rank = rank
+                    best_score = score
+                }
+            }
+            .None => {}
+        }
+        i += 1u64
+    }
+    if found {
+        .Some(best_idx.to_u32())
+    } else {
+        .Some(0u32)
+    }
+}
+
+/// Select the best font face that covers codepoint `cp`.
+/// Checks requested `families` in preference order first; if none covers `cp`
+/// and `allow_fallback` is true, searches all fonts in the book (preferring
+/// matching style/weight/stretch and monospace affinity). If no font covers
+/// `cp`, returns the best face matching the requested families.
+pub fn FontBook.select_font_for_cp(
+    b: FontBook,
+    families: Vec<str>,
+    weight: u16,
+    style_kind: u8,
+    stretch: u16,
+    cp: u32,
+    allow_fallback: bool,
+) -> Option<u32> {
+    if b.faces.is_empty() {
+        return .None
+    }
+    let primary = b.select_font_variant(families.clone(), weight, style_kind, stretch)
+    if cp == 0u32 {
+        return primary
+    }
+    // Check primary face first (fast path).
+    if primary is .Some(pidx) {
+        if fb_face_has_glyph(b.faces[pidx.to_u64()], cp) {
+            return .Some(pidx)
+        }
+    }
+    // Try other faces from the requested family list in preference order.
+    let found_req = false
+    let best_req_idx: u64 = 0u64
+    let best_req_rank: u64 = 1000000u64
+    let best_req_score: u64 = 1000000000000000u64
+    let i: u64 = 0u64
+    while i < b.faces.len() {
+        let entry = b.faces[i]
+        match fb_family_rank(entry, families) {
+            .Some(rank) => {
+                if fb_face_has_glyph(entry, cp) {
+                    let score = fb_entry_score(entry, weight, style_kind, stretch)
+                    if !found_req || rank < best_req_rank || (rank == best_req_rank && score < best_req_score) {
+                        found_req = true
+                        best_req_idx = i
+                        best_req_rank = rank
+                        best_req_score = score
+                    }
+                }
+            }
+            .None => {}
+        }
+        i += 1u64
+    }
+    if found_req {
+        return .Some(best_req_idx.to_u32())
+    }
+    if !allow_fallback {
+        return primary
+    }
+    // Fallback across all available faces that contain `cp`.
+    let want_mono = match primary {
+        .Some(pidx) => b.faces[pidx.to_u64()].face.is_monospaced()
+        .None => false
+    }
+    let found_fb = false
+    let best_fb_idx: u64 = 0u64
+    let best_fb_score: u64 = 1000000000000000u64
+    let j: u64 = 0u64
+    while j < b.faces.len() {
+        let entry = b.faces[j]
+        if fb_face_has_glyph(entry, cp) {
+            let mono_pen: u64 = if entry.face.is_monospaced() == want_mono { 0u64 } else { 100000000000u64 }
+            let sc = mono_pen + fb_entry_score(entry, weight, style_kind, stretch)
+            if !found_fb || sc < best_fb_score {
+                found_fb = true
+                best_fb_idx = j
+                best_fb_score = sc
+            }
+        }
+        j += 1u64
+    }
+    if found_fb {
+        .Some(best_fb_idx.to_u32())
+    } else {
+        primary
+    }
 }
 
 /// Select the best-matching font face index for the requested font families,
@@ -132,49 +372,8 @@ priv fn style_score(entry: FontEntry, weight: u16, italic: bool) -> u64 {
 /// falls back to face `0`. An empty book returns `.None`, allowing the inline
 /// layout engine to use synthesized fixed-width metrics.
 pub fn FontBook.select_font(b: FontBook, families: Vec<str>, weight: u16, italic: bool) -> Option<u32> {
-    if b.faces.is_empty() {
-        return .None
-    }
-    if families.is_empty() {
-        let best_idx: u64 = 0
-        let best_score = style_score(b.faces[0], weight, italic)
-        let i: u64 = 1
-        while i < b.faces.len() {
-            let sc = style_score(b.faces[i], weight, italic)
-            if sc < best_score {
-                best_idx = i
-                best_score = sc
-            }
-            i += 1
-        }
-        return .Some(best_idx.to_u32())
-    }
-    let found = false
-    let best_idx: u64 = 0
-    let best_rank: u64 = 1000000u64
-    let best_score: u64 = 1000000000000u64
-    let i: u64 = 0
-    while i < b.faces.len() {
-        let entry = b.faces[i]
-        match family_rank(entry, families.clone()) {
-            .Some(rank) => {
-                let score = style_score(entry, weight, italic)
-                if !found || rank < best_rank || (rank == best_rank && score < best_score) {
-                    found = true
-                    best_idx = i
-                    best_rank = rank
-                    best_score = score
-                }
-            }
-            .None => {}
-        }
-        i += 1
-    }
-    if found {
-        .Some(best_idx.to_u32())
-    } else {
-        .Some(0u32)
-    }
+    let style_kind: u8 = if italic { 1u8 } else { 0u8 }
+    b.select_font_variant(families, weight, style_kind, 1000u16)
 }
 
 test "font book empty returns none" {
