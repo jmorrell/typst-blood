@@ -28,6 +28,7 @@ priv struct GradRefDef {
 
 priv struct Renderer {
     fonts: [otf.Face]
+    font_hashes: Vec<utils.Hash128>
     glyphs: Vec<GlyphDef>
     clips: Vec<ClipDef>
     grads: Vec<GradDef>
@@ -36,14 +37,26 @@ priv struct Renderer {
 }
 
 priv fn Renderer.new(fonts: [otf.Face]) -> Renderer {
+    let fh: Vec<utils.Hash128> = Vec.with_capacity(fonts.len())
+    for _ in 0..fonts.len() {
+        fh.push(utils.Hash128 { lo: 0u64, hi: 0u64 })
+    }
     Renderer {
         fonts
+        font_hashes: fh
         glyphs: Vec.with_capacity(0u64)
         clips: Vec.with_capacity(0u64)
         grads: Vec.with_capacity(0u64)
         grad_refs: Vec.with_capacity(0u64)
         next_id: 1u64
     }
+}
+
+priv fn font_data_hash(face: otf.Face) -> utils.Hash128 {
+    let h = utils.SipHasher13.new()
+    utils.SipHasher13.write_usize(mut h, face.data.len())
+    utils.SipHasher13.write_bytes(mut h, face.data)
+    utils.SipHasher13.finish128(h)
 }
 
 priv struct State {
@@ -80,9 +93,17 @@ priv fn fresh_id(mut r: Renderer, prefix: str) -> str {
     out.finish()
 }
 
-priv fn hash_glyph_key(font_index: u32, gid: u16, scale: f64) -> utils.Hash128 {
+priv fn hash_glyph_key(
+    font_hash: utils.Hash128,
+    face_index: u32,
+    gid: u16,
+    scale: f64,
+) -> utils.Hash128 {
     let h = utils.SipHasher13.new()
-    utils.SipHasher13.write_u32(mut h, font_index)
+    utils.SipHasher13.write_hash128(mut h, font_hash)
+    utils.SipHasher13.write_u32(mut h, face_index)
+    // Empty FontVariations (slice length).
+    utils.SipHasher13.write_usize(mut h, 0u64)
     utils.SipHasher13.write_u16(mut h, gid)
     utils.SipHasher13.write_f64(mut h, scale)
     utils.SipHasher13.finish128(h)
@@ -102,12 +123,18 @@ priv fn intern_glyph(
         }
         i += 1u64
     }
-    if font_index.to_u64() >= r.fonts.len() {
+    let fi = font_index.to_u64()
+    if fi >= r.fonts.len() {
         return .None
     }
-    let face = r.fonts[font_index.to_u64()]
+    let face = r.fonts[fi]
     let path = outline_to_path(face, gid, scale)?
-    let id = hex_id("g", hash_glyph_key(font_index, gid, scale))
+    if r.font_hashes[fi].lo == 0u64 && r.font_hashes[fi].hi == 0u64 {
+        let computed = font_data_hash(r.fonts[fi].clone())
+        r.font_hashes[fi] = computed
+    }
+    let fh = r.font_hashes[fi]
+    let id = hex_id("g", hash_glyph_key(fh, r.fonts[fi].face_index, gid, scale))
     r.glyphs.push(GlyphDef { id: id.clone(), path, font_index, gid, scale })
     .Some(id)
 }
@@ -592,7 +619,6 @@ priv fn text_paint_transform(state: State, paint: library.Paint) -> frame.Transf
 
 priv fn render_text(mut r: Renderer, mut d: Doc, state: State, text: frame.TextItem) {
     d.open("g")
-    d.attr("class", "typst-text")
     let text_state = state.pre_concat(frame.Transform.scale(1.0, -1.0))
     d.attr("transform", transform_str(text_state.transform))
     d.end_open()
@@ -695,19 +721,31 @@ priv fn render_frame(mut r: Renderer, mut d: Doc, state: State, frame: frame.Fra
 }
 
 priv fn render_group(mut r: Renderer, mut d: Doc, state: State, group: frame.GroupItem) {
-    let combined = state.transform.pre_concat(group.transform)
-    let needs_group = !combined.is_identity() || group.clip is .Some(_)
-    let passed_state = State { transform: combined, size: state.size }
-    if !needs_group {
-        render_frame(mut r, mut d, passed_state, group.frame)
+    // Empty clip curve marks a hard frame (a group boundary).
+    let hard = match group.clip {
+        .Some(c) => c.items.is_empty()
+        .None => false
+    }
+    if hard {
+        d.open("g")
+        if !state.transform.is_identity() {
+            d.attr("transform", transform_str(state.transform))
+        }
+        if group.frame.items.is_empty() {
+            d.end_empty()
+            return
+        }
+        d.end_open()
+        let inner_state = State { transform: frame.Transform.identity(), size: group.frame.size }
+        render_frame(mut r, mut d, inner_state, group.frame)
+        d.close("g")
         return
     }
-    d.open("g")
-    if !combined.is_identity() {
-        d.attr("transform", transform_str(combined))
-    }
+    let combined = state.transform.pre_concat(group.transform)
+    let child_state = State { transform: combined, size: state.size }
     match group.clip {
         .Some(curve) => {
+            d.open("g")
             let offset = frame.Point.new(combined.tx, combined.ty)
             let path = convert_curve(offset, curve)
             let id = intern_clip(mut r, path)
@@ -717,12 +755,14 @@ priv fn render_group(mut r: Renderer, mut d: Doc, state: State, group: frame.Gro
             out.push_byte(')')
             let url = out.finish()
             d.attr("clip-path", url)
+            d.end_open()
+            render_frame(mut r, mut d, child_state, group.frame)
+            d.close("g")
         }
-        .None => {}
+        .None => {
+            render_frame(mut r, mut d, child_state, group.frame)
+        }
     }
-    d.end_open()
-    render_frame(mut r, mut d, State { transform: frame.Transform.identity(), size: state.size }, group.frame)
-    d.close("g")
 }
 
 priv fn render_page_inner(
@@ -738,19 +778,29 @@ priv fn render_page_inner(
         d.attr("transform", transform_str(ts))
         d.end_open()
     }
-    let fill_paint: library.Paint = match page.fill {
-        .Some(p) => p.clone()
-        .None => .Color(library.Color.white())
+    let fill_paint: Option<library.Paint> = match page.fill.clone() {
+        .Some(p) => {
+            match p {
+                .Color(c) => if library.Color.alpha(c) <= 0.0 { .None } else { .Some(.Color(c)) }
+                other => .Some(other)
+            }
+        }
+        .None => .Some(.Color(library.Color.white()))
     }
     let page_size = page.frame.size
-    let bg = frame.Shape {
-        geometry: .Rect(page_size)
-        fill: .Some(fill_paint)
-        fill_rule: .NonZero
-        stroke: .None
+    match fill_paint {
+        .Some(paint) => {
+            let bg = frame.Shape {
+                geometry: .Rect(page_size)
+                fill: .Some(paint)
+                fill_rule: .NonZero
+                stroke: .None
+            }
+            let bg_state = State.new(page_size).pre_translate(frame.Point.zero())
+            render_shape(mut r, mut d, bg_state, bg)
+        }
+        .None => {}
     }
-    let bg_state = State.new(page_size).pre_translate(frame.Point.zero())
-    render_shape(mut r, mut d, bg_state, bg)
     render_frame(mut r, mut d, state, page.frame)
     if wrapped {
         d.close("g")
@@ -758,9 +808,9 @@ priv fn render_page_inner(
 }
 
 priv fn write_defs(mut r: Renderer, mut d: Doc) {
-    if r.glyphs.len() > 0u64 || r.clips.len() > 0u64 {
+    if r.glyphs.len() > 0u64 {
         d.open("defs")
-        // Glyph symbols.
+        d.end_open()
         let i: u64 = 0u64
         while i < r.glyphs.len() {
             let g = r.glyphs[i]
@@ -774,7 +824,11 @@ priv fn write_defs(mut r: Renderer, mut d: Doc) {
             d.close("symbol")
             i += 1u64
         }
-        // Clip paths.
+        d.close("defs")
+    }
+    if r.clips.len() > 0u64 {
+        d.open("defs")
+        d.end_open()
         let j: u64 = 0u64
         while j < r.clips.len() {
             let c = r.clips[j]
@@ -791,6 +845,7 @@ priv fn write_defs(mut r: Renderer, mut d: Doc) {
     }
     if r.grads.len() > 0u64 {
         d.open("defs")
+        d.end_open()
         let i: u64 = 0u64
         while i < r.grads.len() {
             let gd = r.grads[i]
@@ -859,6 +914,7 @@ priv fn write_defs(mut r: Renderer, mut d: Doc) {
     }
     if r.grad_refs.len() > 0u64 {
         d.open("defs")
+        d.end_open()
         let i: u64 = 0u64
         while i < r.grad_refs.len() {
             let gr = r.grad_refs[i]
@@ -902,7 +958,6 @@ pub fn export_svg_page(page: frame.Page, fonts: [otf.Face]) -> str {
     let d = Doc.new()
     let size = header_size(page.frame.size)
     d.open("svg")
-    d.attr("class", "typst-doc")
     let vb = std.text.Builder.new()
     vb.push_str("0 0 ")
     push_num(mut vb, size.x.to_pt())
@@ -920,6 +975,7 @@ pub fn export_svg_page(page: frame.Page, fonts: [otf.Face]) -> str {
     d.attr("height", h.finish())
     d.attr("xmlns", "http://www.w3.org/2000/svg")
     d.attr("xmlns:xlink", "http://www.w3.org/1999/xlink")
+    d.attr("xmlns:h5", "http://www.w3.org/1999/xhtml")
     d.end_open()
     let state = State.new(page.frame.size)
     render_page_inner(mut r, mut d, state, frame.Transform.identity(), page)
@@ -952,12 +1008,12 @@ pub fn export_svg_merged(
     }
     let size = header_size(frame.Size.new(library.Abs.pt(total_x), library.Abs.pt(total_y)))
     d.open("svg")
-    d.attr("class", "typst-doc")
     d.attr("viewBox", make_viewbox(size))
     d.attr("width", make_pt(size.x.to_pt()))
     d.attr("height", make_pt(size.y.to_pt()))
     d.attr("xmlns", "http://www.w3.org/2000/svg")
     d.attr("xmlns:xlink", "http://www.w3.org/1999/xlink")
+    d.attr("xmlns:h5", "http://www.w3.org/1999/xhtml")
     d.end_open()
     let y = 0.0
     let i: u64 = 0u64
