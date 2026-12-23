@@ -1,0 +1,2349 @@
+namespace shape
+
+// ---------------------------------------------------------------------------
+// AAT shaping: morx (metamorphosis substitution), kerx (extended kerning),
+// trak (tracking), and feature mapping. Port of rustybuzz src/hb/aat_*.rs.
+// ---------------------------------------------------------------------------
+
+priv const aat_tag_morx: u32 = 0x6D6F7278u32
+priv const aat_tag_kerx: u32 = 0x6B657278u32
+priv const aat_tag_trak: u32 = 0x7472616Bu32
+priv const aat_tag_feat: u32 = 0x66656174u32
+priv const aat_tag_ankr: u32 = 0x616E6B72u32
+priv const aat_tag_aalt: u32 = 0x61616C74u32
+
+priv const aat_max_context_length: u64 = 64u64
+priv const aat_ligature_max_matches: u64 = 64u64
+
+// ---------------------------------------------------------------------------
+// AAT feature map structures
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct AatFeatureInfo {
+    pub kind: u16
+    pub setting: u16
+    pub is_exclusive: bool
+}
+
+@derive(Copy)
+pub struct AatFeatureRange {
+    pub info: AatFeatureInfo
+    pub start: u32
+    pub end: u32
+}
+
+@derive(Copy)
+pub struct AatFeatureEvent {
+    pub index: u32
+    pub start: bool
+    pub feature: AatFeatureInfo
+}
+
+@derive(Copy)
+pub struct AatRangeFlags {
+    pub flags: u32
+    pub cluster_first: u32
+    pub cluster_last: u32
+}
+
+priv fn aat_feature_info_eq(a: AatFeatureInfo, b: AatFeatureInfo) -> bool {
+    a.kind == b.kind && a.setting == b.setting && a.is_exclusive == b.is_exclusive
+}
+
+priv fn aat_feature_info_cmp(a: AatFeatureInfo, b: AatFeatureInfo) -> i32 {
+    if a.kind != b.kind {
+        if a.kind < b.kind { -1i32 } else { 1i32 }
+    } else if !a.is_exclusive && (a.setting & 0xFFFEu16) != (b.setting & 0xFFFEu16) {
+        if a.setting < b.setting { -1i32 } else { 1i32 }
+    } else {
+        0i32
+    }
+}
+
+priv fn aat_event_cmp(a: AatFeatureEvent, b: AatFeatureEvent) -> i32 {
+    if a.index != b.index {
+        if a.index < b.index { -1i32 } else { 1i32 }
+    } else if a.start != b.start {
+        // Rust bool ordering: false < true
+        if a.start { 1i32 } else { -1i32 }
+    } else {
+        0i32
+    }
+}
+
+priv fn aat_sort_feature_infos(mut v: Vec<AatFeatureInfo>) {
+    let i: u64 = 1u64
+    while i < v.len() {
+        let x = v[i]
+        let j = i
+        while j > 0u64 && aat_feature_info_cmp(x, v[j - 1u64]) < 0i32 {
+            v[j] = v[j - 1u64]
+            j -= 1u64
+        }
+        v[j] = x
+        i += 1u64
+    }
+}
+
+priv fn aat_sort_events(mut v: Vec<AatFeatureEvent>) {
+    let i: u64 = 1u64
+    while i < v.len() {
+        let x = v[i]
+        let j = i
+        while j > 0u64 && aat_event_cmp(x, v[j - 1u64]) < 0i32 {
+            v[j] = v[j - 1u64]
+            j -= 1u64
+        }
+        v[j] = x
+        i += 1u64
+    }
+}
+
+priv fn aat_normalize_feature_infos(mut v: Vec<AatFeatureInfo>) {
+    if v.len() <= 1u64 {
+        return
+    }
+    aat_sort_feature_infos(mut v)
+    let j: u64 = 0u64
+    let i: u64 = 1u64
+    while i < v.len() {
+        let cur = v[i]
+        let prev = v[j]
+        let non_exclusive = !cur.is_exclusive
+            && (cur.setting & 0xFFFEu16) != (prev.setting & 0xFFFEu16)
+        if cur.kind != prev.kind || non_exclusive {
+            j += 1u64
+            v[j] = cur
+        }
+        i += 1u64
+    }
+    v.truncate(j + 1u64)
+}
+
+priv fn aat_has_feature_info(features: [AatFeatureInfo], kind: u16, setting: u16) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = features.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        let probe = features[mid]
+        let c = if probe.kind != kind {
+            if probe.kind < kind { -1i32 } else { 1i32 }
+        } else {
+            if probe.setting < setting { -1i32 } else if probe.setting > setting { 1i32 } else { 0i32 }
+        }
+        if c == 0i32 {
+            return true
+        } else if c < 0i32 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+priv fn aat_append_feature_from_value(
+    feat: AatFeatTable,
+    tag: u32,
+    value: u32,
+    mut out: Vec<AatFeatureInfo>,
+) {
+    if tag == aat_tag_aalt {
+        let exposes = match aat_feat_find(feat, aat_feat_type_character_alternatives) {
+            .Some(f) => f.setting_count > 0u16
+            .None => false
+        }
+        if !exposes {
+            return
+        }
+        if value > 0xFFFFu32 {
+            return
+        }
+        out.push(AatFeatureInfo {
+            kind: aat_feat_type_character_alternatives,
+            setting: value.to_u16(),
+            is_exclusive: true,
+        })
+        return
+    }
+    let mapping = match aat_feature_mapping_find(tag) {
+        .Some(m) => m
+        .None => return,
+    }
+    let kind = mapping.0
+    let enable = mapping.1
+    let disable = mapping.2
+    let name_opt = aat_feat_find(feat, kind)
+    let valid = false
+    match name_opt {
+        .Some(fn_) => if fn_.setting_count > 0u16 { valid = true }
+        .None => {}
+    }
+    if !valid {
+        if kind == aat_feat_type_lower_case && enable == aat_feat_selector_lower_case_small_caps {
+            name_opt = aat_feat_find(feat, aat_feat_type_letter_case)
+        }
+    }
+    match name_opt {
+        .Some(name) => {
+            if name.setting_count > 0u16 {
+                let setting = if value != 0u32 { enable } else { disable }
+                out.push(AatFeatureInfo { kind, setting, is_exclusive: name.exclusive })
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn aat_append_feature_range(
+    feat: AatFeatTable,
+    tag: u32,
+    value: u32,
+    start: u32,
+    end: u32,
+    mut out: Vec<AatFeatureRange>,
+) {
+    if tag == aat_tag_aalt {
+        let exposes = match aat_feat_find(feat, aat_feat_type_character_alternatives) {
+            .Some(f) => f.setting_count > 0u16
+            .None => false
+        }
+        if !exposes {
+            return
+        }
+        if value > 0xFFFFu32 {
+            return
+        }
+        out.push(AatFeatureRange {
+            start,
+            end,
+            info: AatFeatureInfo {
+                kind: aat_feat_type_character_alternatives,
+                setting: value.to_u16(),
+                is_exclusive: true,
+            },
+        })
+        return
+    }
+    let mapping = match aat_feature_mapping_find(tag) {
+        .Some(m) => m
+        .None => return,
+    }
+    let kind = mapping.0
+    let enable = mapping.1
+    let disable = mapping.2
+    let name_opt = aat_feat_find(feat, kind)
+    let valid = false
+    match name_opt {
+        .Some(fn_) => if fn_.setting_count > 0u16 { valid = true }
+        .None => {}
+    }
+    if !valid {
+        if kind == aat_feat_type_lower_case && enable == aat_feat_selector_lower_case_small_caps {
+            name_opt = aat_feat_find(feat, aat_feat_type_letter_case)
+        }
+    }
+    match name_opt {
+        .Some(name) => {
+            if name.setting_count > 0u16 {
+                let setting = if value != 0u32 { enable } else { disable }
+                out.push(AatFeatureRange {
+                    start,
+                    end,
+                    info: AatFeatureInfo { kind, setting, is_exclusive: name.exclusive },
+                })
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn aat_chain_flags_for_chain(
+    morx: AatMorxTable,
+    chain: AatMorxChain,
+    features: [AatFeatureInfo],
+) -> u32 {
+    let flags = chain.default_flags
+    let fi: u64 = 0u64
+    while fi < chain.feature_count {
+        let feature = morx.features[chain.feature_start + fi]
+        if aat_has_feature_info(features, feature.kind, feature.setting) {
+            flags = flags & feature.disable_flags
+            flags = flags | feature.enable_flags
+        } else if feature.kind == aat_feat_type_letter_case
+            && feature.setting == aat_feat_selector_small_caps
+        {
+            if aat_has_feature_info(
+                features,
+                aat_feat_type_lower_case,
+                aat_feat_selector_lower_case_small_caps,
+            ) {
+                flags = flags & feature.disable_flags
+                flags = flags | feature.enable_flags
+            }
+        }
+        fi += 1u64
+    }
+    flags
+}
+
+priv fn aat_morx_compile_flags(
+    morx: AatMorxTable,
+    current: [AatFeatureInfo],
+    range_first: u32,
+    range_last: u32,
+    mut chain_flags: Vec<Vec<AatRangeFlags>>,
+) {
+    let chain_len = morx.chains.len()
+    if chain_flags.len() > chain_len {
+        chain_flags.truncate(chain_len)
+    }
+    while chain_flags.len() < chain_len {
+        chain_flags.push([])
+    }
+    let ci: u64 = 0u64
+    for cf in mut chain_flags {
+        let chain = morx.chains[ci]
+        let flags = aat_chain_flags_for_chain(morx, chain, current)
+        cf.push(AatRangeFlags {
+            flags,
+            cluster_first: range_first,
+            cluster_last: range_last,
+        })
+        ci += 1u64
+    }
+}
+
+priv fn aat_morx_chain_flags_from_features(
+    morx: AatMorxTable,
+    feat_opt: Option<AatFeatTable>,
+    user_features: [Feature],
+) -> Vec<Vec<AatRangeFlags>> {
+    let ranges: Vec<AatFeatureRange> = []
+    match feat_opt {
+        .Some(feat) => {
+            for f in user_features {
+                let start: u32 = if f.start >= 0xFFFFFFFFu64 { 0xFFFFFFFFu32 } else { f.start.to_u32() }
+                let end: u32 = if f.end == 0u64 || f.end >= 0xFFFFFFFFu64 { 0xFFFFFFFFu32 } else { f.end.to_u32() }
+                aat_append_feature_range(feat, f.tag, f.value, start, end, mut ranges)
+            }
+        }
+        .None => {}
+    }
+    let events: Vec<AatFeatureEvent> = []
+    let rfi: u64 = 0u64
+    while rfi < ranges.len() {
+        let fr = ranges[rfi]
+        if fr.start != fr.end {
+            let info = fr.info
+            events.push(AatFeatureEvent { index: fr.start, start: true, feature: info })
+            events.push(AatFeatureEvent { index: fr.end, start: false, feature: info })
+        }
+        rfi += 1u64
+    }
+    aat_sort_events(mut events)
+    events.push(AatFeatureEvent {
+        index: 0xFFFFFFFFu32,
+        start: false,
+        feature: AatFeatureInfo { kind: 0u16, setting: 0u16, is_exclusive: false },
+    })
+    let chain_flags: Vec<Vec<AatRangeFlags>> = []
+    let active: Vec<AatFeatureInfo> = []
+    let last_index: u32 = 0u32
+    let evi: u64 = 0u64
+    while evi < events.len() {
+        let event = events[evi]
+        evi += 1u64
+        if event.index != last_index {
+            let current = active.clone()
+            if !current.is_empty() {
+                aat_normalize_feature_infos(mut current)
+            }
+            aat_morx_compile_flags(
+                morx,
+                current.view_of(),
+                last_index,
+                event.index.wrapping_sub(1u32),
+                mut chain_flags,
+            )
+            last_index = event.index
+        }
+        if event.start {
+            active.push(AatFeatureInfo {
+                kind: event.feature.kind,
+                setting: event.feature.setting,
+                is_exclusive: event.feature.is_exclusive,
+            })
+        } else {
+            let found: i64 = -1i64
+            let ai: u64 = 0u64
+            while ai < active.len() {
+                if aat_feature_info_eq(active[ai], event.feature) {
+                    found = ai.to_i64()
+                    break
+                }
+                ai += 1u64
+            }
+            if found >= 0i64 {
+                let p = found.to_u64()
+                let k = p
+                while k + 1u64 < active.len() {
+                    active[k] = active[k + 1u64]
+                    k += 1u64
+                }
+                active.truncate(active.len() - 1u64)
+            }
+        }
+    }
+    for cf in mut chain_flags {
+        if cf.len() > 0u64 {
+            let last_i = cf.len() - 1u64
+            let last = cf[last_i]
+            last.cluster_last = 0xFFFFFFFFu32
+            cf[last_i] = last
+        }
+    }
+    chain_flags
+}
+
+priv fn aat_morx_chain_flags_from_map(
+    morx: AatMorxTable,
+    feat_opt: Option<AatFeatTable>,
+    map: ShpOtMap,
+    buf: HbBuffer,
+) -> Vec<Vec<AatRangeFlags>> {
+    let out: Vec<Vec<AatRangeFlags>> = []
+    let chi: u64 = 0u64
+    while chi < morx.chains.len() {
+        let chain = morx.chains[chi]
+        chi += 1u64
+        let cf: Vec<AatRangeFlags> = []
+        let groups_clusters: Vec<u32> = []
+        let groups_flags: Vec<u32> = []
+        let i: u64 = 0u64
+        while i < buf.len {
+            let cluster = buf.info[i].cluster
+            let mask = buf.info[i].mask
+            let req: Vec<AatFeatureInfo> = []
+            match feat_opt {
+                .Some(feat) => {
+                    let fmi: u64 = 0u64
+                    while fmi < map.features.len() {
+                        let fm = map.features[fmi]
+                        fmi += 1u64
+                        if fm.mask != 0u32 {
+                            let value = (mask & fm.mask) >> fm.shift
+                            aat_append_feature_from_value(feat, fm.tag, value, mut req)
+                        }
+                    }
+                }
+                .None => {}
+            }
+            if !req.is_empty() {
+                aat_normalize_feature_infos(mut req)
+            }
+            let flags = aat_chain_flags_for_chain(morx, chain, req.view_of())
+            groups_clusters.push(cluster)
+            groups_flags.push(flags)
+            let c = cluster
+            i += 1u64
+            while i < buf.len && buf.info[i].cluster == c {
+                i += 1u64
+            }
+        }
+        if groups_clusters.len() == 0u64 {
+            let empty: Vec<AatFeatureInfo> = []
+            let flags = aat_chain_flags_for_chain(morx, chain, empty.view_of())
+            cf.push(AatRangeFlags { flags, cluster_first: 0u32, cluster_last: 0xFFFFFFFFu32 })
+        } else {
+            let monotonic = true
+            let k: u64 = 1u64
+            while k < groups_clusters.len() {
+                if groups_clusters[k] <= groups_clusters[k - 1u64] {
+                    monotonic = false
+                    break
+                }
+                k += 1u64
+            }
+            let all_same = true
+            let j: u64 = 1u64
+            while j < groups_flags.len() {
+                if groups_flags[j] != groups_flags[0u64] {
+                    all_same = false
+                    break
+                }
+                j += 1u64
+            }
+            if !monotonic || all_same {
+                cf.push(AatRangeFlags {
+                    flags: groups_flags[0u64],
+                    cluster_first: 0u32,
+                    cluster_last: 0xFFFFFFFFu32,
+                })
+            } else {
+                let g: u64 = 0u64
+                while g < groups_clusters.len() {
+                    let first = if g == 0u64 { 0u32 } else { groups_clusters[g] }
+                    let last = if g + 1u64 < groups_clusters.len() {
+                        groups_clusters[g + 1u64] - 1u32
+                    } else {
+                        0xFFFFFFFFu32
+                    }
+                    cf.push(AatRangeFlags {
+                        flags: groups_flags[g],
+                        cluster_first: first,
+                        cluster_last: last,
+                    })
+                    g += 1u64
+                }
+            }
+        }
+        out.push(cf.clone())
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Buffer helpers (subset used by AAT morx/kerx/trak)
+// ---------------------------------------------------------------------------
+
+priv fn aat_buf_backtrack_len(b: HbBuffer) -> u64 {
+    if b.have_output { b.out_len } else { b.idx }
+}
+
+priv fn aat_buf_make_room(mut b: HbBuffer, num_in: u64, num_out: u64) -> bool {
+    if b.out_len + num_out > b.max_len {
+        return false
+    }
+    if !b.have_separate_output && b.out_len + num_out > b.idx + num_in {
+        b.ensure_separate_output()
+    }
+    true
+}
+
+priv fn aat_buf_set_out_info(mut b: HbBuffer, i: u64, gi: HbGlyphInfo) {
+    if b.have_separate_output {
+        while b.out_info.len() <= i {
+            b.out_info.push(HbGlyphInfo.new(0u32, 0u32))
+        }
+        b.out_info[i] = gi
+    } else {
+        while b.info.len() <= i {
+            b.info.push(HbGlyphInfo.new(0u32, 0u32))
+        }
+        b.info[i] = gi
+    }
+}
+
+priv fn aat_buf_get_out_info(b: HbBuffer, i: u64) -> HbGlyphInfo {
+    if b.have_separate_output {
+        b.out_info[i]
+    } else {
+        b.info[i]
+    }
+}
+
+priv fn aat_buf_output_info(mut b: HbBuffer, gi: HbGlyphInfo) {
+    if !aat_buf_make_room(mut b, 0u64, 1u64) {
+        return
+    }
+    let o = b.out_len
+    aat_buf_set_out_info(mut b, o, gi)
+    b.out_len = o + 1u64
+}
+
+priv fn aat_buf_output_glyph(mut b: HbBuffer, glyph: u32) {
+    if !aat_buf_make_room(mut b, 0u64, 1u64) {
+        return
+    }
+    if b.idx == b.len && b.out_len == 0u64 {
+        return
+    }
+    let o = b.out_len
+    let gi = if b.idx < b.len {
+        b.info[b.idx]
+    } else {
+        aat_buf_get_out_info(b, o - 1u64)
+    }
+    gi.codepoint = glyph
+    aat_buf_set_out_info(mut b, o, gi)
+    b.out_len = o + 1u64
+}
+
+priv fn aat_buf_copy_glyph(mut b: HbBuffer) {
+    if !aat_buf_make_room(mut b, 0u64, 1u64) {
+        return
+    }
+    let o = b.out_len
+    let gi = b.info[b.idx]
+    aat_buf_set_out_info(mut b, o, gi)
+    b.out_len = o + 1u64
+}
+
+priv fn aat_buf_replace_glyph(mut b: HbBuffer, glyph: u32) {
+    if b.have_separate_output || b.out_len != b.idx {
+        if !aat_buf_make_room(mut b, 1u64, 1u64) {
+            return
+        }
+        let src = b.info[b.idx]
+        let o0 = b.out_len
+        aat_buf_set_out_info(mut b, o0, src)
+    }
+    let o = b.out_len
+    let gi = aat_buf_get_out_info(b, o)
+    gi.codepoint = glyph
+    aat_buf_set_out_info(mut b, o, gi)
+    b.idx += 1u64
+    b.out_len = o + 1u64
+}
+
+priv fn aat_buf_next_glyph(mut b: HbBuffer) {
+    if b.have_output {
+        if b.have_separate_output || b.out_len != b.idx {
+            if !aat_buf_make_room(mut b, 1u64, 1u64) {
+                return
+            }
+            let o = b.out_len
+            let gi = b.info[b.idx]
+            aat_buf_set_out_info(mut b, o, gi)
+        }
+        b.out_len += 1u64
+    }
+    b.idx += 1u64
+}
+
+priv fn aat_buf_next_glyphs(mut b: HbBuffer, n: u64) {
+    if b.have_output {
+        if b.have_separate_output || b.out_len != b.idx {
+            if !aat_buf_make_room(mut b, n, n) {
+                return
+            }
+            let j: u64 = 0u64
+            while j < n {
+                let o = b.out_len + j
+                let gi = b.info[b.idx + j]
+                aat_buf_set_out_info(mut b, o, gi)
+                j += 1u64
+            }
+        }
+        b.out_len += n
+    }
+    b.idx += n
+}
+
+priv fn aat_buf_skip_glyph(mut b: HbBuffer) {
+    b.idx += 1u64
+}
+
+priv fn aat_buf_shift_forward(mut b: HbBuffer, count: u64) {
+    // Ensure info has enough slots for len + count.
+    let need = b.len + count
+    while b.info.len() < need {
+        b.info.push(HbGlyphInfo.new(0u32, 0u32))
+    }
+    let n = b.len - b.idx
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        b.info[b.idx + count + i] = b.info[b.idx + i]
+    }
+    if b.idx + count > b.len {
+        let fill = b.idx + count
+        let k = b.len
+        while k < fill {
+            b.info[k] = HbGlyphInfo.new(0u32, 0u32)
+            k += 1u64
+        }
+    }
+    b.len += count
+    b.idx += count
+}
+
+priv fn aat_buf_move_to(mut b: HbBuffer, i: u64) -> bool {
+    if !b.have_output {
+        if i <= b.len {
+            b.idx = i
+        }
+        return true
+    }
+    if b.out_len < i {
+        let count = i - b.out_len
+        if !aat_buf_make_room(mut b, count, count) {
+            return false
+        }
+        let j: u64 = 0u64
+        while j < count {
+            let o = b.out_len + j
+            let gi = b.info[b.idx + j]
+            aat_buf_set_out_info(mut b, o, gi)
+            j += 1u64
+        }
+        b.idx += count
+        b.out_len += count
+    } else if b.out_len > i {
+        let count = b.out_len - i
+        if b.idx < count {
+            aat_buf_shift_forward(mut b, count - b.idx)
+        }
+        b.idx -= count
+        b.out_len -= count
+        let j: u64 = 0u64
+        while j < count {
+            let o = b.out_len + j
+            let gi = aat_buf_get_out_info(b, o)
+            b.info[b.idx + j] = gi
+            j += 1u64
+        }
+    }
+    true
+}
+
+priv fn aat_buf_sync(mut b: HbBuffer) {
+    if !b.have_output {
+        return
+    }
+    aat_buf_next_glyphs(mut b, b.len - b.idx)
+    b.swap_buffers()
+}
+
+priv fn aat_clustered_info(gi: HbGlyphInfo, cluster: u32, mask: u32) -> HbGlyphInfo {
+    let out = gi
+    if out.cluster != cluster {
+        out.mask = (out.mask & (0xFFFFFFFFu32 ^ SHP_GLYPH_FLAG_DEFINED))
+            | (mask & SHP_GLYPH_FLAG_DEFINED)
+    }
+    out.cluster = cluster
+    out
+}
+
+priv fn aat_buf_merge_out_clusters(mut b: HbBuffer, start_in: u64, end_in: u64) {
+    if b.cluster_level == SHP_CLUSTER_CHARACTERS {
+        return
+    }
+    if end_in < start_in || end_in - start_in < 2u64 {
+        return
+    }
+    let start = start_in
+    let end = end_in
+    let cluster = aat_buf_get_out_info(b, start).cluster
+    let i: u64 = start + 1u64
+    while i < end {
+        let c = aat_buf_get_out_info(b, i).cluster
+        if c < cluster {
+            cluster = c
+        }
+        i += 1u64
+    }
+    while start != 0u64
+        && aat_buf_get_out_info(b, start - 1u64).cluster == aat_buf_get_out_info(b, start).cluster
+    {
+        start -= 1u64
+    }
+    while end < b.out_len
+        && aat_buf_get_out_info(b, end - 1u64).cluster == aat_buf_get_out_info(b, end).cluster
+    {
+        end += 1u64
+    }
+    if end == b.out_len {
+        let last_cluster = aat_buf_get_out_info(b, end - 1u64).cluster
+        let k = b.idx
+        while k < b.len && b.info[k].cluster == last_cluster {
+            let gi = aat_clustered_info(b.info[k], cluster, 0u32)
+            b.info[k] = gi
+            k += 1u64
+        }
+    }
+    let j = start
+    while j < end {
+        let gi = aat_buf_get_out_info(b, j)
+        let updated = aat_clustered_info(gi, cluster, 0u32)
+        aat_buf_set_out_info(mut b, j, updated)
+        j += 1u64
+    }
+}
+
+priv fn aat_buf_delete_deleted_glyphs(mut b: HbBuffer) {
+    let j: u64 = 0u64
+    let n = b.len
+    let i: u64 = 0u64
+    while i < n {
+        if b.info[i].codepoint == aat_deleted_glyph {
+            let cluster = b.info[i].cluster
+            if i + 1u64 < n && cluster == b.info[i + 1u64].cluster {
+                i += 1u64
+                continue
+            }
+            if j != 0u64 {
+                if cluster < b.info[j - 1u64].cluster {
+                    let mask = b.info[i].mask
+                    let old_cluster = b.info[j - 1u64].cluster
+                    let k = j
+                    while k > 0u64 && b.info[k - 1u64].cluster == old_cluster {
+                        let gi = aat_clustered_info(b.info[k - 1u64], cluster, mask)
+                        b.info[k - 1u64] = gi
+                        k -= 1u64
+                    }
+                }
+                i += 1u64
+                continue
+            }
+            if i + 1u64 < n {
+                b.merge_clusters(i, i + 2u64)
+            }
+            i += 1u64
+            continue
+        }
+        if j != i {
+            b.info[j] = b.info[i]
+            if j < b.pos.len() && i < b.pos.len() {
+                b.pos[j] = b.pos[i]
+            }
+        }
+        j += 1u64
+        i += 1u64
+    }
+    b.len = j
+    if b.info.len() > j {
+        b.info.truncate(j)
+    }
+    if b.pos.len() > j {
+        b.pos.truncate(j)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// morx state machine drivers
+// ---------------------------------------------------------------------------
+
+// Returns (step, new_last_range) where step: 0=normal, 1=continue after
+// next_glyph with state reset, 2=break.
+priv fn aat_morx_range_step(
+    rf: [AatRangeFlags],
+    subtable_flags: u32,
+    last_range_in: i64,
+    mut buf: HbBuffer,
+) -> (u8, i64) {
+    if last_range_in < 0i64 || rf.len() <= 1u64 {
+        return (0u8, last_range_in)
+    }
+    let range = last_range_in.to_u64()
+    if buf.idx < buf.len {
+        let cluster = buf.cur(0u64).cluster
+        while range > 0u64 && cluster < rf[range].cluster_first {
+            range -= 1u64
+        }
+        while cluster > rf[range].cluster_last && range + 1u64 < rf.len() {
+            range += 1u64
+        }
+    }
+    let new_last = range.to_i64()
+    if (rf[range].flags & subtable_flags) == 0u32 {
+        if buf.idx == buf.len {
+            return (2u8, new_last)
+        }
+        aat_buf_next_glyph(mut buf)
+        return (1u8, new_last)
+    }
+    (0u8, new_last)
+}
+
+priv fn aat_apply_rearrangement(
+    sf: ShpFace,
+    st: AatExtendedStateTable,
+    rf: [AatRangeFlags],
+    subtable_flags: u32,
+    mut buf: HbBuffer,
+) {
+    let _ = sf
+    let state: u16 = 0u16
+    let last_range: i64 = if rf.len() > 1u64 { 0i64 } else { -1i64 }
+    let start: u64 = 0u64
+    let end: u64 = 0u64
+    buf.idx = 0u64
+    loop {
+        let (step, nl) = aat_morx_range_step(rf, subtable_flags, last_range, mut buf)
+        last_range = nl
+        if step == 2u8 {
+            break
+        }
+        if step == 1u8 {
+            state = 0u16
+            continue
+        }
+        let cls: u16 = if buf.idx < buf.len {
+            aat_ext_class(st, buf.info[buf.idx].codepoint.to_u16()) ?? 1u16
+        } else {
+            0u16
+        }
+        let entry = match aat_ext_entry(st, state, cls) {
+            .Some(v) => v
+            .None => break,
+        }
+        let next_state = entry.new_state
+        let entry_actionable = ((entry.flags & 0x000Fu16) != 0u16) && start < end
+        let entry_can_advance = (entry.flags & 0x4000u16) == 0u16
+        let safe = aat_safe_to_break_rearr(st, state, cls, entry, next_state, entry_actionable, entry_can_advance, start, end)
+        if !safe && aat_buf_backtrack_len(buf) > 0u64 && buf.idx < buf.len {
+            let bl = aat_buf_backtrack_len(buf)
+            buf.unsafe_to_break_from_outbuffer(bl - 1u64, buf.idx + 1u64)
+        }
+        // transition
+        let flags = entry.flags
+        if (flags & 0x8000u16) != 0u16 {
+            start = buf.idx
+        }
+        if (flags & 0x2000u16) != 0u16 {
+            end = if buf.idx + 1u64 < buf.len { buf.idx + 1u64 } else { buf.len }
+        }
+        if (flags & 0x000Fu16) != 0u16 && start < end {
+            let verb = (flags & 0x000Fu16).to_u64()
+            let map: [u8; 16] = [
+                0x00u8, 0x10u8, 0x01u8, 0x11u8,
+                0x20u8, 0x30u8, 0x02u8, 0x03u8,
+                0x12u8, 0x13u8, 0x21u8, 0x31u8,
+                0x22u8, 0x32u8, 0x23u8, 0x33u8,
+            ]
+            let m = map[verb]
+            let l = { let lm = (m >> 4u8); if lm > 2u8 { 2u64 } else { lm.to_u64() } }
+            let r = { let rm = (m & 0x0Fu8); if rm > 2u8 { 2u64 } else { rm.to_u64() } }
+            let reverse_l = (m >> 4u8) == 3u8
+            let reverse_r = (m & 0x0Fu8) == 3u8
+            if end - start >= l + r && end - start <= aat_max_context_length {
+                let mid = if buf.idx + 1u64 < buf.len { buf.idx + 1u64 } else { buf.len }
+                buf.merge_clusters(start, mid)
+                buf.merge_clusters(start, end)
+                let saved: Vec<HbGlyphInfo> = []
+                let zi: u64 = 0u64
+                while zi < 4u64 {
+                    saved.push(HbGlyphInfo.new(0u32, 0u32))
+                    zi += 1u64
+                }
+                let si: u64 = 0u64
+                while si < l {
+                    saved[si] = buf.info[start + si]
+                    si += 1u64
+                }
+                let ri: u64 = 0u64
+                while ri < r {
+                    saved[ri + 2u64] = buf.info[end - r + ri]
+                    ri += 1u64
+                }
+                let inner = end - start - l - r
+                if l > r {
+                    let ii: u64 = 0u64
+                    while ii < inner {
+                        buf.info[start + r + ii] = buf.info[start + l + ii]
+                        ii += 1u64
+                    }
+                } else if l < r {
+                    let ii = inner
+                    while ii > 0u64 {
+                        ii -= 1u64
+                        buf.info[start + r + ii] = buf.info[start + l + ii]
+                    }
+                }
+                let rr: u64 = 0u64
+                while rr < r {
+                    buf.info[start + rr] = saved[2u64 + rr]
+                    rr += 1u64
+                }
+                let ll: u64 = 0u64
+                while ll < l {
+                    buf.info[end - l + ll] = saved[ll]
+                    ll += 1u64
+                }
+                if reverse_l {
+                    let tmp = buf.info[end - 1u64]
+                    buf.info[end - 1u64] = buf.info[end - 2u64]
+                    buf.info[end - 2u64] = tmp
+                }
+                if reverse_r {
+                    let tmp = buf.info[start]
+                    buf.info[start] = buf.info[start + 1u64]
+                    buf.info[start + 1u64] = tmp
+                }
+            }
+        }
+        state = next_state
+        if buf.idx >= buf.len {
+            break
+        }
+        if entry_can_advance {
+            aat_buf_next_glyph(mut buf)
+        } else {
+            if buf.max_ops <= 0i64 {
+                aat_buf_next_glyph(mut buf)
+            }
+            buf.max_ops -= 1i64
+        }
+    }
+}
+
+priv fn aat_safe_to_break_rearr(
+    st: AatExtendedStateTable,
+    state: u16,
+    cls: u16,
+    entry: AatStateEntry,
+    next_state: u16,
+    entry_actionable: bool,
+    entry_can_advance: bool,
+    start: u64,
+    end: u64,
+) -> bool {
+    if entry_actionable {
+        return false
+    }
+    let ok = state == 0u16 || (!entry_can_advance && next_state == 0u16)
+    if !ok {
+        match aat_ext_entry(st, 0u16, cls) {
+            .Some(wb) => {
+                let wb_actionable = ((wb.flags & 0x000Fu16) != 0u16) && start < end
+                let wb_can_adv = (wb.flags & 0x4000u16) == 0u16
+                if wb_actionable || next_state != wb.new_state || entry_can_advance != wb_can_adv {
+                    ok = false
+                } else {
+                    ok = true
+                }
+            }
+            .None => ok = false,
+        }
+    }
+    if !ok {
+        return false
+    }
+    match aat_ext_entry(st, state, 0u16) {
+        .Some(end_entry) => {
+            let end_actionable = ((end_entry.flags & 0x000Fu16) != 0u16) && start < end
+            !end_actionable
+        }
+        .None => false,
+    }
+}
+
+priv fn aat_ctx_actionable(entry: AatStateEntry, buf: HbBuffer, mark_set: bool) -> bool {
+    if buf.idx == buf.len && !mark_set {
+        return false
+    }
+    entry.extra1 != 0xFFFFu16 || entry.extra2 != 0xFFFFu16
+}
+
+priv fn aat_apply_contextual(
+    sf: ShpFace,
+    st: AatExtendedStateTable,
+    cdata: AatContextualData,
+    rf: [AatRangeFlags],
+    subtable_flags: u32,
+    mut buf: HbBuffer,
+) {
+    let has_classes = sf.has_gdef_glyph_classes()
+    let state: u16 = 0u16
+    let last_range: i64 = if rf.len() > 1u64 { 0i64 } else { -1i64 }
+    let mark_set = false
+    let mark: u64 = 0u64
+    buf.idx = 0u64
+    loop {
+        let (step, nl) = aat_morx_range_step(rf, subtable_flags, last_range, mut buf)
+        last_range = nl
+        if step == 2u8 {
+            break
+        }
+        if step == 1u8 {
+            state = 0u16
+            continue
+        }
+        let cls: u16 = if buf.idx < buf.len {
+            aat_ext_class(st, buf.info[buf.idx].codepoint.to_u16()) ?? 1u16
+        } else {
+            0u16
+        }
+        let entry = match aat_ext_entry(st, state, cls) {
+            .Some(v) => v
+            .None => break,
+        }
+        let next_state = entry.new_state
+        let entry_actionable = aat_ctx_actionable(entry, buf, mark_set)
+        let entry_can_advance = (entry.flags & 0x4000u16) == 0u16
+        let safe = !entry_actionable
+        if safe {
+            let ok = state == 0u16 || (!entry_can_advance && next_state == 0u16)
+            if !ok {
+                match aat_ext_entry(st, 0u16, cls) {
+                    .Some(wb) => {
+                        let wb_act = aat_ctx_actionable(wb, buf, mark_set)
+                        let wb_can = (wb.flags & 0x4000u16) == 0u16
+                        if wb_act || next_state != wb.new_state || entry_can_advance != wb_can {
+                            ok = false
+                        } else {
+                            ok = true
+                        }
+                    }
+                    .None => ok = false,
+                }
+            }
+            if ok {
+                match aat_ext_entry(st, state, 0u16) {
+                    .Some(end_entry) => {
+                        if aat_ctx_actionable(end_entry, buf, mark_set) {
+                            safe = false
+                        }
+                    }
+                    .None => safe = false,
+                }
+            } else {
+                safe = false
+            }
+        }
+        if !safe && aat_buf_backtrack_len(buf) > 0u64 && buf.idx < buf.len {
+            let bl = aat_buf_backtrack_len(buf)
+            buf.unsafe_to_break_from_outbuffer(bl - 1u64, buf.idx + 1u64)
+        }
+        // transition
+        if buf.idx == buf.len && !mark_set {
+            // no-op
+        } else {
+            let abort = false
+            let replacement: Option<u16> = .None
+            if entry.extra1 != 0xFFFFu16 {
+                match aat_contextual_lookup(cdata, entry.extra1.to_u32()) {
+                    .Some(lk) => {
+                        if mark < buf.len {
+                            replacement = aat_lookup_value(lk, buf.info[mark].codepoint.to_u16())
+                        }
+                    }
+                    .None => abort = true,
+                }
+            }
+            if !abort {
+                match replacement {
+                    .Some(rep) => {
+                        let end = if buf.idx + 1u64 < buf.len { buf.idx + 1u64 } else { buf.len }
+                        buf.unsafe_to_break(mark, end)
+                        if mark < buf.len {
+                            let gi = buf.info[mark]
+                            gi.codepoint = rep.to_u32()
+                            if has_classes {
+                                gi.glyph_props = sf.glyph_props(rep)
+                            }
+                            buf.info[mark] = gi
+                        }
+                    }
+                    .None => {}
+                }
+                replacement = .None
+                if buf.len > 0u64 {
+                    let idx = if buf.idx < buf.len { buf.idx } else { buf.len - 1u64 }
+                    if entry.extra2 != 0xFFFFu16 {
+                        match aat_contextual_lookup(cdata, entry.extra2.to_u32()) {
+                            .Some(lk) => {
+                                replacement = aat_lookup_value(lk, buf.info[idx].codepoint.to_u16())
+                            }
+                            .None => abort = true,
+                        }
+                    }
+                    if !abort {
+                        match replacement {
+                            .Some(rep) => {
+                                let gi = buf.info[idx]
+                                gi.codepoint = rep.to_u32()
+                                buf.info[idx] = gi
+                                if has_classes && mark < buf.len {
+                                    let mgi = buf.info[mark]
+                                    mgi.glyph_props = sf.glyph_props(rep)
+                                    buf.info[mark] = mgi
+                                }
+                            }
+                            .None => {}
+                        }
+                        if (entry.flags & 0x8000u16) != 0u16 {
+                            mark_set = true
+                            mark = buf.idx
+                        }
+                    }
+                }
+            }
+        }
+        state = next_state
+        if buf.idx >= buf.len {
+            break
+        }
+        if entry_can_advance {
+            aat_buf_next_glyph(mut buf)
+        } else {
+            if buf.max_ops <= 0i64 {
+                aat_buf_next_glyph(mut buf)
+            }
+            buf.max_ops -= 1i64
+        }
+    }
+}
+
+priv fn aat_insert_actionable(entry: AatStateEntry) -> bool {
+    ((entry.flags & (0x03E0u16 | 0x001Fu16)) != 0u16)
+        && (entry.extra1 != 0xFFFFu16 || entry.extra2 != 0xFFFFu16)
+}
+
+priv fn aat_apply_insertion(
+    st: AatExtendedStateTable,
+    glyphs_data: [u8],
+    rf: [AatRangeFlags],
+    subtable_flags: u32,
+    mut buf: HbBuffer,
+) {
+    let state: u16 = 0u16
+    let last_range: i64 = if rf.len() > 1u64 { 0i64 } else { -1i64 }
+    let mark: u32 = 0u32
+    buf.clear_output()
+    buf.idx = 0u64
+    loop {
+        let (step, nl) = aat_morx_range_step(rf, subtable_flags, last_range, mut buf)
+        last_range = nl
+        if step == 2u8 {
+            break
+        }
+        if step == 1u8 {
+            state = 0u16
+            continue
+        }
+        let cls: u16 = if buf.idx < buf.len {
+            aat_ext_class(st, buf.info[buf.idx].codepoint.to_u16()) ?? 1u16
+        } else {
+            0u16
+        }
+        let entry = match aat_ext_entry(st, state, cls) {
+            .Some(v) => v
+            .None => break,
+        }
+        let next_state = entry.new_state
+        let entry_actionable = aat_insert_actionable(entry)
+        let entry_can_advance = (entry.flags & 0x4000u16) == 0u16
+        let safe = !entry_actionable
+        if safe {
+            let ok = state == 0u16 || (!entry_can_advance && next_state == 0u16)
+            if !ok {
+                match aat_ext_entry(st, 0u16, cls) {
+                    .Some(wb) => {
+                        let wb_act = aat_insert_actionable(wb)
+                        let wb_can = (wb.flags & 0x4000u16) == 0u16
+                        if wb_act || next_state != wb.new_state || entry_can_advance != wb_can {
+                            ok = false
+                        } else {
+                            ok = true
+                        }
+                    }
+                    .None => ok = false,
+                }
+            }
+            if ok {
+                match aat_ext_entry(st, state, 0u16) {
+                    .Some(end_entry) => {
+                        if aat_insert_actionable(end_entry) {
+                            safe = false
+                        }
+                    }
+                    .None => safe = false,
+                }
+            } else {
+                safe = false
+            }
+        }
+        if !safe && aat_buf_backtrack_len(buf) > 0u64 && buf.idx < buf.len {
+            let bl = aat_buf_backtrack_len(buf)
+            buf.unsafe_to_break_from_outbuffer(bl - 1u64, buf.idx + 1u64)
+        }
+        // transition
+        let flags = entry.flags
+        let mark_loc = buf.out_len
+        let aborted = false
+        if entry.extra2 != 0xFFFFu16 {
+            let count = (flags & 0x001Fu16).to_u64()
+            buf.max_ops -= count.to_i64()
+            if buf.max_ops <= 0i64 {
+                aborted = true
+            } else {
+                let start = entry.extra2.to_u64()
+                let before = (flags & 0x0400u16) != 0u16
+                let end = buf.out_len
+                let _ = aat_buf_move_to(mut buf, mark.to_u64())
+                if buf.idx < buf.len && !before {
+                    aat_buf_copy_glyph(mut buf)
+                }
+                let gi: u64 = 0u64
+                while gi < count && !aborted {
+                    let idx = ((start + gi) & 0xFFFFu64) * 2u64
+                    match otf.read_u16_at(glyphs_data, idx) {
+                        .Some(g) => aat_buf_output_glyph(mut buf, g.to_u32())
+                        .None => aborted = true,
+                    }
+                    gi += 1u64
+                }
+                if !aborted {
+                    if buf.idx < buf.len && !before {
+                        aat_buf_skip_glyph(mut buf)
+                    }
+                    let _ = aat_buf_move_to(mut buf, end + count)
+                    let end_b = if buf.idx + 1u64 < buf.len { buf.idx + 1u64 } else { buf.len }
+                    buf.unsafe_to_break_from_outbuffer(mark.to_u64(), end_b)
+                }
+            }
+        }
+        if !aborted {
+            if (flags & 0x8000u16) != 0u16 {
+                mark = mark_loc.to_u32()
+            }
+            if entry.extra1 != 0xFFFFu16 {
+                let count = ((flags & 0x03E0u16) >> 5u16).to_u64()
+                buf.max_ops -= count.to_i64()
+                if buf.max_ops < 0i64 {
+                    // abort transition
+                } else {
+                    let start = entry.extra1.to_u64()
+                    let before = (flags & 0x0800u16) != 0u16
+                    let end = buf.out_len
+                    if buf.idx < buf.len && !before {
+                        aat_buf_copy_glyph(mut buf)
+                    }
+                    let gi: u64 = 0u64
+                    while gi < count && !aborted {
+                        let idx = ((start + gi) & 0xFFFFu64) * 2u64
+                        match otf.read_u16_at(glyphs_data, idx) {
+                            .Some(g) => aat_buf_output_glyph(mut buf, g.to_u32())
+                            .None => aborted = true,
+                        }
+                        gi += 1u64
+                    }
+                    if !aborted {
+                        if buf.idx < buf.len && !before {
+                            aat_buf_skip_glyph(mut buf)
+                        }
+                        let target = if (flags & 0x4000u16) != 0u16 { end } else { end + count }
+                        let _ = aat_buf_move_to(mut buf, target)
+                    }
+                }
+            }
+        }
+        state = next_state
+        if buf.idx >= buf.len {
+            break
+        }
+        if entry_can_advance {
+            aat_buf_next_glyph(mut buf)
+        } else {
+            if buf.max_ops <= 0i64 {
+                aat_buf_next_glyph(mut buf)
+            }
+            buf.max_ops -= 1i64
+        }
+    }
+    aat_buf_sync(mut buf)
+}
+
+priv fn aat_lig_action_get(data: [u8], index: u64) -> Option<u32> {
+    if index * 4u64 + 4u64 > data.len() {
+        return .None
+    }
+    otf.read_u32_at(data, index * 4u64)
+}
+
+priv fn aat_lig_component_get(data: [u8], index: u64) -> Option<u16> {
+    if index * 2u64 + 2u64 > data.len() {
+        return .None
+    }
+    otf.read_u16_at(data, index * 2u64)
+}
+
+priv fn aat_lig_ligature_get(data: [u8], index: u64) -> Option<u16> {
+    if index * 2u64 + 2u64 > data.len() {
+        return .None
+    }
+    otf.read_u16_at(data, index * 2u64)
+}
+
+priv fn aat_apply_ligature(
+    st: AatExtendedStateTable,
+    ldata: AatLigatureData,
+    rf: [AatRangeFlags],
+    subtable_flags: u32,
+    mut buf: HbBuffer,
+) {
+    let state: u16 = 0u16
+    let last_range: i64 = if rf.len() > 1u64 { 0i64 } else { -1i64 }
+    let match_length: u64 = 0u64
+    let match_positions: Vec<u64> = []
+    let zi: u64 = 0u64
+    while zi < aat_ligature_max_matches {
+        match_positions.push(0u64)
+        zi += 1u64
+    }
+    buf.clear_output()
+    buf.idx = 0u64
+    loop {
+        let (step, nl) = aat_morx_range_step(rf, subtable_flags, last_range, mut buf)
+        last_range = nl
+        if step == 2u8 {
+            break
+        }
+        if step == 1u8 {
+            state = 0u16
+            continue
+        }
+        let cls: u16 = if buf.idx < buf.len {
+            aat_ext_class(st, buf.info[buf.idx].codepoint.to_u16()) ?? 1u16
+        } else {
+            0u16
+        }
+        let entry = match aat_ext_entry(st, state, cls) {
+            .Some(v) => v
+            .None => break,
+        }
+        let next_state = entry.new_state
+        let entry_actionable = (entry.flags & 0x2000u16) != 0u16
+        let entry_can_advance = (entry.flags & 0x4000u16) == 0u16
+        let safe = !entry_actionable
+        if safe {
+            let ok = state == 0u16 || (!entry_can_advance && next_state == 0u16)
+            if !ok {
+                match aat_ext_entry(st, 0u16, cls) {
+                    .Some(wb) => {
+                        let wb_act = (wb.flags & 0x2000u16) != 0u16
+                        let wb_can = (wb.flags & 0x4000u16) == 0u16
+                        if wb_act || next_state != wb.new_state || entry_can_advance != wb_can {
+                            ok = false
+                        } else {
+                            ok = true
+                        }
+                    }
+                    .None => ok = false,
+                }
+            }
+            if ok {
+                match aat_ext_entry(st, state, 0u16) {
+                    .Some(end_entry) => {
+                        if (end_entry.flags & 0x2000u16) != 0u16 {
+                            safe = false
+                        }
+                    }
+                    .None => safe = false,
+                }
+            } else {
+                safe = false
+            }
+        }
+        if !safe && aat_buf_backtrack_len(buf) > 0u64 && buf.idx < buf.len {
+            let bl = aat_buf_backtrack_len(buf)
+            buf.unsafe_to_break_from_outbuffer(bl - 1u64, buf.idx + 1u64)
+        }
+        // transition
+        if (entry.flags & 0x8000u16) != 0u16 {
+            if match_length != 0u64
+                && match_positions[(match_length - 1u64) % aat_ligature_max_matches] == buf.out_len
+            {
+                match_length -= 1u64
+            }
+            match_positions[match_length % aat_ligature_max_matches] = buf.out_len
+            match_length += 1u64
+        }
+        if (entry.flags & 0x2000u16) != 0u16 {
+            let end = buf.out_len
+            if match_length != 0u64 && buf.idx < buf.len {
+                let cursor = match_length
+                let actions_index: u64 = entry.extra1.to_u64()
+                let ligature_idx: u16 = 0u16
+                loop {
+                    if cursor == 0u64 {
+                        match_length = 0u64
+                        break
+                    }
+                    cursor -= 1u64
+                    let _ = aat_buf_move_to(mut buf, match_positions[cursor % aat_ligature_max_matches])
+                    let action = match aat_lig_action_get(ldata.actions, actions_index) {
+                        .Some(v) => v
+                        .None => break,
+                    }
+                    let uoffset = action & 0x3FFFFFFFu32
+                    if (uoffset & 0x20000000u32) != 0u32 {
+                        uoffset = uoffset | 0xC0000000u32
+                    }
+                    let offset = uoffset.to_i32()
+                    let cur_gid = if buf.idx < buf.len { buf.info[buf.idx].codepoint } else { 0u32 }
+                    let csum = (cur_gid.to_i64() + offset.to_i64()) & 0xFFFFFFFFi64
+                    let component_idx = csum.to_u32().to_u64()
+                    let comp = match aat_lig_component_get(ldata.components, component_idx) {
+                        .Some(v) => v
+                        .None => break,
+                    }
+                    ligature_idx = (((ligature_idx.to_u32() + comp.to_u32()) & 0xFFFFu32)).to_u16()
+                    if (action & (0x40000000u32 | 0x80000000u32)) != 0u32 {
+                        let lig = match aat_lig_ligature_get(ldata.ligatures, ligature_idx.to_u64()) {
+                            .Some(v) => v
+                            .None => break,
+                        }
+                        aat_buf_replace_glyph(mut buf, lig.to_u32())
+                        let lig_end = match_positions[(match_length - 1u64) % aat_ligature_max_matches] + 1u64
+                        while match_length - 1u64 > cursor {
+                            match_length -= 1u64
+                            let _ = aat_buf_move_to(
+                                mut buf,
+                                match_positions[match_length % aat_ligature_max_matches],
+                            )
+                            if buf.idx < buf.len {
+                                let cur = buf.info[buf.idx]
+                                cur.set_is_default_ignorable(true)
+                                buf.info[buf.idx] = cur
+                            }
+                            aat_buf_replace_glyph(mut buf, aat_deleted_glyph)
+                        }
+                        let _ = aat_buf_move_to(mut buf, lig_end)
+                        aat_buf_merge_out_clusters(
+                            mut buf,
+                            match_positions[cursor % aat_ligature_max_matches],
+                            buf.out_len,
+                        )
+                    }
+                    actions_index = (actions_index + 1u64) & 0xFFFFu64
+                    if (action & 0x80000000u32) != 0u32 {
+                        break
+                    }
+                }
+                let _ = aat_buf_move_to(mut buf, end)
+            }
+        }
+        state = next_state
+        if buf.idx >= buf.len {
+            break
+        }
+        if entry_can_advance {
+            aat_buf_next_glyph(mut buf)
+        } else {
+            if buf.max_ops <= 0i64 {
+                aat_buf_next_glyph(mut buf)
+            }
+            buf.max_ops -= 1i64
+        }
+    }
+    aat_buf_sync(mut buf)
+}
+
+priv fn aat_apply_noncontextual(
+    sf: ShpFace,
+    lk: AatLookup,
+    rf: [AatRangeFlags],
+    subtable_flags: u32,
+    mut buf: HbBuffer,
+) {
+    let has_classes = sf.has_gdef_glyph_classes()
+    let last_range: i64 = if rf.len() > 1u64 { 0i64 } else { -1i64 }
+    let i: u64 = 0u64
+    while i < buf.len {
+        if last_range >= 0i64 && rf.len() > 1u64 {
+            let range = last_range.to_u64()
+            if buf.idx < buf.len {
+                let cluster = buf.cur(0u64).cluster
+                while range > 0u64 && cluster < rf[range].cluster_first {
+                    range -= 1u64
+                }
+                while cluster > rf[range].cluster_last && range + 1u64 < rf.len() {
+                    range += 1u64
+                }
+                last_range = range.to_i64()
+            }
+            if (rf[range].flags & subtable_flags) == 0u32 {
+                i += 1u64
+                continue
+            }
+        }
+        let gi = buf.info[i]
+        match aat_lookup_value(lk, gi.codepoint.to_u16()) {
+            .Some(replacement) => {
+                let ni = gi
+                ni.codepoint = replacement.to_u32()
+                if has_classes {
+                    ni.glyph_props = sf.glyph_props(replacement)
+                }
+                buf.info[i] = ni
+            }
+            .None => {}
+        }
+        i += 1u64
+    }
+}
+
+priv fn aat_morx_apply_chain(
+    sf: ShpFace,
+    morx: AatMorxTable,
+    chain: AatMorxChain,
+    rf: [AatRangeFlags],
+    mut buf: HbBuffer,
+) {
+    let si: u64 = 0u64
+    while si < chain.subtable_count {
+        let sub = morx.subtables[chain.subtable_start + si]
+        si += 1u64
+        if rf.len() == 1u64 && (sub.feature_flags & rf[0u64].flags) == 0u32 {
+            continue
+        }
+        let subtable_flags = sub.feature_flags
+        let coverage = sub.coverage
+        let all_dir = (coverage & 0x20u8) != 0u8
+        let vertical = (coverage & 0x80u8) != 0u8
+        if !all_dir && (shp_dir_is_vertical(buf.direction) != vertical) {
+            continue
+        }
+        let logical = (coverage & 0x10u8) != 0u8
+        let backwards = (coverage & 0x40u8) != 0u8
+        let reverse = if logical {
+            backwards
+        } else {
+            backwards != shp_dir_is_backward(buf.direction)
+        }
+        if reverse {
+            buf.reverse()
+        }
+        match sub.kind {
+            .Rearrangement(st) => aat_apply_rearrangement(
+                sf, st, rf, subtable_flags, mut buf,
+            )
+            .Contextual(st, cdata) => aat_apply_contextual(
+                sf, st, cdata, rf, subtable_flags, mut buf,
+            )
+            .Ligature(st, ldata) => aat_apply_ligature(
+                st, ldata, rf, subtable_flags, mut buf,
+            )
+            .NonContextual(lk) => aat_apply_noncontextual(
+                sf, lk, rf, subtable_flags, mut buf,
+            )
+            .Insertion(st, glyphs) => aat_apply_insertion(
+                st, glyphs, rf, subtable_flags, mut buf,
+            )
+        }
+        if reverse {
+            buf.reverse()
+        }
+    }
+}
+
+priv fn aat_morx_apply_parsed(
+    sf: ShpFace,
+    morx: AatMorxTable,
+    chain_flags: Vec<Vec<AatRangeFlags>>,
+    mut buf: HbBuffer,
+) {
+    buf.unsafe_to_concat(0u64, buf.len)
+    let chain_len = morx.chains.len()
+    let empty_rf: [AatRangeFlags] = []
+    let ci: u64 = 0u64
+    while ci < chain_len {
+        let chain = morx.chains[ci]
+        if ci < chain_flags.len() {
+            aat_morx_apply_chain(sf, morx, chain, chain_flags[ci].view_of(), mut buf)
+        } else {
+            aat_morx_apply_chain(sf, morx, chain, empty_rf, mut buf)
+        }
+        ci += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// kerx
+// ---------------------------------------------------------------------------
+
+priv fn aat_effective_glyph_props(sf: ShpFace, gi: HbGlyphInfo) -> u16 {
+    if sf.has_gdef_glyph_classes() {
+        gi.glyph_props
+    } else {
+        0u16
+    }
+}
+
+// Returns (matched, index, unsafe_to)
+priv fn aat_kerx_skip_next(
+    sf: ShpFace,
+    buf: HbBuffer,
+    start: u64,
+    kern_mask: u32,
+) -> (bool, u64, u64) {
+    let stop = buf.len - 1u64
+    let idx = start
+    while idx < stop {
+        idx += 1u64
+        let gi = buf.info[idx]
+        let props = aat_effective_glyph_props(sf, gi)
+        // lookup_props = IGNORE_FLAGS (0x0E)
+        let skip_yes = (props & 0x000Eu16) != 0u16
+        if skip_yes {
+            continue
+        }
+        let is_di = gi.is_default_ignorable() && !gi.is_substituted()
+        if is_di {
+            // ignore_zwnj = ignore_zwj = ignore_hidden = true for GPOS
+            continue
+        }
+        if (gi.mask & kern_mask) != 0u32 {
+            return (true, idx, idx + 1u64)
+        }
+        return (false, idx, idx + 1u64)
+    }
+    (false, idx, idx + 1u64)
+}
+
+pub fn shp_aat_has_kerx(sf: ShpFace) -> bool {
+    match sf.face.table(aat_tag_kerx) {
+        .Some(d) => sf.num_glyphs != 0u16 && d.len() >= 8u64,
+        .None => false,
+    }
+}
+
+priv fn aat_kerx_simple_kerning(
+    sf: ShpFace,
+    sub: AatKerxSubtable,
+    kern_mask: u32,
+    mut buf: HbBuffer,
+) {
+    let horizontal = shp_dir_is_horizontal(buf.direction)
+    let i: u64 = 0u64
+    while i < buf.len {
+        if (buf.info[i].mask & kern_mask) == 0u32 {
+            i += 1u64
+            continue
+        }
+        let (ok, j, unsafe_to) = aat_kerx_skip_next(sf, buf, i, kern_mask)
+        if !ok {
+            buf.unsafe_to_concat(i, unsafe_to)
+            i += 1u64
+            continue
+        }
+        let left = buf.info[i].codepoint.to_u16()
+        let right = buf.info[j].codepoint.to_u16()
+        let kern: i32 = match aat_kerx_subtable_kerning(sub, left, right) {
+            .Some(v) => v.to_i32()
+            .None => 0i32
+        }
+        if kern != 0i32 {
+            if horizontal {
+                if sub.has_cross_stream {
+                    let pj = buf.pos[j]
+                    pj.y_offset = kern
+                    buf.pos[j] = pj
+                    buf.scratch_flags = buf.scratch_flags | SHP_SCRATCH_HAS_GPOS_ATTACHMENT
+                } else {
+                    let kern1 = kern >> 1i32
+                    let kern2 = kern - kern1
+                    let pi = buf.pos[i]
+                    let pj = buf.pos[j]
+                    pi.x_advance += kern1
+                    pj.x_advance += kern2
+                    pj.x_offset += kern2
+                    buf.pos[i] = pi
+                    buf.pos[j] = pj
+                }
+            } else if sub.has_cross_stream {
+                let pj = buf.pos[j]
+                pj.x_offset = kern
+                buf.pos[j] = pj
+                buf.scratch_flags = buf.scratch_flags | SHP_SCRATCH_HAS_GPOS_ATTACHMENT
+            } else {
+                let kern1 = kern >> 1i32
+                let kern2 = kern - kern1
+                let pi = buf.pos[i]
+                let pj = buf.pos[j]
+                pi.y_advance += kern1
+                pj.y_advance += kern2
+                pj.y_offset += kern2
+                buf.pos[i] = pi
+                buf.pos[j] = pj
+            }
+            buf.unsafe_to_break(i, j + 1u64)
+        }
+        i = j
+    }
+}
+
+priv fn aat_kerx_entry_actionable(entry: AatStateEntry) -> bool {
+    entry.extra1 != 0xFFFFu16
+}
+
+priv fn aat_kerx_state_machine(
+    sf: ShpFace,
+    sub: AatKerxSubtable,
+    st: AatExtendedStateTable,
+    is_format4: bool,
+    ankr_opt: Option<AatAnkrTable>,
+    kern_mask: u32,
+    mut buf: HbBuffer,
+) {
+    let state: u16 = 0u16
+    let stack: Vec<u64> = []
+    let zi: u64 = 0u64
+    while zi < 8u64 {
+        stack.push(0u64)
+        zi += 1u64
+    }
+    let depth: u64 = 0u64
+    let mark_set = false
+    let mark: u64 = 0u64
+    buf.idx = 0u64
+    loop {
+        let cls: u16 = if buf.idx < buf.len {
+            aat_ext_class(st, buf.info[buf.idx].codepoint.to_u16()) ?? 1u16
+        } else {
+            0u16
+        }
+        let entry = match aat_ext_entry(st, state, cls) {
+            .Some(v) => v
+            .None => break,
+        }
+        if state != 0u16 && aat_buf_backtrack_len(buf) != 0u64 && buf.idx < buf.len {
+            let actionable = aat_kerx_entry_actionable(entry)
+            let has_adv = (entry.flags & 0x4000u16) == 0u16
+            if actionable || entry.new_state != 0u16 || has_adv {
+                let bl = aat_buf_backtrack_len(buf)
+                buf.unsafe_to_break_from_outbuffer(bl - 1u64, buf.idx + 1u64)
+            }
+        }
+        if buf.idx + 2u64 <= buf.len {
+            match aat_ext_entry(st, state, 0u16) {
+                .Some(end_entry) => {
+                    if aat_kerx_entry_actionable(end_entry) {
+                        buf.unsafe_to_break(buf.idx, buf.idx + 2u64)
+                    }
+                }
+                .None => break,
+            }
+        }
+        if !is_format4 {
+            // Driver1
+            if (entry.flags & 0x2000u16) != 0u16 {
+                depth = 0u64
+            }
+            if (entry.flags & 0x8000u16) != 0u16 {
+                if depth < 8u64 {
+                    stack[depth] = buf.idx
+                    depth += 1u64
+                } else {
+                    depth = 0u64
+                }
+            }
+            if aat_kerx_entry_actionable(entry) && depth != 0u64 {
+                let tuple_count_u32: u32 = if sub.tuple_count > 1u32 { sub.tuple_count } else { 1u32 }
+                if tuple_count_u32 <= 0xFFFFu32 {
+                    let tuple_count = tuple_count_u32.to_u64()
+                    let action_index: u64 = entry.extra1.to_u64()
+                    let last = false
+                    let abort = false
+                    while !last && depth != 0u64 && !abort {
+                        depth -= 1u64
+                        let idx = stack[depth]
+                        let v_raw = match aat_kerx_format1_kerning_kind(sub, action_index.to_u16()) {
+                            .Some(v) => v
+                            .None => {
+                                abort = true
+                                break
+                            }
+                        }
+                        let v = v_raw.to_i32()
+                        action_index += tuple_count
+                        if action_index > 0xFFFFu64 {
+                            abort = true
+                            break
+                        }
+                        if idx >= buf.len {
+                            continue
+                        }
+                        last = (v & 1i32) != 0i32
+                        v = v & -2i32
+                        let has_gpos_attachment = false
+                        let glyph_mask = buf.info[idx].mask
+                        let pos = buf.pos[idx]
+                        if shp_dir_is_horizontal(buf.direction) {
+                            if sub.has_cross_stream {
+                                if v == -0x8000i32 {
+                                    pos.set_attach_type(0u8)
+                                    pos.set_attach_chain(0i16)
+                                    pos.y_offset = 0i32
+                                } else if pos.attach_type() != 0u8 {
+                                    pos.y_offset += v
+                                    has_gpos_attachment = true
+                                }
+                            } else if (glyph_mask & kern_mask) != 0u32 {
+                                pos.x_advance += v
+                                pos.x_offset += v
+                            }
+                        } else if sub.has_cross_stream {
+                            if v == -0x8000i32 {
+                                pos.set_attach_type(0u8)
+                                pos.set_attach_chain(0i16)
+                                pos.x_offset = 0i32
+                            } else if pos.attach_type() != 0u8 {
+                                pos.x_offset += v
+                                has_gpos_attachment = true
+                            }
+                        } else if (glyph_mask & kern_mask) != 0u32 {
+                            if pos.y_offset == 0i32 {
+                                pos.y_advance += v
+                                pos.y_offset += v
+                            }
+                        }
+                        buf.pos[idx] = pos
+                        if has_gpos_attachment {
+                            buf.scratch_flags = buf.scratch_flags | SHP_SCRATCH_HAS_GPOS_ATTACHMENT
+                        }
+                    }
+                    let _ = abort
+                }
+            }
+        } else {
+            // Driver4
+            if mark_set && aat_kerx_entry_actionable(entry) && buf.idx < buf.len {
+                let do_attach = true
+                match ankr_opt {
+                    .Some(ankr) => {
+                        let anchors = match sub.kind {
+                            .Format4(_, a) => a
+                            _ => {
+                                do_attach = false
+                                []
+                            }
+                        }
+                        if do_attach {
+                            match aat_kerx_format4_anchor(anchors, entry.extra1) {
+                                .Some(point) => {
+                                    let mark_idx = buf.info[mark].codepoint.to_u16()
+                                    let curr_idx = buf.cur(0u64).codepoint.to_u16()
+                                    let mark_anchor = match aat_ankr_point(ankr, mark_idx, point.0) {
+                                        .Some(pt) => pt
+                                        .None => (0i16, 0i16)
+                                    }
+                                    let curr_anchor = match aat_ankr_point(ankr, curr_idx, point.1) {
+                                        .Some(pt) => pt
+                                        .None => (0i16, 0i16)
+                                    }
+                                    let pos = buf.pos[buf.idx]
+                                    pos.x_offset = mark_anchor.0.to_i32() - curr_anchor.0.to_i32()
+                                    pos.y_offset = mark_anchor.1.to_i32() - curr_anchor.1.to_i32()
+                                    buf.pos[buf.idx] = pos
+                                }
+                                .None => do_attach = false,
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+                if do_attach {
+                    let pos = buf.pos[buf.idx]
+                    pos.set_attach_type(SHP_ATTACH_MARK)
+                    let idx = buf.idx
+                    let chain = (mark.to_i64() - idx.to_i64()).to_i16()
+                    pos.set_attach_chain(chain)
+                    buf.pos[buf.idx] = pos
+                    buf.scratch_flags = buf.scratch_flags | SHP_SCRATCH_HAS_GPOS_ATTACHMENT
+                }
+            }
+            if (entry.flags & 0x8000u16) != 0u16 {
+                mark_set = true
+                mark = buf.idx
+            }
+        }
+        state = entry.new_state
+        if buf.idx >= buf.len {
+            break
+        }
+        let has_adv = (entry.flags & 0x4000u16) == 0u16
+        if has_adv || buf.max_ops <= 0i64 {
+            aat_buf_next_glyph(mut buf)
+        }
+        buf.max_ops -= 1i64
+    }
+}
+
+priv fn aat_kerx_format1_kerning_kind(sub: AatKerxSubtable, action_index: u16) -> Option<i16> {
+    match sub.kind {
+        .Format1(_, actions) => aat_kerx_format1_kerning(actions, action_index)
+        _ => .None
+    }
+}
+
+pub fn shp_aat_position(sf: ShpFace, map: ShpOtMap, mut buf: HbBuffer) {
+    buf.unsafe_to_concat(0u64, buf.len)
+    let data = match sf.face.table(aat_tag_kerx) {
+        .Some(d) => d
+        .None => return,
+    }
+    let kerx = match aat_parse_kerx(sf.num_glyphs, data) {
+        .Some(k) => k
+        .None => return,
+    }
+    let kern_tag: u32 = if shp_dir_is_horizontal(buf.direction) {
+        SHP_TAG_KERN
+    } else {
+        0x766B726Eu32
+    }
+    let kern_mask = map.get_mask(kern_tag).0
+    let requested_kerning = kern_mask != 0u32
+    let ankr_opt: Option<AatAnkrTable> = match sf.face.table(aat_tag_ankr) {
+        .Some(d) => aat_parse_ankr(sf.num_glyphs, d)
+        .None => .None
+    }
+    let seen_cross_stream = false
+    for sub in kerx.subtables {
+        if sub.variable {
+            continue
+        }
+        if shp_dir_is_horizontal(buf.direction) != sub.horizontal {
+            continue
+        }
+        let reverse = shp_dir_is_backward(buf.direction)
+        if !seen_cross_stream && sub.has_cross_stream {
+            seen_cross_stream = true
+            let chain: i16 = if shp_dir_is_backward(buf.direction) { 1i16 } else { -1i16 }
+            let pi: u64 = 0u64
+            while pi < buf.pos.len() {
+                let pos = buf.pos[pi]
+                pos.set_attach_type(SHP_ATTACH_CURSIVE)
+                pos.set_attach_chain(chain)
+                buf.pos[pi] = pos
+                pi += 1u64
+            }
+        }
+        if reverse {
+            buf.reverse()
+        }
+        let skip_restore = false
+        match sub.kind {
+            .Format0(_) => {
+                if !requested_kerning {
+                    skip_restore = true
+                } else {
+                    aat_kerx_simple_kerning(sf, sub, kern_mask, mut buf)
+                }
+            }
+            .Format1(st, _) => {
+                aat_kerx_state_machine(sf, sub, st, false, ankr_opt, kern_mask, mut buf)
+            }
+            .Format2(_) => {
+                if !requested_kerning {
+                    skip_restore = true
+                } else {
+                    buf.unsafe_to_concat(0u64, buf.len)
+                    aat_kerx_simple_kerning(sf, sub, kern_mask, mut buf)
+                }
+            }
+            .Format4(st, _) => {
+                aat_kerx_state_machine(sf, sub, st, true, ankr_opt, kern_mask, mut buf)
+            }
+            .Format6(_, _) => {
+                if !requested_kerning {
+                    skip_restore = true
+                } else {
+                    aat_kerx_simple_kerning(sf, sub, kern_mask, mut buf)
+                }
+            }
+        }
+        if skip_restore {
+            continue
+        }
+        if reverse {
+            buf.reverse()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// trak
+// ---------------------------------------------------------------------------
+
+pub fn shp_aat_has_trak(sf: ShpFace) -> bool {
+    match sf.face.table(aat_tag_trak) {
+        .Some(d) => aat_parse_trak(d).is_some()
+        .None => false
+    }
+}
+
+pub fn shp_aat_trak_apply(
+    sf: ShpFace,
+    buf: HbBuffer,
+    map: ShpOtMap,
+    mut pos: Vec<HbGlyphPosition>,
+    target_dir: u8,
+) {
+    let ptem = match sf.ptem {
+        .Some(p) => p
+        .None => return,
+    }
+    if ptem <= 0.0f32 {
+        return
+    }
+    let data = match sf.face.table(aat_tag_trak) {
+        .Some(d) => d
+        .None => return,
+    }
+    let trak = match aat_parse_trak(data) {
+        .Some(t) => t
+        .None => return,
+    }
+    while pos.len() < buf.len {
+        pos.push(HbGlyphPosition.zero())
+    }
+    let trak_mask = map.get_mask(SHP_TAG_TRAK).0
+    let dir = if target_dir == SHP_DIR_INVALID { buf.direction } else { target_dir }
+    if shp_dir_is_horizontal(dir) {
+        let tracking = match aat_track_data_tracking(trak.horizontal, ptem) {
+            .Some(t) => t
+            .None => return,
+        }
+        let advance_to_add = tracking
+        let offset_to_add = tracking / 2i32
+        let start: u64 = 0u64
+        while start < buf.len {
+            let end = start + 1u64
+            while end < buf.len && buf.info[end].is_continuation() {
+                end += 1u64
+            }
+            if (buf.info[start].mask & trak_mask) != 0u32 && start < pos.len() {
+                let p = pos[start]
+                p.x_advance += advance_to_add
+                p.x_offset += offset_to_add
+                pos[start] = p
+            }
+            start = end
+        }
+    } else {
+        let tracking = match aat_track_data_tracking(trak.vertical, ptem) {
+            .Some(t) => t
+            .None => return,
+        }
+        let advance_to_add = tracking
+        let offset_to_add = tracking / 2i32
+        let start: u64 = 0u64
+        while start < buf.len {
+            let end = start + 1u64
+            while end < buf.len && buf.info[end].is_continuation() {
+                end += 1u64
+            }
+            if (buf.info[start].mask & trak_mask) != 0u32 && start < pos.len() {
+                let p = pos[start]
+                p.y_advance += advance_to_add
+                p.y_offset += offset_to_add
+                pos[start] = p
+            }
+            start = end
+        }
+    }
+}
+
+pub fn shp_aat_trak_apply_buf(
+    sf: ShpFace,
+    mut buf: HbBuffer,
+    map: ShpOtMap,
+    target_dir: u8,
+) {
+    if sf.ptem is .None {
+        return
+    }
+    let posv = Vec.with_capacity(buf.pos.len())
+    let i: u64 = 0u64
+    while i < buf.pos.len() {
+        posv.push(buf.pos[i])
+        i += 1u64
+    }
+    shp_aat_trak_apply(sf, buf, map, mut posv, target_dir)
+    let j: u64 = 0u64
+    while j < posv.len() {
+        if j < buf.pos.len() {
+            buf.pos[j] = posv[j]
+        }
+        j += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public AAT API
+// ---------------------------------------------------------------------------
+
+pub fn shp_aat_has_morx(sf: ShpFace) -> bool {
+    match sf.face.table(aat_tag_morx) {
+        .Some(d) => sf.num_glyphs != 0u16 && d.len() >= 8u64,
+        .None => false,
+    }
+}
+
+pub fn shp_aat_collect_features(sf: ShpFace, script: u32, lang: str, mut mb: ShpOtMapBuilder) {
+    let _ = script
+    let _ = lang
+    if sf.num_glyphs == 0u16 {
+        return
+    }
+    match sf.face.table(aat_tag_morx) {
+        .Some(_) => {
+            // Keep AAT-mapped default features alive in ShpOtMap so explicit
+            // user disables survive the OT map's global-default pruning.
+            let flags = SHP_FEAT_GLOBAL | SHP_FEAT_HAS_FALLBACK
+            mb.add_feature(SHP_TAG_RLIG, flags, 2u32)
+            mb.add_feature(SHP_TAG_CALT, flags, 2u32)
+            mb.add_feature(SHP_TAG_CLIG, flags, 2u32)
+            mb.add_feature(SHP_TAG_LIGA, flags, 2u32)
+            mb.add_feature(SHP_TAG_VERT, flags, 2u32)
+            mb.add_feature(SHP_TAG_VRT2, flags, 2u32)
+        }
+        .None => {}
+    }
+}
+
+pub fn shp_aat_map_apply(
+    sf: ShpFace,
+    script: u32,
+    lang: str,
+    mut buf: HbBuffer,
+    map: ShpOtMap,
+) {
+    let _ = sf
+    let _ = script
+    let _ = lang
+    let _ = buf
+    let _ = map
+}
+
+pub fn shp_aat_substitute(sf: ShpFace, map: ShpOtMap, mut buf: HbBuffer) {
+    if buf.len == 0u64 {
+        return
+    }
+    let data = match sf.face.table(aat_tag_morx) {
+        .Some(d) => d
+        .None => return,
+    }
+    let morx = match aat_parse_morx(sf.num_glyphs, data) {
+        .Some(m) => m
+        .None => return,
+    }
+    let feat_opt: Option<AatFeatTable> = match sf.face.table(aat_tag_feat) {
+        .Some(d) => aat_parse_feat(d)
+        .None => .None,
+    }
+    let chain_flags = aat_morx_chain_flags_from_map(morx, feat_opt, map, buf)
+    aat_morx_apply_parsed(sf, morx, chain_flags, mut buf)
+}
+
+pub fn shp_aat_substitute_features(
+    sf: ShpFace,
+    user_features: [Feature],
+    mut buf: HbBuffer,
+) {
+    if buf.len == 0u64 {
+        return
+    }
+    let data = match sf.face.table(aat_tag_morx) {
+        .Some(d) => d
+        .None => return,
+    }
+    let morx = match aat_parse_morx(sf.num_glyphs, data) {
+        .Some(m) => m
+        .None => return,
+    }
+    let feat_opt: Option<AatFeatTable> = match sf.face.table(aat_tag_feat) {
+        .Some(d) => aat_parse_feat(d)
+        .None => .None,
+    }
+    let chain_flags = aat_morx_chain_flags_from_features(morx, feat_opt, user_features)
+    aat_morx_apply_parsed(sf, morx, chain_flags, mut buf)
+}
+
+pub fn shp_aat_remove_deleted_glyphs(mut buf: HbBuffer) {
+    aat_buf_delete_deleted_glyphs(mut buf)
+}
+
+pub fn shp_aat_zero_width_deleted_glyphs(mut buf: HbBuffer) {
+    let i: u64 = 0u64
+    while i < buf.len {
+        if buf.info[i].codepoint == aat_deleted_glyph && i < buf.pos.len() {
+            let p = buf.pos[i]
+            p.x_advance = 0i32
+            p.y_advance = 0i32
+            p.x_offset = 0i32
+            p.y_offset = 0i32
+            buf.pos[i] = p
+        }
+        i += 1u64
+    }
+}
+
+priv fn aat_test_load(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        _ => .None
+    }
+}
+
+test "aat morx TestMORXOne glyph names" {
+    provide { std.sys.SystemFs } {
+        let path = ".upstream/rustybuzz/tests/fonts/text-rendering-tests/TestMORXOne.ttf"
+        if aat_test_load(path) is .Some(bytes) {
+            let coords: Vec<i16> = []
+            if ShpFace.new(bytes.view_of(), 0u32, move coords) is .Some(sf) {
+                let gA = sf.nominal_glyph(0x41u32) ?? 0u16
+                let gB = sf.nominal_glyph(0x42u32) ?? 0u16
+                let gC = sf.nominal_glyph(0x43u32) ?? 0u16
+                let buf = HbBuffer.new()
+                buf.push_codepoints([gA.to_u32(), gB.to_u32(), gC.to_u32()])
+                let mi: u64 = 0u64
+                while mi < buf.len {
+                    let mgi = buf.info[mi]
+                    mgi.mask = 0x80000000u32
+                    buf.info[mi] = mgi
+                    mi += 1u64
+                }
+                buf.direction = SHP_DIR_LTR
+                let mb = ShpOtMapBuilder.new(sf, 0u32, "")
+                let map = mb.compile(sf)
+                shp_aat_substitute(sf, map, mut buf)
+                shp_aat_remove_deleted_glyphs(mut buf)
+                assert buf.len == 3u64
+                let n0 = sf.face.glyph_name(buf.info[0].codepoint.to_u16()) ?? ""
+                let n1 = sf.face.glyph_name(buf.info[1].codepoint.to_u16()) ?? ""
+                let n2 = sf.face.glyph_name(buf.info[2].codepoint.to_u16()) ?? ""
+                assert n0 == "A.alt"
+                assert n1 == "B"
+                assert n2 == "C.alt"
+            }
+        }
+    }
+}
+
+test "aat trak TRAK tt" {
+    provide { std.sys.SystemFs } {
+        let path = ".upstream/rustybuzz/tests/fonts/in-house/TRAK.ttf"
+        if aat_test_load(path) is .Some(bytes) {
+            let coords: Vec<i16> = []
+            if ShpFace.new(bytes.view_of(), 0u32, move coords) is .Some(sf) {
+                sf.ptem = .Some(0.5f32)
+                let gA = sf.nominal_glyph(0x41u32) ?? 0u16
+                let gB = sf.nominal_glyph(0x42u32) ?? 0u16
+                let gC = sf.nominal_glyph(0x43u32) ?? 0u16
+                let buf = HbBuffer.new()
+                buf.push_codepoints([gA.to_u32(), gB.to_u32(), gC.to_u32()])
+                let mi: u64 = 0u64
+                while mi < buf.len {
+                    let mgi = buf.info[mi]
+                    mgi.mask = 0x80000000u32
+                    buf.info[mi] = mgi
+                    mi += 1u64
+                }
+                buf.direction = SHP_DIR_LTR
+                let mb = ShpOtMapBuilder.new(sf, 0u32, "")
+                mb.enable_feature(SHP_TAG_TRAK, SHP_FEAT_HAS_FALLBACK, 1u32)
+                let map = mb.compile(sf)
+                let pos: Vec<HbGlyphPosition> = []
+                let i: u64 = 0u64
+                while i < buf.len {
+                    let p = HbGlyphPosition.zero()
+                    p.x_advance = sf.glyph_h_advance(buf.info[i].codepoint.to_u16())
+                    pos.push(p)
+                    i += 1u64
+                }
+                shp_aat_trak_apply(sf, buf, map, mut pos, SHP_DIR_LTR)
+                assert pos[0].x_advance == 1200i32
+                assert pos[0].x_offset == 100i32
+                assert pos[2].x_advance == 1200i32
+            }
+        }
+    }
+}

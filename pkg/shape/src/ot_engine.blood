@@ -98,6 +98,9 @@ priv fn shp_next_in(
     let i = from
     while i < buf.len {
         let gi = buf.info[i]
+        if lm.per_syllable && gi.syllable != buf.lookup_syllable {
+            return .None
+        }
         if !shp_skip_glyph(gdef, lk.flag, lk.mark_filtering_set, gi, lm.auto_zwnj, lm.auto_zwj) {
             return .Some(i)
         }
@@ -120,6 +123,9 @@ priv fn shp_prev_in(
             continue
         }
         let gi = buf.info[i]
+        if lm.per_syllable && gi.syllable != buf.lookup_syllable {
+            return .None
+        }
         if !shp_skip_glyph(gdef, lk.flag, lk.mark_filtering_set, gi, lm.auto_zwnj, lm.auto_zwj) {
             return .Some(i)
         }
@@ -436,6 +442,11 @@ priv fn shp_apply_gsub_at(
     buf.max_ops = base_ops - 1i64
     if depth > 32u64 || pos >= buf.len {
         return false
+    }
+    if lm.per_syllable {
+        buf.lookup_syllable = buf.info[pos].syllable
+    } else {
+        buf.lookup_syllable = 0u8
     }
     let cur = buf.info[pos]
     if shp_skip_glyph(sf.gdef, lk.flag, lk.mark_filtering_set, cur, lm.auto_zwnj, lm.auto_zwj) {
@@ -1086,6 +1097,21 @@ priv fn shp_gsub_reverse_chain(
 // GPOS execution (with VariationIndex device deltas + exact unsafe_to_break)
 // ---------------------------------------------------------------------------
 
+priv fn shp_device_valid(data: [u8], at: u64) -> bool {
+    if at + 6u64 > data.len() {
+        return false
+    }
+    let first = otf.read_u16_at(data, at) ?? 0u16
+    let second = otf.read_u16_at(data, at + 2u64) ?? 0u16
+    let format = otf.read_u16_at(data, at + 4u64) ?? 0u16
+    if format >= 1u16 && format <= 3u16 {
+        let shift = 4u16 - format
+        let count = ((1u16 + (second - first)) >> shift).to_u64()
+        return at + 6u64 + count * 2u64 <= data.len()
+    }
+    format == 0x8000u16
+}
+
 priv fn shp_apply_val_rec(
     data: [u8],
     sub_base: u64,
@@ -1124,33 +1150,41 @@ priv fn shp_apply_val_rec(
     let has_coords = !sf.coords.is_empty()
     if (fmt & 0x0010u16) != 0u16 {
         let dev_off = (otf.read_u16_at(data, p) ?? 0u16).to_u64()
-        if dev_off != 0u64 && has_coords {
-            pos.x_offset += shp_device_var_delta(data, sub_base + dev_off, sf.gdef, sf.coords.view_of())
-            worked = true
+        if dev_off != 0u64 && shp_device_valid(data, sub_base + dev_off) {
+            if has_coords {
+                pos.x_offset += shp_device_var_delta(data, sub_base + dev_off, sf.gdef, sf.coords.view_of())
+                worked = true
+            }
         }
         p += 2u64
     }
     if (fmt & 0x0020u16) != 0u16 {
         let dev_off = (otf.read_u16_at(data, p) ?? 0u16).to_u64()
-        if dev_off != 0u64 && has_coords {
-            pos.y_offset += shp_device_var_delta(data, sub_base + dev_off, sf.gdef, sf.coords.view_of())
-            worked = true
+        if dev_off != 0u64 && shp_device_valid(data, sub_base + dev_off) {
+            if has_coords {
+                pos.y_offset += shp_device_var_delta(data, sub_base + dev_off, sf.gdef, sf.coords.view_of())
+                worked = true
+            }
         }
         p += 2u64
     }
     if (fmt & 0x0040u16) != 0u16 {
         let dev_off = (otf.read_u16_at(data, p) ?? 0u16).to_u64()
-        if dev_off != 0u64 && has_coords && horizontal {
-            pos.x_advance += shp_device_var_delta(data, sub_base + dev_off, sf.gdef, sf.coords.view_of())
-            worked = true
+        if dev_off != 0u64 && shp_device_valid(data, sub_base + dev_off) {
+            if has_coords && horizontal {
+                pos.x_advance += shp_device_var_delta(data, sub_base + dev_off, sf.gdef, sf.coords.view_of())
+                worked = true
+            }
         }
         p += 2u64
     }
     if (fmt & 0x0080u16) != 0u16 {
         let dev_off = (otf.read_u16_at(data, p) ?? 0u16).to_u64()
-        if dev_off != 0u64 && has_coords && !horizontal {
-            pos.y_advance -= shp_device_var_delta(data, sub_base + dev_off, sf.gdef, sf.coords.view_of())
-            worked = true
+        if dev_off != 0u64 && shp_device_valid(data, sub_base + dev_off) {
+            if has_coords && !horizontal {
+                pos.y_advance -= shp_device_var_delta(data, sub_base + dev_off, sf.gdef, sf.coords.view_of())
+                worked = true
+            }
         }
         p += 2u64
     }
@@ -1305,7 +1339,7 @@ priv fn shp_gpos_single(
     true
 }
 
-priv fn shp_val_rec_is_empty(data: [u8], at: u64, fmt: u16) -> bool {
+priv fn shp_val_rec_is_empty(data: [u8], at: u64, fmt: u16, dev_base: u64) -> bool {
     if fmt == 0u16 {
         return true
     }
@@ -1313,7 +1347,17 @@ priv fn shp_val_rec_is_empty(data: [u8], at: u64, fmt: u16) -> bool {
     let i: u64 = 0u64
     let sz = value_format_size(fmt)
     while i < sz {
-        if (otf.read_u16_at(data, p + i) ?? 0u16) != 0u16 {
+        let v = otf.read_u16_at(data, p + i) ?? 0u16
+        if v != 0u16 {
+            if i < 8u64 {
+                return false
+            }
+            // Device offset fields: only count as present if the referenced
+            // Device/VariationIndex table actually parses.
+            if !shp_device_valid(data, dev_base + v.to_u64()) {
+                i += 2u64
+                continue
+            }
             return false
         }
         i += 2u64
@@ -1365,13 +1409,14 @@ priv fn shp_gpos_pair(
             return false
         }
         let rec_at = ps_at + 2u64 + found.to_u64() * stride + 2u64
-        let has_r1 = !shp_val_rec_is_empty(data, rec_at, vf1)
-        let has_r2 = !shp_val_rec_is_empty(data, rec_at + s1, vf2)
+        let dev_base = ps_at + 2u64
+        let has_r1 = !shp_val_rec_is_empty(data, rec_at, vf1, dev_base)
+        let has_r2 = !shp_val_rec_is_empty(data, rec_at + s1, vf2, dev_base)
         let p1 = buf.pos[pos]
-        let f1 = if has_r1 { shp_apply_val_rec(data, off, rec_at, vf1, sf, horiz, mut p1) } else { false }
+        let f1 = if has_r1 { shp_apply_val_rec(data, dev_base, rec_at, vf1, sf, horiz, mut p1) } else { false }
         buf.pos[pos] = p1
         let p2 = buf.pos[nxt]
-        let f2 = if has_r2 { shp_apply_val_rec(data, off, rec_at + s1, vf2, sf, horiz, mut p2) } else { false }
+        let f2 = if has_r2 { shp_apply_val_rec(data, dev_base, rec_at + s1, vf2, sf, horiz, mut p2) } else { false }
         buf.pos[nxt] = p2
         if f1 || f2 {
             buf.unsafe_to_break(pos, nxt + 1u64)
@@ -1396,13 +1441,14 @@ priv fn shp_gpos_pair(
             return false
         }
         let rec_at = off + 16u64 + (k1 * c2_count + k2) * (s1 + s2)
-        let has_r1 = !shp_val_rec_is_empty(data, rec_at, vf1)
-        let has_r2 = !shp_val_rec_is_empty(data, rec_at + s1, vf2)
+        let dev_base = off
+        let has_r1 = !shp_val_rec_is_empty(data, rec_at, vf1, dev_base)
+        let has_r2 = !shp_val_rec_is_empty(data, rec_at + s1, vf2, dev_base)
         let p1 = buf.pos[pos]
-        let f1 = if has_r1 { shp_apply_val_rec(data, off, rec_at, vf1, sf, horiz, mut p1) } else { false }
+        let f1 = if has_r1 { shp_apply_val_rec(data, dev_base, rec_at, vf1, sf, horiz, mut p1) } else { false }
         buf.pos[pos] = p1
         let p2 = buf.pos[nxt]
-        let f2 = if has_r2 { shp_apply_val_rec(data, off, rec_at + s1, vf2, sf, horiz, mut p2) } else { false }
+        let f2 = if has_r2 { shp_apply_val_rec(data, dev_base, rec_at + s1, vf2, sf, horiz, mut p2) } else { false }
         buf.pos[nxt] = p2
         if f1 || f2 {
             buf.unsafe_to_break(pos, nxt + 1u64)
@@ -1417,6 +1463,43 @@ priv fn shp_gpos_pair(
     } else {
         false
     }
+}
+
+priv fn shp_reverse_cursive_minor_offset(
+    mut buf: HbBuffer,
+    i: u64,
+    new_parent: u64,
+    depth: u64,
+) {
+    if depth > 64u64 || i >= buf.pos.len() {
+        return
+    }
+    let p = buf.pos[i]
+    let chain = p.attach_chain()
+    let atype = p.attach_type()
+    if chain == 0i16 || atype != SHP_ATTACH_CURSIVE {
+        return
+    }
+    p.set_attach_chain(0i16)
+    buf.pos[i] = p
+    let j_signed = i.to_i64() + chain.to_i64()
+    if j_signed < 0i64 {
+        return
+    }
+    let j = j_signed.to_u64()
+    if j == new_parent || j >= buf.pos.len() {
+        return
+    }
+    shp_reverse_cursive_minor_offset(mut buf, j, new_parent, depth + 1u64)
+    let pj = buf.pos[j]
+    if shp_dir_is_horizontal(buf.direction) {
+        pj.y_offset = -p.y_offset
+    } else {
+        pj.x_offset = -p.x_offset
+    }
+    pj.set_attach_chain(-chain)
+    pj.set_attach_type(atype)
+    buf.pos[j] = pj
 }
 
 priv fn shp_gpos_cursive(
@@ -1446,51 +1529,82 @@ priv fn shp_gpos_cursive(
     if exit_off == 0u64 { return false }
     let (exit_x, exit_y) = match shp_parse_anchor_var(data, off + exit_off, sf) { .Some(a) => a, .None => return false }
     let (entry_x, entry_y) = match shp_parse_anchor_var(data, off + entry_off, sf) { .Some(a) => a, .None => return false }
-    buf.unsafe_to_break(prev, pos + 1u64)
-    buf.scratch_flags = buf.scratch_flags | SHP_SCRATCH_HAS_GPOS_ATTACHMENT
-    let p_prev = buf.pos[prev]
-    let p_this = buf.pos[pos]
-    let rtl = (lk.flag & LOOKUP_FLAG_RIGHT_TO_LEFT) != 0u16
-    if buf.direction == SHP_DIR_LTR {
-        p_prev.x_advance = exit_x + p_prev.x_offset
-        let d = entry_x + p_this.x_offset
-        p_this.x_advance -= d
-        p_this.x_offset -= d
-    } else if buf.direction == SHP_DIR_RTL {
-        let d = exit_x + p_prev.x_offset
-        p_prev.x_advance -= d
-        p_prev.x_offset -= d
-        p_this.x_advance = entry_x + p_this.x_offset
+    let direction = buf.direction
+    let i = prev
+    let j = pos
+    buf.unsafe_to_break(i, j + 1u64)
+    let pi = buf.pos[i]
+    let pj = buf.pos[j]
+    if direction == SHP_DIR_LTR {
+        let ni = pi
+        ni.x_advance = exit_x + pi.x_offset
+        buf.pos[i] = ni
+        let d = entry_x + pj.x_offset
+        let nj = pj
+        nj.x_advance -= d
+        nj.x_offset -= d
+        buf.pos[j] = nj
+    } else if direction == SHP_DIR_RTL {
+        let d = exit_x + pi.x_offset
+        let ni = pi
+        ni.x_advance -= d
+        ni.x_offset -= d
+        buf.pos[i] = ni
+        let nj = pj
+        nj.x_advance = entry_x + pj.x_offset
+        buf.pos[j] = nj
+    } else if direction == SHP_DIR_TTB {
+        let ni = pi
+        ni.y_advance = exit_y + pi.y_offset
+        buf.pos[i] = ni
+        let d = entry_y + pj.y_offset
+        let nj = pj
+        nj.y_advance -= d
+        nj.y_offset -= d
+        buf.pos[j] = nj
+    } else if direction == SHP_DIR_BTT {
+        let d = exit_y + pi.y_offset
+        let ni = pi
+        ni.y_advance -= d
+        ni.y_offset -= d
+        buf.pos[i] = ni
+        let nj = pj
+        nj.y_advance = entry_y
+        buf.pos[j] = nj
     }
-    let child = pos
-    let parent = prev
-    let x_diff = entry_x - exit_x
-    let y_diff = entry_y - exit_y
-    if rtl {
-        child = prev
-        parent = pos
-        let _ = x_diff
-        let pc = buf.pos[child]
-        if shp_dir_is_horizontal(buf.direction) {
-            pc.y_offset += entry_y - exit_y
-        }
-        pc.set_attach_type(SHP_ATTACH_CURSIVE)
-        pc.set_attach_chain((parent.to_i64() - child.to_i64()).to_i16())
-        buf.pos[child] = pc
+    let child = i
+    let parent = j
+    let x_off0 = entry_x - exit_x
+    let y_off0 = entry_y - exit_y
+    let x_offset = x_off0
+    let y_offset = y_off0
+    if (lk.flag & LOOKUP_FLAG_RIGHT_TO_LEFT) == 0u16 {
+        child = j
+        parent = i
+        x_offset = -x_off0
+        y_offset = -y_off0
+    }
+    shp_reverse_cursive_minor_offset(mut buf, child, parent, 0u64)
+    let pc = buf.pos[child]
+    pc.set_attach_type(SHP_ATTACH_CURSIVE)
+    pc.set_attach_chain((parent.to_i64() - child.to_i64()).to_i16())
+    if shp_dir_is_horizontal(direction) {
+        pc.y_offset = y_offset
     } else {
-        if shp_dir_is_horizontal(buf.direction) {
-            p_this.y_offset += exit_y - entry_y
-            let _ = y_diff
+        pc.x_offset = x_offset
+    }
+    buf.pos[child] = pc
+    let pp = buf.pos[parent]
+    if pp.attach_chain() == -pc.attach_chain() {
+        pp.set_attach_chain(0i16)
+        if shp_dir_is_horizontal(direction) {
+            pp.y_offset = 0i32
+        } else {
+            pp.x_offset = 0i32
         }
-        p_this.set_attach_type(SHP_ATTACH_CURSIVE)
-        p_this.set_attach_chain((parent.to_i64() - child.to_i64()).to_i16())
-        buf.pos[prev] = p_prev
-        buf.pos[pos] = p_this
+        buf.pos[parent] = pp
     }
-    if rtl {
-        buf.pos[prev] = p_prev
-        buf.pos[pos] = p_this
-    }
+    buf.scratch_flags = buf.scratch_flags | SHP_SCRATCH_HAS_GPOS_ATTACHMENT
     true
 }
 
@@ -1888,12 +2002,149 @@ priv fn shp_apply_legacy_kern_buf(sf: ShpFace, mut buf: HbBuffer, kern_mask: u32
 // Top-level HarfBuzz-compatible shape_buffer entrypoint
 // ---------------------------------------------------------------------------
 
+pub const SHP_SHAPER_DEFAULT: u8 = 0u8
+pub const SHP_SHAPER_ARABIC: u8 = 1u8
+pub const SHP_SHAPER_HEBREW: u8 = 2u8
+pub const SHP_SHAPER_THAI: u8 = 3u8
+pub const SHP_SHAPER_HANGUL: u8 = 4u8
+pub const SHP_SHAPER_KHMER: u8 = 5u8
+pub const SHP_SHAPER_USE: u8 = 6u8
+pub const SHP_SHAPER_INDIC: u8 = 7u8
+pub const SHP_SHAPER_DUMBER: u8 = 8u8
+
+pub fn shp_select_shaper(script: u32, dir: u8, chosen_gsub: u32) -> u8 {
+    if script == SHP_SCRIPT_HEBREW {
+        return SHP_SHAPER_HEBREW
+    }
+    if script == SHP_SCRIPT_THAI || script == SHP_SCRIPT_LAO {
+        return SHP_SHAPER_THAI
+    }
+    if script == SHP_SCRIPT_HANGUL {
+        return SHP_SHAPER_HANGUL
+    }
+    if (script == SHP_SCRIPT_ARABIC || script == SHP_SCRIPT_SYRIAC)
+        && shp_dir_is_horizontal(dir)
+        && (chosen_gsub != SHP_TAG_DEFAULT_SCRIPT || script == SHP_SCRIPT_ARABIC)
+    {
+        return SHP_SHAPER_ARABIC
+    }
+    if script == SHP_SCRIPT_KHMER {
+        return SHP_SHAPER_KHMER
+    }
+    if shp_indic_script_is_indic(script) {
+        if chosen_gsub == SHP_TAG_DEFAULT_SCRIPT || chosen_gsub == 0x6C61746Eu32 {
+            return SHP_SHAPER_DEFAULT
+        }
+        if (chosen_gsub & 0xFFu32) == 0x33u32 {
+            return SHP_SHAPER_USE
+        }
+        return SHP_SHAPER_INDIC
+    }
+    if shp_use_script_uses_use(script, chosen_gsub) {
+        return SHP_SHAPER_USE
+    }
+    SHP_SHAPER_DEFAULT
+}
+
+priv fn shp_pause_use_clear_subst_flags(mut buf: HbBuffer) {
+    shp_use_clear_subst_flags(mut buf)
+}
+
+priv fn shp_dispatch_gsub_pause(
+    sf: ShpFace,
+    map: ShpOtMap,
+    mut buf: HbBuffer,
+    pause_id: u8,
+) -> bool {
+    if pause_id == SHP_PAUSE_USE_SETUP_SYLLABLES {
+        return shp_use_setup_syllables(sf, map, mut buf)
+    }
+    if pause_id == SHP_PAUSE_USE_CLEAR_SUBST_FLAGS_1 || pause_id == SHP_PAUSE_USE_CLEAR_SUBST_FLAGS_2 {
+        shp_use_clear_subst_flags(mut buf)
+        return false
+    }
+    if pause_id == SHP_PAUSE_USE_RECORD_RPHF {
+        return shp_use_record_rphf(sf, map, mut buf)
+    }
+    if pause_id == SHP_PAUSE_USE_RECORD_PREF {
+        return shp_use_record_pref(sf, map, mut buf)
+    }
+    if pause_id == SHP_PAUSE_USE_REORDER {
+        return shp_use_reorder_use(sf, map, mut buf)
+    }
+    if pause_id == SHP_PAUSE_USE_CLEAR_VAR {
+        shp_use_clear_var(mut buf)
+        return false
+    }
+    if pause_id == SHP_PAUSE_USE_TOPOGRAPHICAL {
+        return false
+    }
+    if pause_id == SHP_PAUSE_KHMER_SETUP_SYLLABLES {
+        return shp_khmer_setup_syllables(mut buf)
+    }
+    if pause_id == SHP_PAUSE_KHMER_REORDER {
+        return shp_khmer_reorder(sf, map, mut buf)
+    }
+    if pause_id == SHP_PAUSE_KHMER_CLEAR_VAR {
+        shp_khmer_clear_var(mut buf)
+        return false
+    }
+    if pause_id == SHP_PAUSE_INDIC_SETUP_SYLLABLES {
+        return shp_indic_setup_syllables(mut buf)
+    }
+    if pause_id == SHP_PAUSE_INDIC_INITIAL_REORDERING {
+        return shp_indic_initial_reordering(sf, map, mut buf)
+    }
+    if pause_id == SHP_PAUSE_INDIC_FINAL_REORDERING {
+        return shp_indic_final_reordering(sf, map, mut buf)
+    }
+    if pause_id == SHP_PAUSE_INDIC_CLEAR_VAR {
+        shp_indic_clear_var(mut buf)
+        return false
+    }
+    false
+}
+
+priv fn shp_apply_gsub_staged(
+    sf: ShpFace,
+    lt: LayoutTable,
+    map: ShpOtMap,
+    mut buf: HbBuffer,
+    mut st: ShpGsubState,
+) {
+    let prev: u64 = 0u64
+    let si: u64 = 0u64
+    while si < map.gsub_stages.len() {
+        let last = map.gsub_stages[si].last_lookup
+        let li = prev
+        while li < last && li < map.gsub_lookups.len() {
+            let lm = map.gsub_lookups[li]
+            shp_apply_gsub_lookup(sf, lt, mut buf, lm, mut st)
+            li += 1u64
+        }
+        prev = last
+        let pid = map.gsub_stages[si].pause_id
+        if pid != SHP_PAUSE_NONE {
+            let _ = shp_dispatch_gsub_pause(sf, map, mut buf, pid)
+        }
+        si += 1u64
+    }
+    let li2 = prev
+    while li2 < map.gsub_lookups.len() {
+        let lm = map.gsub_lookups[li2]
+        shp_apply_gsub_lookup(sf, lt, mut buf, lm, mut st)
+        li2 += 1u64
+    }
+}
+
 priv fn shp_collect_features(
     sf: ShpFace,
     target_dir: u8,
     script: u32,
     lang: str,
     user_features: [Feature],
+    kind: u8,
+    apply_morx: bool,
 ) -> ShpOtMap {
     let mb = ShpOtMapBuilder.new(sf, script, lang)
     mb.enable_feature(SHP_TAG_RVRN, SHP_FEAT_NONE, 1u32)
@@ -1910,8 +2161,17 @@ priv fn shp_collect_features(
     mb.add_feature(SHP_TAG_DNOM, SHP_FEAT_NONE, 1u32)
     mb.enable_feature(SHP_TAG_RAND, SHP_FEAT_RANDOM, SHP_OT_MAX_VALUE)
     mb.enable_feature(SHP_TAG_TRAK, SHP_FEAT_HAS_FALLBACK, 1u32)
-    if shp_is_arabic_shaper_script(script) {
+    if kind == SHP_SHAPER_ARABIC {
         shp_arabic_collect_features(mut mb, script)
+    } else if kind == SHP_SHAPER_KHMER {
+        shp_khmer_collect_features(mut mb)
+    } else if kind == SHP_SHAPER_USE {
+        shp_use_collect_features(mut mb)
+    } else if kind == SHP_SHAPER_INDIC {
+        shp_indic_collect_features(mut mb)
+    }
+    if apply_morx {
+        shp_aat_collect_features(sf, script, lang, mut mb)
     }
     let common: [u32; 7] = [
         SHP_TAG_ABVM,
@@ -1961,8 +2221,14 @@ priv fn shp_collect_features(
     // User features (may be global or range-scoped).
     for uf in user_features {
         let is_global = uf.start == 0u64 && (uf.end == 0u64 || uf.end >= 0xFFFFFFFFu64)
-        let fflags: u32 = if is_global { SHP_FEAT_GLOBAL } else { SHP_FEAT_NONE }
+        let mut_fflags: u32 = if is_global { SHP_FEAT_GLOBAL } else { SHP_FEAT_NONE }
+        let fflags: u32 = if apply_morx { mut_fflags | SHP_FEAT_HAS_FALLBACK } else { mut_fflags }
         mb.add_feature(uf.tag, fflags, uf.value)
+    }
+    if kind == SHP_SHAPER_KHMER {
+        shp_khmer_override_features(mut mb)
+    } else if kind == SHP_SHAPER_INDIC {
+        shp_indic_override_features(mut mb)
     }
     mb.compile(sf)
 }
@@ -1980,8 +2246,29 @@ pub fn shp_shape_buffer(
     buf.guess_segment_properties()
     let target_dir = buf.direction
     let eff_script = if plan_script != 0u32 { plan_script } else { buf.script }
-    let map = shp_collect_features(sf, target_dir, eff_script, plan_lang, user_features)
+    let apply_morx = shp_aat_has_morx(sf)
+        && (shp_dir_is_horizontal(target_dir) || sf.gsub.is_none())
+    let probe_b = ShpOtMapBuilder.new(sf, eff_script, plan_lang)
+    let probe_kind = shp_select_shaper(eff_script, target_dir, probe_b.gsub_chosen_script)
+    let kind = if apply_morx && probe_kind != SHP_SHAPER_DEFAULT { SHP_SHAPER_DUMBER } else { probe_kind }
+    let map = shp_collect_features(sf, target_dir, eff_script, plan_lang, user_features, kind, apply_morx)
     let gmask = map.global_mask
+    let hebrew_gpos_tag: u32 = 0x68656272u32
+    let disable_gpos = kind == SHP_SHAPER_HEBREW && map.chosen_script_gpos != hebrew_gpos_tag
+    let has_kerx = shp_aat_has_kerx(sf)
+    let has_gsub_tbl = !apply_morx && sf.gsub.is_some()
+    let has_gpos_tbl = sf.gpos.is_some() && !disable_gpos
+    let apply_kerx = has_kerx && !(has_gsub_tbl && has_gpos_tbl)
+    let apply_gpos = if apply_kerx { false } else { has_gpos_tbl }
+    let has_gpos_kern = apply_gpos && map.get_feature_index(SHP_TBL_GPOS, SHP_TAG_KERN) >= 0i32
+    let apply_kern = !apply_kerx && sf.face.kern_table().is_some() && (!has_gpos_kern || !apply_gpos)
+    let apply_trak = shp_aat_has_trak(sf) && map.get_mask(SHP_TAG_TRAK).0 != 0u32
+    let has_machine_kerning = shp_kern_has_machine(sf)
+    let has_cross_kerning = shp_kern_has_cross(sf)
+    let adjust_mark_positioning_when_zeroing = !apply_gpos && !apply_kerx
+        && (!apply_kern || !has_cross_kerning)
+    let fallback_mark_positioning = adjust_mark_positioning_when_zeroing
+        && shp_fallback_position_by_script_kind(eff_script, probe_kind)
 
     // 1. Initialize Unicode properties & form clusters.
     buf.init_unicode_props()
@@ -1995,7 +2282,7 @@ pub fn shp_shape_buffer(
     //      - Before GPOS, `buf.reverse()` puts it into visual order (0 = leftmost letter).
     // 3. Apply masks: global mask + Arabic joining masks + user feature ranges.
     buf.set_masks(gmask, 0xFFFFFFFFu32, 0u32, 0xFFFFFFFFu32)
-    if shp_is_arabic_shaper_script(eff_script) {
+    if kind == SHP_SHAPER_ARABIC {
         shp_arabic_setup_masks(mut buf, map)
     }
     for uf in user_features {
@@ -2029,9 +2316,45 @@ pub fn shp_shape_buffer(
             i += 1u64
         }
     }
+    if shp_dir_is_vertical(target_dir) && !shp_dir_is_backward(target_dir) {
+        // rotate_chars vertical presentation forms when no vert feature is present.
+        if map.get_1_mask(SHP_TAG_VERT) == 0u32 {
+            let i: u64 = 0u64
+            while i < buf.len {
+                let info = buf.info[i]
+                if shp_vertical_char(info.codepoint) is .Some(v) {
+                    if sf.nominal_glyph(v).is_some() {
+                        info.codepoint = v
+                        buf.info[i] = info
+                    }
+                }
+                i += 1u64
+            }
+        }
+    }
+
+    // Preprocess text (shaper-specific, on Unicode codepoints before normalization).
+    if kind == SHP_SHAPER_THAI {
+        shp_thai_preprocess(sf, map, mut buf, eff_script)
+    } else if kind == SHP_SHAPER_USE {
+        shp_use_preprocess_text(mut buf)
+    } else if kind == SHP_SHAPER_INDIC {
+        shp_indic_preprocess_text(mut buf)
+    }
 
     // 5. Normalize (decompose missing / reorder CCC / recompose available).
-    shp_normalize_buffer(sf, mut buf)
+    shp_normalize_buffer_kind(sf, mut buf, kind)
+    shp_setup_masks_fraction(mut buf, map)
+    if kind == SHP_SHAPER_KHMER {
+        shp_khmer_setup_masks(mut buf)
+    } else if kind == SHP_SHAPER_USE {
+        shp_use_setup_masks_map(sf, map, mut buf)
+    } else if kind == SHP_SHAPER_INDIC {
+        shp_indic_setup_masks(mut buf)
+    }
+    if fallback_mark_positioning {
+        shp_recategorize_marks(mut buf)
+    }
 
     // 6. Map codepoints to glyph IDs (handling VS and REMOVE_DEFAULT_IGNORABLES).
     shp_map_glyphs(sf, mut buf)
@@ -2045,13 +2368,13 @@ pub fn shp_shape_buffer(
     buf.max_len = if ml > SHP_MAX_LEN_MIN { ml } else { SHP_MAX_LEN_MIN }
     let mo = buf.len * SHP_MAX_OPS_FACTOR
     buf.max_ops = (if mo > SHP_MAX_OPS_MIN { mo } else { SHP_MAX_OPS_MIN }).to_i64()
-    if sf.gsub is .Some(gsub_lt) {
-        let li: u64 = 0u64
-        while li < map.gsub_lookups.len() {
-            let lm = map.gsub_lookups[li]
-            shp_apply_gsub_lookup(sf, gsub_lt, mut buf, lm, mut st)
-            li += 1u64
+    if apply_morx {
+        shp_aat_substitute(sf, map, mut buf)
+        if apply_gpos {
+            shp_aat_remove_deleted_glyphs(mut buf)
         }
+    } else if sf.gsub is .Some(gsub_lt) {
+        shp_apply_gsub_staged(sf, gsub_lt, map, mut buf, mut st)
     }
 
     // 9. Initialize positions with HVAR/VVAR-aware advances (in LOGICAL order!).
@@ -2065,37 +2388,55 @@ pub fn shp_shape_buffer(
             p.x_advance = sf.glyph_h_advance(gid)
         } else {
             p.y_advance = sf.glyph_v_advance(gid)
+            p.x_offset -= sf.glyph_h_origin(gid)
+            p.y_offset -= sf.glyph_v_origin(gid)
         }
         buf.pos[pi] = p
         pi += 1u64
     }
 
     // 10. Execute GPOS in OtMap stage/lookup order (LOGICAL order!).
-    let gpos_kern_found = map.get_feature_index(SHP_TBL_GPOS, SHP_TAG_KERN) >= 0i32
-    if sf.gpos is .Some(gpos_lt) {
-        let li: u64 = 0u64
-        while li < map.gpos_lookups.len() {
-            let lm = map.gpos_lookups[li]
-            shp_apply_gpos_lookup(sf, gpos_lt, mut buf, lm)
-            li += 1u64
-        }
+    let zero_marks_mode = if apply_kerx || (apply_kern && has_machine_kerning) {
+        0u8
+    } else {
+        shp_zero_width_marks_kind(kind)
     }
-    if !gpos_kern_found {
-        let km = map.get_1_mask(SHP_TAG_KERN)
-        if km != 0u32 {
-            shp_apply_legacy_kern_buf(sf, mut buf, km)
+    let adjust_when_forward = adjust_mark_positioning_when_zeroing && !shp_dir_is_backward(buf.direction)
+    let gpos_kern_found = has_gpos_kern
+    if zero_marks_mode == 1u8 {
+        shp_zero_mark_widths_by_gdef(mut buf, adjust_when_forward)
+    }
+    if apply_gpos {
+        if sf.gpos is .Some(gpos_lt) {
+            let li: u64 = 0u64
+            while li < map.gpos_lookups.len() {
+                let lm = map.gpos_lookups[li]
+                shp_apply_gpos_lookup(sf, gpos_lt, mut buf, lm)
+                li += 1u64
+            }
         }
+    } else if apply_kerx {
+        shp_aat_position(sf, map, mut buf)
+    }
+    if !gpos_kern_found && apply_kern {
+        shp_apply_legacy_kern_full(sf, map, mut buf)
+    }
+    if apply_trak {
+        shp_aat_trak_apply_buf(sf, mut buf, map, target_dir)
     }
 
     // 11. Propagate attachment offsets & zero marks & fallback mark positioning.
     if (buf.scratch_flags & SHP_SCRATCH_HAS_GPOS_ATTACHMENT) != 0u32 {
         shp_propagate_attachment_offsets(mut buf)
     }
-    if shp_zero_width_marks_by_script(eff_script) != 0u8 {
-        shp_zero_mark_widths_by_gdef(mut buf)
+    if zero_marks_mode == 2u8 {
+        shp_zero_mark_widths_by_gdef(mut buf, adjust_when_forward)
     }
-    if shp_fallback_position_by_script(eff_script) {
-        shp_fallback_mark_positioning(sf, mut buf)
+    if apply_morx {
+        shp_aat_zero_width_deleted_glyphs(mut buf)
+    }
+    if fallback_mark_positioning {
+        shp_fallback_mark_positioning(sf, mut buf, eff_script, adjust_when_forward)
     }
     shp_fallback_spaces(sf, mut buf)
 
@@ -2103,9 +2444,12 @@ pub fn shp_shape_buffer(
     if shp_dir_is_backward(target_dir) {
         buf.reverse()
     }
+    if apply_morx && !apply_gpos {
+        shp_aat_remove_deleted_glyphs(mut buf)
+    }
 
     // 13. Hide / delete default ignorables AFTER reverse (exact HarfBuzz order).
-    shp_hide_default_ignorables(mut buf)
+    shp_hide_default_ignorables(sf, mut buf)
 }
 
 /// Convenience helper returning `ShapedGlyph` with flags for `shape` stage.

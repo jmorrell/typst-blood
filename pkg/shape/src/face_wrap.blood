@@ -208,7 +208,7 @@ pub fn ShpFace.new(data: [u8], face_index: u32, move coords: Vec<i16>) -> Option
     let loca: Option<otf.Loca> = if gvar.is_some() {
         match f.head() {
             .Some(h) => match f.table(0x6C6F6361u32) {
-                .Some(ld) => otf.parse_loca(ld, h.index_to_loc_format, num_glyphs)
+                .Some(ld) => otf.parse_loca(ld, num_glyphs, h.index_to_loc_format)
                 .None => .None
             }
             .None => .None
@@ -260,7 +260,36 @@ pub fn ShpFace.glyph_props(sf: ShpFace, gid: u16) -> u16 {
 }
 
 pub fn ShpFace.nominal_glyph(sf: ShpFace, cp: u32) -> Option<u16> {
-    sf.face.glyph_index(cp)
+    if sf.face.glyph_index(cp) is .Some(g) {
+        return .Some(g)
+    }
+    // Legacy platform-1 Mac Roman format 0 cmap fallback.
+    if shp_macroman_byte(cp) is .Some(b) {
+        if sf.face.table(0x636D6170u32) is .Some(cm) {
+            if cm.len() >= 4u64 {
+                let count = otf.read_u16_at(cm, 2u64) ?? 0u16
+                let i: u64 = 0u64
+                while i < count.to_u64() {
+                    let rec = 4u64 + i * 8u64
+                    if rec + 8u64 > cm.len() { break }
+                    let plat = otf.read_u16_at(cm, rec) ?? 0u16
+                    let enc = otf.read_u16_at(cm, rec + 2u64) ?? 0u16
+                    let off = (otf.read_u32_at(cm, rec + 4u64) ?? 0u32).to_u64()
+                    if plat == 1u16 && enc == 0u16 && off + 262u64 <= cm.len() {
+                        let fmt = otf.read_u16_at(cm, off) ?? 0u16
+                        if fmt == 0u16 {
+                            let gid = otf.read_u8_at(cm, off + 6u64 + b.to_u64()) ?? 0u8
+                            if gid != 0u8 {
+                                return .Some(gid.to_u16())
+                            }
+                        }
+                    }
+                    i += 1u64
+                }
+            }
+        }
+    }
+    .None
 }
 
 pub fn ShpFace.variation_glyph(sf: ShpFace, cp: u32, vs: u32) -> Option<u16> {
@@ -295,12 +324,13 @@ pub fn ShpFace.glyph_h_advance(sf: ShpFace, gid: u16) -> i32 {
 }
 
 pub fn ShpFace.glyph_v_advance(sf: ShpFace, gid: u16) -> i32 {
+    let vert_fallback = sf.face.ascender().to_i32() - sf.face.descender().to_i32()
     let base: i32 = match sf.vmtx {
         .Some(mt) => match mt.advance(gid) {
             .Some(a) => a.to_i32()
-            .None => sf.units_per_em.to_i32()
+            .None => 0i32
         }
-        .None => sf.units_per_em.to_i32()
+        .None => vert_fallback
     }
     if sf.coords.is_empty() {
         return -base
@@ -339,37 +369,100 @@ pub fn ShpFace.glyph_h_side_bearing(sf: ShpFace, gid: u16) -> i32 {
     base
 }
 
+pub fn ShpFace.glyph_h_origin(sf: ShpFace, gid: u16) -> i32 {
+    sf.glyph_h_advance(gid) / 2i32
+}
+
+pub fn ShpFace.glyph_v_side_bearing(sf: ShpFace, gid: u16) -> i32 {
+    match sf.vmtx {
+        .Some(mt) => match mt.side_bearing(gid) {
+            .Some(s) => s.to_i32()
+            .None => 0i32
+        }
+        .None => 0i32
+    }
+}
+
+pub fn ShpFace.glyph_v_origin(sf: ShpFace, gid: u16) -> i32 {
+    // VORG first.
+    match sf.face.table(0x564F5247u32) {
+        .Some(vd) => {
+            if otf.parse_vorg(vd) is .Some(vorg) {
+                let origin = vorg.y_origin(gid).to_i32()
+                if !sf.coords.is_empty() && sf.vvar is .Some(vv) {
+                    if vv.vorg_offset(gid, sf.coords.view_of()) is .Some(off) {
+                        origin += shp_round_f32_to_i32(off)
+                    }
+                }
+                return origin
+            }
+        }
+        .None => {}
+    }
+    match sf.glyph_extents(gid) {
+        .Some(ext) => {
+            let y_bearing = ext.1
+            let height = ext.3
+            if sf.vmtx.is_some() {
+                y_bearing + sf.glyph_v_side_bearing(gid)
+            } else {
+                let advance = sf.face.ascender().to_i32() - sf.face.descender().to_i32()
+                let diff = advance - (-height)
+                y_bearing + (diff >> 1i32)
+            }
+        }
+        .None => sf.face.ascender().to_i32()
+    }
+}
+
 /// Simple bounding box query for fallback mark positioning.
 /// Returns `(x_min, y_min, x_max, y_max)` if available (glyf/head).
 pub fn ShpFace.glyph_extents(sf: ShpFace, gid: u16) -> Option<(i32, i32, i32, i32)> {
-    let _ = sf.units_per_em
-    let _ = gid
-    // Check glyf table directly for simple & composite glyph bboxes
-    let glyf_data = sf.face.table(0x676C7966u32)?
-    let loca_data = sf.face.table(0x6C6F6361u32)?
-    let head = sf.face.head()?
-    let n = sf.num_glyphs.to_u64()
-    if gid.to_u64() >= n {
-        return .None
+    // Returns (x_bearing, y_bearing, width, height) matching hb_glyph_extents_t.
+    // rustybuzz checks bitmap/COLR tables before glyf.
+    if sf.face.table(0x434F4C52u32) is .Some(cd) {
+        if cd.len() >= 2u64 {
+            let major = otf.read_u16_at(cd, 0u64) ?? 0u16
+            if major >= 1u16 {
+                // COLR v1 without a clip box/paint extents path: treat as no extents.
+                return .None
+            }
+        }
+    }
+    let glyf_data = match sf.face.table(0x676C7966u32) {
+        .Some(d) => d
+        .None => return .None,
+    }
+    if gid.to_u64() >= sf.num_glyphs.to_u64() {
+        return .Some((0i32, 0i32, 0i32, 0i32))
+    }
+    let empty = (0i32, 0i32, 0i32, 0i32)
+    let loca_data = match sf.face.table(0x6C6F6361u32) {
+        .Some(d) => d
+        .None => return .Some(empty),
+    }
+    let head = match sf.face.head() {
+        .Some(h) => h
+        .None => return .Some(empty),
     }
     let idx = gid.to_u64()
     let (off, next_off): (u64, u64) = if head.index_to_loc_format == 0u16 {
-        let a = otf.read_u16_at(loca_data, idx * 2u64)?.to_u64() * 2u64
-        let b = otf.read_u16_at(loca_data, (idx + 1u64) * 2u64)?.to_u64() * 2u64
+        let a = match otf.read_u16_at(loca_data, idx * 2u64) { .Some(v) => v.to_u64() * 2u64, .None => return .Some(empty) }
+        let b = match otf.read_u16_at(loca_data, (idx + 1u64) * 2u64) { .Some(v) => v.to_u64() * 2u64, .None => return .Some(empty) }
         (a, b)
     } else {
-        let a = otf.read_u32_at(loca_data, idx * 4u64)?.to_u64()
-        let b = otf.read_u32_at(loca_data, (idx + 1u64) * 4u64)?.to_u64()
+        let a = match otf.read_u32_at(loca_data, idx * 4u64) { .Some(v) => v.to_u64(), .None => return .Some(empty) }
+        let b = match otf.read_u32_at(loca_data, (idx + 1u64) * 4u64) { .Some(v) => v.to_u64(), .None => return .Some(empty) }
         (a, b)
     }
     if next_off <= off || off + 10u64 > glyf_data.len() {
-        return .None
+        return .Some(empty)
     }
-    let x_min = otf.read_i16_at(glyf_data, off + 2u64)?.to_i32()
-    let y_min = otf.read_i16_at(glyf_data, off + 4u64)?.to_i32()
-    let x_max = otf.read_i16_at(glyf_data, off + 6u64)?.to_i32()
-    let y_max = otf.read_i16_at(glyf_data, off + 8u64)?.to_i32()
-    .Some((x_min, y_min, x_max, y_max))
+    let x_min = match otf.read_i16_at(glyf_data, off + 2u64) { .Some(v) => v.to_i32(), .None => 0i32 }
+    let y_min = match otf.read_i16_at(glyf_data, off + 4u64) { .Some(v) => v.to_i32(), .None => 0i32 }
+    let x_max = match otf.read_i16_at(glyf_data, off + 6u64) { .Some(v) => v.to_i32(), .None => 0i32 }
+    let y_max = match otf.read_i16_at(glyf_data, off + 8u64) { .Some(v) => v.to_i32(), .None => 0i32 }
+    .Some((x_min, y_max, x_max - x_min, y_min - y_max))
 }
 
 /// Convert `Feature` list into `otf.Feature`-like array with normalized end.

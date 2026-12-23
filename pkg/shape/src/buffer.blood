@@ -216,11 +216,13 @@ pub fn HbGlyphInfo.is_unicode_format(info: HbGlyphInfo) -> bool {
 }
 
 pub fn HbGlyphInfo.is_zwnj(info: HbGlyphInfo) -> bool {
-    info.is_unicode_format() && info.modified_combining_class() == 0u8 && info.codepoint == 0x200Cu32
+    ((info.var1 >> 24u32) & 1u32) != 0u32
+        || (info.is_unicode_format() && info.modified_combining_class() == 0u8 && info.codepoint == 0x200Cu32)
 }
 
 pub fn HbGlyphInfo.is_zwj(info: HbGlyphInfo) -> bool {
-    info.is_unicode_format() && info.modified_combining_class() == 0u8 && info.codepoint == 0x200Du32
+    ((info.var1 >> 25u32) & 1u32) != 0u32
+        || (info.is_unicode_format() && info.modified_combining_class() == 0u8 && info.codepoint == 0x200Du32)
 }
 
 pub fn HbGlyphInfo.space_fallback(info: HbGlyphInfo) -> u8 {
@@ -243,9 +245,9 @@ pub fn HbGlyphInfo.set_unicode_props(mut info: HbGlyphInfo, mut scratch_flags: u
             scratch_flags = scratch_flags | SHP_SCRATCH_HAS_DEFAULT_IGNORABLES
             info.set_is_default_ignorable(true)
             if u == 0x200Cu32 {
-                // ZWNJ - keep default ignorable true
+                info.var1 = info.var1 | (1u32 << 24u32)
             } else if u == 0x200Du32 {
-                // ZWJ
+                info.var1 = info.var1 | (1u32 << 25u32)
             } else if u == 0x034Fu32 {
                 scratch_flags = scratch_flags | SHP_SCRATCH_HAS_CGJ
             }
@@ -326,6 +328,7 @@ pub struct HbBuffer {
     pub allocated_var_bits: u8
     pub context_pre: Vec<u32>
     pub context_post: Vec<u32>
+    pub lookup_syllable: u8
 }
 
 pub fn HbBuffer.new() -> HbBuffer {
@@ -354,6 +357,7 @@ pub fn HbBuffer.new() -> HbBuffer {
         allocated_var_bits: 0u8,
         context_pre: [],
         context_post: [],
+        lookup_syllable: 0u8,
     }
 }
 
@@ -432,7 +436,11 @@ pub fn HbBuffer.init_unicode_props(mut b: HbBuffer) {
             if shp_is_default_ignorable(u) {
                 sf = sf | SHP_SCRATCH_HAS_DEFAULT_IGNORABLES
                 info.set_is_default_ignorable(true)
-                if u == 0x034Fu32 {
+                if u == 0x200Cu32 {
+                    info.var1 = info.var1 | (1u32 << 24u32)
+                } else if u == 0x200Du32 {
+                    info.var1 = info.var1 | (1u32 << 25u32)
+                } else if u == 0x034Fu32 {
                     sf = sf | SHP_SCRATCH_HAS_CGJ
                 }
             }
@@ -511,10 +519,9 @@ pub fn HbBuffer.out_push(mut b: HbBuffer, info: HbGlyphInfo) {
     } else if b.out_len < b.idx {
         b.info[b.out_len] = info
         b.out_len += 1u64
-    } else if b.out_len == b.idx && b.idx < b.len {
-        b.info[b.out_len] = info
-        b.out_len += 1u64
     } else {
+        // Output without consuming input when out_len >= idx: switch to a
+        // separate output buffer so unread input is not overwritten.
         b.ensure_separate_output()
         b.out_info.push(info)
         b.out_len = b.out_info.len()
@@ -539,6 +546,10 @@ pub fn HbBuffer.copy_glyph(mut b: HbBuffer) {
 pub fn HbBuffer.next_glyph(mut b: HbBuffer) {
     if b.have_output {
         if b.have_separate_output {
+            b.out_info.push(b.info[b.idx])
+            b.out_len = b.out_info.len()
+        } else if b.out_len > b.idx {
+            b.ensure_separate_output()
             b.out_info.push(b.info[b.idx])
             b.out_len = b.out_info.len()
         } else {
@@ -837,64 +848,56 @@ pub fn HbBuffer.set_glyph_flags_range(
     }
 }
 
+priv fn shp_set_cluster(mut info: HbGlyphInfo, cluster: u32, mask: u32) {
+    let _ = mask
+    info.cluster = cluster
+}
+
 pub fn HbBuffer.merge_clusters(mut b: HbBuffer, start: u64, end: u64) {
+    if end <= start + 1u64 {
+        return
+    }
     if b.cluster_level == SHP_CLUSTER_CHARACTERS {
+        b.unsafe_to_break(start, end)
         return
     }
-    if start >= end || start >= b.len {
+    let st = start
+    let en0 = if end < b.len { end } else { b.len }
+    if st >= b.len || en0 <= st + 1u64 {
         return
     }
-    let e = if end < b.len { end } else { b.len }
-    if start + 1u64 >= e {
-        return
-    }
-    if b.cluster_level == SHP_CLUSTER_MONOTONE_GRAPHEMES {
-        // Extend to cover any matching clusters at boundaries.
-        let sc = b.info[start].cluster
-        let ec = b.info[e - 1u64].cluster
-        if sc == ec {
-            return
-        }
-        let min_c = sc
-        let i = start
-        while i < e {
-            if b.info[i].cluster < min_c {
-                min_c = b.info[i].cluster
-            }
-            i += 1u64
-        }
-        // Extend left while matching `sc` or `ec`
-        let l = start
-        while l > 0u64 && b.info[l - 1u64].cluster == sc {
-            l -= 1u64
-        }
-        // Extend right while matching `ec`
-        let r = e
-        while r < b.len && b.info[r].cluster == ec {
-            r += 1u64
-        }
-        let k = l
-        while k < r {
-            let gi = b.info[k]
-            gi.cluster = min_c
-            b.info[k] = gi
-            k += 1u64
-        }
-        return
-    }
-    // MONOTONE_CHARACTERS
-    let min_c: u32 = b.info[start].cluster
-    let i = start + 1u64
-    while i < e {
-        if b.info[i].cluster < min_c {
-            min_c = b.info[i].cluster
-        }
+    let cluster = b.info[st].cluster
+    let min_c = cluster
+    let i = st + 1u64
+    while i < en0 {
+        if b.info[i].cluster < min_c { min_c = b.info[i].cluster }
         i += 1u64
     }
-    let k = start
-    while k < e {
+    let en = en0
+    if min_c != b.info[en - 1u64].cluster {
+        while en < b.len && b.info[en - 1u64].cluster == b.info[en].cluster {
+            en += 1u64
+        }
+    }
+    let s2 = st
+    if min_c != b.info[s2].cluster {
+        while en < s2 && b.info[s2 - 1u64].cluster == b.info[s2].cluster {
+            s2 -= 1u64
+        }
+    }
+    if b.idx == s2 && b.info[s2].cluster != min_c {
+        let oi = b.out_len
+        while oi != 0u64 && b.out_get(oi - 1u64).cluster == b.info[s2].cluster {
+            let gi = b.out_get(oi - 1u64)
+            shp_set_cluster(mut gi, min_c, 0u32)
+            b.out_set(oi - 1u64, gi)
+            oi -= 1u64
+        }
+    }
+    let k = s2
+    while k < en {
         let gi = b.info[k]
-        gi.cluster = min_c
+        shp_set_cluster(mut gi, min_c, 0u32)
         b.info[k] = gi
         k += 1u64
     }
@@ -904,34 +907,41 @@ pub fn HbBuffer.merge_out_clusters(mut b: HbBuffer, start: u64, end: u64) {
     if b.cluster_level == SHP_CLUSTER_CHARACTERS {
         return
     }
-    if start >= end {
+    if end <= start + 1u64 {
         return
     }
-    let oe = if end < b.out_len { end } else { b.out_len }
-    if start + 1u64 >= oe {
+    let en0 = if end < b.out_len { end } else { b.out_len }
+    if en0 <= start + 1u64 {
         return
     }
-    let min_c: u32 = b.out_get(start).cluster
+    let mut_min = b.out_get(start).cluster
     let i = start + 1u64
-    while i < oe {
+    while i < en0 {
         let c = b.out_get(i).cluster
-        if c < min_c { min_c = c }
+        if c < mut_min { mut_min = c }
         i += 1u64
     }
-    let sc = b.out_get(start).cluster
-    let ec = b.out_get(oe - 1u64).cluster
-    let l = start
-    while l > 0u64 && b.out_get(l - 1u64).cluster == sc {
-        l -= 1u64
+    let s2 = start
+    while s2 != 0u64 && b.out_get(s2 - 1u64).cluster == b.out_get(s2).cluster {
+        s2 -= 1u64
     }
-    let r = oe
-    while r < b.out_len && b.out_get(r).cluster == ec {
-        r += 1u64
+    let en = en0
+    while en < b.out_len && b.out_get(en - 1u64).cluster == b.out_get(en).cluster {
+        en += 1u64
     }
-    let k = l
-    while k < r {
+    if en == b.out_len {
+        let ii = b.idx
+        while ii < b.len && b.info[ii].cluster == b.out_get(en - 1u64).cluster {
+            let gi = b.info[ii]
+            shp_set_cluster(mut gi, mut_min, 0u32)
+            b.info[ii] = gi
+            ii += 1u64
+        }
+    }
+    let k = s2
+    while k < en {
         let gi = b.out_get(k)
-        gi.cluster = min_c
+        shp_set_cluster(mut gi, mut_min, 0u32)
         b.out_set(k, gi)
         k += 1u64
     }
