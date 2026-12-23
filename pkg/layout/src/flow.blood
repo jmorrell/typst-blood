@@ -132,6 +132,7 @@ pub struct FlowPiece {
     pub flw_balanced: bool = false
     pub flw_fli_amt: library.Abs = library.Abs.zero()
     pub flw_fli_all: bool = true
+    pub flw_footnotes: Vec<library.Content> = []
 }
 
 pub fn FlowPiece.new(move frame: frame.Frame, before: library.Abs) -> FlowPiece {
@@ -168,6 +169,7 @@ pub fn FlowPiece.new(move frame: frame.Frame, before: library.Abs) -> FlowPiece 
         flw_balanced: false
         flw_fli_amt: library.Abs.zero()
         flw_fli_all: true
+        flw_footnotes: []
     }
 }
 
@@ -553,7 +555,7 @@ priv fn flw_split_block_chunk(
     if blk.clip {
         let clip = flw_rect_clip_curve(blk.total_w, chunk_h, blk.outset)
         draw_shape_frame(mut cf, blk.total_w, chunk_h, blk.outset, blk.fill.clone(), blk.stroke.clone(), false, blk.radius, blk.span_raw)
-        cf.items.push((frame.Point.zero(), .Group(frame.GroupItem.new(move inner_f, frame.Transform.identity(), .Some(move clip)))))
+        cf.items.push((frame.Point.zero(), .Group(frame.GroupItem.hard_clipped(move inner_f, frame.Transform.identity(), move clip))))
         let aligned_clip = align_block_frame(move cf, blk.styles.clone(), blk.width)
         return (.Some(move aligned_clip), idx, used_h_acc.add(chunk_h), done)
     } else {
@@ -1355,6 +1357,218 @@ priv fn flw_resolve_fli(styles: realize.StyleChain, width: library.Abs) -> (libr
     (amt, all)
 }
 
+priv fn flw_extract_footnotes_value(v: library.Value, mut out: Vec<library.Content>) {
+    match v {
+        .Content(c) => flw_extract_footnotes(c, mut out)
+        .Array(items) => {
+            for it in items {
+                flw_extract_footnotes_value(it.clone(), mut out)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn flw_extract_footnotes(c: library.Content, mut out: Vec<library.Content>) {
+    if c.elem == .FootnoteElem {
+        out.push(c.clone())
+        // Do not descend into footnote body here; nested footnotes are
+        // queued right after their parent when laying out the footnote area.
+        return
+    }
+    if c.elem == .BlockElem || c.elem == .BoxElem || c.elem == .ParElem
+        || c.elem == .SequenceElem || c.elem == .StyledElem || c.elem == .StrongElem
+        || c.elem == .EmphElem || c.elem == .SubElem || c.elem == .SuperElem
+        || c.elem == .LinkElem || c.elem == .DirectLinkElem || c.elem == .AlignElem
+        || c.elem == .PadElem || c.elem == .HighlightElem || c.elem == .TextUnderlineElem
+        || c.elem == .TextOverlineElem || c.elem == .StrikeElem || c.elem == .SmallcapsElem
+    {
+        for pair in c.fields {
+            if pair.0 == "body" || pair.0 == "children" || pair.0 == "child" {
+                flw_extract_footnotes_value(pair.1.clone(), mut out)
+            }
+        }
+    }
+}
+
+priv fn flw_number_fn_value(v: library.Value, mut counter: u64) -> library.Value {
+    match v.clone() {
+        .Content(c) => .Content(flw_number_fn_content(c, mut counter))
+        .Array(items) => {
+            let out: Vec<library.Value> = Vec.with_capacity(items.len())
+            for it in items {
+                out.push(flw_number_fn_value(it.clone(), mut counter))
+            }
+            .Array(move out)
+        }
+        other => other
+    }
+}
+
+priv fn flw_number_fn_content(c_in: library.Content, mut counter: u64) -> library.Content {
+    let c = c_in.clone()
+    if c.elem == .FootnoteElem {
+        counter += 1u64
+        c.set_field("__fn_num", .Int(counter.to_i64()))
+        // Number nested footnotes immediately after their parent.
+        let i: u64 = 0u64
+        while i < c.fields.len() {
+            if c.fields[i].0 == "body" {
+                let k = c.fields[i].0.clone()
+                let v = c.fields[i].1.clone()
+                c.fields[i] = (k, flw_number_fn_value(v, mut counter))
+            }
+            i += 1u64
+        }
+        return c
+    }
+    let i: u64 = 0u64
+    while i < c.fields.len() {
+        let k = c.fields[i].0.clone()
+        if k == "body" || k == "children" || k == "child" || k == "items" {
+            let v = c.fields[i].1.clone()
+            c.fields[i] = (k, flw_number_fn_value(v, mut counter))
+        }
+        i += 1u64
+    }
+    c
+}
+
+priv fn flw_number_footnotes_realized(r_in: realize.RealizeOutput) -> realize.RealizeOutput {
+    let r = r_in.clone()
+    let counter: u64 = 0u64
+    let i: u64 = 0u64
+    while i < r.pairs.len() {
+        let p = r.pairs[i].clone()
+        p.content = flw_number_fn_content(p.content, mut counter)
+        r.pairs[i] = p
+        i += 1u64
+    }
+    r
+}
+
+priv fn flw_push_footnote_nested(mut out: Vec<library.Content>, fn_elem: library.Content) {
+    out.push(fn_elem.clone())
+    match fn_elem.field("body") {
+        .Some(.Content(b)) => {
+            let nested: Vec<library.Content> = []
+            flw_extract_footnotes(b, mut nested)
+            for nf in nested {
+                flw_push_footnote_nested(mut out, nf)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn flw_fn_entry_styles(base: realize.StyleChain) -> realize.StyleChain {
+    let fs = resolve_font_size(base.clone())
+    let s1 = chain_prop(base, .TextElem, "size", .Length(library.Length.from_abs(fs.mul(0.85))))
+    chain_prop(s1, .ParElem, "leading", .Length(library.Length.from_em(library.Em.new(0.5))))
+}
+
+priv fn flw_layout_footnote_area(
+    footnotes: Vec<library.Content>,
+    cfg: PageConfig,
+    area_w: library.Abs,
+    book: FontBook,
+) -> Option<(frame.Frame, library.Abs)> {
+    if footnotes.is_empty() {
+        return .None
+    }
+    let fs = resolve_font_size(cfg.styles.clone())
+    let clearance = match sv(cfg.styles.clone(), .FootnoteEntry, "clearance") {
+        .Some(v) => val_abs(v, fs, fs) ?? fs
+        .None => fs
+    }
+    let gap = match sv(cfg.styles.clone(), .FootnoteEntry, "gap") {
+        .Some(v) => val_abs(v, fs, fs) ?? fs.mul(0.5)
+        .None => fs.mul(0.5)
+    }
+    let entry_styles = flw_fn_entry_styles(cfg.styles.clone())
+    let efs = resolve_font_size(entry_styles.clone())
+    let indent = match sv(cfg.styles.clone(), .FootnoteEntry, "indent") {
+        .Some(v) => val_abs(v, area_w, efs) ?? efs
+        .None => efs
+    }
+    let sep_content: library.Content = match sv(cfg.styles.clone(), .FootnoteEntry, "separator") {
+        .Some(.Content(sc)) => sc
+        _ => {
+            let st = library.Stroke.empty()
+            st.thickness = .Some(library.Length.from_abs(fs.mul(0.05)))
+            library.Content.elem(
+                .LineElem,
+                [
+                    ("length", .Relative(library.Rel { rel: library.Ratio.new(0.3), abs: library.Length.zero() })),
+                    ("stroke", .Dyn(.Stroke(Box.new(st)))),
+                ],
+                syntax.Span.detached(),
+            )
+        }
+    }
+    let sep_frame = match layout_content_frame_natural_h(sep_content, cfg.styles.clone(), area_w, library.Abs.pt(1.0e9), book.clone()) {
+        .Ok(f) => f
+        .Err(_) => frame.Frame.zero()
+    }
+    let entry_frames: Vec<frame.Frame> = []
+    let total_h = sep_frame.size.y
+    for fn_elem in footnotes {
+        let fn_num: u64 = match fn_elem.field("__fn_num") {
+            .Some(.Int(n)) if n > 0 => n.to_u64()
+            _ => 1u64
+        }
+        let num_pat: str = match cv(fn_elem.clone(), cfg.styles.clone(), "numbering") {
+            .Some(.Str(s)) => s
+            _ => "1".clone()
+        }
+        let marker = library.apply_numbering_pattern(num_pat, [fn_num])
+        let body = match fn_elem.field("body") {
+            .Some(.Content(b)) => b
+            _ => library.Content.empty()
+        }
+        let sp = fn_elem.span
+        let sup_c = library.Content.elem(.SuperElem, [("body", .Content(library.Content.text(marker)))], sp)
+        let link_c = library.Content.elem(.LinkElem, [("dest", .Str("@@LOC|fn")), ("body", .Content(sup_c))], sp)
+        let indent_c = library.Content.elem(.HElem, [("amount", .Length(library.Length.from_abs(indent)))], sp)
+        let ngap_c = library.Content.elem(.HElem, [("amount", .Length(library.Length.from_em(library.Em.new(0.05)))), ("weak", .Bool(false))], sp)
+        let entry_c = library.Content.sequence([indent_c, link_c, ngap_c, body])
+        match layout_lines(entry_c, entry_styles.clone(), area_w, book.clone()) {
+            .Ok(lines) => {
+                let leading = resolve_leading(entry_styles.clone())
+                let eh = library.Abs.zero()
+                let ef = frame.Frame.new(frame.Size.new(area_w, library.Abs.zero()))
+                let li: u64 = 0u64
+                while li < lines.len() {
+                    if li > 0u64 {
+                        eh = eh.add(leading)
+                    }
+                    let lf = lines[li].clone()
+                    let lh = lf.size.y
+                    ef.push_frame(frame.Point.new(library.Abs.zero(), eh), move lf)
+                    eh = eh.add(lh)
+                    li += 1u64
+                }
+                ef.size = frame.Size.new(area_w, eh)
+                total_h = total_h.add(gap).add(eh)
+                entry_frames.push(move ef)
+            }
+            .Err(_) => {}
+        }
+    }
+    let out = frame.Frame.new(frame.Size.new(area_w, total_h))
+    let cy = library.Abs.zero()
+    let sep_h = sep_frame.size.y
+    out.push_frame(frame.Point.new(library.Abs.zero(), cy), move sep_frame)
+    cy = cy.add(sep_h)
+    for ef in move entry_frames {
+        cy = cy.add(gap)
+        let eh = ef.size.y
+        out.push_frame(frame.Point.new(library.Abs.zero(), cy), move ef)
+        cy = cy.add(eh)
+    }
+    .Some((out, clearance))
+}
+
 priv fn push_inline_pieces(
     mut out: Vec<FlowPiece>,
     content: library.Content,
@@ -1362,6 +1576,8 @@ priv fn push_inline_pieces(
     width: library.Abs,
     book: FontBook,
 ) -> Result<(), library.SourceError> {
+    let par_fns: Vec<library.Content> = []
+    flw_extract_footnotes(content.clone(), mut par_fns)
     let lines = layout_lines(content.clone(), styles.clone(), width, book)?
     let pln_styles = flw_extract_par_line_from_content(content.clone(), styles.clone())
     let pln_url = flw_build_pln_url(pln_styles)
@@ -1391,6 +1607,7 @@ priv fn push_inline_pieces(
         if i == 0u64 {
             mut_fp.flw_fli_amt = fli_amt
             mut_fp.flw_fli_all = fli_all
+            mut_fp.flw_footnotes = par_fns.clone()
         }
         out.push(move mut_fp)
     }
@@ -1735,6 +1952,12 @@ priv fn collect_into(
             out.push(FlowPiece.new(move f, resolve_par_spacing(styles)))
             .Ok(())
         }
+        .ImageElem => {
+            let img_rgn = Regions.new(frame.Size.new(width, height), frame.Size.new(width, height), false, false)
+            let f = align_block_frame(layout_image_elem(content, styles.clone(), img_rgn)?, styles.clone(), width)
+            out.push(FlowPiece.new(move f, resolve_par_spacing(styles)))
+            .Ok(())
+        }
         .CounterUpdateElem => {
             let is_page = match content.field("key") {
                 .Some(kv) => match library.counter_update_key_val(kv) {
@@ -1940,17 +2163,17 @@ priv fn collect_into(
             .Ok(())
         }
         .MoveElem => {
-            let f = layout_move_elem(content, styles.clone(), width, library.Abs.zero(), book)?
+            let f = layout_move_elem(content, styles.clone(), width, height, book)?
             out.push(FlowPiece.new(move f, resolve_par_spacing(styles)))
             .Ok(())
         }
         .ScaleElem => {
-            let f = layout_scale_elem(content, styles.clone(), width, book)?
+            let f = layout_scale_elem_h(content, styles.clone(), width, height, book)?
             out.push(FlowPiece.new(move f, resolve_par_spacing(styles)))
             .Ok(())
         }
         .RotateElem => {
-            let f = layout_rotate_elem(content, styles.clone(), width, book)?
+            let f = layout_rotate_elem_h(content, styles.clone(), width, height, book)?
             out.push(FlowPiece.new(move f, resolve_par_spacing(styles)))
             .Ok(())
         }
@@ -2008,10 +2231,12 @@ priv fn collect_into(
             .Ok(())
         }
         .SkewElem => {
-            let body = resolve_opt_content(content.clone(), styles.clone(), "body") ?? library.Content.empty()
-            let f = layout_content_frame(body, styles, width, book)?
-            out.push(FlowPiece.new(move f, library.Abs.zero()))
+            let f = layout_skew_elem_h(content, styles.clone(), width, height, book)?
+            out.push(FlowPiece.new(move f, resolve_par_spacing(styles)))
             .Ok(())
+        }
+        .FootnoteElem => {
+            push_inline_pieces(mut out, content, styles, width, book)
         }
         _ => {
             match content.field("body") {
@@ -3755,6 +3980,115 @@ priv fn flw_has_implicit_introspect_elem(intr: library.Introspector) -> bool {
     false
 }
 
+priv fn flw_hydrate_image_source(world: eval.EvalWorld, mut c: library.Content) {
+    let from_id = c.span.id() ?? world.main_id
+    let i: u64 = 0u64
+    while i < c.fields.len() {
+        if c.fields[i].0 == "source" {
+            let raw_opt: Option<str> = match c.fields[i].1.clone() {
+                .Str(p) => .Some(p)
+                .Dyn(.Path(p)) => .Some(p)
+                _ => .None
+            }
+            if raw_opt is .Some(raw) {
+                let resolved = match world.resolve_import_path(from_id, raw.clone()) {
+                    .Ok(r) => r
+                    .Err(_) => raw
+                }
+                if world.get_file(resolved) is .Some(bytes) {
+                    c.fields[i] = ("source", .Bytes(library.BytesVal.new(move bytes)))
+                }
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn flw_hydrate_value(world: eval.EvalWorld, v: library.Value) -> library.Value {
+    match v.clone() {
+        .Content(c) => .Content(flw_hydrate_content(world, c))
+        .Array(items) => {
+            let out: Vec<library.Value> = Vec.with_capacity(items.len())
+            for it in items {
+                out.push(flw_hydrate_value(world.clone(), it.clone()))
+            }
+            .Array(move out)
+        }
+        .Dict(d) => {
+            let out: Vec<(str, library.Value)> = Vec.with_capacity(d.entries.len())
+            for pair in d.entries {
+                out.push((pair.0.clone(), flw_hydrate_value(world.clone(), pair.1.clone())))
+            }
+            .Dict(library.Dict { entries: move out })
+        }
+        .Styles(st) => .Styles(flw_hydrate_styles(world, st))
+        .Tiling(tb) => {
+            let t = tb.get()
+            match t.body {
+                .Some(b) => {
+                    t.body = .Some(Box.new(flw_hydrate_content(world, b.get())))
+                }
+                .None => {}
+            }
+            .Tiling(Box.new(move t))
+        }
+        other => other
+    }
+}
+
+priv fn flw_hydrate_styles(world: eval.EvalWorld, st: library.Styles) -> library.Styles {
+    let out: Vec<library.Style> = Vec.with_capacity(st.items.len())
+    for item in st.items {
+        match item.clone() {
+            .Property { elem, field, value, span } => {
+                out.push(.Property { elem, field, value: flw_hydrate_value(world.clone(), value), span })
+            }
+            other => out.push(other)
+        }
+    }
+    library.Styles { items: out }
+}
+
+priv fn flw_hydrate_style_chain(world: eval.EvalWorld, sc: realize.StyleChain) -> realize.StyleChain {
+    let out: Vec<library.Styles> = Vec.with_capacity(sc.links.len())
+    for link in sc.links {
+        out.push(flw_hydrate_styles(world.clone(), link))
+    }
+    realize.StyleChain { links: out, link_ids: sc.link_ids.clone() }
+}
+
+priv fn flw_hydrate_content(world: eval.EvalWorld, c_in: library.Content) -> library.Content {
+    let c = c_in.clone()
+    if c.elem == .ImageElem {
+        flw_hydrate_image_source(world.clone(), mut c)
+    }
+    let i: u64 = 0u64
+    while i < c.fields.len() {
+        let k = c.fields[i].0.clone()
+        let v = c.fields[i].1.clone()
+        c.fields[i] = (k, flw_hydrate_value(world.clone(), v))
+        i += 1u64
+    }
+    c
+}
+
+priv fn flw_hydrate_realized(world: eval.EvalWorld, r_in: realize.RealizeOutput) -> realize.RealizeOutput {
+    if world.files.is_empty() {
+        return r_in.clone()
+    }
+    let r = r_in.clone()
+    let i: u64 = 0u64
+    while i < r.pairs.len() {
+        let p = r.pairs[i].clone()
+        p.content = flw_hydrate_content(world.clone(), p.content)
+        p.styles = flw_hydrate_style_chain(world.clone(), p.styles)
+        r.pairs[i] = p
+        i += 1u64
+    }
+    r
+}
+
 priv fn flw_eval_measure_request(
     req: library.MeasureRequest,
     world: eval.EvalWorld,
@@ -3782,6 +4116,7 @@ priv fn flw_eval_measure_request(
     )
     match res {
         .Ok(realized) => {
+            let realized = flw_hydrate_realized(world.clone(), realized)
             let group: Vec<library.Content> = []
             let pieces: Vec<FlowPiece> = []
             let base_depth = styles.depth()
@@ -3952,7 +4287,8 @@ pub fn layout_document_with_world_full(
         }
         let info = realized.info.clone()
         let introspected = realized.introspected
-        let doc_res = layout_document_from_realized(content.clone(), realized, fonts)
+        let hydrated = flw_number_footnotes_realized(flw_hydrate_realized(world.clone(), realized))
+        let doc_res = layout_document_from_realized(flw_hydrate_content(world.clone(), content.clone()), hydrated, fonts)
         final_warnings = warnings
         final_delayed = delayed
         final_info = info
@@ -4232,7 +4568,102 @@ priv fn flw_collect_document_pieces(
         // Group consecutive realized inline pairs into a single paragraph-like
         // inline run so inline elements (raw, sub/super, strong/emph, etc.) are
         // not split into separate flow blocks.
-        let inline_group: Option<library.Content> = if is_inline_flow_content(pair.content.clone(), pair.styles.clone()) {
+        let pair_has_adj_fn = if pair.content.elem == .ParElem {
+            let la = pi + 1u64
+            while la < pairs.len() && pairs[la].content.elem == .TagElem {
+                la += 1u64
+            }
+            la < pairs.len() && pairs[la].content.elem == .FootnoteElem
+        } else {
+            false
+        }
+        let inline_group: Option<library.Content> = if pair_has_adj_fn {
+            let group: Vec<library.Content> = []
+            let base_styles = pair.styles.clone()
+            let base_depth = base_styles.depth()
+            let last_was_fn = false
+            while pi < pairs.len() {
+                let gp = pairs[pi].clone()
+                if gp.content.elem == .TagElem {
+                    // Look ahead across tags to see if another footnote or linebreak-par continues this paragraph.
+                    let la = pi + 1u64
+                    while la < pairs.len() && pairs[la].content.elem == .TagElem {
+                        la += 1u64
+                    }
+                    let cont = if la < pairs.len() {
+                        let nxt = pairs[la].content.elem
+                        nxt == .FootnoteElem || (last_was_fn && nxt == .ParElem)
+                    } else {
+                        false
+                    }
+                    if cont {
+                        pi += 1u64
+                        continue
+                    } else {
+                        break
+                    }
+                }
+                if gp.content.elem == .ParElem {
+                    let body = match gp.content.field("body") {
+                        .Some(.Content(b)) => b
+                        _ => library.Content.empty()
+                    }
+                    let starts_lb = body.elem == .LinebreakElem || match body.to_sequence_children() {
+                        .Some(ch) => !ch.is_empty() && match ch[0] {
+                            .Content(c0) => c0.elem == .LinebreakElem
+                            _ => false
+                        }
+                        .None => false
+                    }
+                    if last_was_fn && !starts_lb {
+                        group.push(library.Content.space())
+                    }
+                    let pstyles = inherit_par_justify(gp.styles.clone(), base_styles.clone())
+                    let delta = pstyles.suffix(base_depth)
+                    match body.to_sequence_children() {
+                        .Some(items) => {
+                            for it in move items {
+                                match move it {
+                                    .Content(ch) => {
+                                        if delta.is_empty() {
+                                            group.push(move ch)
+                                        } else {
+                                            group.push(library.Content.styled(move ch, delta.clone()))
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        .None => {
+                            if delta.is_empty() {
+                                group.push(body)
+                            } else {
+                                group.push(library.Content.styled(body, move delta))
+                            }
+                        }
+                    }
+                    last_was_fn = false
+                    pi += 1u64
+                } else if gp.content.elem == .FootnoteElem {
+                    let pstyles = inherit_par_justify(gp.styles.clone(), base_styles.clone())
+                    let delta = pstyles.suffix(base_depth)
+                    if delta.is_empty() {
+                        group.push(gp.content.clone())
+                    } else {
+                        group.push(library.Content.styled(gp.content.clone(), move delta))
+                    }
+                    last_was_fn = true
+                    pi += 1u64
+                } else {
+                    break
+                }
+            }
+            .Some(library.Content.styled(library.Content.sequence(move group), {
+                let b0 = default_root_chain()
+                base_styles.suffix(b0.depth())
+            }))
+        } else if is_inline_flow_content(pair.content.clone(), pair.styles.clone()) {
             let group: Vec<library.Content> = []
             let base_styles = default_root_chain()
             let base_depth = base_styles.depth()
@@ -4500,6 +4931,7 @@ priv fn layout_document_from_realized(
     let flw_in_sticky_run = false
     let flw_sticky_group_disabled = false
     let flw_prev_was_par = false
+    let page_footnotes: Vec<library.Content> = []
 
     let flw_orig_len = pieces.len()
     let flw_i: u64 = 0u64
@@ -4642,10 +5074,11 @@ priv fn layout_document_from_realized(
                     page_used_h = last_cf_w.size.y
                 }
                 done_col_frames.push((col, move last_cf_w))
-                let (pframe, next_ln) = flw_assemble_page_ln(
+                let (pframe, next_ln) = flw_assemble_page_fn(
                     std.mem.replace(mut done_col_frames, []),
                     std.mem.replace(mut top_floats, []),
                     std.mem.replace(mut bottom_floats, []),
+                    std.mem.replace(mut page_footnotes, []),
                     active_cfg.clone(),
                     area_w,
                     area_h,
@@ -4981,10 +5414,11 @@ priv fn layout_document_from_realized(
                 }
                 done_col_frames.push((col, move last_cf_w))
             }
-            let (pframe, next_ln) = flw_assemble_page_ln(
+            let (pframe, next_ln) = flw_assemble_page_fn(
                 std.mem.replace(mut done_col_frames, []),
                 std.mem.replace(mut top_floats, []),
                 std.mem.replace(mut bottom_floats, []),
+                std.mem.replace(mut page_footnotes, []),
                 active_cfg.clone(),
                 area_w,
                 area_h,
@@ -5142,6 +5576,11 @@ priv fn layout_document_from_realized(
                     .Some(cf_chunk) => {
                         if bfirst && !at_top {
                             flw_push_piece_before(mut cur_col_items, p.clone())
+        if !p.flw_footnotes.is_empty() {
+            for fn_c in p.flw_footnotes.clone() {
+                flw_push_footnote_nested(mut page_footnotes, fn_c)
+            }
+        }
                         }
                         let ch_h = cf_chunk.size.y
                         let syn_idx = pieces.len()
@@ -5187,10 +5626,11 @@ priv fn layout_document_from_realized(
                     if col + 1u64 < c_cols {
                         col += 1u64
                     } else {
-                        let (pframe, next_ln) = flw_assemble_page_ln(
+                        let (pframe, next_ln) = flw_assemble_page_fn(
                             std.mem.replace(mut done_col_frames, []),
                             std.mem.replace(mut top_floats, []),
                             std.mem.replace(mut bottom_floats, []),
+                            std.mem.replace(mut page_footnotes, []),
                             active_cfg.clone(),
                             c_area_w,
                             c_area_h,
@@ -5408,10 +5848,11 @@ priv fn layout_document_from_realized(
                     }
                 }
             } else {
-                let (pframe, next_ln) = flw_assemble_page_ln(
+                let (pframe, next_ln) = flw_assemble_page_fn(
                     std.mem.replace(mut done_col_frames, []),
                     std.mem.replace(mut top_floats, []),
                     std.mem.replace(mut bottom_floats, []),
+                    std.mem.replace(mut page_footnotes, []),
                     active_cfg.clone(),
                     area_w,
                     area_h,
@@ -5518,6 +5959,11 @@ priv fn layout_document_from_realized(
             flw_prev_was_par = false
         }
         flw_push_piece_before(mut cur_col_items, p.clone())
+        if !p.flw_footnotes.is_empty() {
+            for fn_c in p.flw_footnotes.clone() {
+                flw_push_footnote_nested(mut page_footnotes, fn_c)
+            }
+        }
         if p.fr_box is .Some(_) {
             cur_col_items.push(.FrBox(i, p.fr))
         } else {
@@ -5585,10 +6031,11 @@ priv fn layout_document_from_realized(
             }
             done_col_frames.push((col, move last_cf_w))
         }
-        let (pframe, next_ln) = flw_assemble_page_ln(
+        let (pframe, next_ln) = flw_assemble_page_fn(
             done_col_frames,
             top_floats,
             bottom_floats,
+            page_footnotes,
             active_cfg.clone(),
             area_w,
             area_h,
@@ -5961,6 +6408,46 @@ priv fn flw_assemble_page_ln(
     line_num_in: u64,
     book: FontBook,
 ) -> (frame.Page, u64) {
+    flw_assemble_page_fn(
+        done_col_frames,
+        top_floats,
+        bottom_floats,
+        [],
+        cfg,
+        area_w,
+        area_h,
+        col_w,
+        gutter_use,
+        cols,
+        used_h,
+        used_w,
+        bg_frame,
+        fg_frame,
+        page_num,
+        line_num_in,
+        book,
+    )
+}
+
+priv fn flw_assemble_page_fn(
+    done_col_frames: Vec<(u64, frame.Frame)>,
+    top_floats: Vec<FlwFloatItem>,
+    bottom_floats: Vec<FlwFloatItem>,
+    footnotes: Vec<library.Content>,
+    cfg: PageConfig,
+    area_w: library.Abs,
+    area_h: library.Abs,
+    col_w: library.Abs,
+    gutter_use: library.Abs,
+    cols: u64,
+    used_h: library.Abs,
+    used_w: library.Abs,
+    bg_frame: Option<frame.Frame>,
+    fg_frame: Option<frame.Frame>,
+    page_num: u64,
+    line_num_in: u64,
+    book: FontBook,
+) -> (frame.Page, u64) {
     let line_num = line_num_in
     let current = frame.Frame.new(frame.Size.new(cfg.width, if cfg.height_auto { library.Abs.zero() } else { cfg.height }))
     let body_y = library.Abs.zero()
@@ -6082,6 +6569,26 @@ priv fn flw_assemble_page_ln(
         let ff = fl.frame.clone()
         current.push_frame(frame.Point.new(fx, by.add(dy)), move ff)
         by = by.add(fh)
+    }
+    match flw_layout_footnote_area(footnotes, cfg.clone(), eff_area_w, book.clone()) {
+        .Some((fn_frame, fn_clr)) => {
+            let fn_h = fn_frame.size.y
+            let fn_y = if cfg.height_auto {
+                let y0 = body_y.add(eff_used_h).add(fn_clr)
+                final_used_h = y0.add(fn_h).add(bot_total)
+                y0
+            } else {
+                abs_sub_clamp(eff_area_h, bot_total.add(fn_h))
+            }
+            for te in move fn_frame.tag_entries {
+                current.tag_entries.push(move te)
+            }
+            for entry in move fn_frame.items {
+                let pt = entry.0.add(frame.Point.new(library.Abs.zero(), fn_y))
+                current.items.push((pt, move entry.1))
+            }
+        }
+        .None => {}
     }
     (finalize_page(current, cfg, final_used_h, eff_used_w, bg_frame, fg_frame, page_num, book), line_num)
 }
@@ -6263,6 +6770,14 @@ priv fn finalize_page(
     let supplement = library.Content.text(localized_page_supplement(lang))
     let page = frame.Page.with_supplement(move out, cfg.fill.clone(), number, move supplement, cfg.numbering.clone())
     page.fill_none = cfg.fill_none
+    match cfg.fill.clone() {
+        .Some(p) => {
+            if p is .Tiling(_) {
+                page.tiling_fill = shp_resolve_tiling_frame(p, cfg.styles.clone(), book)
+            }
+        }
+        .None => {}
+    }
     page
 }
 

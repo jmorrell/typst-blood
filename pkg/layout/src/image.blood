@@ -935,3 +935,166 @@ test "image base64 data url" {
     assert img_base64_encode(b3.view_of()) == "TQ=="
     assert img_data_url(.Png, b.view_of()) == "data:image/png;base64,TWFu"
 }
+
+priv fn img_format_from_str(s: str) -> Option<ImageFormat> {
+    let low = s.clone()
+    if low == "png" || low == "PNG" {
+        .Some(.Png)
+    } else if low == "jpg" || low == "jpeg" || low == "JPG" || low == "JPEG" {
+        .Some(.Jpg)
+    } else if low == "gif" || low == "GIF" {
+        .Some(.Gif)
+    } else if low == "webp" || low == "WEBP" {
+        .Some(.Webp)
+    } else if low == "svg" || low == "SVG" {
+        .Some(.Svg)
+    } else if low == "pdf" || low == "PDF" {
+        .Some(.Pdf)
+    } else {
+        .None
+    }
+}
+
+priv fn img_format_tag(f: ImageFormat) -> u8 {
+    match f {
+        .Png => 0u8
+        .Jpg => 1u8
+        .Gif => 2u8
+        .Webp => 3u8
+        .Svg => 4u8
+        .Pdf => 5u8
+    }
+}
+
+priv fn img_parse_format_hint(v: Option<library.Value>) -> Option<ImageFormat> {
+    match v {
+        .Some(.Str(s)) => img_format_from_str(s)
+        .Some(.Dict(d)) => match d.get("encoding") {
+            .Some(.Str(s)) => img_format_from_str(s)
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn img_parse_scaling(v: Option<library.Value>) -> u8 {
+    match v {
+        .Some(.Str(s)) => {
+            if s == "smooth" { 1u8 }
+            else if s == "pixelated" { 2u8 }
+            else { 0u8 }
+        }
+        _ => 0u8
+    }
+}
+
+priv fn img_parse_fit(v: Option<library.Value>) -> ImageFitMode {
+    match v {
+        .Some(.Str(s)) => ImageFitMode.from_str(s) ?? .Cover
+        _ => .Cover
+    }
+}
+
+priv fn img_rect_curve(sz: frame.Size) -> frame.Curve {
+    let w = sz.x
+    let h = sz.y
+    let z = library.Abs.zero()
+    frame.Curve.new([
+        .Move(frame.Point.new(z, z))
+        .Line(frame.Point.new(w, z))
+        .Line(frame.Point.new(w, h))
+        .Line(frame.Point.new(z, h))
+        .Close
+    ])
+}
+
+/// Lay out an `image(...)` element whose `source` has been hydrated to `Value.Bytes`.
+pub fn layout_image_elem(
+    content: library.Content,
+    styles: realize.StyleChain,
+    regions: Regions,
+) -> Result<frame.Frame, library.SourceError> {
+    let data: Vec<u8> = match content.field("source") {
+        .Some(.Bytes(bv)) => bv.data.clone()
+        _ => {
+            return .Ok(frame.Frame.zero())
+        }
+    }
+    if data.is_empty() {
+        return .Err(library.SourceError.single(library.err_at(content.span, "failed to decode image (empty data)")))
+    }
+    let fmt_v = cv(content.clone(), styles.clone(), "format")
+    let fmt_hint = img_parse_format_hint(fmt_v.clone())
+    match fmt_v {
+        .Some(.Dict(d)) => {
+            if d.get("encoding") is .Some(_) {
+                let w_ok = match d.get("width") { .Some(.Int(n)) => n > 0, _ => false }
+                let h_ok = match d.get("height") { .Some(.Int(n)) => n > 0, _ => false }
+                if !w_ok || !h_ok {
+                    return .Err(library.SourceError.single(library.err_at(content.span, "failed to decode image (invalid pixel dimensions)")))
+                }
+            }
+        }
+        _ => {}
+    }
+    let info = match img_decode_info(data.view_of(), fmt_hint) {
+        .Some(i) => i
+        .None => return .Err(library.SourceError.single(library.err_at(content.span, "failed to decode image")))
+    }
+    let fs = resolve_font_size(styles.clone())
+    let rw = regions.size.x
+    let rh = regions.size.y
+    let w_v = cv(content.clone(), styles.clone(), "width")
+    let h_v = cv(content.clone(), styles.clone(), "height")
+    let forced_w: Option<library.Abs> = match w_v {
+        .Some(.Auto) | .Some(.None) | .None => .None
+        .Some(v) => val_abs(v, rw, fs)
+    }
+    let forced_h: Option<library.Abs> = match h_v {
+        .Some(.Auto) | .Some(.None) | .None => .None
+        .Some(v) => val_abs(v, rh, fs)
+    }
+    let eff_w = forced_w ?? rw
+    let eff_h = forced_h ?? rh
+    let img_rgn = Regions.new(
+        frame.Size.new(eff_w, eff_h),
+        regions.full,
+        forced_w is .Some(_),
+        forced_h is .Some(_),
+    )
+    let fit = img_parse_fit(cv(content.clone(), styles.clone(), "fit"))
+    let scaling = img_parse_scaling(cv(content.clone(), styles.clone(), "scaling"))
+    let alt: Option<str> = match cv(content.clone(), styles.clone(), "alt") {
+        .Some(.Str(s)) => .Some(s)
+        _ => .None
+    }
+    let placement = compute_image_placement(info, img_rgn, fit)
+    let target = placement.target
+    let fitted = placement.fitted
+    let offset = placement.offset
+    if target.x.to_pt() <= 0.0 || target.y.to_pt() <= 0.0 {
+        return .Ok(frame.Frame.new(frame.Size.new(
+            library.Abs.pt(std.f64.max(0.0, target.x.to_pt())),
+            library.Abs.pt(std.f64.max(0.0, target.y.to_pt())),
+        )))
+    }
+    let img_item = frame.ImageItem.new(
+        move data,
+        info.format.mime(),
+        fitted,
+        scaling,
+        img_format_tag(info.format),
+        move alt,
+    )
+    let out = frame.Frame.new(target)
+    out.baseline = .Some(target.y)
+    if placement.needs_clip {
+        let inner = frame.Frame.new(target)
+        inner.push_image(offset, move img_item)
+        let clip = img_rect_curve(target)
+        out.items.push((frame.Point.zero(), .Group(frame.GroupItem.new(move inner, frame.Transform.identity(), .Some(move clip)))))
+    } else {
+        out.push_image(offset, move img_item)
+    }
+    .Ok(out)
+}
