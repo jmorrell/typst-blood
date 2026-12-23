@@ -1,0 +1,3222 @@
+namespace library
+
+// ---------------------------------------------------------------------------
+// Shared argument / cast / error helpers
+// ---------------------------------------------------------------------------
+
+priv fn prim_err(span: syntax.Span, move msg: str) -> SourceError {
+    SourceError.single(err_at(span, move msg))
+}
+
+priv fn prim_err_hints(span: syntax.Span, move msg: str, move hints: Vec<str>) -> SourceError {
+    SourceError.single(err_with_hints(span, move msg, move hints))
+}
+
+priv fn prim_wrong(span: syntax.Span, expected: str, found: Value) -> SourceError {
+    prim_err(span, "expected $expected, found ${type_long_name(found.ty())}")
+}
+
+priv fn prim_take_idx(mut args: Args, idx: u64) -> Arg {
+    let item = args.items[idx].clone()
+    let last = args.items.len() - 1
+    let j = idx
+    while j < last {
+        let next = args.items[j + 1].clone()
+        args.items[j] = next
+        j += 1
+    }
+    let _ = try args.items.pop()
+    item
+}
+
+priv fn prim_take_pos(mut args: Args) -> Option<Arg> {
+    for i in 0..args.items.len() {
+        if args.items[i].name is .None {
+            return .Some(prim_take_idx(mut args, i))
+        }
+    }
+    .None
+}
+
+priv fn prim_take_pos_all(mut args: Args) -> Vec<Arg> {
+    let out: Vec<Arg> = []
+    while true {
+        let next = prim_take_pos(mut args)
+        match next {
+            .Some(a) => out.push(a),
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn prim_take_named(mut args: Args, name: str) -> Option<Arg> {
+    let found: Option<Arg> = .None
+    let i: u64 = 0
+    while i < args.items.len() {
+        let matched = match args.items[i].name {
+            .Some(n) => n == name
+            .None => false
+        }
+        if matched {
+            let idx = i
+            found = .Some(prim_take_idx(mut args, idx))
+        } else {
+            i += 1
+        }
+    }
+    found
+}
+
+priv fn prim_has_named(args: Args, name: str) -> bool {
+    for item in args.items {
+        match item.name {
+            .Some(n) if n == name => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn prim_has_effective_named(args: Args, name: str) -> bool {
+    let found = false
+    for item in args.items {
+        match item.name {
+            .Some(n) if n == name => {
+                if item.value is .None {
+                    // `none` casts to a missing Option parameter.
+                } else {
+                    found = true
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+priv fn prim_expect_pos(mut args: Args, what: str) -> Result<Arg, SourceError> {
+    let call_span = args.span
+    match prim_take_pos(mut args) {
+        .Some(a) => .Ok(a),
+        .None => .Err(prim_err(call_span, "missing argument: $what")),
+    }
+}
+
+priv fn prim_find_arg(mut args: Args, name: str) -> Option<Arg> {
+    match prim_take_named(mut args, name) {
+        .Some(a) => .Some(a),
+        .None => prim_take_pos(mut args),
+    }
+}
+
+priv fn prim_finish(args: Args) -> Result<(), SourceError> {
+    match args.finish() {
+        .Ok(_) => .Ok(()),
+        .Err(d) => .Err(SourceError.single(d)),
+    }
+}
+
+/// Named argument that preserves an explicit `none` as a present value.
+priv fn prim_named_value(mut args: Args, name: str) -> Option<Value> {
+    match prim_take_named(mut args, name) {
+        .Some(a) => .Some(a.value.clone()),
+        .None => .None,
+    }
+}
+
+priv fn prim_parse_endian(a: Arg) -> Result<str, SourceError> {
+    match a.value {
+        .Str(s) => {
+            if s == "big" || s == "little" {
+                .Ok(s.clone())
+            } else {
+                .Err(prim_err(a.span, "expected \"big\" or \"little\""))
+            }
+        }
+        other => .Err(prim_err(
+            a.span,
+            "expected \"big\" or \"little\", found ${type_long_name(other.ty())}",
+        )),
+    }
+}
+
+/// Named argument with type `Option<Value>`: an explicit `none` means absent.
+priv fn prim_named_opt_value(mut args: Args, name: str) -> Option<Value> {
+    match prim_take_named(mut args, name) {
+        .Some(a) => match a.value {
+            .None => .None
+            other => .Some(other.clone())
+        },
+        .None => .None,
+    }
+}
+
+priv fn prim_as_i64(v: Value, span: syntax.Span) -> Result<i64, SourceError> {
+    match v {
+        .Int(n) => .Ok(n),
+        other => .Err(prim_wrong(span, "integer", other)),
+    }
+}
+
+priv fn prim_as_bool(v: Value, span: syntax.Span) -> Result<bool, SourceError> {
+    match v {
+        .Bool(b) => .Ok(b),
+        other => .Err(prim_wrong(span, "boolean", other)),
+    }
+}
+
+priv fn prim_as_f64(v: Value, span: syntax.Span) -> Result<f64, SourceError> {
+    match v {
+        .Float(f) => .Ok(f),
+        .Int(i) => .Ok(i.to_f64()),
+        other => .Err(prim_wrong(span, "float", other)),
+    }
+}
+
+priv fn prim_as_str(v: Value, span: syntax.Span) -> Result<str, SourceError> {
+    match v {
+        .Str(s) => .Ok(s.clone()),
+        .Symbol(sym) => .Ok(sym.get() ?? ""),
+        other => .Err(prim_wrong(span, "string", other)),
+    }
+}
+
+priv fn prim_as_u8(v: Value, span: syntax.Span) -> Result<u8, SourceError> {
+    match v {
+        .Int(n) => {
+            if n < 0 {
+                .Err(prim_err(span, "number must be at least zero"))
+            } else if n > 255 {
+                .Err(prim_err(span, "number too large"))
+            } else {
+                .Ok(n.to_u8())
+            }
+        }
+        other => .Err(prim_wrong(span, "integer", other)),
+    }
+}
+
+priv fn prim_as_u16(v: Value, span: syntax.Span) -> Result<u16, SourceError> {
+    match v {
+        .Int(n) => {
+            if n < 0 {
+                .Err(prim_err(span, "number must be at least zero"))
+            } else if n > 65535 {
+                .Err(prim_err(span, "number too large"))
+            } else {
+                .Ok(n.to_u16())
+            }
+        }
+        other => .Err(prim_wrong(span, "integer", other)),
+    }
+}
+
+priv fn prim_as_u32(v: Value, span: syntax.Span) -> Result<u32, SourceError> {
+    match v {
+        .Int(n) => {
+            if n < 0 {
+                .Err(prim_err(span, "number must be at least zero"))
+            } else if n > 4294967295 {
+                .Err(prim_err(span, "number too large"))
+            } else {
+                .Ok(n.to_u32())
+            }
+        }
+        other => .Err(prim_wrong(span, "integer", other)),
+    }
+}
+
+priv fn prim_as_i32(v: Value, span: syntax.Span) -> Result<i32, SourceError> {
+    match v {
+        .Int(n) => {
+            if n < -2147483648 || n > 2147483647 {
+                .Err(prim_err(span, "number too large"))
+            } else {
+                .Ok(n.to_i32())
+            }
+        }
+        other => .Err(prim_wrong(span, "integer", other)),
+    }
+}
+
+priv fn prim_as_u64(v: Value, span: syntax.Span) -> Result<u64, SourceError> {
+    match v {
+        .Int(n) => {
+            if n < 0 {
+                .Err(prim_err(span, "number must be at least zero"))
+            } else {
+                .Ok(n.to_u64())
+            }
+        }
+        other => .Err(prim_wrong(span, "integer", other)),
+    }
+}
+
+priv fn prim_as_positive_size(v: Value, span: syntax.Span) -> Result<u64, SourceError> {
+    match v {
+        .Int(n) => {
+            if n <= 0 {
+                .Err(prim_err(span, "number must be positive"))
+            } else {
+                .Ok(n.to_u64())
+            }
+        }
+        other => .Err(prim_wrong(span, "integer", other)),
+    }
+}
+
+priv fn prim_as_nonzero_i64(v: Value, span: syntax.Span) -> Result<i64, SourceError> {
+    match v {
+        .Int(n) => {
+            if n == 0 {
+                .Err(prim_err(span, "number must not be zero"))
+            } else {
+                .Ok(n)
+            }
+        }
+        other => .Err(prim_wrong(span, "integer", other)),
+    }
+}
+
+priv fn prim_checked_add_i64(a: i64, b: i64) -> Option<i64> {
+    match (try std.i64.checked_add(a, b)) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn prim_as_array(v: Value, span: syntax.Span) -> Result<Vec<Value>, SourceError> {
+    match v {
+        .Array(items) => .Ok(items.clone()),
+        other => .Err(prim_wrong(span, "array", other)),
+    }
+}
+
+priv fn prim_as_dict(v: Value, span: syntax.Span) -> Result<Dict, SourceError> {
+    match v {
+        .Dict(d) => .Ok(d.clone()),
+        other => .Err(prim_wrong(span, "dictionary", other)),
+    }
+}
+
+priv fn prim_as_bytes(v: Value, span: syntax.Span) -> Result<BytesVal, SourceError> {
+    match v {
+        .Bytes(b) => .Ok(b.clone()),
+        other => .Err(prim_wrong(span, "bytes", other)),
+    }
+}
+
+priv fn prim_as_datetime(v: Value, span: syntax.Span) -> Result<Datetime, SourceError> {
+    match v {
+        .Datetime(dt) => .Ok(dt),
+        other => .Err(prim_wrong(span, "datetime", other)),
+    }
+}
+
+priv fn prim_as_duration(v: Value, span: syntax.Span) -> Result<Duration, SourceError> {
+    match v {
+        .Duration(d) => .Ok(d),
+        other => .Err(prim_wrong(span, "duration", other)),
+    }
+}
+
+priv fn prim_as_version(v: Value, span: syntax.Span) -> Result<Version, SourceError> {
+    match v {
+        .Version(ver) => .Ok(ver.clone()),
+        other => .Err(prim_wrong(span, "version", other)),
+    }
+}
+
+priv fn prim_as_args(v: Value, span: syntax.Span) -> Result<Args, SourceError> {
+    match v {
+        .Args(b) => .Ok(b.get()),
+        other => .Err(prim_wrong(span, "arguments", other)),
+    }
+}
+
+priv fn prim_as_symbol(v: Value, span: syntax.Span) -> Result<Symbol, SourceError> {
+    match v {
+        .Symbol(s) => .Ok(s.clone()),
+        other => .Err(prim_wrong(span, "symbol", other)),
+    }
+}
+
+priv fn prim_type_constructor(t: TypeId) -> Option<NativeFuncId> {
+    match t {
+        .Arguments => .Some(.Fn_Args_construct)
+        .Array => .Some(.Fn_Array_construct)
+        .Bytes => .Some(.Fn_Bytes_construct)
+        .Datetime => .Some(.Fn_Datetime_construct)
+        .Decimal => .Some(.Fn_Decimal_construct)
+        .Dictionary => .Some(.Fn_Dict_construct)
+        .Duration => .Some(.Fn_Duration_construct)
+        .Float => .Some(.Fn_f64_construct)
+        .Int => .Some(.Fn_i64_construct)
+        .Label => .Some(.Fn_Label_construct)
+        .Path => .Some(.Fn_RootedPath_construct)
+        .Selector => .Some(.Fn_Selector_construct)
+        .Str => .Some(.Fn_Str_construct)
+        .Regex => .Some(.Fn_Regex_construct)
+        .Symbol => .Some(.Fn_Symbol_construct)
+        .TypeTy => .Some(.Fn_Type_construct)
+        .Version => .Some(.Fn_Version_construct)
+        .Counter => .Some(.Fn_Counter_construct)
+        .State => .Some(.Fn_State_construct)
+        _ => .None,
+    }
+}
+
+priv fn prim_as_func(v: Value, span: syntax.Span) -> Result<Func, SourceError> {
+    match v {
+        .Func(f) => .Ok(f.clone()),
+        .Type(t) => match prim_type_constructor(t) {
+            .Some(id) => .Ok(.Native(id)),
+            .None => .Err(prim_err(span, "type ${type_long_name(t)} does not have a constructor")),
+        }
+        other => .Err(prim_wrong(span, "function", other)),
+    }
+}
+
+priv fn prim_as_content(v: Value, span: syntax.Span) -> Result<Content, SourceError> {
+    match v {
+        .Content(c) => .Ok(c.clone()),
+        .None => .Ok(Content.empty()),
+        .Str(s) => .Ok(Content.text(s.clone())),
+        .Symbol(sym) => .Ok(Content.symbol_elem(sym.get() ?? "")),
+        other => .Err(prim_wrong(span, "content", other)),
+    }
+}
+
+priv fn prim_as_selector(v: Value, span: syntax.Span) -> Result<Selector, SourceError> {
+    match v {
+        .Dyn(.Selector(sb)) => .Ok(sb.get()),
+        other => .Err(prim_wrong(span, "selector", other)),
+    }
+}
+
+/// Resolve a method receiver either from `target` or from the first positional arg.
+priv fn prim_recv(target: Option<Value>, mut args: Args) -> Result<Value, SourceError> {
+    match target {
+        .Some(v) => .Ok(v.clone()),
+        .None => {
+            let a = prim_expect_pos(mut args, "self")?
+            .Ok(a.value.clone())
+        }
+    }
+}
+
+priv fn prim_recv_i64(target: Option<Value>, mut args: Args, span: syntax.Span) -> Result<i64, SourceError> {
+    let v = prim_recv(target, mut args)?
+    prim_as_i64(v, span)
+}
+
+priv fn prim_recv_f64(target: Option<Value>, mut args: Args, span: syntax.Span) -> Result<f64, SourceError> {
+    let v = prim_recv(target, mut args)?
+    prim_as_f64(v, span)
+}
+
+priv fn prim_recv_str(target: Option<Value>, mut args: Args, span: syntax.Span) -> Result<str, SourceError> {
+    let v = prim_recv(target, mut args)?
+    prim_as_str(v, span)
+}
+
+priv fn prim_recv_bool(target: Option<Value>, mut args: Args, span: syntax.Span) -> Result<bool, SourceError> {
+    let v = prim_recv(target, mut args)?
+    prim_as_bool(v, span)
+}
+
+priv fn prim_recv_array(target: Option<Value>, mut args: Args, span: syntax.Span) -> Result<Vec<Value>, SourceError> {
+    let v = prim_recv(target, mut args)?
+    prim_as_array(v, span)
+}
+
+priv fn prim_recv_dict(target: Option<Value>, mut args: Args, span: syntax.Span) -> Result<Dict, SourceError> {
+    let v = prim_recv(target, mut args)?
+    prim_as_dict(v, span)
+}
+
+priv fn prim_recv_bytes(target: Option<Value>, mut args: Args, span: syntax.Span) -> Result<BytesVal, SourceError> {
+    let v = prim_recv(target, mut args)?
+    prim_as_bytes(v, span)
+}
+
+priv fn prim_recv_datetime(target: Option<Value>, mut args: Args, span: syntax.Span) -> Result<Datetime, SourceError> {
+    let v = prim_recv(target, mut args)?
+    prim_as_datetime(v, span)
+}
+
+priv fn prim_recv_duration(target: Option<Value>, mut args: Args, span: syntax.Span) -> Result<Duration, SourceError> {
+    let v = prim_recv(target, mut args)?
+    prim_as_duration(v, span)
+}
+
+priv fn prim_recv_version(target: Option<Value>, mut args: Args, span: syntax.Span) -> Result<Version, SourceError> {
+    let v = prim_recv(target, mut args)?
+    prim_as_version(v, span)
+}
+
+priv fn prim_recv_args(target: Option<Value>, mut args: Args, span: syntax.Span) -> Result<Args, SourceError> {
+    let v = prim_recv(target, mut args)?
+    prim_as_args(v, span)
+}
+
+priv fn prim_recv_func(target: Option<Value>, mut args: Args, span: syntax.Span) -> Result<Func, SourceError> {
+    let v = prim_recv(target, mut args)?
+    prim_as_func(v, span)
+}
+
+priv fn prim_recv_content(target: Option<Value>, mut args: Args, span: syntax.Span) -> Result<Content, SourceError> {
+    let v = prim_recv(target, mut args)?
+    prim_as_content(v, span)
+}
+
+priv fn prim_recv_symbol(target: Option<Value>, mut args: Args, span: syntax.Span) -> Result<Symbol, SourceError> {
+    let v = prim_recv(target, mut args)?
+    prim_as_symbol(v, span)
+}
+
+priv fn prim_recv_selector(target: Option<Value>, mut args: Args, span: syntax.Span) -> Result<Selector, SourceError> {
+    let v = prim_recv(target, mut args)?
+    prim_selector_from_value(v, span)
+}
+
+// ---------------------------------------------------------------------------
+// Decimal conversion helpers (matching rust_decimal behavior)
+// ---------------------------------------------------------------------------
+
+priv fn prim_dec_mul_small(lo: u64, hi: u64, m: u64) -> (u64, u64, bool) {
+    let (rlo, rhi, ovf) = u128_mul_u64(lo, hi, m)
+    if ovf || rhi > 0xFFFF_FFFFu64 {
+        (0u64, 0u64, true)
+    } else {
+        (rlo, rhi, false)
+    }
+}
+
+priv fn prim_dec_div_small(lo: u64, hi: u64, d: u64) -> (u64, u64, u64) {
+    u128_div_u64(lo, hi, d)
+}
+
+@overflow(wrap)
+priv fn prim_dec_shift_left(lo: u64, hi: u64) -> (u64, u64) {
+    let new_lo = lo << 1
+    let new_hi = (hi << 1) | (lo >> 63)
+    (new_lo, new_hi)
+}
+
+priv fn prim_dec_shift_right(lo: u64, hi: u64) -> (u64, u64) {
+    let carry = hi & 1u64
+    let new_lo = (lo >> 1) | (carry << 63)
+    let new_hi = hi >> 1
+    (new_lo, new_hi)
+}
+
+@overflow(wrap)
+priv fn prim_dec_add_one(lo: u64, hi: u64) -> (u64, u64) {
+    let new_lo = lo + 1u64
+    let carry: u64 = if new_lo == 0u64 { 1u64 } else { 0u64 }
+    let new_hi = (hi + carry) & 0xFFFF_FFFFu64
+    (new_lo, new_hi)
+}
+
+/// Exact decimal conversion of an f64 matching `rust_decimal::Decimal::from_f64_retain`.
+priv fn prim_dec_from_f64(n: f64) -> Option<Decimal> {
+    if !n.is_finite() {
+        return .None
+    }
+    let raw: u64 = std.f64.to_bits(n)
+    let positive = (raw >> 63) == 0u64
+    let biased: i64 = ((raw >> 52) & 0x7FFu64).to_i64()
+    let mantissa: u64 = raw & 0x000F_FFFF_FFFF_FFFFu64
+    if biased == 0 && mantissa == 0 {
+        let neg = !positive
+        return .Some(Decimal { lo: 0u64, hi: 0u64, neg, scale: 0u8 })
+    }
+    let exp2: i64 = biased - 1023
+    let lo_start: u64 = if biased == 0 {
+        mantissa
+    } else {
+        mantissa | (1u64 << 52)
+    }
+    let exp2_final = if biased == 0 { exp2 + 1 - 52 } else { exp2 - 52 }
+
+    let lo: u64 = lo_start
+    let hi: u64 = 0u64
+    let exponent5: i64 = -exp2_final
+    let exponent10: i64 = exp2_final
+
+    let cur_lo: u64 = lo
+    let cur_hi: u64 = hi
+    let e5: i64 = exponent5
+    let e10: i64 = exponent10
+
+    while e5 > 0 {
+        if (cur_lo & 1u64) == 0u64 {
+            e10 += 1
+            e5 -= 1
+            let (nlo, nhi) = prim_dec_shift_right(cur_lo, cur_hi)
+            cur_lo = nlo
+            cur_hi = nhi
+        } else {
+            e5 -= 1
+            let (mlo, mhi, ovf) = prim_dec_mul_small(cur_lo, cur_hi, 5u64)
+            if !ovf {
+                cur_lo = mlo
+                cur_hi = mhi
+            } else {
+                e10 += 1
+                let (nlo, nhi) = prim_dec_shift_right(cur_lo, cur_hi)
+                cur_lo = nlo
+                cur_hi = nhi
+            }
+        }
+    }
+
+    while e5 < 0 {
+        if (cur_hi & 0x8000_0000u64) == 0u64 {
+            e10 -= 1
+            e5 += 1
+            let (nlo, nhi) = prim_dec_shift_left(cur_lo, cur_hi)
+            cur_lo = nlo
+            cur_hi = nhi
+        } else if e10 * 2 > -e5 {
+            return .None
+        } else {
+            e5 += 1
+            let (qlo, qhi, _) = prim_dec_div_small(cur_lo, cur_hi, 5u64)
+            cur_lo = qlo
+            cur_hi = qhi
+        }
+    }
+
+    while e10 > 0 {
+        let (mlo, mhi, ovf) = prim_dec_mul_small(cur_lo, cur_hi, 10u64)
+        if ovf {
+            return .None
+        }
+        cur_lo = mlo
+        cur_hi = mhi
+        e10 -= 1
+    }
+
+    while e10 < -28 {
+        let (qlo, qhi, rem) = prim_dec_div_small(cur_lo, cur_hi, 10u64)
+        cur_lo = qlo
+        cur_hi = qhi
+        e10 += 1
+        if cur_lo == 0u64 && cur_hi == 0u64 {
+            e10 = 0
+        } else if rem >= 5u64 {
+            let (nlo, nhi) = prim_dec_add_one(cur_lo, cur_hi)
+            cur_lo = nlo
+            cur_hi = nhi
+        }
+    }
+
+    let scale = (-e10).to_u8()
+    let neg = !positive && !(cur_lo == 0u64 && cur_hi == 0u64)
+    .Some(Decimal { lo: cur_lo, hi: cur_hi, neg, scale })
+}
+
+priv fn prim_dec_to_f64(d: Decimal) -> Result<f64, str> {
+    let s = d.display()
+    match (try std.num.parse_f64(s)) {
+        .Ok(f) => .Ok(f),
+        .Err(_) => .Err("invalid float: ${d.display()}"),
+    }
+}
+
+priv fn prim_dec_to_i64(d: Decimal) -> Result<i64, str> {
+    let s = d.display()
+    let dot = s.find(".") ?? s.len()
+    let pre: str = s[0..dot].clone()
+    let parsed: Option<i64> = try std.num.parse_i64(pre)
+    match parsed {
+        .Some(n) => .Ok(n),
+        .None => .Err("number too large"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Integer string parsing (matching Rust from_str_radix error kinds)
+// ---------------------------------------------------------------------------
+
+priv fn prim_parse_int(s: str, base: i64, span: syntax.Span) -> Result<i64, SourceError> {
+    let radix: u64 = base.to_u64()
+    let negative = s.starts_with("-") || s.starts_with(MINUS_SIGN)
+    let start: u64 = if s.starts_with("-") {
+        1u64
+    } else if s.starts_with(MINUS_SIGN) {
+        3u64
+    } else {
+        0u64
+    }
+    let rest: str = s[start..].clone()
+    if rest.is_empty() {
+        return .Err(prim_err_hint_str(span, "string must not be empty"))
+    }
+    let idx: u64 = 0u64
+    if rest.byte(0) == '+' {
+        idx = 1u64
+    }
+    if idx >= rest.len() {
+        return .Err(prim_err_hint_str(span, "string must not be empty"))
+    }
+    let limit: u64 = if negative { 9223372036854775808u64 } else { 9223372036854775807u64 }
+    let mag: u64 = 0u64
+    let overflow = false
+    while idx < rest.len() {
+        let b = rest.byte(idx)
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'z' {
+            (b - 'a').to_u64() + 10u64
+        } else if b >= 'A' && b <= 'Z' {
+            (b - 'A').to_u64() + 10u64
+        } else {
+            return .Err(parse_digit_err(span, base))
+        }
+        if d >= radix {
+            return .Err(parse_digit_err(span, base))
+        }
+        if mag > (limit - d) / radix {
+            overflow = true
+            break
+        }
+        mag = mag * radix + d
+        idx += 1
+    }
+    if overflow {
+        if negative {
+            return .Err(prim_err_hints(
+                span,
+                "integer value is too small",
+                ["value does not fit into a signed 64-bit integer", "try using a floating point number"],
+            ))
+        } else {
+            return .Err(prim_err_hints(
+                span,
+                "integer value is too large",
+                ["value does not fit into a signed 64-bit integer", "try using a floating point number"],
+            ))
+        }
+    }
+    if negative {
+        if mag == 9223372036854775808u64 {
+            .Ok(std.i64.MIN)
+        } else {
+            .Ok(-(mag.to_i64()))
+        }
+    } else {
+        .Ok(mag.to_i64())
+    }
+}
+
+priv fn prim_err_hint_str(span: syntax.Span, move msg: str) -> SourceError {
+    prim_err(span, move msg)
+}
+
+priv fn parse_digit_err(span: syntax.Span, base: i64) -> SourceError {
+    if base == 10 {
+        prim_err(span, "string contains invalid digits")
+    } else {
+        prim_err(span, "string contains invalid digits for a base $base integer")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Datetime display formatting
+// ---------------------------------------------------------------------------
+
+priv fn dt_pad_number(move digits: str, width: u64, padding: str) -> str {
+    if padding == "none" || digits.len() >= width {
+        return digits
+    }
+    let missing = width - digits.len()
+    let out = std.text.Builder.new()
+    if padding == "space" {
+        for _ in 0..missing {
+            out.push_byte(' ')
+        }
+    } else {
+        for _ in 0..missing {
+            out.push_byte('0')
+        }
+    }
+    out.push_str(digits)
+    out.finish()
+}
+
+priv fn dt_fmt_u64(n: u64, width: u64, padding: str) -> str {
+    let raw = std.text.Builder.new()
+    raw.push_u64(n)
+    let s = raw.finish()
+    dt_pad_number(s, width, padding)
+}
+
+priv fn dt_month_name(m: u8, short: bool) -> str {
+    let names: [str] = [
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December",
+    ]
+    if m < 1u8 || m > 12u8 {
+        return ""
+    }
+    let full = names[(m - 1u8).to_u64()]
+    if short {
+        full[0u64..3u64].clone()
+    } else {
+        full.clone()
+    }
+}
+
+priv fn dt_weekday_name(wd: u8, short: bool) -> str {
+    let names: [str] = [
+        "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
+    ]
+    if wd < 1u8 || wd > 7u8 {
+        return ""
+    }
+    let full = names[(wd - 1u8).to_u64()]
+    if short {
+        full[0u64..3u64].clone()
+    } else {
+        full.clone()
+    }
+}
+
+priv fn dt_iso_week_and_year(year: i32, month: u8, day: u8) -> (i32, u64) {
+    let days = date_to_epoch_days(year, month, day)
+    // Monday = 0 .. Sunday = 6
+    let dow = std.i64.rem_floor(days + 3, 7)
+    // Thursday of the current ISO week determines the year.
+    let thursday = days + (3 - dow)
+    let (iso_year, iso_month, iso_day) = epoch_days_to_date(thursday)
+    let jan1 = date_to_epoch_days(iso_year, 1u8, 1u8)
+    let week = (thursday - jan1) / 7 + 1
+    let _ = (iso_month, iso_day)
+    (iso_year, week.to_u64())
+}
+
+priv fn dt_sunday_week(year: i32, month: u8, day: u8, monday_based: bool) -> u64 {
+    let days = date_to_epoch_days(year, month, day)
+    let jan1 = date_to_epoch_days(year, 1u8, 1u8)
+    let doy = days - jan1
+    let jan1_dow_sun = std.i64.rem_floor(jan1 + 4, 7) // Sunday = 0
+    let jan1_dow_mon = std.i64.rem_floor(jan1 + 3, 7) // Monday = 0
+    if monday_based {
+        let dow = std.i64.rem_floor(days + 3, 7)
+        let first_monday_offset = (7 - jan1_dow_mon) % 7
+        if doy < first_monday_offset {
+            0
+        } else {
+            ((doy - first_monday_offset) / 7 + 1).to_u64()
+        }
+    } else {
+        let dow = std.i64.rem_floor(days + 4, 7)
+        let first_sunday_offset = (7 - jan1_dow_sun) % 7
+        let _ = dow
+        if doy < first_sunday_offset {
+            0
+        } else {
+            ((doy - first_sunday_offset) / 7 + 1).to_u64()
+        }
+    }
+}
+
+priv fn dt_format_pattern(dt: Datetime, pattern: str, span: syntax.Span) -> Result<str, SourceError> {
+    let out = std.text.Builder.new()
+    let idx: u64 = 0u64
+    while idx < pattern.len() {
+        let b = pattern.byte(idx)
+        if b == '[' {
+            if idx + 1 < pattern.len() && pattern.byte(idx + 1) == '[' {
+                out.push_byte('[')
+                idx += 2
+                continue
+            }
+            let open_idx = idx
+            let close: Option<u64> = .None
+            let j = idx + 1
+            while j < pattern.len() {
+                if pattern.byte(j) == ']' {
+                    close = .Some(j)
+                    break
+                }
+                j += 1
+            }
+            let close_idx = match close {
+                .Some(c) => c,
+                .None => {
+                    return .Err(prim_err(span, "missing closing bracket for bracket at index $open_idx"))
+                }
+            }
+            let body = pattern[open_idx + 1..close_idx].clone()
+            // Find component name.
+            let name_start = open_idx + 1
+            let trimmed_start: u64 = 0u64
+            while trimmed_start < body.len() && (body.byte(trimmed_start) == ' ' || body.byte(trimmed_start) == '\t') {
+                trimmed_start += 1
+            }
+            if trimmed_start >= body.len() {
+                return .Err(prim_err(span, "expected component name at index $open_idx"))
+            }
+            let name_end = trimmed_start
+            while name_end < body.len() && body.byte(name_end) != ' ' && body.byte(name_end) != '\t' {
+                name_end += 1
+            }
+            let comp = body[trimmed_start..name_end].clone()
+            let comp_abs = name_start + trimmed_start
+            // Parse modifiers.
+            let mod_start = name_end
+            let cur_repr = "default"
+            let cur_pad = "zero"
+            let cur_sign_mandatory = false
+            let cur_base = "calendar"
+            let cur_one_indexed = true
+            let cur_case = "upper"
+            let mi = mod_start
+            while mi < body.len() {
+                while mi < body.len() && (body.byte(mi) == ' ' || body.byte(mi) == '\t') {
+                    mi += 1
+                }
+                if mi >= body.len() {
+                    break
+                }
+                let tok_start = mi
+                while mi < body.len() && body.byte(mi) != ' ' && body.byte(mi) != '\t' {
+                    mi += 1
+                }
+                let token = body[tok_start..mi].clone()
+                let tok_abs = name_start + tok_start
+                let colon = token.find(":") ?? token.len()
+                let key = token[0..colon].clone()
+                let val = if colon < token.len() {
+                    token[colon + 1..].clone()
+                } else {
+                    ""
+                }
+                // Validate modifier key and value for this component.
+                let ok = match comp {
+                    "year" => match key {
+                        "base" => {
+                            if val == "calendar" || val == "iso_week" {
+                                cur_base = val.clone()
+                                true
+                            } else { false }
+                        }
+                        "padding" => {
+                            if val == "zero" || val == "space" || val == "none" {
+                                cur_pad = val.clone()
+                                true
+                            } else { false }
+                        }
+                        "repr" => {
+                            if val == "full" || val == "last_two" {
+                                cur_repr = val.clone()
+                                true
+                            } else { false }
+                        }
+                        "sign" => {
+                            if val == "automatic" || val == "mandatory" {
+                                cur_sign_mandatory = val == "mandatory"
+                                true
+                            } else { false }
+                        }
+                        _ => false,
+                    }
+                    "month" => match key {
+                        "padding" => {
+                            if val == "zero" || val == "space" || val == "none" {
+                                cur_pad = val.clone()
+                                true
+                            } else { false }
+                        }
+                        "repr" => {
+                            if val == "numerical" || val == "long" || val == "short" {
+                                cur_repr = val.clone()
+                                true
+                            } else { false }
+                        }
+                        _ => false,
+                    }
+                    "day" | "minute" | "second" | "ordinal" => match key {
+                        "padding" => {
+                            if val == "zero" || val == "space" || val == "none" {
+                                cur_pad = val.clone()
+                                true
+                            } else { false }
+                        }
+                        _ => false,
+                    }
+                    "week_number" => match key {
+                        "padding" => {
+                            if val == "zero" || val == "space" || val == "none" {
+                                cur_pad = val.clone()
+                                true
+                            } else { false }
+                        }
+                        "repr" => {
+                            if val == "iso" || val == "ISO" || val == "sunday" || val == "monday" {
+                                cur_repr = val.clone()
+                                true
+                            } else { false }
+                        }
+                        _ => false,
+                    }
+                    "weekday" => match key {
+                        "repr" => {
+                            if val == "long" || val == "short" || val == "sunday" || val == "monday" {
+                                cur_repr = val.clone()
+                                true
+                            } else { false }
+                        }
+                        "one_indexed" => {
+                            if val == "true" || val == "false" {
+                                cur_one_indexed = val == "true"
+                                true
+                            } else { false }
+                        }
+                        _ => false,
+                    }
+                    "hour" => match key {
+                        "padding" => {
+                            if val == "zero" || val == "space" || val == "none" {
+                                cur_pad = val.clone()
+                                true
+                            } else { false }
+                        }
+                        "repr" => {
+                            if val == "12" || val == "24" {
+                                cur_repr = val.clone()
+                                true
+                            } else { false }
+                        }
+                        _ => false,
+                    }
+                    "period" => match key {
+                        "case" => {
+                            if val == "lower" || val == "upper" {
+                                cur_case = val.clone()
+                                true
+                            } else { false }
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                }
+                if !ok {
+                    return .Err(prim_err(span, "invalid modifier '$key' at index $tok_abs"))
+                }
+            }
+            // Validate component name.
+            let known = comp == "year" || comp == "month" || comp == "day"
+                || comp == "week_number" || comp == "weekday" || comp == "hour"
+                || comp == "period" || comp == "minute" || comp == "second"
+                || comp == "ordinal"
+            if !known {
+                return .Err(prim_err(span, "invalid component name '$comp' at index $comp_abs"))
+            }
+            // Format.
+            let is_date_comp = comp == "year" || comp == "month" || comp == "day"
+                || comp == "week_number" || comp == "weekday" || comp == "ordinal"
+            let is_time_comp = comp == "hour" || comp == "period" || comp == "minute" || comp == "second"
+            if is_date_comp && (dt.year() is .None) {
+                return .Err(prim_err(span, "failed to format datetime (insufficient information)"))
+            }
+            if is_time_comp && (dt.hour() is .None) {
+                return .Err(prim_err(span, "failed to format datetime (insufficient information)"))
+            }
+            match comp {
+                "year" => {
+                    let y = dt.year() ?? 0i32
+                    let base_year: i32 = if cur_base == "iso_week" {
+                        let iso = dt_iso_week_and_year(y, dt.month() ?? 1u8, dt.day() ?? 1u8)
+                        iso.0
+                    } else {
+                        y
+                    }
+                    let neg = base_year < 0i32
+                    let abs_y: u64 = if neg {
+                        (-base_year.to_i64()).to_u64()
+                    } else {
+                        base_year.to_u64()
+                    }
+                    let digits: str = ""
+                    let width: u64 = 4u64
+                    if cur_repr == "last_two" {
+                        digits = dt_fmt_u64(abs_y % 100u64, 2u64, cur_pad)
+                    } else {
+                        digits = dt_fmt_u64(abs_y, width, cur_pad)
+                    }
+                    if neg {
+                        out.push_byte('-')
+                    } else if cur_sign_mandatory {
+                        out.push_byte('+')
+                    }
+                    out.push_str(digits)
+                }
+                "month" => {
+                    let m = dt.month() ?? 1u8
+                    if cur_repr == "long" {
+                        out.push_str(dt_month_name(m, false))
+                    } else if cur_repr == "short" {
+                        out.push_str(dt_month_name(m, true))
+                    } else {
+                        out.push_str(dt_fmt_u64(m.to_u64(), 2u64, cur_pad))
+                    }
+                }
+                "day" => {
+                    let d = dt.day() ?? 1u8
+                    out.push_str(dt_fmt_u64(d.to_u64(), 2u64, cur_pad))
+                }
+                "ordinal" => {
+                    let o = dt.ordinal() ?? 1u16
+                    out.push_str(dt_fmt_u64(o.to_u64(), 3u64, cur_pad))
+                }
+                "week_number" => {
+                    let y = dt.year() ?? 1970i32
+                    let m = dt.month() ?? 1u8
+                    let d = dt.day() ?? 1u8
+                    let wk: u64 = if cur_repr == "sunday" {
+                        dt_sunday_week(y, m, d, false)
+                    } else if cur_repr == "monday" {
+                        dt_sunday_week(y, m, d, true)
+                    } else {
+                        let iso = dt_iso_week_and_year(y, m, d)
+                        iso.1
+                    }
+                    out.push_str(dt_fmt_u64(wk, 2u64, cur_pad))
+                }
+                "weekday" => {
+                    let wd = dt.weekday() ?? 1u8
+                    if cur_repr == "short" {
+                        out.push_str(dt_weekday_name(wd, true))
+                    } else if cur_repr == "long" {
+                        out.push_str(dt_weekday_name(wd, false))
+                    } else if cur_repr == "sunday" {
+                        let val_u: u64 = if cur_one_indexed {
+                            if wd == 7u8 { 1u64 } else { wd.to_u64() + 1u64 }
+                        } else {
+                            wd.to_u64() % 7u64
+                        }
+                        out.push_str(dt_fmt_u64(val_u, 1u64, "none"))
+                    } else if cur_repr == "monday" {
+                        let val_u: u64 = if cur_one_indexed {
+                            wd.to_u64()
+                        } else {
+                            wd.to_u64() - 1u64
+                        }
+                        out.push_str(dt_fmt_u64(val_u, 1u64, "none"))
+                    } else {
+                        out.push_str(dt_weekday_name(wd, false))
+                    }
+                }
+                "hour" => {
+                    let h = dt.hour() ?? 0u8
+                    if cur_repr == "12" {
+                        let h12: u8 = if h % 12u8 == 0u8 { 12u8 } else { h % 12u8 }
+                        out.push_str(dt_fmt_u64(h12.to_u64(), 2u64, cur_pad))
+                    } else {
+                        out.push_str(dt_fmt_u64(h.to_u64(), 2u64, cur_pad))
+                    }
+                }
+                "period" => {
+                    let h = dt.hour() ?? 0u8
+                    let is_am = h < 12u8
+                    if cur_case == "lower" {
+                        out.push_str(if is_am { "am" } else { "pm" })
+                    } else {
+                        out.push_str(if is_am { "AM" } else { "PM" })
+                    }
+                }
+                "minute" => {
+                    let m = dt.minute() ?? 0u8
+                    out.push_str(dt_fmt_u64(m.to_u64(), 2u64, cur_pad))
+                }
+                "second" => {
+                    let s = dt.second() ?? 0u8
+                    out.push_str(dt_fmt_u64(s.to_u64(), 2u64, cur_pad))
+                }
+                _ => {}
+            }
+            idx = close_idx + 1
+        } else if b == ']' && idx + 1 < pattern.len() && pattern.byte(idx + 1) == ']' {
+            out.push_byte(']')
+            idx += 2
+        } else if b < 128u8 {
+            out.push_byte(b)
+            idx += 1
+        } else {
+            let dec = std.text.decode_char(pattern, idx)
+            out.push_scalar(dec.c)
+            idx += dec.len
+        }
+    }
+    .Ok(out.finish())
+}
+
+// ---------------------------------------------------------------------------
+// Selector helpers
+// ---------------------------------------------------------------------------
+
+priv fn prim_regex_escape(s: str) -> str {
+    let out = std.text.Builder.new()
+    let idx: u64 = 0u64
+    while idx < s.len() {
+        let dec = std.text.decode_char(s, idx)
+        let cp: u32 = dec.c
+        let meta = cp == 0x5Cu32 || cp == 0x2Eu32 || cp == 0x2Bu32 || cp == 0x2Au32
+            || cp == 0x3Fu32 || cp == 0x28u32 || cp == 0x29u32 || cp == 0x7Cu32
+            || cp == 0x5Bu32 || cp == 0x5Du32 || cp == 0x7Bu32 || cp == 0x7Du32
+            || cp == 0x5Eu32 || cp == 0x24u32 || cp == 0x23u32 || cp == 0x26u32
+            || cp == 0x2Du32 || cp == 0x7Eu32
+        if meta {
+            out.push_byte('\\')
+        }
+        if cp < 128u32 {
+            out.push_byte(cp.to_u8())
+        } else {
+            out.push_scalar(cp)
+        }
+        idx += dec.len
+    }
+    out.finish()
+}
+
+priv fn prim_selector_from_value(v: Value, span: syntax.Span) -> Result<Selector, SourceError> {
+    match v {
+        .Str(s) => {
+            if s.is_empty() {
+                .Err(prim_err(span, "text selector is empty"))
+            } else {
+                .Ok(.Regex(prim_regex_escape(s)))
+            }
+        }
+        .Func(f) => match f {
+            .Element(e) => .Ok(.Elem { elem: e, fields: [] }),
+            _ => .Err(prim_err(span, "only element functions can be used as selectors")),
+        },
+        .Type(t) => match prim_type_constructor(t) {
+            .Some(id) => .Err(prim_err(span, "only element functions can be used as selectors")),
+            .None => .Err(prim_err(span, "type ${type_long_name(t)} does not have a constructor")),
+        },
+        .Label(l) => .Ok(.Label(l.name.clone())),
+        .Dyn(.Regex(r)) => {
+            if r.pattern.is_empty() {
+                .Err(prim_err(span, "regex selector is empty"))
+            } else {
+                .Ok(.Regex(r.pattern.clone()))
+            }
+        }
+        .Dyn(.Location(loc)) => .Ok(.Location(loc)),
+        .Dyn(.Selector(sb)) => .Ok(sb.get()),
+        other => .Err(prim_wrong(span, "string, function, label, regex, location, or selector", other)),
+    }
+}
+
+priv fn prim_validate_locatable(sel: Selector) -> Result<(), str> {
+    match sel {
+        .Regex(_) => .Err("text is not locatable"),
+        .Can(_) => .Err("capability is not locatable"),
+        .Or(list) | .And(list) => {
+            for s in list {
+                match prim_validate_locatable(s) {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(e),
+                }
+            }
+            .Ok(())
+        }
+        .Before { selector: s, end: e, .. } => {
+            match prim_validate_locatable(s.get()) {
+                .Ok(_) => {}
+                .Err(err) => return .Err(err),
+            }
+            prim_validate_locatable(e.get())
+        }
+        .After { selector: s, start: e, .. } => {
+            match prim_validate_locatable(s.get()) {
+                .Ok(_) => {}
+                .Err(err) => return .Err(err),
+            }
+            prim_validate_locatable(e.get())
+        }
+        .Within { selector: s, ancestor: a } => {
+            match prim_validate_locatable(s.get()) {
+                .Ok(_) => {}
+                .Err(err) => return .Err(err),
+            }
+            prim_validate_locatable(a.get())
+        }
+        _ => .Ok(()),
+    }
+}
+
+priv fn prim_locatable_selector(v: Value, span: syntax.Span) -> Result<Selector, SourceError> {
+    let acceptable = match v {
+        .Label(_) | .Func(_) | .Type(_) | .Symbol(_) | .Dyn(.Location(_)) | .Dyn(.Selector(_)) => true,
+        _ => false,
+    }
+    if !acceptable {
+        return .Err(prim_wrong(span, "label, function, location, or selector", v))
+    }
+    let sel = match prim_selector_from_value(v, span) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    match prim_validate_locatable(sel.clone()) {
+        .Ok(_) => .Ok(sel),
+        .Err(msg) => .Err(prim_err(span, msg)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Primitive dispatch
+// ---------------------------------------------------------------------------
+
+pub fn call_primitive_func(
+    id: NativeFuncId,
+    target: Option<Value>,
+    mut args: Args,
+    span: syntax.Span,
+) -> Result<Option<Value>, SourceError> {
+    match id {
+        .Fn_Repr_repr => {
+            let a = prim_expect_pos(mut args, "value")?
+            prim_finish(args)?
+            .Ok(.Some(.Str(a.value.repr())))
+        }
+
+        .Fn_Type_construct => {
+            let a = prim_expect_pos(mut args, "value")?
+            prim_finish(args)?
+            .Ok(.Some(.Type(a.value.ty())))
+        }
+
+        .Fn_Mod_assert => {
+            let cond_arg = match prim_expect_pos(mut args, "condition") {
+                .Ok(a) => a,
+                .Err(e) => return .Err(e),
+            }
+            let cond = prim_as_bool(cond_arg.value, cond_arg.span)?
+            let msg: Option<str> = match prim_take_named(mut args, "message") {
+                .Some(a) => match a.value {
+                    .Str(s) => .Some(s.clone()),
+                    other => {
+                        return .Err(SourceError.single(err_at(
+                            a.span,
+                            "expected string, found ${type_long_name(other.ty())}",
+                        )))
+                    }
+                },
+                .None => .None,
+            }
+            prim_finish(args)?
+            if !cond {
+                match msg {
+                    .Some(m) => return .Err(prim_err(span, "assertion failed: $m")),
+                    .None => return .Err(prim_err(span, "assertion failed")),
+                }
+            }
+            .Ok(.Some(Value.None))
+        }
+
+        .Fn_assert_eq => {
+            let left = prim_expect_pos(mut args, "left")?.value
+            let right = prim_expect_pos(mut args, "right")?.value
+            let msg: Option<str> = match prim_take_named(mut args, "message") {
+                .Some(a) => match a.value {
+                    .Str(s) => .Some(s.clone()),
+                    other => {
+                        return .Err(SourceError.single(err_at(
+                            a.span,
+                            "expected string, found ${type_long_name(other.ty())}",
+                        )))
+                    }
+                },
+                .None => .None,
+            }
+            prim_finish(args)?
+            if !Value.eq_val(left, right) {
+                match msg {
+                    .Some(m) => return .Err(prim_err(span, "equality assertion failed: $m")),
+                    .None => {
+                        return .Err(prim_err(
+                            span,
+                            "equality assertion failed: value ${left.repr()} was not equal to ${right.repr()}",
+                        ))
+                    }
+                }
+            }
+            .Ok(.Some(Value.None))
+        }
+
+        .Fn_assert_ne => {
+            let left = prim_expect_pos(mut args, "left")?.value
+            let right = prim_expect_pos(mut args, "right")?.value
+            let msg: Option<str> = match prim_take_named(mut args, "message") {
+                .Some(a) => match a.value {
+                    .Str(s) => .Some(s.clone()),
+                    other => {
+                        return .Err(SourceError.single(err_at(
+                            a.span,
+                            "expected string, found ${type_long_name(other.ty())}",
+                        )))
+                    }
+                },
+                .None => .None,
+            }
+            prim_finish(args)?
+            if Value.eq_val(left, right) {
+                match msg {
+                    .Some(m) => return .Err(prim_err(span, "inequality assertion failed: $m")),
+                    .None => {
+                        return .Err(prim_err(
+                            span,
+                            "inequality assertion failed: value ${left.repr()} was equal to ${right.repr()}",
+                        ))
+                    }
+                }
+            }
+            .Ok(.Some(Value.None))
+        }
+
+        .Fn_Mod_panic => {
+            let val_args = prim_take_pos_all(mut args)
+            prim_finish(args)?
+            let out = std.text.Builder.new()
+            out.push_str("panicked")
+            if !val_args.is_empty() {
+                out.push_str(" with: ")
+                for i in 0..val_args.len() {
+                    if i > 0 {
+                        out.push_str(", ")
+                    }
+                    match val_args[i].value {
+                        .Str(s) => out.push_str(s),
+                        other => out.push_str(other.repr()),
+                    }
+                }
+            }
+            .Err(prim_err(span, out.finish()))
+        }
+
+        .Fn_i64_construct => {
+            let value_arg = match prim_expect_pos(mut args, "value") {
+                .Ok(a) => a,
+                .Err(e) => return .Err(e),
+            }
+            let base_arg = prim_take_named(mut args, "base")
+            let base_explicit = base_arg is .Some(_)
+            let base_span = span
+            let base_val: i64 = match base_arg {
+                .Some(a) => {
+                    base_span = a.span
+                    prim_as_i64(a.value, a.span)?
+                }
+                .None => 10,
+            }
+            prim_finish(args)?
+            match value_arg.value {
+                .Int(n) => {
+                    if base_explicit {
+                        return .Err(prim_err(base_span, "base is only supported for strings"))
+                    }
+                    .Ok(.Some(.Int(n)))
+                }
+                .Bool(b) => {
+                    if base_explicit {
+                        return .Err(prim_err(base_span, "base is only supported for strings"))
+                    }
+                    .Ok(.Some(.Int(if b { 1 } else { 0 })))
+                }
+                .Float(f) => {
+                    if base_explicit {
+                        return .Err(prim_err(base_span, "base is only supported for strings"))
+                    }
+                    if f.is_nan() {
+                        return .Ok(.Some(.Int(0)))
+                    }
+                    if f <= -9223372036854775808.0 || f >= 9223372036854775808.0 {
+                        return .Err(prim_err(value_arg.span, "number too large"))
+                    }
+                    .Ok(.Some(.Int(f.to_i64())))
+                }
+                .Decimal(d) => {
+                    if base_explicit {
+                        return .Err(prim_err(base_span, "base is only supported for strings"))
+                    }
+                    match prim_dec_to_i64(d) {
+                        .Ok(n) => .Ok(.Some(.Int(n))),
+                        .Err(msg) => .Err(prim_err(value_arg.span, msg)),
+                    }
+                }
+                .Str(s) => {
+                    if base_val < 2 || base_val > 36 {
+                        return .Err(prim_err(span, "base must be between 2 and 36"))
+                    }
+                    let n = prim_parse_int(s, base_val, value_arg.span)?
+                    .Ok(.Some(.Int(n)))
+                }
+                other => .Err(prim_wrong(
+                    value_arg.span,
+                    "integer, boolean, float, decimal, or string",
+                    other,
+                )),
+            }
+        }
+
+        .Fn_i64_signum => {
+            let n = prim_recv_i64(target, mut args, span)?
+            prim_finish(args)?
+            let res: i64 = if n > 0 { 1 } else if n < 0 { -1 } else { 0 }
+            .Ok(.Some(.Int(res)))
+        }
+
+        .Fn_i64_bit_not => {
+            let n = prim_recv_i64(target, mut args, span)?
+            prim_finish(args)?
+            .Ok(.Some(.Int(~n)))
+        }
+
+        .Fn_i64_bit_and => {
+            let n = prim_recv_i64(target, mut args, span)?
+            let rhs_arg = match prim_expect_pos(mut args, "rhs") {
+                .Ok(a) => a,
+                .Err(e) => return .Err(e),
+            }
+            let rhs = prim_as_i64(rhs_arg.value, rhs_arg.span)?
+            prim_finish(args)?
+            .Ok(.Some(.Int(n & rhs)))
+        }
+
+        .Fn_i64_bit_or => {
+            let n = prim_recv_i64(target, mut args, span)?
+            let rhs_arg = match prim_expect_pos(mut args, "rhs") {
+                .Ok(a) => a,
+                .Err(e) => return .Err(e),
+            }
+            let rhs = prim_as_i64(rhs_arg.value, rhs_arg.span)?
+            prim_finish(args)?
+            .Ok(.Some(.Int(n | rhs)))
+        }
+
+        .Fn_i64_bit_xor => {
+            let n = prim_recv_i64(target, mut args, span)?
+            let rhs_arg = match prim_expect_pos(mut args, "rhs") {
+                .Ok(a) => a,
+                .Err(e) => return .Err(e),
+            }
+            let rhs = prim_as_i64(rhs_arg.value, rhs_arg.span)?
+            prim_finish(args)?
+            .Ok(.Some(.Int(n ^ rhs)))
+        }
+
+        .Fn_i64_bit_lshift => {
+            let n = prim_recv_i64(target, mut args, span)?
+            let shift_arg = match prim_expect_pos(mut args, "shift") {
+                .Ok(a) => a,
+                .Err(e) => return .Err(e),
+            }
+            let shift = prim_as_u32(shift_arg.value, shift_arg.span)?
+            prim_finish(args)?
+            if shift >= 64u32 {
+                return .Err(prim_err(span, "the result is too large"))
+            }
+            .Ok(.Some(.Int(n << shift.to_i64())))
+        }
+
+        .Fn_i64_bit_rshift => {
+            let n = prim_recv_i64(target, mut args, span)?
+            let shift_arg = match prim_expect_pos(mut args, "shift") {
+                .Ok(a) => a,
+                .Err(e) => return .Err(e),
+            }
+            let shift = prim_as_u32(shift_arg.value, shift_arg.span)?
+            let logical = match prim_take_named(mut args, "logical") {
+                .Some(a) => prim_as_bool(a.value, a.span)?,
+                .None => false,
+            }
+            prim_finish(args)?
+            if logical {
+                if shift >= 64u32 {
+                    .Ok(.Some(.Int(0)))
+                } else {
+                    let u: u64 = std.i64.cast_unsigned(n)
+                    let shifted = u >> shift.to_u64()
+                    .Ok(.Some(.Int(std.u64.cast_signed(shifted))))
+                }
+            } else {
+                let sh: u32 = if shift >= 63u32 { 63u32 } else { shift }
+                .Ok(.Some(.Int(n >> sh.to_i64())))
+            }
+        }
+
+        .Fn_i64_from_bytes => {
+            let bytes_arg = match prim_expect_pos(mut args, "bytes") {
+                .Ok(a) => a,
+                .Err(e) => return .Err(e),
+            }
+            let b = prim_as_bytes(bytes_arg.value, bytes_arg.span)?
+            let endian = "little"
+            if prim_take_named(mut args, "endian") is .Some(a) {
+                endian = prim_parse_endian(a)?
+            }
+            let signed = true
+            if prim_take_named(mut args, "signed") is .Some(a) {
+                signed = prim_as_bool(a.value, a.span)?
+            }
+            prim_finish(args)?
+            let len = b.len()
+            if len == 0 {
+                return .Ok(.Some(.Int(0)))
+            }
+            if len > 8 {
+                return .Err(prim_err(span, "too many bytes to convert to a 64 bit number"))
+            }
+            let buf: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+            let buf_v: Vec<u8> = []
+            for _ in 0..8 { buf_v.push(0u8) }
+            let _ = buf
+            if endian == "big" {
+                let off = 8u64 - len
+                for i in 0..len {
+                    buf_v[off + i] = b.data[i]
+                }
+                if signed && (b.data[0] & 0x80u8) != 0u8 {
+                    for i in 0..off {
+                        buf_v[i] = 0xFFu8
+                    }
+                }
+            } else {
+                for i in 0..len {
+                    buf_v[i] = b.data[i]
+                }
+                if signed && (b.data[len - 1] & 0x80u8) != 0u8 {
+                    for i in len..8u64 {
+                        buf_v[i] = 0xFFu8
+                    }
+                }
+            }
+            let val: u64 = 0u64
+            if endian == "big" {
+                for i in 0..8 {
+                    val = (val << 8) | buf_v[i].to_u64()
+                }
+            } else {
+                for i in 0..8 {
+                    val |= buf_v[i].to_u64() << (8u64 * i)
+                }
+            }
+            .Ok(.Some(.Int(std.u64.cast_signed(val))))
+        }
+
+        .Fn_i64_to_bytes => {
+            let n = prim_recv_i64(target, mut args, span)?
+            let endian = "little"
+            if prim_take_named(mut args, "endian") is .Some(a) {
+                endian = prim_parse_endian(a)?
+            }
+            let size: u64 = 8u64
+            if prim_take_named(mut args, "size") is .Some(a) {
+                size = prim_as_u64(a.value, a.span)?
+            }
+            prim_finish(args)?
+            let raw: u64 = std.i64.cast_unsigned(n)
+            let arr: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+            let arr_v: Vec<u8> = []
+            for i in 0..8 {
+                arr_v.push(0u8)
+            }
+            let _ = arr
+            if endian == "big" {
+                for i in 0..8 {
+                    let shift = 8u64 * (7u64 - i)
+                    arr_v[i] = ((raw >> shift) & 0xFFu64).to_u8()
+                }
+            } else {
+                for i in 0..8 {
+                    let shift = 8u64 * i
+                    arr_v[i] = ((raw >> shift) & 0xFFu64).to_u8()
+                }
+            }
+            let out_data: Vec<u8> = []
+            if endian == "big" {
+                let buf_start = if size >= 8u64 { size - 8u64 } else { 0u64 }
+                let array_start = if size >= 8u64 { 0u64 } else { 8u64 - size }
+                for i in 0..buf_start {
+                    out_data.push(0u8)
+                }
+                let count = 8u64 - array_start
+                for i in 0..count {
+                    out_data.push(arr_v[array_start + i])
+                }
+            } else {
+                let end = if size < 8u64 { size } else { 8u64 }
+                for i in 0..end {
+                    out_data.push(arr_v[i])
+                }
+                for _ in end..size {
+                    out_data.push(0u8)
+                }
+            }
+            .Ok(.Some(.Bytes(BytesVal.new(out_data))))
+        }
+
+        .Fn_f64_construct => {
+            let a = match prim_expect_pos(mut args, "value") {
+                .Ok(a) => a,
+                .Err(e) => return .Err(e),
+            }
+            prim_finish(args)?
+            match a.value {
+                .Float(f) => .Ok(.Some(.Float(f))),
+                .Bool(b) => .Ok(.Some(.Float(if b { 1.0 } else { 0.0 }))),
+                .Int(n) => .Ok(.Some(.Float(n.to_f64()))),
+                .Decimal(d) => match prim_dec_to_f64(d) {
+                    .Ok(f) => .Ok(.Some(.Float(f))),
+                    .Err(_) => {
+                        let disp = d.display()
+                        .Err(prim_err(a.span, "invalid float: $disp"))
+                    }
+                },
+                .Ratio(r) => .Ok(.Some(.Float(r.get()))),
+                .Str(s) => {
+                    let norm = std.text.replace(s, MINUS_SIGN, "-")
+                    match (try std.num.parse_f64(norm)) {
+                        .Ok(f) => .Ok(.Some(.Float(f))),
+                        .Err(_) => .Err(prim_err(a.span, "invalid float: $s")),
+                    }
+                }
+                other => .Err(prim_wrong(
+                    a.span,
+                    "float, boolean, integer, decimal, ratio, or string",
+                    other,
+                )),
+            }
+        }
+
+        .Fn_f64_is_nan => {
+            let x = prim_recv_f64(target, mut args, span)?
+            prim_finish(args)?
+            .Ok(.Some(.Bool(std.f64.is_nan(x))))
+        }
+
+        .Fn_f64_is_infinite => {
+            let x = prim_recv_f64(target, mut args, span)?
+            prim_finish(args)?
+            .Ok(.Some(.Bool(std.f64.is_infinite(x))))
+        }
+
+        .Fn_f64_signum => {
+            let x = prim_recv_f64(target, mut args, span)?
+            prim_finish(args)?
+            .Ok(.Some(.Float(std.f64.signum(x))))
+        }
+
+        .Fn_f64_from_bytes => {
+            let bytes_arg = match prim_expect_pos(mut args, "bytes") {
+                .Ok(a) => a,
+                .Err(e) => return .Err(e),
+            }
+            let b = prim_as_bytes(bytes_arg.value, bytes_arg.span)?
+            let endian = "little"
+            if prim_take_named(mut args, "endian") is .Some(a) {
+                endian = prim_parse_endian(a)?
+            }
+            prim_finish(args)?
+            let len = b.len()
+            if len == 8 {
+                let bits: u64 = 0u64
+                if endian == "big" {
+                    for i in 0..8 {
+                        bits = (bits << 8) | b.data[i].to_u64()
+                    }
+                } else {
+                    for i in 0..8 {
+                        bits |= b.data[i].to_u64() << (8u64 * i)
+                    }
+                }
+                .Ok(.Some(.Float(std.f64.from_bits(bits))))
+            } else if len == 4 {
+                let bits: u32 = 0u32
+                if endian == "big" {
+                    for i in 0..4 {
+                        bits = (bits << 8) | b.data[i].to_u32()
+                    }
+                } else {
+                    for i in 0..4 {
+                        bits |= b.data[i].to_u32() << (8u32 * i.to_u32())
+                    }
+                }
+                let f32v: f32 = std.f32.from_bits(bits)
+                .Ok(.Some(.Float(f32v.to_f64())))
+            } else {
+                .Err(prim_err(span, "bytes must have a length of 4 or 8"))
+            }
+        }
+
+        .Fn_f64_to_bytes => {
+            let x = prim_recv_f64(target, mut args, span)?
+            let endian = "little"
+            if prim_take_named(mut args, "endian") is .Some(a) {
+                endian = prim_parse_endian(a)?
+            }
+            let size: u32 = 8u32
+            if prim_take_named(mut args, "size") is .Some(a) {
+                size = prim_as_u32(a.value, a.span)?
+            }
+            prim_finish(args)?
+            if size == 8u32 {
+                let bits = std.f64.to_bits(x)
+                let data: Vec<u8> = []
+                if endian == "big" {
+                    for i in 0..8 {
+                        data.push(((bits >> (8u64 * (7u64 - i))) & 0xFFu64).to_u8())
+                    }
+                } else {
+                    for i in 0..8 {
+                        data.push(((bits >> (8u64 * i)) & 0xFFu64).to_u8())
+                    }
+                }
+                .Ok(.Some(.Bytes(BytesVal.new(data))))
+            } else if size == 4u32 {
+                let f32v: f32 = std.f64.to_f32(x)
+                let bits: u32 = std.f32.to_bits(f32v)
+                let data: Vec<u8> = []
+                if endian == "big" {
+                    for i in 0..4 {
+                        data.push(((bits >> (8u32 * (3u32 - i.to_u32()))) & 0xFFu32).to_u8())
+                    }
+                } else {
+                    for i in 0..4 {
+                        data.push(((bits >> (8u32 * i.to_u32())) & 0xFFu32).to_u8())
+                    }
+                }
+                .Ok(.Some(.Bytes(BytesVal.new(data))))
+            } else {
+                .Err(prim_err(span, "size must be either 4 or 8"))
+            }
+        }
+
+        .Fn_Decimal_construct => {
+            let a = match prim_expect_pos(mut args, "value") {
+                .Ok(a) => a,
+                .Err(e) => return .Err(e),
+            }
+            prim_finish(args)?
+            match a.value {
+                .Decimal(d) => .Ok(.Some(.Decimal(d))),
+                .Int(n) => .Ok(.Some(.Decimal(Decimal.from_i64(n)))),
+                .Bool(b) => .Ok(.Some(.Decimal(Decimal.from_i64(if b { 1 } else { 0 })))),
+                .Float(f) => {
+                    if !f.is_finite() {
+                        return .Err(prim_err(
+                            a.span,
+                            "float is not a valid decimal: ${format_float_repr(f)}",
+                        ))
+                    }
+                    match prim_dec_from_f64(f) {
+                        .Some(d) => .Ok(.Some(.Decimal(d))),
+                        .None => .Err(prim_err(
+                            a.span,
+                            "float is not a valid decimal: ${format_float_repr(f)}",
+                        )),
+                    }
+                }
+                .Str(s) => {
+                    let norm = std.text.replace(s, MINUS_SIGN, "-")
+                    match Decimal.parse(norm) {
+                        .Ok(d) => .Ok(.Some(.Decimal(d))),
+                        .Err(_) => .Err(prim_err(a.span, "invalid decimal: $s")),
+                    }
+                }
+                other => .Err(prim_wrong(
+                    a.span,
+                    "decimal, integer, boolean, float, or string",
+                    other,
+                )),
+            }
+        }
+
+        .Fn_Bytes_construct => {
+            let a = match prim_expect_pos(mut args, "value") {
+                .Ok(a) => a,
+                .Err(e) => return .Err(e),
+            }
+            prim_finish(args)?
+            match a.value {
+                .Str(s) => .Ok(.Some(.Bytes(BytesVal.from_str(s)))),
+                .Array(items) => {
+                    let data: Vec<u8> = []
+                    for item in items {
+                        match item {
+                            .Int(n) => {
+                                if n < 0 || n > 255 {
+                                    return .Err(prim_err(a.span, "number must be between 0 and 255"))
+                                }
+                                data.push(n.to_u8())
+                            }
+                            other => {
+                                return .Err(prim_wrong(a.span, "integer", other))
+                            }
+                        }
+                    }
+                    .Ok(.Some(.Bytes(BytesVal.new(data))))
+                }
+                .Bytes(b) => .Ok(.Some(.Bytes(b))),
+                other => .Err(prim_wrong(a.span, "string, array, or bytes", other)),
+            }
+        }
+
+        .Fn_Bytes_len => {
+            let b = prim_recv_bytes(target, mut args, span)?
+            prim_finish(args)?
+            .Ok(.Some(.Int(b.len().to_i64())))
+        }
+
+        .Fn_Bytes_at => {
+            let b = prim_recv_bytes(target, mut args, span)?
+            let idx_arg = match prim_expect_pos(mut args, "index") {
+                .Ok(a) => a,
+                .Err(e) => return .Err(e),
+            }
+            let index = prim_as_i64(idx_arg.value, idx_arg.span)?
+            let default = prim_named_value(mut args, "default")
+            prim_finish(args)?
+            let len = b.len()
+            let pos: Option<u64> = if index >= 0 {
+                if index.to_u64() < len { .Some(index.to_u64()) } else if index.to_u64() == len { .Some(len) } else { .None }
+            } else {
+                match prim_checked_add_i64(len.to_i64(), index) {
+                    .Some(v) if v >= 0 => .Some(v.to_u64()),
+                    _ => .None,
+                }
+            }
+            match pos {
+                .Some(p) if p < len => .Ok(.Some(.Int(b.data[p].to_i64()))),
+                _ => match default {
+                    .Some(v) => .Ok(.Some(v)),
+                    .None => .Err(prim_err(
+                        span,
+                        "byte index out of bounds (index: $index, len: $len) and no default value was specified",
+                    )),
+                },
+            }
+        }
+
+        .Fn_Bytes_slice => {
+            let b = prim_recv_bytes(target, mut args, span)?
+            let start_arg = match prim_expect_pos(mut args, "start") {
+                .Ok(a) => a,
+                .Err(e) => return .Err(e),
+            }
+            let start_index = prim_as_i64(start_arg.value, start_arg.span)?
+            let end_arg = prim_take_pos(mut args)
+            let end_val: Option<i64> = match end_arg {
+                .Some(a) => match a.value {
+                    .None => .None,
+                    other => .Some(prim_as_i64(other, a.span)?),
+                },
+                .None => .None,
+            }
+            let count_val: Option<i64> = match prim_take_named(mut args, "count") {
+                .Some(a) => .Some(prim_as_i64(a.value, a.span)?),
+                .None => .None,
+            }
+            prim_finish(args)?
+            let len = b.len()
+            let start: u64 = if start_index >= 0 {
+                if start_index.to_u64() <= len { start_index.to_u64() } else {
+                    return .Err(prim_err(span, "byte index out of bounds (index: $start_index, len: $len)"))
+                }
+            } else {
+                match prim_checked_add_i64(len.to_i64(), start_index) {
+                    .Some(v) if v >= 0 => v.to_u64(),
+                    _ => return .Err(prim_err(span, "byte index out of bounds (index: $start_index, len: $len)")),
+                }
+            }
+            let end_raw: i64 = match end_val {
+                .Some(e) => e,
+                .None => match count_val {
+                    .Some(c) => start.to_i64() + c,
+                    .None => len.to_i64(),
+                },
+            }
+            let end: u64 = if end_raw >= 0 {
+                if end_raw.to_u64() <= len { end_raw.to_u64() } else {
+                    return .Err(prim_err(span, "byte index out of bounds (index: $end_raw, len: $len)"))
+                }
+            } else {
+                match prim_checked_add_i64(len.to_i64(), end_raw) {
+                    .Some(v) if v >= 0 => v.to_u64(),
+                    _ => return .Err(prim_err(span, "byte index out of bounds (index: $end_raw, len: $len)")),
+                }
+            }
+            let real_end = if end < start { start } else { end }
+            let data: Vec<u8> = []
+            for i in start..real_end {
+                data.push(b.data[i])
+            }
+            .Ok(.Some(.Bytes(BytesVal.new(data))))
+        }
+
+        .Fn_Label_construct => {
+            let a = match prim_expect_pos(mut args, "name") {
+                .Ok(a) => a,
+                .Err(e) => return .Err(e),
+            }
+            let name = prim_as_str(a.value, a.span)?
+            prim_finish(args)?
+            if name.is_empty() {
+                return .Err(prim_err(a.span, "label name must not be empty"))
+            }
+            .Ok(.Some(.Label(Label.new(name))))
+        }
+
+        .Fn_Regex_construct => {
+            let a = match prim_expect_pos(mut args, "regex") {
+                .Ok(a) => a,
+                .Err(e) => return .Err(e),
+            }
+            let pat = prim_as_str(a.value, a.span)?
+            prim_finish(args)?
+            .Ok(.Some(.Dyn(.Regex(RegexVal.new(pat)))))
+        }
+
+        .Fn_Version_construct => {
+            let comps: Vec<u32> = []
+            let val_args = prim_take_pos_all(mut args)
+            prim_finish(args)?
+            for varg in val_args {
+                match varg.value {
+                    .Int(n) => {
+                        if n < 0 {
+                            return .Err(prim_err(span, "number must be at least zero"))
+                        } else if n > 4294967295 {
+                            return .Err(prim_err(span, "number too large"))
+                        }
+                        comps.push(n.to_u32())
+                    }
+                    .Array(items) => {
+                        for item in items {
+                            match item {
+                                .Int(n) => {
+                                    if n < 0 {
+                                        return .Err(prim_err(span, "number must be at least zero"))
+                                    } else if n > 4294967295 {
+                                        return .Err(prim_err(span, "number too large"))
+                                    }
+                                    comps.push(n.to_u32())
+                                }
+                                other => return .Err(prim_wrong(span, "integer", other)),
+                            }
+                        }
+                    }
+                    other => return .Err(prim_wrong(span, "integer or array", other)),
+                }
+            }
+            .Ok(.Some(.Version(Version.new(comps))))
+        }
+
+        .Fn_Version_at => {
+            let ver = prim_recv_version(target, mut args, span)?
+            let idx_arg = match prim_expect_pos(mut args, "index") {
+                .Ok(a) => a,
+                .Err(e) => return .Err(e),
+            }
+            let index = prim_as_i64(idx_arg.value, idx_arg.span)?
+            prim_finish(args)?
+            let len = ver.comps.len()
+            if index < 0 {
+                match prim_checked_add_i64(len.to_i64(), index) {
+                    .Some(pos_index) if pos_index >= 0 => index = pos_index,
+                    _ => {
+                        return .Err(prim_err(
+                            span,
+                            "component index out of bounds (index: $index, len: $len)",
+                        ))
+                    }
+                }
+            }
+            if index >= 0 && index.to_u64() < len {
+                .Ok(.Some(.Int(ver.comps[index.to_u64()].to_i64())))
+            } else {
+                .Ok(.Some(.Int(0)))
+            }
+        }
+
+        .Fn_Datetime_construct => {
+            let year: Option<i32> = .None
+            if prim_take_named(mut args, "year") is .Some(a) {
+                year = .Some(prim_as_i32(a.value, a.span)?)
+            }
+            let month: Option<u8> = .None
+            if prim_take_named(mut args, "month") is .Some(a) {
+                let m = prim_as_u8(a.value, a.span)?
+                if m < 1u8 || m > 12u8 {
+                    return .Err(prim_err(a.span, "month is invalid"))
+                }
+                month = .Some(m)
+            }
+            let day: Option<u8> = .None
+            if prim_take_named(mut args, "day") is .Some(a) {
+                day = .Some(prim_as_u8(a.value, a.span)?)
+            }
+            let hour: Option<u8> = .None
+            if prim_take_named(mut args, "hour") is .Some(a) {
+                hour = .Some(prim_as_u8(a.value, a.span)?)
+            }
+            let minute: Option<u8> = .None
+            if prim_take_named(mut args, "minute") is .Some(a) {
+                minute = .Some(prim_as_u8(a.value, a.span)?)
+            }
+            let second: Option<u8> = .None
+            if prim_take_named(mut args, "second") is .Some(a) {
+                second = .Some(prim_as_u8(a.value, a.span)?)
+            }
+            prim_finish(args)?
+            // Time part.
+            let has_time: Option<(u8, u8, u8)> = match (hour, minute, second) {
+                (.Some(h), .Some(mi), .Some(s)) => {
+                    if !is_valid_time(h, mi, s) {
+                        return .Err(prim_err(span, "time is invalid"))
+                    }
+                    .Some((h, mi, s))
+                }
+                (.None, .None, .None) => .None,
+                (h, mi, s) => {
+                    let missing: Vec<str> = []
+                    if h is .None { missing.push("`hour`") }
+                    if mi is .None { missing.push("`minute`") }
+                    if s is .None { missing.push("`second`") }
+                    let list = dt_missing_list(missing)
+                    let msg = "add $list to get a valid time"
+                    return .Err(SourceError.single(err_at(span, "time is incomplete").with_hint(msg)))
+                }
+            }
+            // Date part.
+            let has_date: Option<(i32, u8, u8)> = match (year, month, day) {
+                (.Some(y), .Some(m), .Some(d)) => {
+                    if !is_valid_date(y, m, d) {
+                        return .Err(prim_err(span, "date is invalid"))
+                    }
+                    .Some((y, m, d))
+                }
+                (.None, .None, .None) => .None,
+                (y, m, d) => {
+                    let missing: Vec<str> = []
+                    if y is .None { missing.push("`year`") }
+                    if m is .None { missing.push("`month`") }
+                    if d is .None { missing.push("`day`") }
+                    let list = dt_missing_list(missing)
+                    let msg = "add $list to get a valid date"
+                    return .Err(SourceError.single(err_at(span, "date is incomplete").with_hint(msg)))
+                }
+            }
+            match (has_date, has_time) {
+                (.Some((y, m, d)), .Some((h, mi, s))) => {
+                    .Ok(.Some(.Datetime(.Datetime { year: y, month: m, day: d, hour: h, minute: mi, second: s })))
+                }
+                (.Some((y, m, d)), .None) => {
+                    .Ok(.Some(.Datetime(.Date { year: y, month: m, day: d })))
+                }
+                (.None, .Some((h, mi, s))) => {
+                    .Ok(.Some(.Datetime(.Time { hour: h, minute: mi, second: s })))
+                }
+                (.None, .None) => {
+                    .Err(SourceError.single(
+                        err_at(span, "at least one of date or time must be fully specified")
+                            .with_hint("add the `hour`, `minute`, and `second` arguments to get a valid time")
+                            .with_hint("add the `year`, `month`, and `day` arguments to get a valid date")
+                    ))
+                }
+            }
+        }
+
+        .Fn_Datetime_today => {
+            let offset_kind = "auto"
+            let offset_secs: f64 = 0.0
+            if prim_take_named(mut args, "offset") is .Some(a) {
+                match a.value {
+                    .Auto => {}
+                    .Int(hours) => {
+                        offset_kind = "user"
+                        offset_secs = hours.to_f64() * 3600.0
+                    }
+                    .Duration(d) => {
+                        offset_kind = "user"
+                        offset_secs = d.as_seconds_f64()
+                    }
+                    other => {
+                        return .Err(prim_wrong(a.span, "duration, integer, or auto", other))
+                    }
+                }
+            }
+            prim_finish(args)?
+            let _ = offset_kind
+            if offset_kind == "user" {
+                if !offset_secs.is_finite() {
+                    return .Err(prim_err(span, "unable to get the current date"))
+                }
+                let trunc = std.f64.trunc(offset_secs)
+                if trunc < -2147483648.0 || trunc > 2147483647.0 {
+                    return .Err(prim_err(span, "unable to get the current date"))
+                }
+                if std.f64.abs(trunc) >= 86400.0 {
+                    return .Err(prim_err(span, "unable to get the current date"))
+                }
+            }
+            // Test world fixed timestamp: 1970-01-01T12:00:00Z.
+            let total: i64 = 43200i64 + offset_secs.to_i64()
+            let days = std.i64.div_floor(total, 86400i64)
+            let (y, m, d) = epoch_days_to_date(days)
+            if !is_valid_date(y, m, d) {
+                return .Err(prim_err(span, "unable to get the current date"))
+            }
+            .Ok(.Some(.Datetime(.Date { year: y, month: m, day: d })))
+        }
+
+        .Fn_Datetime_display => {
+            let dt = prim_recv_datetime(target, mut args, span)?
+            let pat_arg = prim_take_pos(mut args)
+            let auto = true
+            let pattern = ""
+            match pat_arg {
+                .Some(a) => match a.value {
+                    .Auto => {}
+                    .Str(s) => {
+                        auto = false
+                        pattern = s.clone()
+                    }
+                    other => {
+                        return .Err(prim_wrong(a.span, "string or auto", other))
+                    }
+                },
+                .None => {}
+            }
+            prim_finish(args)?
+            if auto {
+                pattern = match dt {
+                    .Date { .. } => "[year]-[month]-[day]"
+                    .Time { .. } => "[hour]:[minute]:[second]"
+                    .Datetime { .. } => "[year]-[month]-[day] [hour]:[minute]:[second]"
+                }
+            }
+            let res = dt_format_pattern(dt, pattern.clone(), span)?
+            .Ok(.Some(.Str(res)))
+        }
+
+        .Fn_Datetime_year => {
+            let dt = prim_recv_datetime(target, mut args, span)?
+            prim_finish(args)?
+            match dt.year() {
+                .Some(v) => .Ok(.Some(.Int(v.to_i64()))),
+                .None => .Ok(.Some(Value.None)),
+            }
+        }
+
+        .Fn_Datetime_month => {
+            let dt = prim_recv_datetime(target, mut args, span)?
+            prim_finish(args)?
+            match dt.month() {
+                .Some(v) => .Ok(.Some(.Int(v.to_i64()))),
+                .None => .Ok(.Some(Value.None)),
+            }
+        }
+
+        .Fn_Datetime_day => {
+            let dt = prim_recv_datetime(target, mut args, span)?
+            prim_finish(args)?
+            match dt.day() {
+                .Some(v) => .Ok(.Some(.Int(v.to_i64()))),
+                .None => .Ok(.Some(Value.None)),
+            }
+        }
+
+        .Fn_Datetime_hour => {
+            let dt = prim_recv_datetime(target, mut args, span)?
+            prim_finish(args)?
+            match dt.hour() {
+                .Some(v) => .Ok(.Some(.Int(v.to_i64()))),
+                .None => .Ok(.Some(Value.None)),
+            }
+        }
+
+        .Fn_Datetime_minute => {
+            let dt = prim_recv_datetime(target, mut args, span)?
+            prim_finish(args)?
+            match dt.minute() {
+                .Some(v) => .Ok(.Some(.Int(v.to_i64()))),
+                .None => .Ok(.Some(Value.None)),
+            }
+        }
+
+        .Fn_Datetime_second => {
+            let dt = prim_recv_datetime(target, mut args, span)?
+            prim_finish(args)?
+            match dt.second() {
+                .Some(v) => .Ok(.Some(.Int(v.to_i64()))),
+                .None => .Ok(.Some(Value.None)),
+            }
+        }
+
+        .Fn_Datetime_weekday => {
+            let dt = prim_recv_datetime(target, mut args, span)?
+            prim_finish(args)?
+            match dt.weekday() {
+                .Some(v) => .Ok(.Some(.Int(v.to_i64()))),
+                .None => .Ok(.Some(Value.None)),
+            }
+        }
+
+        .Fn_Datetime_ordinal => {
+            let dt = prim_recv_datetime(target, mut args, span)?
+            prim_finish(args)?
+            match dt.ordinal() {
+                .Some(v) => .Ok(.Some(.Int(v.to_i64()))),
+                .None => .Ok(.Some(Value.None)),
+            }
+        }
+
+        .Fn_Duration_construct => {
+            let seconds: i64 = 0
+            let minutes: i64 = 0
+            let hours: i64 = 0
+            let days: i64 = 0
+            let weeks: i64 = 0
+            if prim_take_named(mut args, "seconds") is .Some(a) {
+                seconds = prim_as_i64(a.value, a.span)?
+            }
+            if prim_take_named(mut args, "minutes") is .Some(a) {
+                minutes = prim_as_i64(a.value, a.span)?
+            }
+            if prim_take_named(mut args, "hours") is .Some(a) {
+                hours = prim_as_i64(a.value, a.span)?
+            }
+            if prim_take_named(mut args, "days") is .Some(a) {
+                days = prim_as_i64(a.value, a.span)?
+            }
+            if prim_take_named(mut args, "weeks") is .Some(a) {
+                weeks = prim_as_i64(a.value, a.span)?
+            }
+            prim_finish(args)?
+            .Ok(.Some(.Duration(Duration.from_parts(weeks, days, hours, minutes, seconds))))
+        }
+
+        .Fn_Duration_seconds => {
+            let d = prim_recv_duration(target, mut args, span)?
+            prim_finish(args)?
+            .Ok(.Some(.Float(d.as_seconds_f64())))
+        }
+
+        .Fn_Duration_minutes => {
+            let d = prim_recv_duration(target, mut args, span)?
+            prim_finish(args)?
+            .Ok(.Some(.Float(d.minutes())))
+        }
+
+        .Fn_Duration_hours => {
+            let d = prim_recv_duration(target, mut args, span)?
+            prim_finish(args)?
+            .Ok(.Some(.Float(d.hours())))
+        }
+
+        .Fn_Duration_days => {
+            let d = prim_recv_duration(target, mut args, span)?
+            prim_finish(args)?
+            .Ok(.Some(.Float(d.days())))
+        }
+
+        .Fn_Duration_weeks => {
+            let d = prim_recv_duration(target, mut args, span)?
+            prim_finish(args)?
+            .Ok(.Some(.Float(d.weeks())))
+        }
+
+        .Fn_Args_construct => {
+            let out = Args { span: args.span, items: args.items.clone() }
+            args.items.clear()
+            .Ok(.Some(.Args(Box.new(out))))
+        }
+
+        .Fn_Args_len => {
+            let a = prim_recv_args(target, mut args, span)?
+            prim_finish(args)?
+            .Ok(.Some(.Int(a.items.len().to_i64())))
+        }
+
+        .Fn_Args_to_pos => {
+            let a = prim_recv_args(target, mut args, span)?
+            prim_finish(args)?
+            .Ok(.Some(.Array(a.to_pos())))
+        }
+
+        .Fn_Args_to_named => {
+            let a = prim_recv_args(target, mut args, span)?
+            prim_finish(args)?
+            .Ok(.Some(.Dict(a.to_named())))
+        }
+
+        .Fn_Args_at => {
+            let a = prim_recv_args(target, mut args, span)?
+            let key_arg = match prim_expect_pos(mut args, "key") {
+                .Ok(a) => a,
+                .Err(e) => return .Err(e),
+            }
+            let default = prim_named_value(mut args, "default")
+            prim_finish(args)?
+            match key_arg.value {
+                .Int(index) => {
+                    let pos = a.to_pos()
+                    let found: Option<Value> = if index >= 0 {
+                        if index.to_u64() < pos.len() { .Some(pos[index.to_u64()].clone()) } else { .None }
+                    } else if index == std.i64.MIN {
+                        .None
+                    } else {
+                        let back = (-(index + 1)).to_u64()
+                        if back < pos.len() {
+                            .Some(pos[pos.len() - 1 - back].clone())
+                        } else {
+                            .None
+                        }
+                    }
+                    match found {
+                        .Some(v) => .Ok(.Some(v)),
+                        .None => match default {
+                            .Some(v) => .Ok(.Some(v)),
+                            .None => .Err(prim_err(
+                                span,
+                                "no positional argument at index $index and no default value was specified",
+                            )),
+                        },
+                    }
+                }
+                .Str(key) => {
+                    let named = a.to_named()
+                    match named.get(key) {
+                        .Some(v) => .Ok(.Some(v)),
+                        .None => match default {
+                            .Some(v) => .Ok(.Some(v)),
+                            .None => .Err(prim_err(
+                                span,
+                                "no named argument ${escape_str(key)} and no default value was specified",
+                            )),
+                        },
+                    }
+                }
+                other => .Err(prim_wrong(key_arg.span, "integer or string", other)),
+            }
+        }
+
+        .Fn_Func_with => {
+            let f = prim_recv_func(target, mut args, span)?
+            let captured = Args { span: args.span, items: args.items.clone() }
+            args.items.clear()
+            .Ok(.Some(.Func(.With { func: Box.new(f), args: Box.new(captured) })))
+        }
+
+        .Fn_Func_where_ => {
+            let f = prim_recv_func(target, mut args, span)?
+            let fields_dict = args.to_named()
+            // Remove named args, keeping positional args (which will error as unexpected).
+            let kept: Vec<Arg> = []
+            for item in args.items {
+                if item.name is .None {
+                    kept.push(item.clone())
+                }
+            }
+            args.items = kept
+            prim_finish(args)?
+            let elem = match f {
+                .Element(e) => e,
+                _ => return .Err(prim_err(span, "`where()` can only be called on element functions")),
+            }
+            let descs = elem_fields(elem)
+            let fields: Vec<(str, Value)> = []
+            for pair in fields_dict.entries {
+                let exists = pair.0 == "label"
+                for fd in descs {
+                    if fd.name == pair.0 {
+                        exists = true
+                        break
+                    }
+                }
+                if !exists {
+                    return .Err(prim_err(
+                        span,
+                        "element `${elem.name()}` does not have field `${pair.0}`",
+                    ))
+                }
+                fields.push((pair.0.clone(), pair.1.clone()))
+            }
+            .Ok(.Some(.Dyn(.Selector(Box.new(.Elem { elem, fields })))))
+        }
+
+        .Fn_Selector_construct => {
+            let a = match prim_expect_pos(mut args, "target") {
+                .Ok(a) => a,
+                .Err(e) => return .Err(e),
+            }
+            let sel = prim_selector_from_value(a.value, a.span)?
+            prim_finish(args)?
+            .Ok(.Some(.Dyn(.Selector(Box.new(sel)))))
+        }
+
+        .Fn_Selector_or => {
+            let sel = prim_recv_selector(target, mut args, span)?
+            let other_args = prim_take_pos_all(mut args)
+            prim_finish(args)?
+            let list: Vec<Selector> = []
+            for a in other_args {
+                list.push(prim_selector_from_value(a.value, a.span)?)
+            }
+            list.push(sel)
+            .Ok(.Some(.Dyn(.Selector(Box.new(.Or(list))))))
+        }
+
+        .Fn_Selector_and => {
+            let sel = prim_recv_selector(target, mut args, span)?
+            let other_args = prim_take_pos_all(mut args)
+            prim_finish(args)?
+            let list: Vec<Selector> = []
+            for a in other_args {
+                list.push(prim_selector_from_value(a.value, a.span)?)
+            }
+            list.push(sel)
+            .Ok(.Some(.Dyn(.Selector(Box.new(.And(list))))))
+        }
+
+        .Fn_Selector_before => {
+            let sel = prim_recv_selector(target, mut args, span)?
+            let end_arg = match prim_expect_pos(mut args, "end") {
+                .Ok(a) => a,
+                .Err(e) => return .Err(e),
+            }
+            let end_sel = prim_locatable_selector(end_arg.value, end_arg.span)?
+            let inclusive = match prim_take_named(mut args, "inclusive") {
+                .Some(a) => prim_as_bool(a.value, a.span)?,
+                .None => true,
+            }
+            prim_finish(args)?
+            .Ok(.Some(.Dyn(.Selector(Box.new(.Before {
+                selector: Box.new(sel),
+                end: Box.new(end_sel),
+                inclusive,
+            })))))
+        }
+
+        .Fn_Selector_after => {
+            let sel = prim_recv_selector(target, mut args, span)?
+            let start_arg = match prim_expect_pos(mut args, "start") {
+                .Ok(a) => a,
+                .Err(e) => return .Err(e),
+            }
+            let start_sel = prim_locatable_selector(start_arg.value, start_arg.span)?
+            let inclusive = match prim_take_named(mut args, "inclusive") {
+                .Some(a) => prim_as_bool(a.value, a.span)?,
+                .None => true,
+            }
+            prim_finish(args)?
+            .Ok(.Some(.Dyn(.Selector(Box.new(.After {
+                selector: Box.new(sel),
+                start: Box.new(start_sel),
+                inclusive,
+            })))))
+        }
+
+        .Fn_Selector_within => {
+            let sel = prim_recv_selector(target, mut args, span)?
+            let anc_arg = match prim_expect_pos(mut args, "ancestor") {
+                .Ok(a) => a,
+                .Err(e) => return .Err(e),
+            }
+            let anc_sel = prim_locatable_selector(anc_arg.value, anc_arg.span)?
+            prim_finish(args)?
+            .Ok(.Some(.Dyn(.Selector(Box.new(.Within {
+                selector: Box.new(sel),
+                ancestor: Box.new(anc_sel),
+            })))))
+        }
+
+        .Fn_Symbol_construct => {
+            let val_args = prim_take_pos_all(mut args)
+            prim_finish(args)?
+            if val_args.is_empty() {
+                return .Err(prim_err(span, "expected at least one variant"))
+            }
+            let errs: Vec<SourceDiagnostic> = []
+            let parsed_mods: Vec<str> = []
+            let parsed_vals: Vec<str> = []
+            let canonical_mods: Vec<Vec<str>> = []
+            let idx = 0u64
+            for varg in val_args {
+                let sp = varg.span
+                let v = varg.value.clone()
+                let mods_str = ""
+                let value_str = ""
+                match v {
+                    .Str(s) => {
+                        value_str = s.clone()
+                    }
+                    .Array(items) => {
+                        if items.len() != 2 {
+                            return .Err(prim_err(sp, "variant array must contain exactly two entries"))
+                        }
+                        mods_str = prim_as_str(items[0].clone(), sp)?
+                        value_str = prim_as_str(items[1].clone(), sp)?
+                    }
+                    other => return .Err(prim_wrong(sp, "string or array", other)),
+                }
+                let skip_variant = false
+                if value_str.is_empty() || !unicode.is_single_grapheme(value_str) {
+                    errs.push(
+                        err_at(sp, "invalid variant value: ${escape_str(value_str)}")
+                            .with_hint("variant value must be exactly one grapheme cluster")
+                    )
+                }
+                let mods_parts: Vec<str> = if mods_str.is_empty() {
+                    []
+                } else {
+                    mods_str.split(".")
+                }
+                let mods_sorted: Vec<str> = []
+                for m in mods_parts {
+                    if !syntax.is_ident(m) {
+                        errs.push(err_at(sp, "invalid symbol modifier: ${escape_str(m)}"))
+                        skip_variant = true
+                        break
+                    }
+                    mods_sorted.push(m.clone())
+                }
+                if !skip_variant {
+                    mods_sorted.sort_by { a, b => std.text.cmp(a, b) }
+                    let dup_mod = false
+                    for i in 1..mods_sorted.len() {
+                        if mods_sorted[i] == mods_sorted[i - 1] {
+                            let m = mods_sorted[i]
+                            errs.push(
+                                err_at(sp, "duplicate modifier within variant: ${escape_str(m)}")
+                                    .with_hint("modifiers are not ordered, so each one may appear only once")
+                            )
+                            dup_mod = true
+                            break
+                        }
+                    }
+                    if !dup_mod {
+                        let prev_same: Option<u64> = .None
+                        let prev_order_same = false
+                        for i in 0..canonical_len(canonical_mods) {
+                            if canonical_equal(canonical_mods[i].view_of(), mods_sorted.view_of()) {
+                                prev_same = .Some(i)
+                                prev_order_same = parsed_mods[i] == mods_str
+                                break
+                            }
+                        }
+                        if prev_same is .Some(pi) {
+                            if mods_str.is_empty() {
+                                errs.push(err_at(sp, "duplicate default variant"))
+                            } else {
+                                let msg = "duplicate variant: ${escape_str(mods_str)}"
+                                if prev_order_same {
+                                    errs.push(err_at(sp, msg))
+                                } else {
+                                    errs.push(
+                                        err_at(sp, msg).with_hint(
+                                            "variants with the same modifiers are identical, regardless of their order"
+                                        )
+                                    )
+                                }
+                            }
+                        } else {
+                            canonical_mods.push(mods_sorted.clone())
+                            parsed_mods.push(mods_str.clone())
+                            parsed_vals.push(value_str.clone())
+                        }
+                    }
+                }
+                idx += 1
+            }
+            if !errs.is_empty() {
+                let e = SourceError.empty()
+                for d in errs {
+                    e.push(d.clone())
+                }
+                return .Err(e)
+            }
+            let variants: Vec<(ModifierSet, str, Option<str>)> = []
+            for i in 0..parsed_mods.len() {
+                variants.push((
+                    ModifierSet.from_raw_dotted(parsed_mods[i]),
+                    parsed_vals[i].clone(),
+                    .None,
+                ))
+            }
+            .Ok(.Some(.Symbol(Symbol { name: .None, variants, applied: [] })))
+        }
+
+        .Fn_Content_func => {
+            let c = prim_recv_content(target, mut args, span)?
+            prim_finish(args)?
+            .Ok(.Some(.Func(.Element(c.elem))))
+        }
+
+        .Fn_Content_has => {
+            let c = prim_recv_content(target, mut args, span)?
+            let field_arg = match prim_expect_pos(mut args, "field") {
+                .Ok(a) => a,
+                .Err(e) => return .Err(e),
+            }
+            let field = prim_as_str(field_arg.value, field_arg.span)?
+            prim_finish(args)?
+            .Ok(.Some(.Bool(Content.has(c, field))))
+        }
+
+        .Fn_Content_at => {
+            let c = prim_recv_content(target, mut args, span)?
+            let field_arg = match prim_expect_pos(mut args, "field") {
+                .Ok(a) => a,
+                .Err(e) => return .Err(e),
+            }
+            let field = prim_as_str(field_arg.value, field_arg.span)?
+            let default = prim_named_value(mut args, "default")
+            prim_finish(args)?
+            if field == "label" {
+                match c.label {
+                    .Some(l) => {
+                        return .Ok(.Some(.Label(Label.new(l))))
+                    }
+                    .None => {
+                        return match default {
+                            .Some(v) => .Ok(.Some(v)),
+                            .None => .Err(prim_err(
+                                span,
+                                "${c.elem.name()} does not have field ${escape_str(field)} and no default was specified",
+                            )),
+                        }
+                    }
+                }
+            }
+            let known = false
+            for fd in elem_fields(c.elem) {
+                if fd.name == field {
+                    known = true
+                    break
+                }
+            }
+            match c.field(field) {
+                .Some(v) => .Ok(.Some(v)),
+                .None => {
+                    if !known {
+                        match default {
+                            .Some(v) => .Ok(.Some(v)),
+                            .None => .Err(prim_err(
+                                span,
+                                "${c.elem.name()} does not have field ${escape_str(field)} and no default was specified",
+                            )),
+                        }
+                    } else {
+                        match default {
+                            .Some(v) => .Ok(.Some(v)),
+                            .None => .Err(prim_err(
+                                span,
+                                "field ${escape_str(field)} in ${c.elem.name()} is not known at this point and no default was specified",
+                            )),
+                        }
+                    }
+                }
+            }
+        }
+
+        .Fn_Content_fields => {
+            let c = prim_recv_content(target, mut args, span)?
+            prim_finish(args)?
+            let d = Dict.new()
+            for fd in elem_fields(c.elem) {
+                match c.field(fd.name) {
+                    .Some(v) => d.insert(fd.name.clone(), v),
+                    .None => {}
+                }
+            }
+            // Any extra fields not described in canonical order.
+            for pair in c.fields {
+                let known = false
+                for fd in elem_fields(c.elem) {
+                    if fd.name == pair.0 {
+                        known = true
+                        break
+                    }
+                }
+                if !known {
+                    d.insert(pair.0.clone(), pair.1.clone())
+                }
+            }
+            match c.label {
+                .Some(l) => d.insert("label".clone(), .Label(Label.new(l))),
+                .None => {}
+            }
+            .Ok(.Some(.Dict(d)))
+        }
+
+        .Fn_Content_location => {
+            let c = prim_recv_content(target, mut args, span)?
+            prim_finish(args)?
+            match c.location {
+                .Some(loc) => .Ok(.Some(.Dyn(.Location(loc)))),
+                .None => .Ok(.Some(Value.None)),
+            }
+        }
+
+        _ => .Ok(.None),
+    }
+}
+
+priv fn dt_missing_list(missing: Vec<str>) -> str {
+    if missing.len() == 1 {
+        "the ${missing[0]} argument"
+    } else if missing.len() == 2 {
+        "the ${missing[0]} and ${missing[1]} arguments"
+    } else if missing.len() == 3 {
+        "the ${missing[0]}, ${missing[1]}, and ${missing[2]} arguments"
+    } else {
+        ""
+    }
+}
+
+priv fn canonical_len(v: Vec<Vec<str>>) -> u64 {
+    v.len()
+}
+
+priv fn canonical_equal(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn prim_test_err(res: Result<Option<Value>, SourceError>) -> str {
+    match res {
+        .Err(e) => e.diags[0].message.clone(),
+        .Ok(_) => "<ok>".clone(),
+    }
+}
+
+priv fn prim_test_ok(res: Result<Option<Value>, SourceError>) -> Value {
+    match res {
+        .Ok(.Some(v)) => v.clone(),
+        _ => Value.None,
+    }
+}
+
+priv fn prim_test_eq(res: Result<Option<Value>, SourceError>, expected: Value) -> bool {
+    Value.eq_val(prim_test_ok(res), expected)
+}
+
+test "primitives core constructors and methods" {
+    let sp = syntax.Span.detached()
+
+    // repr / type
+    let a = Args.from_values(sp, [Value.Int(12)])
+    let r = prim_test_ok(call_primitive_func(.Fn_Repr_repr, .None, mut a, sp))
+    match r { .Str(s) => assert s == "12", _ => assert false }
+    let a = Args.from_values(sp, [Value.Int(12)])
+    let t = prim_test_ok(call_primitive_func(.Fn_Type_construct, .None, mut a, sp))
+    match t { .Type(ty) => assert ty == .Int, _ => assert false }
+
+    // assert / panic
+    let a = Args.from_values(sp, [Value.Bool(false)])
+    let e = prim_test_err(call_primitive_func(.Fn_Mod_assert, .None, mut a, sp))
+    assert e == "assertion failed"
+    let a = Args.new(sp)
+    a.push(Value.Bool(false))
+    a.push_named("message", Value.Str("bad"))
+    let e = prim_test_err(call_primitive_func(.Fn_Mod_assert, .None, mut a, sp))
+    assert e == "assertion failed: bad"
+    let a = Args.from_values(sp, [Value.Int(10), Value.Int(11)])
+    let e = prim_test_err(call_primitive_func(.Fn_assert_eq, .None, mut a, sp))
+    assert e == "equality assertion failed: value 10 was not equal to 11"
+    let a = Args.from_values(sp, [Value.Int(11), Value.Int(11)])
+    let e = prim_test_err(call_primitive_func(.Fn_assert_ne, .None, mut a, sp))
+    assert e == "inequality assertion failed: value 11 was equal to 11"
+    let a = Args.from_values(sp, [Value.Int(123)])
+    let e = prim_test_err(call_primitive_func(.Fn_Mod_panic, .None, mut a, sp))
+    assert e == "panicked with: 123"
+    let a = Args.new(sp)
+    let e = prim_test_err(call_primitive_func(.Fn_Mod_panic, .None, mut a, sp))
+    assert e == "panicked"
+
+    // int constructor
+    let a = Args.from_values(sp, [Value.Str("150")])
+    assert prim_test_eq(call_primitive_func(.Fn_i64_construct, .None, mut a, sp), Value.Int(150))
+    let a = Args.from_values(sp, [Value.Str("beef")])
+    a.push_named("base", Value.Int(16))
+    assert prim_test_eq(call_primitive_func(.Fn_i64_construct, .None, mut a, sp), Value.Int(48879))
+    let a = Args.from_values(sp, [Value.Str("-9223372036854775808")])
+    assert prim_test_eq(call_primitive_func(.Fn_i64_construct, .None, mut a, sp), Value.Int(std.i64.MIN))
+    let a = Args.from_values(sp, [Value.Str("")])
+    assert prim_test_err(call_primitive_func(.Fn_i64_construct, .None, mut a, sp)) == "string must not be empty"
+    let a = Args.from_values(sp, [Value.Str("nope")])
+    assert prim_test_err(call_primitive_func(.Fn_i64_construct, .None, mut a, sp)) == "string contains invalid digits"
+    let a = Args.from_values(sp, [Value.Str("123")])
+    a.push_named("base", Value.Int(3))
+    assert prim_test_err(call_primitive_func(.Fn_i64_construct, .None, mut a, sp)) == "string contains invalid digits for a base 3 integer"
+    let a = Args.from_values(sp, [Value.Int(40)])
+    a.push_named("base", Value.Int(16))
+    assert prim_test_err(call_primitive_func(.Fn_i64_construct, .None, mut a, sp)) == "base is only supported for strings"
+    let a = Args.from_values(sp, [Value.Float(-58.34)])
+    assert prim_test_eq(call_primitive_func(.Fn_i64_construct, .None, mut a, sp), Value.Int(-58))
+    let a = Args.from_values(sp, [Value.Bool(true)])
+    assert prim_test_eq(call_primitive_func(.Fn_i64_construct, .None, mut a, sp), Value.Int(1))
+
+    // int bit ops
+    let a = Args.new(sp)
+    assert prim_test_eq(call_primitive_func(.Fn_i64_bit_not, .Some(Value.Int(4)), mut a, sp), Value.Int(-5))
+    let a = Args.from_values(sp, [Value.Int(192)])
+    assert prim_test_eq(call_primitive_func(.Fn_i64_bit_and, .Some(Value.Int(128)), mut a, sp), Value.Int(128))
+    let a = Args.from_values(sp, [Value.Int(2)])
+    assert prim_test_eq(call_primitive_func(.Fn_i64_bit_lshift, .Some(Value.Int(33)), mut a, sp), Value.Int(132))
+    let a = Args.from_values(sp, [Value.Int(2)])
+    assert prim_test_eq(call_primitive_func(.Fn_i64_bit_rshift, .Some(Value.Int(-8)), mut a, sp), Value.Int(-2))
+    let a = Args.from_values(sp, [Value.Int(2)])
+    a.push_named("logical", Value.Bool(true))
+    assert prim_test_eq(call_primitive_func(.Fn_i64_bit_rshift, .Some(Value.Int(-1)), mut a, sp), Value.Int(4611686018427387903))
+
+    // int bytes
+    let a = Args.from_values(sp, [Value.Bytes(BytesVal.new([255u8]))])
+    a.push_named("endian", Value.Str("big"))
+    assert prim_test_eq(call_primitive_func(.Fn_i64_from_bytes, .None, mut a, sp), Value.Int(-1))
+    let a = Args.from_values(sp, [Value.Bytes(BytesVal.new([255u8]))])
+    a.push_named("endian", Value.Str("big"))
+    a.push_named("signed", Value.Bool(false))
+    assert prim_test_eq(call_primitive_func(.Fn_i64_from_bytes, .None, mut a, sp), Value.Int(255))
+
+    let a = Args.new(sp)
+    a.push_named("endian", Value.Str("big"))
+    a.push_named("size", Value.Int(5))
+    let bv = prim_test_ok(call_primitive_func(.Fn_i64_to_bytes, .Some(Value.Int(-1000)), mut a, sp))
+    match bv {
+        .Bytes(b) => {
+            let bb = Args.from_values(sp, [Value.Bytes(b.clone())])
+            bb.push_named("endian", Value.Str("big"))
+            assert prim_test_eq(call_primitive_func(.Fn_i64_from_bytes, .None, mut bb, sp), Value.Int(-1000))
+        }
+        _ => assert false,
+    }
+
+    // float
+    let a = Args.from_values(sp, [Value.Str("31.4e-1")])
+    assert prim_test_eq(call_primitive_func(.Fn_f64_construct, .None, mut a, sp), Value.Float(3.14))
+    let a = Args.from_values(sp, [Value.Str("1.2.3")])
+    assert prim_test_err(call_primitive_func(.Fn_f64_construct, .None, mut a, sp)) == "invalid float: 1.2.3"
+    let a = Args.new(sp)
+    assert prim_test_eq(call_primitive_func(.Fn_f64_is_nan, .Some(Value.Float(std.f64.NAN)), mut a, sp), Value.Bool(true))
+    let a = Args.from_values(sp, [Value.Bytes(BytesVal.new([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 240u8, 63u8]))])
+    assert prim_test_eq(call_primitive_func(.Fn_f64_from_bytes, .None, mut a, sp), Value.Float(1.0))
+    let a = Args.new(sp)
+    let bv = prim_test_ok(call_primitive_func(.Fn_f64_to_bytes, .Some(Value.Float(1.0)), mut a, sp))
+    match bv { .Bytes(b) => assert b.data.len() == 8, _ => assert false }
+
+    // decimal
+    let a = Args.from_values(sp, [Value.Str("3.140")])
+    let dv = prim_test_ok(call_primitive_func(.Fn_Decimal_construct, .None, mut a, sp))
+    match dv { .Decimal(d) => assert d.display() == "3.140", _ => assert false }
+    let a = Args.from_values(sp, [Value.Float(3.141592653)])
+    let dv = prim_test_ok(call_primitive_func(.Fn_Decimal_construct, .None, mut a, sp))
+    match dv { .Decimal(d) => assert d.display() == "3.141592653000000012752934707", _ => assert false }
+    let a = Args.from_values(sp, [Value.Float(-3.141592653)])
+    let dv = prim_test_ok(call_primitive_func(.Fn_Decimal_construct, .None, mut a, sp))
+    match dv { .Decimal(d) => assert d.display() == "-3.141592653000000012752934707", _ => assert false }
+    let a = Args.new(sp)
+    let e = prim_test_err(call_primitive_func(.Fn_Decimal_construct, .None, mut a, sp))
+    assert e == "missing argument: value"
+
+    // bytes
+    let a = Args.from_values(sp, [Value.Str("Hello")])
+    let bv = prim_test_ok(call_primitive_func(.Fn_Bytes_construct, .None, mut a, sp))
+    match bv { .Bytes(b) => assert b.len() == 5, _ => assert false }
+    let bval = BytesVal.from_str("abcd")
+    let a = Args.from_values(sp, [Value.Int(-3), Value.Int(-1)])
+    let sv = prim_test_ok(call_primitive_func(.Fn_Bytes_slice, .Some(Value.Bytes(bval.clone())), mut a, sp))
+    match sv { .Bytes(b) => assert (std.text.from_utf8(b.data) ?? "") == "bc", _ => assert false }
+    let a = Args.from_values(sp, [Value.Int(2)])
+    assert prim_test_eq(call_primitive_func(.Fn_Bytes_at, .Some(Value.Bytes(bval.clone())), mut a, sp), Value.Int(99))
+
+    // label / regex / version
+    let a = Args.from_values(sp, [Value.Str("intro")])
+    let lv = prim_test_ok(call_primitive_func(.Fn_Label_construct, .None, mut a, sp))
+    match lv { .Label(l) => assert l.name == "intro", _ => assert false }
+    let a = Args.from_values(sp, [Value.Str("")])
+    assert prim_test_err(call_primitive_func(.Fn_Label_construct, .None, mut a, sp)) == "label name must not be empty"
+    let a = Args.from_values(sp, [Value.Str("a\\d+")])
+    let rv = prim_test_ok(call_primitive_func(.Fn_Regex_construct, .None, mut a, sp))
+    match rv { .Dyn(.Regex(r)) => assert r.pattern == "a\\d+", _ => assert false }
+    let a = Args.from_values(sp, [Value.Int(1), Value.Array([Value.Int(2), Value.Int(3)]), Value.Int(4)])
+    let vv = prim_test_ok(call_primitive_func(.Fn_Version_construct, .None, mut a, sp))
+    match vv {
+        .Version(v) => {
+            assert v.display() == "1.2.3.4"
+            let aa = Args.from_values(sp, [Value.Int(-2)])
+            assert prim_test_eq(call_primitive_func(.Fn_Version_at, .Some(.Version(v.clone())), mut aa, sp), Value.Int(3))
+            let ab = Args.from_values(sp, [Value.Int(-9)])
+            assert prim_test_err(call_primitive_func(.Fn_Version_at, .Some(.Version(v.clone())), mut ab, sp)) == "component index out of bounds (index: -9, len: 4)"
+        }
+        _ => assert false,
+    }
+
+    // datetime
+    let a = Args.new(sp)
+    a.push_named("year", Value.Int(2023))
+    a.push_named("month", Value.Int(4))
+    a.push_named("day", Value.Int(29))
+    let dt = prim_test_ok(call_primitive_func(.Fn_Datetime_construct, .None, mut a, sp))
+    match dt {
+        .Datetime(d) => {
+            assert d.weekday() == .Some(6u8)
+            let da = Args.from_values(sp, [Value.Str("[year] [month repr:long] [day] [week_number] [weekday]")])
+            let disp = prim_test_ok(call_primitive_func(.Fn_Datetime_display, .Some(.Datetime(d.clone())), mut da, sp))
+            match disp { .Str(s) => assert s == "2023 April 29 17 Saturday", _ => assert false }
+            let db = Args.new(sp)
+            let disp2 = prim_test_ok(call_primitive_func(.Fn_Datetime_display, .Some(.Datetime(d.clone())), mut db, sp))
+            match disp2 { .Str(s) => assert s == "2023-04-29", _ => assert false }
+            let dc = Args.from_values(sp, [Value.Str("[year repr:last_two]")])
+            let disp3 = prim_test_ok(call_primitive_func(.Fn_Datetime_display, .Some(.Datetime(d.clone())), mut dc, sp))
+            match disp3 { .Str(s) => assert s == "23", _ => assert false }
+            let dd = Args.from_values(sp, [Value.Str("[year")])
+            assert prim_test_err(call_primitive_func(.Fn_Datetime_display, .Some(.Datetime(d.clone())), mut dd, sp)) == "missing closing bracket for bracket at index 0"
+            let de = Args.from_values(sp, [Value.Str("[nothing]")])
+            assert prim_test_err(call_primitive_func(.Fn_Datetime_display, .Some(.Datetime(d.clone())), mut de, sp)) == "invalid component name 'nothing' at index 1"
+            let df = Args.from_values(sp, [Value.Str("  []")])
+            assert prim_test_err(call_primitive_func(.Fn_Datetime_display, .Some(.Datetime(d.clone())), mut df, sp)) == "expected component name at index 2"
+            let dg = Args.from_values(sp, [Value.Str("[hour]")])
+            assert prim_test_err(call_primitive_func(.Fn_Datetime_display, .Some(.Datetime(d.clone())), mut dg, sp)) == "failed to format datetime (insufficient information)"
+        }
+        _ => assert false,
+    }
+    let a = Args.new(sp)
+    let t = prim_test_ok(call_primitive_func(.Fn_Datetime_today, .None, mut a, sp))
+    match t {
+        .Datetime(d) => assert d.repr() == "datetime(year: 1970, month: 1, day: 1)",
+        _ => assert false,
+    }
+    let a = Args.new(sp)
+    a.push_named("offset", Value.Int(14))
+    let t = prim_test_ok(call_primitive_func(.Fn_Datetime_today, .None, mut a, sp))
+    match t { .Datetime(d) => assert d.repr() == "datetime(year: 1970, month: 1, day: 2)", _ => assert false }
+    let a = Args.new(sp)
+    a.push_named("offset", Value.Int(24))
+    assert prim_test_err(call_primitive_func(.Fn_Datetime_today, .None, mut a, sp)) == "unable to get the current date"
+    let a = Args.new(sp)
+    a.push_named("offset", Value.Int(-14))
+    let t = prim_test_ok(call_primitive_func(.Fn_Datetime_today, .None, mut a, sp))
+    match t { .Datetime(d) => assert d.repr() == "datetime(year: 1969, month: 12, day: 31)", _ => assert false }
+
+    // duration
+    let a = Args.new(sp)
+    a.push_named("hours", Value.Int(2))
+    a.push_named("minutes", Value.Int(30))
+    let du = prim_test_ok(call_primitive_func(.Fn_Duration_construct, .None, mut a, sp))
+    match du {
+        .Duration(d) => {
+            let aa = Args.new(sp)
+            assert prim_test_eq(call_primitive_func(.Fn_Duration_seconds, .Some(.Duration(d.clone())), mut aa, sp), Value.Float(9000.0))
+        }
+        _ => assert false,
+    }
+
+    // arguments
+    let a0 = Args.new(sp)
+    a0.push(Value.Int(0))
+    a0.push_named("a", Value.Int(2))
+    a0.push(Value.Int(3))
+    let av = prim_test_ok(call_primitive_func(.Fn_Args_construct, .None, mut a0, sp))
+    match av {
+        .Args(ab) => {
+            let aa = Args.from_values(sp, [Value.Int(1)])
+            assert prim_test_eq(call_primitive_func(.Fn_Args_at, .Some(.Args(ab.clone())), mut aa, sp), Value.Int(3))
+            let abt = Args.from_values(sp, [Value.Str("a")])
+            assert prim_test_eq(call_primitive_func(.Fn_Args_at, .Some(.Args(ab.clone())), mut abt, sp), Value.Int(2))
+            let al = Args.new(sp)
+            assert prim_test_eq(call_primitive_func(.Fn_Args_len, .Some(.Args(ab.clone())), mut al, sp), Value.Int(3))
+        }
+        _ => assert false,
+    }
+
+    // selector
+    let a = Args.from_values(sp, [Value.Str("hello")])
+    let sv = prim_test_ok(call_primitive_func(.Fn_Selector_construct, .None, mut a, sp))
+    match sv { .Dyn(.Selector(s)) => assert Selector.repr(s.get()) == "regex(\"hello\")", _ => assert false }
+    let a = Args.from_values(sp, [Value.Str("")])
+    assert prim_test_err(call_primitive_func(.Fn_Selector_construct, .None, mut a, sp)) == "text selector is empty"
+    let a = Args.from_values(sp, [Value.Label(Label.new("x"))])
+    let sv = prim_test_ok(call_primitive_func(.Fn_Selector_construct, .None, mut a, sp))
+    match sv {
+        .Dyn(.Selector(s)) => {
+            let aa = Args.from_values(sp, [Value.Label(Label.new("y"))])
+            let sv2 = prim_test_ok(call_primitive_func(.Fn_Selector_or, .Some(sv.clone()), mut aa, sp))
+            match sv2 { .Dyn(.Selector(s2)) => assert Selector.repr(s2.get()) == "selector.or(<y>, <x>)", _ => assert false }
+        }
+        _ => assert false,
+    }
+
+    // symbol
+    let a = Args.from_values(sp, [Value.Str("x"), Value.Array([Value.Str("mod"), Value.Str("y")])])
+    let symv = prim_test_ok(call_primitive_func(.Fn_Symbol_construct, .None, mut a, sp))
+    match symv { .Symbol(s) => assert Symbol.repr(s) == "symbol(\"x\", (\"mod\", \"y\"))", _ => assert false }
+    let a = Args.from_values(sp, [Value.Str("aa")])
+    let e = prim_test_err(call_primitive_func(.Fn_Symbol_construct, .None, mut a, sp))
+    assert e == "invalid variant value: \"aa\""
+
+    // content
+    let c = Content.text("hi")
+    let a = Args.new(sp)
+    let fv = prim_test_ok(call_primitive_func(.Fn_Content_func, .Some(.Content(c.clone())), mut a, sp))
+    match fv { .Func(.Element(e)) => assert e == .TextElem, _ => assert false }
+    let a = Args.from_values(sp, [Value.Str("text")])
+    assert prim_test_eq(call_primitive_func(.Fn_Content_has, .Some(.Content(c.clone())), mut a, sp), Value.Bool(true))
+}
+
+test "primitives upstream edge cases" {
+    let sp = syntax.Span.detached()
+
+    // datetime incomplete hints
+    let a = Args.new(sp)
+    a.push_named("minute", Value.Int(14))
+    a.push_named("second", Value.Int(30))
+    let res = call_primitive_func(.Fn_Datetime_construct, .None, mut a, sp)
+    match res {
+        .Err(e) => {
+            assert e.diags[0].message == "time is incomplete"
+            assert e.diags[0].hints[0].message == "add the `hour` argument to get a valid time"
+        }
+        .Ok(_) => assert false,
+    }
+    let a = Args.new(sp)
+    a.push_named("month", Value.Int(5))
+    let res = call_primitive_func(.Fn_Datetime_construct, .None, mut a, sp)
+    match res {
+        .Err(e) => {
+            assert e.diags[0].message == "date is incomplete"
+            assert e.diags[0].hints[0].message == "add the `year` and `day` arguments to get a valid date"
+        }
+        .Ok(_) => assert false,
+    }
+    let a = Args.new(sp)
+    let res = call_primitive_func(.Fn_Datetime_construct, .None, mut a, sp)
+    match res {
+        .Err(e) => {
+            assert e.diags[0].message == "at least one of date or time must be fully specified"
+            assert e.diags[0].hints.len() == 2
+        }
+        .Ok(_) => assert false,
+    }
+
+    // datetime display modifiers and errors
+    let t = Datetime.Time { hour: 14u8, minute: 26u8, second: 50u8 }
+    let a = Args.from_values(sp, [Value.Str("[hour repr:12 padding:none]")])
+    let d = prim_test_ok(call_primitive_func(.Fn_Datetime_display, .Some(.Datetime(t)), mut a, sp))
+    assert Value.eq_val(d, .Str("2"))
+    let a = Args.from_values(sp, [Value.Str("[year wrong:last_two]")])
+    let res = call_primitive_func(.Fn_Datetime_display, .Some(.Datetime(t)), mut a, sp)
+    match res {
+        .Err(e) => assert e.diags[0].message == "invalid modifier 'wrong' at index 6",
+        .Ok(_) => assert false,
+    }
+
+    // float(decimal)
+    let dec = Decimal.parse("3.1234567891234567891234567891").unwrap_or(Decimal.zero())
+    let a = Args.from_values(sp, [Value.Decimal(dec)])
+    let f = prim_test_ok(call_primitive_func(.Fn_f64_construct, .None, mut a, sp))
+    match f { .Float(v) => assert std.f64.abs(v - 3.123456789123457) < 1e-15, _ => assert false }
+    let decmax = Decimal.parse("79228162514264337593543950335").unwrap_or(Decimal.zero())
+    let a = Args.from_values(sp, [Value.Decimal(decmax)])
+    let f = prim_test_ok(call_primitive_func(.Fn_f64_construct, .None, mut a, sp))
+    match f { .Float(v) => assert v > 7.9e28, _ => assert false }
+
+    // int(decimal)
+    let a = Args.from_values(sp, [Value.Decimal(Decimal.parse("92492.193848921").unwrap_or(Decimal.zero()))])
+    assert prim_test_eq(call_primitive_func(.Fn_i64_construct, .None, mut a, sp), Value.Int(92492))
+    let a = Args.from_values(sp, [Value.Decimal(Decimal.parse("-224.342211").unwrap_or(Decimal.zero()))])
+    assert prim_test_eq(call_primitive_func(.Fn_i64_construct, .None, mut a, sp), Value.Int(-224))
+
+    // decimal error messages
+    let a = Args.from_values(sp, [Value.Str("1.2.3")])
+    assert prim_test_err(call_primitive_func(.Fn_Decimal_construct, .None, mut a, sp)) == "invalid decimal: 1.2.3"
+    let a = Args.from_values(sp, [Value.Float(std.f64.INFINITY)])
+    assert prim_test_err(call_primitive_func(.Fn_Decimal_construct, .None, mut a, sp)) == "float is not a valid decimal: float.inf"
+
+    // selector static forms and within/before
+    let a = Args.from_values(sp, [Value.Label(Label.new("a")), Value.Label(Label.new("b"))])
+    let sv = prim_test_ok(call_primitive_func(.Fn_Selector_and, .None, mut a, sp))
+    match sv {
+        .Dyn(.Selector(sb)) => assert Selector.repr(sb.get()) == "selector.and(<b>, <a>)",
+        _ => assert false,
+    }
+    let a = Args.from_values(sp, [Value.Label(Label.new("a")), Value.Label(Label.new("b"))])
+    a.push_named("inclusive", Value.Bool(false))
+    let sv = prim_test_ok(call_primitive_func(.Fn_Selector_before, .None, mut a, sp))
+    match sv {
+        .Dyn(.Selector(sb)) => assert Selector.repr(sb.get()) == "<a>.before(<b>, inclusive: false)",
+        _ => assert false,
+    }
+
+    // func.where with label field
+    let f = Value.Func(.Element(.HeadingElem))
+    let a = Args.new(sp)
+    a.push_named("level", Value.Int(1))
+    a.push_named("label", Value.Label(Label.new("intro")))
+    let sv = prim_test_ok(call_primitive_func(.Fn_Func_where_, .Some(f), mut a, sp))
+    match sv {
+        .Dyn(.Selector(sb)) => assert Selector.repr(sb.get()) == "heading.where(level: 1, label: <intro>)",
+        _ => assert false,
+    }
+
+    // symbol duplicate variants
+    let a = Args.from_values(sp, [Value.Array([Value.Str("duplicate.variant"), Value.Str("x")]), Value.Array([Value.Str("variant.duplicate"), Value.Str("y")])])
+    let res = call_primitive_func(.Fn_Symbol_construct, .None, mut a, sp)
+    match res {
+        .Err(e) => {
+            assert e.diags[0].message == "duplicate variant: \"variant.duplicate\""
+            assert e.diags[0].hints[0].message == "variants with the same modifiers are identical, regardless of their order"
+        }
+        .Ok(_) => assert false,
+    }
+
+    // args.at default none
+    let ab = Args { span: sp, items: [Arg { span: sp, name: .None, value: .Int(0) }] }
+    let a = Args.from_values(sp, [Value.Int(4)])
+    a.push_named("default", Value.None)
+    let av = prim_test_ok(call_primitive_func(.Fn_Args_at, .Some(.Args(Box.new(ab))), mut a, sp))
+    assert Value.eq_val(av, .None)
+
+    // bytes slice errors and at default
+    let bv = BytesVal.from_str("abcd")
+    let a = Args.from_values(sp, [Value.Int(9)])
+    assert prim_test_err(call_primitive_func(.Fn_Bytes_at, .Some(.Bytes(bv.clone())), mut a, sp)) == "byte index out of bounds (index: 9, len: 4) and no default value was specified"
+    let a = Args.from_values(sp, [Value.Int(1)])
+    a.push_named("count", Value.Int(3))
+    let sv = prim_test_ok(call_primitive_func(.Fn_Bytes_slice, .Some(.Bytes(bv.clone())), mut a, sp))
+    match sv { .Bytes(b) => assert (std.text.from_utf8(b.data) ?? "") == "bcd", _ => assert false }
+}
+
+test "decimal float conversion exactness" {
+    let sp = syntax.Span.detached()
+    let a = Args.from_values(sp, [Value.Float(0.1)])
+    let dv = prim_test_ok(call_primitive_func(.Fn_Decimal_construct, .None, mut a, sp))
+    match dv {
+        .Decimal(d) => assert d.display() == "0.1000000000000000055511151231",
+        _ => assert false,
+    }
+    let a = Args.from_values(sp, [Value.Float(1.0)])
+    let dv = prim_test_ok(call_primitive_func(.Fn_Decimal_construct, .None, mut a, sp))
+    match dv { .Decimal(d) => assert d.display() == "1", _ => assert false }
+    let a = Args.from_values(sp, [Value.Float(0.0)])
+    let dv = prim_test_ok(call_primitive_func(.Fn_Decimal_construct, .None, mut a, sp))
+    match dv { .Decimal(d) => assert d.display() == "0", _ => assert false }
+}
