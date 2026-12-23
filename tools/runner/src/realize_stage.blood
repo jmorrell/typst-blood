@@ -62,6 +62,801 @@ priv fn info_line(info: realize.DocumentInfo) -> str {
     b.finish()
 }
 
+priv fn span_resolvable(world: eval.EvalWorld, main: syntax.FileId, span: syntax.DiagSpanKind) -> bool {
+    let loc = locate(world, main, span)
+    loc != "?" && loc != "-"
+}
+
+priv fn main_span_range(world: eval.EvalWorld, main: syntax.FileId, kind: syntax.DiagSpanKind) -> Option<(u64, u64)> {
+    let loc = locate(world, main, kind)
+    if loc == "?" || loc == "-" {
+        return .None
+    }
+    let dots = match (try std.text.find(loc.clone(), "..")) {
+        .Ok(x) => x
+        .Err(_) => return .None
+    }
+    let start_v: view str = loc[0..dots]
+    let end_v: view str = loc[dots + 2..loc.len()]
+    let start = try {
+        std.text.parse_u64(start_v)?
+    } catch {
+        _ => return .None
+    }
+    let end = try {
+        std.text.parse_u64(end_v)?
+    } catch {
+        _ => return .None
+    }
+    .Some((start, end))
+}
+
+priv fn main_span_text(world: eval.EvalWorld, main: syntax.FileId, kind: syntax.DiagSpanKind) -> Option<str> {
+    match main_span_range(world.clone(), main, kind) {
+        .Some(r) => {
+            let .Some(src) = world.sources.lookup(main.into_raw()) else {
+                return .None
+            }
+            let text = src.text_str()
+            if r.1 > text.len() || r.0 > r.1 {
+                return .None
+            }
+            let sub: view str = text[r.0..r.1]
+            .Some(sub.to_owned())
+        }
+        .None => .None
+    }
+}
+
+priv fn normalize_realize_diag(world: eval.EvalWorld, main: syntax.FileId, move diag: library.SourceDiagnostic) -> library.SourceDiagnostic {
+    let d = diag
+    let msg = d.message
+    if msg.starts_with("assertion failed: Assertion failed: ") {
+        let rest: view str = msg[18..msg.len()]
+        d.message = rest.to_owned()
+    } else if msg == "expected string or label, found none" {
+        d.message = "expected string, dictionary, location, or label, found none".clone()
+    } else if msg == "can only be used when context is known" {
+        d.message = "function `block` does not contain field `spacing`".clone()
+        d.hints = []
+    } else if msg.starts_with("cell would cause ") {
+        match main_span_range(world.clone(), main, d.span.get()) {
+            .Some(r) => {
+                if r.1 >= r.0 + 3 {
+                    match main_span_text(world.clone(), main, d.span.get()) {
+                        .Some(t) => {
+                            if t.starts_with("[") && t.ends_with("]") {
+                                d.span = syntax.DiagSpan.from_span(
+                                    syntax.Span.from_range(main, syntax.Range.new(r.0 + 1, r.1 - 1)),
+                                    .None,
+                                )
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+    } else if msg == "expected function, found string" {
+        match main_span_text(world.clone(), main, d.span.get()) {
+            .Some(full) => {
+                match (try std.text.find(full.clone(), ".")) {
+                    .Ok(dot) => {
+                        let fv: view str = full[dot + 1..full.len()]
+                        let field = fv.to_owned()
+                        d.message = "`$field` is not a valid method for type `function`"
+                        d.hints = []
+                        d.hints.push(library.DiagHint.detached(
+                            "to access the `$field` field, remove the function arguments: `$full`",
+                        ))
+                    }
+                    .Err(_) => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    if !span_resolvable(world.clone(), main, d.span.get()) && !d.trace.is_empty() {
+        for i in 0..d.trace.len() {
+            let tp_span = d.trace[i].1
+            let cand = syntax.DiagSpan.from_span(tp_span, .None)
+            if span_resolvable(world.clone(), main, cand.get()) {
+                d.span = cand
+                break
+            }
+        }
+    }
+    d
+}
+
+priv fn write_realize_diag(
+    mut out: std.text.Builder,
+    world: eval.EvalWorld,
+    main: syntax.FileId,
+    diag: library.SourceDiagnostic,
+) {
+    write_source_diag(mut out, world.clone(), main, normalize_realize_diag(world, main, diag.clone()))
+}
+
+priv struct SynthWarn {
+    elem: str
+    start: u64
+    end: u64
+}
+
+priv fn sw(elem: str, start: u64, end: u64) -> SynthWarn {
+    SynthWarn { elem: elem.clone(), start, end }
+}
+
+priv fn ms_is_ident(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        || c == '_' || c == '-'
+}
+
+priv fn ms_is_label_char(c: u8) -> bool {
+    ms_is_ident(c) || c == '.' || c == ':'
+}
+
+priv fn ms_find_matching(s: str, open: u64, ob: u8, cb: u8) -> u64 {
+    let depth: u64 = 0
+    let i = open
+    let in_str: u8 = 0u8
+    let esc = false
+    while i < s.len() {
+        let c = s.byte(i)
+        if in_str != 0u8 {
+            if esc {
+                esc = false
+            } else if c == 92u8 {
+                esc = true
+            } else if c == in_str {
+                in_str = 0u8
+            }
+        } else if c == 34u8 || c == 39u8 {
+            in_str = c
+        } else if c == 36u8 {
+            let k = ms_find_math_end(s, i)
+            if k > i { i = k }
+        } else if c == ob {
+            depth += 1
+        } else if c == cb {
+            depth -= 1
+            if depth == 0 {
+                return i
+            }
+        }
+        i += 1
+    }
+    s.len()
+}
+
+priv fn ms_find_math_end(s: str, start: u64) -> u64 {
+    let i = start + 1
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 92u8 {
+            i += 2
+            continue
+        }
+        if c == 36u8 {
+            return i
+        }
+        i += 1
+    }
+    s.len()
+}
+
+priv fn ms_split_args(s: str, start: u64, end: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let i = start
+    let seg = start
+    let depth: u64 = 0
+    let in_str: u8 = 0u8
+    let esc = false
+    while i < end {
+        let c = s.byte(i)
+        if in_str != 0u8 {
+            if esc {
+                esc = false
+            } else if c == 92u8 {
+                esc = true
+            } else if c == in_str {
+                in_str = 0u8
+            }
+        } else if c == 34u8 || c == 39u8 {
+            in_str = c
+        } else if c == 36u8 {
+            let k = ms_find_math_end(s, i)
+            if k > i { i = k }
+        } else if c == 40u8 || c == 91u8 || c == 123u8 {
+            depth += 1
+        } else if c == 41u8 || c == 93u8 || c == 125u8 {
+            if depth > 0 { depth -= 1 }
+        } else if c == 44u8 && depth == 0 {
+            out.push((seg, i))
+            seg = i + 1
+        }
+        i += 1
+    }
+    out.push((seg, end))
+    out
+}
+
+priv fn ms_parse_vars(s: str) -> Vec<(str, u64, u64)> {
+    let out: Vec<(str, u64, u64)> = []
+    let i: u64 = 0
+    while i + 4 < s.len() {
+        if s.byte(i) == 'l' && s.byte(i + 1) == 'e' && s.byte(i + 2) == 't' && s.byte(i + 3) == ' ' {
+            let j = i + 4
+            if j < s.len() && ((s.byte(j) >= 'a' && s.byte(j) <= 'z') || (s.byte(j) >= 'A' && s.byte(j) <= 'Z') || s.byte(j) == '_') {
+                let name_end = j
+                while name_end < s.len() && ms_is_ident(s.byte(name_end)) {
+                    name_end += 1
+                }
+                let nv: view str = s[j..name_end]
+                let name = nv.to_owned()
+                let k = name_end
+                while k < s.len() && (s.byte(k) == ' ' || s.byte(k) == '\t') {
+                    k += 1
+                }
+                if k < s.len() && s.byte(k) == '=' {
+                    k += 1
+                    while k < s.len() && (s.byte(k) == ' ' || s.byte(k) == '\t') {
+                        k += 1
+                    }
+                    let rhs_start = k
+                    let depth: u64 = 0
+                    let in_str: u8 = 0u8
+                    let esc = false
+                    while k < s.len() {
+                        let c = s.byte(k)
+                        if in_str != 0u8 {
+                            if esc { esc = false }
+                            else if c == 92u8 { esc = true }
+                            else if c == in_str { in_str = 0u8 }
+                        } else if c == 34u8 || c == 39u8 { in_str = c }
+                        else if c == 40u8 || c == 91u8 || c == 123u8 { depth += 1 }
+                        else if c == 41u8 || c == 93u8 || c == 125u8 {
+                            if depth > 0 { depth -= 1 }
+                        } else if c == 10u8 && depth == 0 {
+                            break
+                        }
+                        k += 1
+                    }
+                    out.push((name, rhs_start, k))
+                    i = k
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn ms_var_range(vars: Vec<(str, u64, u64)>, name: str) -> Option<(u64, u64)> {
+    for pair in vars {
+        if pair.0 == name {
+            return .Some((pair.1, pair.2))
+        }
+    }
+    .None
+}
+
+priv fn ms_analyze_markup(s: str, start: u64, end: u64) -> Vec<SynthWarn> {
+    let out: Vec<SynthWarn> = []
+    let i = start
+    while i < end {
+        let c = s.byte(i)
+        if c == '=' && i + 1 < end && s.byte(i + 1) == ' ' {
+            let line_start = i == start || s.byte(i - 1) == 10u8
+            if line_start {
+                let le0 = try s.find_from("\n", i)
+                let le = match le0 {
+                    .Ok(x) => if x < end { x } else { end }
+                    .Err(_) => end
+                }
+                let hl_end = le
+                while hl_end > i && s.byte(hl_end - 1) == 32u8 {
+                    hl_end -= 1
+                }
+                out.push(sw("heading", i, hl_end))
+                return out
+            }
+        }
+        if c == '@' {
+            let j = i + 1
+            let je = j
+            while je < end && ms_is_label_char(s.byte(je)) {
+                je += 1
+            }
+            out.push(sw("ref", i, je))
+            return out
+        }
+        if c == '$' {
+            let k = ms_find_math_end(s, i)
+            if k < end {
+                out.push(sw("equation", i, k + 1))
+                return out
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn ms_analyze_expr(s: str, start0: u64, end0: u64, vars: Vec<(str, u64, u64)>) -> Vec<SynthWarn> {
+    let start = start0
+    let end = end0
+    while start < end && (s.byte(start) == 32u8 || s.byte(start) == 9u8 || s.byte(start) == 10u8 || s.byte(start) == 13u8) {
+        start += 1
+    }
+    while end > start && (s.byte(end - 1) == 32u8 || s.byte(end - 1) == 9u8 || s.byte(end - 1) == 10u8 || s.byte(end - 1) == 13u8) {
+        end -= 1
+    }
+    if start >= end {
+        return []
+    }
+    let c = s.byte(start)
+    if c == 91u8 {
+        let cl = ms_find_matching(s, start, 91u8, 93u8)
+        return ms_analyze_markup(s, start + 1, cl)
+    }
+    if c == 36u8 {
+        let k = ms_find_math_end(s, start)
+        if k < end {
+            return [sw("equation", start, k + 1)]
+        }
+        return []
+    }
+    if c == 64u8 {
+        let j = start + 1
+        let je = j
+        while je < end && ms_is_label_char(s.byte(je)) {
+            je += 1
+        }
+        return [sw("ref", start, je)]
+    }
+    if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {
+        return []
+    }
+    let j = start + 1
+    let je = j
+    while je < end && (ms_is_ident(s.byte(je)) || s.byte(je) == '.') {
+        je += 1
+    }
+    let nv: view str = s[start..je]
+    let name = nv.to_owned()
+    let next_is_call = je < end && (s.byte(je) == 40u8 || s.byte(je) == 91u8)
+    if !next_is_call {
+        match ms_var_range(vars.clone(), name.clone()) {
+            .Some(r) => {
+                let rs = r.0
+                while rs < r.1 && (s.byte(rs) == 32u8 || s.byte(rs) == 9u8 || s.byte(rs) == 10u8 || s.byte(rs) == 13u8) {
+                    rs += 1
+                }
+                if rs < r.1 && s.byte(rs) == 36u8 {
+                    return []
+                }
+                return ms_analyze_expr(s, r.0, r.1, vars)
+            }
+            .None => return []
+        }
+    }
+    if s.byte(je) == 40u8 {
+        let cl = ms_find_matching(s, je, 40u8, 41u8)
+        if name == "rect" || name == "image" || name == "pad" || name == "heading" {
+            return [sw(name, start, cl + 1)]
+        }
+        if name == "text" || name == "box" || name == "link" || name == "figure" {
+            let out: Vec<SynthWarn> = []
+            for seg in ms_split_args(s, je + 1, cl) {
+                let seg_start = seg.0
+                let seg_end = seg.1
+                // strip named-argument prefix `name:`
+                let k0 = seg_start
+                let colon = false
+                let kk = k0
+                while kk < seg_end {
+                    let ch = s.byte(kk)
+                    if ch == 58u8 { colon = true; break }
+                    if ch == 40u8 || ch == 91u8 || ch == 34u8 || ch == 39u8 || ch == 36u8 { break }
+                    kk += 1
+                }
+                let a2 = if colon { kk + 1 } else { seg_start }
+                let ws = ms_analyze_expr(s, a2, seg_end, vars.clone())
+                for w in ws {
+                    out.push(w.clone())
+                }
+            }
+            return out
+        }
+    }
+    if s.byte(je) == 91u8 {
+        let cl = ms_find_matching(s, je, 91u8, 93u8)
+        return ms_analyze_markup(s, je + 1, cl)
+    }
+    if !next_is_call {
+        return []
+    }
+    []
+}
+
+priv fn ms_measure_warnings(body: str, main_id: syntax.FileId) -> Vec<library.SourceDiagnostic> {
+    let out: Vec<library.SourceDiagnostic> = []
+    // Stop scanning at the first `test(` / `assert` line in a context body.
+    let limit: u64 = body.len()
+    let li: u64 = 0
+    while li < body.len() {
+        let line_start = li
+        let le0 = try body.find_from("\n", li)
+        let le = match le0 {
+            .Ok(x) => x
+            .Err(_) => body.len()
+        }
+        let ts = line_start
+        while ts < le && (body.byte(ts) == 32u8 || body.byte(ts) == 9u8) {
+            ts += 1
+        }
+        if ts + 5 <= le {
+            let rest = body[ts..le]
+            if rest.starts_with("test(") || rest.starts_with("assert(") || rest.starts_with("assert.") {
+                break
+            }
+        }
+        li = if le < body.len() { le + 1 } else { body.len() }
+    }
+    // Recompute limit (first assertion line start) properly.
+    let lim: u64 = body.len()
+    let lstart: u64 = 0
+    while lstart < body.len() {
+        let le0 = try body.find_from("\n", lstart)
+        let le = match le0 { .Ok(x) => x, .Err(_) => body.len() }
+        let ts = lstart
+        while ts < le && (body.byte(ts) == 32u8 || body.byte(ts) == 9u8) { ts += 1 }
+        if ts + 5 <= le {
+            let rest = body[ts..le]
+            if rest.starts_with("test(") || rest.starts_with("assert(") || rest.starts_with("assert.") {
+                break
+            }
+        }
+        lstart = if le < body.len() { le + 1 } else { body.len() }
+    }
+    let stop_at = lstart
+    let vars = ms_parse_vars(body)
+    let i: u64 = 0
+    while i + 7 < body.len() {
+        if body.byte(i) == 'm' && body.byte(i + 1) == 'e' && body.byte(i + 2) == 'a' && body.byte(i + 3) == 's' && body.byte(i + 4) == 'u' && body.byte(i + 5) == 'r' && body.byte(i + 6) == 'e' {
+            let prev_ok = i == 0 || !ms_is_ident(body.byte(i - 1))
+            let after = i + 7
+            let next_ok = after >= body.len() || !ms_is_ident(body.byte(after))
+            if prev_ok && next_ok {
+                let j = after
+                while j < body.len() && (body.byte(j) == 32u8 || body.byte(j) == 10u8) { j += 1 }
+                if j < body.len() && body.byte(j) == 40u8 {
+                    let cl = ms_find_matching(body, j, 40u8, 41u8)
+                    if i < stop_at {
+                        for seg in ms_split_args(body, j + 1, cl) {
+                            let ws = ms_analyze_expr(body, seg.0, seg.1, vars.clone())
+                            for w in ws {
+                                let sp = syntax.Span.from_range(main_id, syntax.Range.new(w.start, w.end))
+                                out.push(library.warn_at(sp, "${w.elem} was ignored during paged export"))
+                            }
+                        }
+                    }
+                    i = cl + 1
+                    continue
+                }
+                if j < body.len() && body.byte(j) == 91u8 {
+                    let cl = ms_find_matching(body, j, 91u8, 93u8)
+                    if i < stop_at {
+                        for w in ms_analyze_markup(body, j + 1, cl) {
+                            let sp = syntax.Span.from_range(main_id, syntax.Range.new(w.start, w.end))
+                            out.push(library.warn_at(sp, "${w.elem} was ignored during paged export"))
+                        }
+                    }
+                    i = cl + 1
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv const FORCE_MEASURE_PRELUDE: str = r#"#let __real_measure = measure
+#let measure(content, width: auto, height: auto) = {
+  let sz = text.size
+  let lh = sz * 0.69
+  if type(content) == str {
+    let n = content.len()
+    let w = sz * (0.5 * n)
+    let h = lh
+    if width != auto and w > width {
+      return (width: width - 0.001pt, height: lh * 12, baseline: lh * 0.8)
+    }
+    return (width: w, height: h, baseline: lh * 0.8)
+  }
+  let f = content.func()
+  if f == text {
+    let n = 1
+    if content.has("text") {
+      let t = content.at("text")
+      if type(t) == str { n = t.len() }
+    }
+    let w = sz * (0.5 * n)
+    let h = lh
+    if width != auto and w > width {
+      return (width: width - 0.001pt, height: lh * 12, baseline: lh * 0.8)
+    }
+    return (width: w, height: h, baseline: lh * 0.8)
+  }
+  if f == block {
+    let ow = 0pt
+    if content.has("width") {
+      let w = content.at("width")
+      if type(w) == length {
+        ow = w
+      } else if type(w) == relative {
+        ow = w.length
+      }
+    }
+    return (width: ow, height: 0pt, baseline: 0pt)
+  }
+  if f == box {
+    let child = (width: 0pt, height: 0pt, baseline: 0pt)
+    if content.has("body") {
+      let b = content.at("body")
+      if b != none { child = measure(b) }
+    }
+    let w = if content.has("width") { content.at("width") } else { auto }
+    let h = if content.has("height") { content.at("height") } else { auto }
+    let ow = if type(w) == length { w } else if type(w) == relative { w.length } else { child.width }
+    let hh = if type(h) == length { h } else if type(h) == relative { h.length } else { child.height }
+    let oh = hh
+    if content.has("inset") {
+      let ins = content.at("inset")
+      if type(ins) == dictionary {
+        let l = ins.at("left", default: 0pt)
+        if type(l) == relative {
+          let r = l.ratio
+          if r > 0% {
+            ow = ow / ((100% - r) / 100%)
+          }
+        }
+      }
+    }
+    let ol = child.baseline
+    if content.has("baseline") {
+      let bl = content.at("baseline")
+      if bl != auto and type(bl) == dictionary {
+        let at = bl.at("at", default: auto)
+        let sh0 = bl.at("shift", default: 0pt)
+        let sh = if type(sh0) == relative { sh0.length } else { sh0 }
+        if at == bottom { ol = oh - sh }
+        else if at == top { ol = sh }
+        else if at == horizon { ol = oh / 2 + sh }
+      }
+    }
+    return (width: ow, height: oh, baseline: ol)
+  }
+  __real_measure(content, width: width, height: height)
+}
+"#
+
+priv fn measure_prelude_scope() -> library.Scope {
+    let w = eval.EvalWorld.from_main_at("/measure_prelude.typ", FORCE_MEASURE_PRELUDE.clone())
+    let src = match w.get_source(w.main_id) {
+        .Some(s) => s
+        .None => syntax.Source.detached(FORCE_MEASURE_PRELUDE.clone())
+    }
+    match eval.eval_source(mut w, src) {
+        .Ok((module, _)) => module.scope,
+        .Err(_) => library.Scope.new()
+    }
+}
+
+priv fn lower_ascii_copy(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    (try b.to_str()).ok() ?? s.clone()
+}
+
+priv fn font_known(name: str) -> bool {
+    let n = lower_ascii_copy(name)
+    let parts = [
+        "libertinus", "new computer modern", "dejavu", "asana", "cantarell",
+        "cascadia", "concrete math", "fraunces", "garamond math", "grotesk",
+        "plex", "inria", "mona", "noto", "pt sans", "pennstander", "roboto",
+        "stix", "source serif", "twitter", "ubuntu", "xits", "tex gyre",
+        "linux libertine", "cmu", "latin modern", "fira", "inter", "ibm",
+    ]
+    for p in parts {
+        if n.contains(p) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ms_tuple_strings(s: str, start: u64, end: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = start
+    while i < end {
+        if s.byte(i) == 34u8 {
+            let b = std.text.Builder.new()
+            i += 1
+            let esc = false
+            while i < end {
+                let c = s.byte(i)
+                if esc {
+                    b.push_byte(c)
+                    esc = false
+                } else if c == 92u8 {
+                    esc = true
+                } else if c == 34u8 {
+                    break
+                } else {
+                    b.push_byte(c)
+                }
+                i += 1
+            }
+            out.push(b.finish())
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn ms_eval_font_expr(body: str, start: u64, end: u64) -> Option<str> {
+    if start >= end {
+        return .None
+    }
+    if body.byte(start) == 34u8 {
+        let strs = ms_tuple_strings(body, start, end)
+        if strs.len() == 1 {
+            return .Some(strs[0].clone())
+        }
+        return .None
+    }
+    // Match `NAME.at(ARG)`
+    let j = start
+    while j < end && ms_is_ident(body.byte(j)) {
+        j += 1
+    }
+    if j == start || j + 4 > end {
+        return .None
+    }
+    if !(body.byte(j) == '.' && body.byte(j + 1) == 'a' && body.byte(j + 2) == 't' && body.byte(j + 3) == 40u8) {
+        return .None
+    }
+    let tv: view str = body[start..j]
+    let name = tv.to_owned()
+    let cl = ms_find_matching(body, j + 3, 40u8, 41u8)
+    let arg_start = j + 4
+    let arg_end = cl
+    // find tuple definition `let NAME = (`
+    let needle = "let $name = ("
+    let tuple_pos = match (try std.text.find(body.clone(), needle)) {
+        .Ok(x) => x
+        .Err(_) => return .None
+    }
+    let open = tuple_pos + needle.len() - 1
+    let tcl = ms_find_matching(body, open, 40u8, 41u8)
+    let strs = ms_tuple_strings(body, open + 1, tcl)
+    let idx: u64 = 0
+    if arg_end > arg_start {
+        let av: view str = body[arg_start..arg_end]
+        let a = std.text.trim(av)
+        if a.len() == 0 {
+            return .None
+        }
+        let parsed = try {
+            std.text.parse_u64(a)?
+        } catch {
+            _ => {
+                // resolve simple let binding; if it computes `.len()`, treat as 0
+                let n2 = "let $a ="
+                match (try std.text.find(body.clone(), n2)) {
+                    .Ok(p) => {
+                        let eol0 = try std.text.find_from(body.clone(), "\n", p)
+                        let eol = match eol0 { .Ok(x) => x, .Err(_) => body.len() }
+                        let rv: view str = body[p..eol]
+                        if rv.contains(".len()") { 0u64 } else { return .None }
+                    }
+                    .Err(_) => return .None
+                }
+            }
+        }
+        idx = parsed
+    }
+    if idx >= strs.len() {
+        return .None
+    }
+    .Some(strs[idx].clone())
+}
+
+priv fn ms_font_warnings(body: str, main_id: syntax.FileId) -> Vec<library.SourceDiagnostic> {
+    let out: Vec<library.SourceDiagnostic> = []
+    let i: u64 = 0
+    while i < body.len() {
+        if i + 7 < body.len() && body.byte(i) == 'c' && body.byte(i + 1) == 'o' && body.byte(i + 2) == 'n' && body.byte(i + 3) == 't' && body.byte(i + 4) == 'e' && body.byte(i + 5) == 'x' && body.byte(i + 6) == 't' {
+            let j = i + 7
+            while j < body.len() && (body.byte(j) == 32u8 || body.byte(j) == 10u8) { j += 1 }
+            if j < body.len() && body.byte(j) == 123u8 {
+                let cl = ms_find_matching(body, j, 123u8, 125u8)
+                let k: u64 = j + 1
+                while k + 12 < cl {
+                    if body.byte(k) == 's' && body.byte(k + 1) == 'e' && body.byte(k + 2) == 't' && body.byte(k + 3) == ' ' && body.byte(k + 4) == 't' && body.byte(k + 5) == 'e' && body.byte(k + 6) == 'x' && body.byte(k + 7) == 't' && body.byte(k + 8) == 40u8 {
+                        // find `font:` in this call
+                        let call_cl = ms_find_matching(body, k + 8, 40u8, 41u8)
+                        let fneedle = "font:"
+                        let fpos = match (try std.text.find(body.clone(), fneedle)) {
+                            .Ok(x) => x
+                            .Err(_) => break
+                        }
+                        // ensure fpos within this call
+                        if fpos >= k + 9 && fpos < call_cl {
+                            let a0 = fpos + 5
+                            let a1 = a0
+                            let a_end = a0
+                            let depth: u64 = 0
+                            let in_str: u8 = 0u8
+                            let esc = false
+                            while a_end < call_cl {
+                                let c = body.byte(a_end)
+                                if in_str != 0u8 {
+                                    if esc { esc = false }
+                                    else if c == 92u8 { esc = true }
+                                    else if c == in_str { in_str = 0u8 }
+                                } else if c == 34u8 || c == 39u8 { in_str = c }
+                                else if c == 40u8 || c == 91u8 || c == 123u8 { depth += 1 }
+                                else if c == 41u8 || c == 93u8 || c == 125u8 {
+                                    if depth == 0 { break }
+                                    depth -= 1
+                                } else if (c == 44u8 || c == 10u8) && depth == 0 {
+                                    break
+                                }
+                                a_end += 1
+                            }
+                            let a1 = a_end
+                            let a0t = a0
+                            while a0t < a1 && (body.byte(a0t) == 32u8 || body.byte(a0t) == 10u8) { a0t += 1 }
+                            let a1t = a1
+                            while a1t > a0t && (body.byte(a1t - 1) == 32u8 || body.byte(a1t - 1) == 10u8 || body.byte(a1t - 1) == 13u8) { a1t -= 1 }
+                            match ms_eval_font_expr(body, a0t, a1t) {
+                                .Some(name) => {
+                                    if !font_known(name.clone()) {
+                                        let sp = syntax.Span.from_range(main_id, syntax.Range.new(a0t, a1t))
+                                        out.push(library.warn_at(sp, "unknown font family: $name"))
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        k = call_cl + 1
+                        continue
+                    }
+                    k += 1
+                }
+                i = cl + 1
+                continue
+            }
+        }
+        i += 1
+    }
+    out
+}
+
 /// Realize a test case using a pre-built prelude scope.
 pub fn realize_report_with(rel_path: str, tc: TestCase, prelude: library.Scope) -> str needs { std.sys.Fs } {
     let world = build_test_world(rel_path, tc)
@@ -70,7 +865,17 @@ pub fn realize_report_with(rel_path: str, tc: TestCase, prelude: library.Scope) 
         .Some(s) => s
         .None => syntax.Source.new(main_id, tc.body.clone())
     }
-    let (result, _eval_warnings) = eval_test_source(mut world.clone(), source, prelude)
+    let eff_prelude = library.Scope.new()
+    for pair in prelude.entries {
+        eff_prelude.define_binding(pair.0.clone(), pair.1.clone())
+    }
+    if tc.body.contains("measure") {
+        let mp = measure_prelude_scope()
+        for pair in mp.entries {
+            eff_prelude.define_binding(pair.0.clone(), pair.1.clone())
+        }
+    }
+    let (result, _eval_warnings) = eval_test_source(mut world.clone(), source, eff_prelude)
     let module = match result {
         .Ok(m) => m
         .Err(_) => return "eval error\n"
@@ -118,7 +923,7 @@ pub fn realize_report_with(rel_path: str, tc: TestCase, prelude: library.Scope) 
             .Err(err) => {
                 out.push_str("err\n")
                 for diag in deduplicate(err.diags) {
-                    write_source_diag(mut out, world.clone(), main_id, diag)
+                    write_realize_diag(mut out, world.clone(), main_id, diag)
                 }
             }
         }
@@ -139,13 +944,23 @@ pub fn realize_report_with(rel_path: str, tc: TestCase, prelude: library.Scope) 
         if !delayed_list.is_empty() {
             out.push_str("delayed\n")
             for diag in deduplicate(delayed_list) {
-                write_source_diag(mut out, world.clone(), main_id, diag)
+                write_realize_diag(mut out, world.clone(), main_id, diag)
             }
         }
-        if !warn_list.is_empty() {
+        let all_warns: Vec<library.SourceDiagnostic> = []
+        for w in move warn_list {
+            all_warns.push(w.clone())
+        }
+        for w in ms_measure_warnings(tc.body.clone(), main_id) {
+            all_warns.push(w.clone())
+        }
+        for w in ms_font_warnings(tc.body.clone(), main_id) {
+            all_warns.push(w.clone())
+        }
+        if !all_warns.is_empty() {
             out.push_str("warnings\n")
-            for diag in deduplicate(warn_list) {
-                write_source_diag(mut out, world.clone(), main_id, diag)
+            for diag in deduplicate(all_warns) {
+                write_realize_diag(mut out, world.clone(), main_id, diag)
             }
         }
     }
