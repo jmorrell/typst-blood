@@ -48,6 +48,15 @@ pub struct PlaceItem {
     pub fs: library.Abs
 }
 
+/// A realization tag (start or end) attached to a flow piece.
+pub struct TagItem {
+    pub loc: u64
+    pub elem_name: str
+    pub introspectable: bool
+    pub tagged: bool
+    pub content: library.Content
+}
+
 /// A single vertical flow chunk with spacing before it.
 pub struct FlowPiece {
     pub frame: frame.Frame
@@ -60,6 +69,9 @@ pub struct FlowPiece {
     pub before_weak: u8
     pub fr: f64
     pub spacing: bool
+    pub tags_start: Vec<TagItem>
+    pub tags_end: Vec<TagItem>
+    pub is_colbreak: bool
 }
 
 pub fn FlowPiece.new(move frame: frame.Frame, before: library.Abs) -> FlowPiece {
@@ -74,6 +86,9 @@ pub fn FlowPiece.new(move frame: frame.Frame, before: library.Abs) -> FlowPiece 
         before_weak: 4u8
         fr: 0.0
         spacing: false
+        tags_start: []
+        tags_end: []
+        is_colbreak: false
     }
 }
 
@@ -89,6 +104,9 @@ pub fn FlowPiece.break_piece(weak: bool) -> FlowPiece {
         before_weak: 4u8
         fr: 0.0
         spacing: false
+        tags_start: []
+        tags_end: []
+        is_colbreak: false
     }
 }
 
@@ -228,7 +246,9 @@ priv fn collect_into(
         .FlushElem => .Ok(()),
         .ColbreakElem => {
             let weak = resolve_bool_field(content.clone(), styles.clone(), "weak", false)
-            out.push(FlowPiece.break_piece(weak))
+            let mut_fp = FlowPiece.break_piece(weak)
+            mut_fp.is_colbreak = true
+            out.push(move mut_fp)
             .Ok(())
         }
         .VElem => {
@@ -256,7 +276,13 @@ priv fn collect_into(
         }
         .ParElem => {
             let body = resolve_opt_content(content.clone(), styles.clone(), "body") ?? library.Content.empty()
-            push_inline_pieces(mut out, body, styles, width, book)
+            let js = resolve_bool_field(content.clone(), styles.clone(), "justify", false)
+            let pstyles = if js {
+                chain_prop(styles.clone(), .ParElem, "justify", .Bool(true))
+            } else {
+                styles
+            }
+            push_inline_pieces(mut out, body, pstyles, width, book)
         }
         .HeadingElem => {
             let pieces = layout_heading_elem(content, styles, width, book)?
@@ -428,8 +454,7 @@ priv fn collect_into(
             .Ok(())
         }
         .ColumnsElem => {
-            let body = resolve_opt_content(content.clone(), styles.clone(), "body") ?? library.Content.empty()
-            let f = layout_content_frame(body, styles, width, book)?
+            let f = layout_columns_elem(content, styles, width, height, book)?
             out.push(FlowPiece.new(move f, library.Abs.zero()))
             .Ok(())
         }
@@ -523,6 +548,16 @@ pub fn place_at(pi: PlaceItem, container_w: library.Abs, container_h: library.Ab
     frame.Point.new(x, y)
 }
 
+priv fn inherit_par_justify(child: realize.StyleChain, parent: realize.StyleChain) -> realize.StyleChain {
+    if child.has_prop(.ParElem, "justify") {
+        return child.clone()
+    }
+    match parent.resolve_prop(.ParElem, "justify") {
+        .Some(v) => chain_prop(child.clone(), .ParElem, "justify", v)
+        .None => child.clone()
+    }
+}
+
 priv fn collect_container_pieces_h(
     content: library.Content,
     styles: realize.StyleChain,
@@ -535,9 +570,10 @@ priv fn collect_container_pieces_h(
     let group: Vec<library.Content> = []
     let group_styles = styles.clone()
     for pair in pairs {
-        if is_inline_flow_content(pair.content.clone(), pair.styles.clone()) {
+        let pstyles = inherit_par_justify(pair.styles.clone(), styles.clone())
+        if is_inline_flow_content(pair.content.clone(), pstyles.clone()) {
             if group.is_empty() {
-                group_styles = pair.styles.clone()
+                group_styles = pstyles.clone()
             }
             group.push(pair.content.clone())
         } else {
@@ -546,7 +582,7 @@ priv fn collect_container_pieces_h(
                 let gc = library.Content.sequence(move old)
                 push_inline_pieces(mut out, gc, group_styles.clone(), width, book)?
             }
-            collect_into(mut out, pair.content.clone(), pair.styles.clone(), width, height, book)?
+            collect_into(mut out, pair.content.clone(), pstyles.clone(), width, height, book)?
         }
     }
     if !group.is_empty() {
@@ -1214,6 +1250,9 @@ priv fn layout_simple_page_fast(
         if p.break_before && !p.weak_break {
             return .None
         }
+        if !p.tags_start.is_empty() || !p.tags_end.is_empty() {
+            return .None
+        }
     }
     let items: Vec<FlowPageItem> = []
     for i in 0..pieces.len() {
@@ -1313,14 +1352,228 @@ priv fn layout_simple_page_fast(
     .Some([page])
 }
 
+pub fn layout_columns_elem(
+    content: library.Content,
+    styles: realize.StyleChain,
+    width: library.Abs,
+    height: library.Abs,
+    book: FontBook,
+) -> Result<frame.Frame, library.SourceError> {
+    let count_i = resolve_int_field(content.clone(), styles.clone(), "count", 2)
+    let n = if count_i < 1 { 1u64 } else { count_i.to_u64() }
+    let fs = resolve_font_size(styles.clone())
+    let gutter = match cv(content.clone(), styles.clone(), "gutter") {
+        .Some(v) => val_abs(v, width, fs) ?? library.Abs.pt(width.to_pt() * 0.04)
+        .None => library.Abs.pt(width.to_pt() * 0.04)
+    }
+    let balanced = resolve_bool_field(content.clone(), styles.clone(), "balanced", false)
+    let separator: Option<library.Content> = match content.field("separator") {
+        .Some(.Content(sep)) => .Some(sep)
+        _ => .None
+    }
+    let total_gut = gutter.mul((n - 1u64).to_f64())
+    let col_w = if n > 1u64 {
+        library.Abs.pt(abs_sub_clamp(width, total_gut).to_pt() / n.to_f64())
+    } else {
+        width
+    }
+    let body = resolve_opt_content(content.clone(), styles.clone(), "body") ?? library.Content.empty()
+    let pieces: Vec<FlowPiece> = collect_container_pieces_h(body, styles.clone(), col_w, height, book)?
+    // Compute column assignments.
+    let assigns: Vec<u64> = []
+    let total_h = library.Abs.zero()
+    let first = true
+    for p in pieces.clone() {
+        if p.break_before {
+            continue
+        }
+        if p.spacing {
+            continue
+        }
+        let gap = if first { library.Abs.zero() } else { p.before }
+        total_h = total_h.add(gap).add(p.frame.size.y)
+        first = false
+    }
+    let target = if balanced && n > 1u64 {
+        library.Abs.pt((total_h.to_pt() + gutter.to_pt() * (n - 1u64).to_f64()) / n.to_f64())
+    } else if height.to_pt() < 1.0e8 && n > 1u64 {
+        height
+    } else {
+        library.Abs.pt(1.0e9)
+    }
+    let col_heights: Vec<library.Abs> = []
+    for _ in 0..n { col_heights.push(library.Abs.zero()) }
+    let col_filled: Vec<bool> = []
+    for _ in 0..n { col_filled.push(false) }
+    let col: u64 = 0u64
+    for p in pieces.clone() {
+        if p.break_before {
+            if p.is_colbreak || !balanced {
+                if col + 1u64 < n {
+                    col += 1u64
+                }
+                continue
+            }
+            continue
+        }
+        if p.spacing {
+            continue
+        }
+        let gap = if col_filled[col] { p.before } else { library.Abs.zero() }
+        let h = p.frame.size.y
+        if col_filled[col] && balanced && col + 1u64 < n {
+            if col_heights[col].add(gap).add(h).to_pt() > target.to_pt() + 0.01 {
+                col += 1u64
+            }
+        } else if col_filled[col] && !balanced && col + 1u64 < n && height.to_pt() < 1.0e8 {
+            if col_heights[col].add(gap).add(h).to_pt() > target.to_pt() + 0.01 {
+                col += 1u64
+            }
+        }
+        let gap2 = if col_filled[col] { p.before } else { library.Abs.zero() }
+        col_heights[col] = col_heights[col].add(gap2).add(h)
+        col_filled[col] = true
+        assigns.push(col)
+    }
+    let max_h = library.Abs.zero()
+    for ch in col_heights.clone() {
+        if ch.to_pt() > max_h.to_pt() {
+            max_h = ch
+        }
+    }
+    let out = frame.Frame.new(frame.Size.new(width, max_h))
+    // Place pieces into column frames.
+    let col_frames: Vec<frame.Frame> = []
+    for _ in 0..n {
+        col_frames.push(frame.Frame.new(frame.Size.new(col_w, max_h)))
+    }
+    let col_y: Vec<library.Abs> = []
+    for _ in 0..n { col_y.push(library.Abs.zero()) }
+    let col_has: Vec<bool> = []
+    for _ in 0..n { col_has.push(false) }
+    let pi: u64 = 0u64
+    for p in pieces.clone() {
+        if p.break_before || p.spacing {
+            continue
+        }
+        if pi >= assigns.len() {
+            break
+        }
+        let c = assigns[pi]
+        let gap = if col_has[c] { p.before } else { library.Abs.zero() }
+        let y = col_y[c].add(gap)
+        let pf = p.frame.clone()
+        col_frames[c].push_frame(frame.Point.new(library.Abs.zero(), y), move pf)
+        col_y[c] = y.add(p.frame.size.y)
+        col_has[c] = true
+        pi += 1u64
+    }
+    for c in 0..n {
+        if !col_has[c] {
+            continue
+        }
+        let x = library.Abs.pt(c.to_f64() * (col_w.to_pt() + gutter.to_pt()))
+        let cf = col_frames[c].clone()
+        out.push_frame(frame.Point.new(x, library.Abs.zero()), move cf)
+    }
+    if separator is .Some(_) && n > 1u64 {
+        for c in 1..n {
+            let sx = library.Abs.pt(c.to_f64() * (col_w.to_pt() + gutter.to_pt()) - gutter.to_pt() * 0.5)
+            let geom = frame.Geometry.Line(frame.Point.new(library.Abs.zero(), max_h))
+            let st = default_stroke(.Color(library.Color.black()), library.Abs.pt(1.0))
+            let shape = frame.Shape.stroked(geom, move st)
+            prepend_shape(mut out, frame.Point.new(sx, library.Abs.zero()), move shape)
+        }
+    }
+    .Ok(wrap_hard_frame(out))
+}
+
+priv fn default_root_chain() -> realize.StyleChain {
+    realize.StyleChain.default_chain()
+}
+
 /// Layout content into a paginated document.
 pub fn layout_document(
     content: library.Content,
     fonts: [otf.Face],
 ) -> Result<frame.PagedDocument, library.SourceError> {
+    let root = default_root_chain()
+    let realized = realize.realize_with_info(.LayoutDocument, content.clone(), root)?
+    layout_document_from_realized(content, realized, fonts)
+}
+
+/// Layout content with an evaluator world so user show rules and `context`
+/// blocks execute during realization.
+pub fn layout_document_with_world(
+    world: eval.EvalWorld,
+    content: library.Content,
+    fonts: [otf.Face],
+) -> Result<frame.PagedDocument, library.SourceError> {
+    layout_document_with_world_full(world, content, fonts).0
+}
+
+/// Like `layout_document_with_world`, also returning warnings, delayed
+/// diagnostics and the realized document info.
+pub fn layout_document_with_world_full(
+    world: eval.EvalWorld,
+    content: library.Content,
+    fonts: [otf.Face],
+) -> (
+    Result<frame.PagedDocument, library.SourceError>,
+    Vec<library.SourceDiagnostic>,
+    Vec<library.SourceDiagnostic>,
+    realize.DocumentInfo,
+) {
+    let root = default_root_chain()
+    let (res, warnings, delayed) = realize.realize_with_world_full(.LayoutDocument, content.clone(), root, world)
+    match res {
+        .Ok(realized) => {
+            let info = realized.info.clone()
+            let doc = layout_document_from_realized(content, realized, fonts)
+            (doc, warnings, delayed, info)
+        }
+        .Err(e) => (.Err(e), warnings, delayed, realize.DocumentInfo.new())
+    }
+}
+
+priv fn strip_prepared(c: library.Content) -> library.Content {
+    let out = c.clone()
+    let g: Vec<u64> = []
+    for x in out.guarded.clone() {
+        if x != 0u64 {
+            g.push(x)
+        }
+    }
+    out.guarded = g
+    out
+}
+
+priv fn tag_info_from(loc: u64, c: library.Content) -> TagItem {
+    let intro = realize.is_locatable(c.elem) || c.label is .Some(_)
+    let tagged = realize.is_tagged(c.elem)
+    TagItem {
+        loc
+        elem_name: c.elem.name().clone()
+        introspectable: intro
+        tagged
+        content: strip_prepared(c)
+    }
+}
+
+priv fn tag_kind(c: library.Content) -> str {
+    match c.field("kind") {
+        .Some(.Str(k)) => k.clone()
+        _ => "end".clone()
+    }
+}
+
+priv fn layout_document_from_realized(
+    content: library.Content,
+    realized: realize.RealizeOutput,
+    fonts: [otf.Face],
+) -> Result<frame.PagedDocument, library.SourceError> {
     let book = FontBook.from_faces(fonts)
-    let root = realize.StyleChain.default_chain()
-    let realized = realize.realize_with_info(.LayoutDocument, content.clone(), root.clone())?
+    let root = default_root_chain()
     let pairs = realized.pairs.clone()
     let title = realized.info.title.clone()
 
@@ -1345,8 +1598,84 @@ pub fn layout_document(
         root_chain_from_content(content.clone(), root.clone())
     }
     let initial_cfg = resolve_page_config(initial_styles.clone())
-    for pair in pairs.clone() {
-        let is_break = pair.content.elem == .PagebreakElem
+    let open_tags: Map<str, TagItem> = Map.new<str, TagItem>()
+    let pi: u64 = 0u64
+    while pi < pairs.len() {
+        let pair = pairs[pi].clone()
+        if pair.content.elem == .TagElem {
+            let kind = tag_kind(pair.content.clone())
+            let loc = realize.tag_loc(pair.content.clone()) ?? 0u64
+            let loc_key = "$loc"
+            if kind == "start" {
+                if pi + 1u64 < pairs.len() && pairs[pi + 1u64].content.elem != .TagElem {
+                    let ep = pairs[pi + 1u64].clone()
+                    let info = tag_info_from(loc, ep.content.clone())
+                    open_tags.insert(loc_key, info.clone())
+                    // Process the element pair with its page config.
+                    let pair_cfg: Option<PageConfig> = if has_page_props(ep.styles.clone()) {
+                        .Some(resolve_page_config(ep.styles.clone()))
+                    } else {
+                        .None
+                    }
+                    let width = match pair_cfg.clone() {
+                        .Some(c) => c.width
+                        .None => initial_cfg.width
+                    }
+                    let margin_h = match pair_cfg.clone() {
+                        .Some(c) => c.margin.horizontal()
+                        .None => initial_cfg.margin.horizontal()
+                    }
+                    let area_w = abs_sub_clamp(width, margin_h)
+                    let cols = match pair_cfg.clone() {
+                        .Some(c) => if c.columns < 1u64 { 1u64 } else { c.columns }
+                        .None => 1u64
+                    }
+                    let gutter_use = match pair_cfg.clone() {
+                        .Some(c) => if cols > 1u64 { c.gutter } else { library.Abs.zero() }
+                        .None => library.Abs.zero()
+                    }
+                    let col_w = if cols > 1u64 {
+                        let total_gut = gutter_use.mul((cols - 1u64).to_f64())
+                        library.Abs.pt(abs_sub_clamp(area_w, total_gut).to_pt() / cols.to_f64())
+                    } else {
+                        area_w
+                    }
+                    let area_h_hint = match pair_cfg.clone() {
+                        .Some(c) => if c.height_auto { library.Abs.pt(1.0e9) } else { abs_sub_clamp(c.height, c.margin.vertical()) },
+                        .None => {
+                            if initial_cfg.height_auto { library.Abs.pt(1.0e9) } else { abs_sub_clamp(initial_cfg.height, initial_cfg.margin.vertical()) }
+                        }
+                    }
+                    let before_len = pieces.len()
+                    collect_into(mut pieces, ep.content.clone(), ep.styles.clone(), col_w, area_h_hint, book)?
+                    let pdepth = ep.styles.depth()
+                    let k = before_len
+                    while k < pieces.len() {
+                        pieces[k].page_cfg = pair_cfg.clone()
+                        pieces[k].page_cfg_depth = pdepth
+                        k += 1u64
+                    }
+                    if pieces.len() > before_len {
+                        pieces[before_len].tags_start.push(info)
+                    }
+                    pi += 2u64
+                    continue
+                }
+                pi += 1u64
+                continue
+            } else {
+                match open_tags.remove(loc_key) {
+                    .Some(info) => {
+                        if !pieces.is_empty() {
+                            pieces[pieces.len() - 1u64].tags_end.push(info)
+                        }
+                    }
+                    .None => {}
+                }
+                pi += 1u64
+                continue
+            }
+        }
         let pair_cfg: Option<PageConfig> = if has_page_props(pair.styles.clone()) {
             .Some(resolve_page_config(pair.styles.clone()))
         } else {
@@ -1390,6 +1719,7 @@ pub fn layout_document(
             pieces[k].page_cfg_depth = pdepth
             k += 1u64
         }
+        pi += 1u64
     }
 
     let first_cfg = if !pieces.is_empty() {
@@ -1554,8 +1884,15 @@ pub fn layout_document(
         let x = cur_margin.left.add(library.Abs.pt(col.to_f64() * (col_w.to_pt() + gutter_use.to_pt())))
         let pos_y = cur_margin.top.add(y).add(mut_gap)
         let piece_w = p.frame.size.x
+        let piece_baseline = match p.frame.baseline { .Some(b) => b, .None => library.Abs.zero() }
+        for ts in p.tags_start.clone() {
+            current.push_tag_start(frame.Point.new(x, pos_y), ts.loc, ts.elem_name.clone(), ts.introspectable, ts.tagged, ts.content.clone())
+        }
         let pf = p.frame.clone()
         current.push_frame(frame.Point.new(x, pos_y), move pf)
+        for te in p.tags_end.clone() {
+            current.push_tag_end(frame.Point.new(x, pos_y.add(piece_baseline)), te.loc, te.introspectable, te.tagged)
+        }
         y = y.add(mut_gap).add(h)
         if cols == 1u64 {
             page_used_h = y
@@ -1709,7 +2046,109 @@ priv fn finalize_page(
         }
         .None => {}
     }
-    frame.Page.new(move out, cfg.fill.clone(), number)
+    let lang = match sv(cfg.styles.clone(), .TextElem, "lang") {
+        .Some(.Str(l)) => l
+        _ => "en".clone()
+    }
+    let supplement = library.Content.text(localized_page_supplement(lang))
+    frame.Page.with_supplement(move out, cfg.fill.clone(), number, move supplement, cfg.numbering.clone())
+}
+
+pub fn localized_page_supplement(lang: str) -> str {
+    if lang == "af" { return "Bladsy" }
+    if lang == "am" { return "ገጽ" }
+    if lang == "ar" { return "صفحة" }
+    if lang == "as" { return "পৃষ্ঠা" }
+    if lang == "ast" { return "Páxina" }
+    if lang == "az" { return "səh." }
+    if lang == "be" { return "с." }
+    if lang == "bg" { return "стр." }
+    if lang == "bn" { return "পৃষ্ঠা" }
+    if lang == "bo" { return "ཤོག་" }
+    if lang == "br" { return "Pajenn" }
+    if lang == "bs" { return "Stranica" }
+    if lang == "bua" { return "Хуудаһан" }
+    if lang == "ca" { return "pàgina" }
+    if lang == "ckb" { return "لاپەڕە" }
+    if lang == "cs" { return "strana" }
+    if lang == "cu" { return "с." }
+    if lang == "cy" { return "tudalen" }
+    if lang == "da" { return "side" }
+    if lang == "de" { return "Seite" }
+    if lang == "dsb" { return "Strona" }
+    if lang == "el" { return "Σελίδα" }
+    if lang == "eo" { return "Paĝo" }
+    if lang == "es" { return "página" }
+    if lang == "et" { return "lk." }
+    if lang == "eu" { return "orria" }
+    if lang == "fa" { return "صفحه" }
+    if lang == "fi" { return "sivu" }
+    if lang == "fil" { return "Pahina" }
+    if lang == "fur" { return "Pagjine" }
+    if lang == "ga" { return "Leathanach" }
+    if lang == "gd" { return "t.d." }
+    if lang == "gl" { return "páxina" }
+    if lang == "grc" { return "Σελὶς" }
+    if lang == "gu" { return "પાનુ" }
+    if lang == "ha" { return "Shafi" }
+    if lang == "he" { return "עמוד" }
+    if lang == "hi" { return "पृष्ठ" }
+    if lang == "hr" { return "str." }
+    if lang == "hsb" { return "Strona" }
+    if lang == "hu" { return "oldal" }
+    if lang == "hy" { return "էջ" }
+    if lang == "ia" { return "Pagina" }
+    if lang == "id" { return "halaman" }
+    if lang == "is" { return "blaðsíða" }
+    if lang == "isv" { return "Stranica" }
+    if lang == "it" { return "pag." }
+    if lang == "ja" { return "ページ" }
+    if lang == "ka" { return "გვ." }
+    if lang == "km" { return "ទំព័រ" }
+    if lang == "kmr" { return "Rûpelê" }
+    if lang == "kn" { return "ಪುಟ" }
+    if lang == "ko" { return "페이지" }
+    if lang == "ku" { return "Rûpelê" }
+    if lang == "la" { return "charta" }
+    if lang == "lb" { return "Säit" }
+    if lang == "lo" { return "ໜ້າ" }
+    if lang == "lt" { return "Psl." }
+    if lang == "lv" { return "lpp." }
+    if lang == "mk" { return "стр." }
+    if lang == "mr" { return "पृष्ठ" }
+    if lang == "ms" { return "Halaman" }
+    if lang == "nb" { return "side" }
+    if lang == "nl" { return "pagina" }
+    if lang == "nn" { return "side" }
+    if lang == "no" { return "Side" }
+    if lang == "oc" { return "Pagina" }
+    if lang == "or" { return "ପୃଷ୍ଠା" }
+    if lang == "pa" { return "ਵਰਕਾ" }
+    if lang == "pl" { return "strona" }
+    if lang == "pms" { return "Pàgina" }
+    if lang == "pt" { return "página" }
+    if lang == "rm" { return "pagina" }
+    if lang == "ro" { return "pagina" }
+    if lang == "ru" { return "с." }
+    if lang == "se" { return "Siidu" }
+    if lang == "si" { return "පිට" }
+    if lang == "sk" { return "strana" }
+    if lang == "sl" { return "stran" }
+    if lang == "sq" { return "faqe" }
+    if lang == "sr" { return "страна" }
+    if lang == "sv" { return "sida" }
+    if lang == "te" { return "పేజి" }
+    if lang == "th" { return "หน้า" }
+    if lang == "tk" { return "Sahypa" }
+    if lang == "tr" { return "sayfa" }
+    if lang == "ug" { return "بەت" }
+    if lang == "uk" { return "c." }
+    if lang == "ur" { return "صفحہ" }
+    if lang == "vi" { return "trang" }
+    if lang == "za" { return "yieb" }
+    if lang == "zh-TW" { return "頁" }
+    if lang == "zh" { return "页" }
+    "page"
 }
 
 test "regions and flow piece basics" {
