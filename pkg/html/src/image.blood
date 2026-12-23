@@ -166,10 +166,392 @@ priv fn detect_image_format(data: [u8]) -> Option<str> {
         && data[8] == 'W' && data[9] == 'E' && data[10] == 'B' && data[11] == 'P' {
         return .Some("webp".clone())
     }
+    if n >= 4u64 && data[0] == '%' && data[1] == 'P' && data[2] == 'D' && data[3] == 'F' {
+        return .Some("pdf".clone())
+    }
     if n >= 4u64 && data[0] == '<' && (data[1] == 's' || data[1] == '?') {
         return .Some("svg".clone())
     }
     .None
+}
+
+priv fn pdf_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\n' || b == '\r' || b == '\t' || b == 0x0Cu8 || b == 0x00u8
+}
+
+priv fn pdf_find_bytes(hay: [u8], needle: str, from: u64) -> Option<u64> {
+    let n = hay.len()
+    let m = needle.len()
+    if m == 0u64 || n < m || from + m > n { return .None }
+    let i = from
+    while i + m <= n {
+        let ok = true
+        let k: u64 = 0u64
+        while k < m {
+            if hay[i + k] != needle.byte(k) {
+                ok = false
+                break
+            }
+            k += 1u64
+        }
+        if ok { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn pdf_read_num_at(b: [u8], start: u64) -> (f64, u64) {
+    let n = b.len()
+    let i = start
+    while i < n && pdf_is_ws(b[i]) { i += 1u64 }
+    let neg = false
+    if i < n && (b[i] == '-' || b[i] == '+') {
+        if b[i] == '-' { neg = true }
+        i += 1u64
+    }
+    let val: f64 = 0.0
+    while i < n && b[i] >= '0' && b[i] <= '9' {
+        val = val * 10.0 + (b[i] - '0').to_f64()
+        i += 1u64
+    }
+    if i < n && b[i] == '.' {
+        i += 1u64
+        let scale: f64 = 0.1
+        while i < n && b[i] >= '0' && b[i] <= '9' {
+            val += (b[i] - '0').to_f64() * scale
+            scale *= 0.1
+            i += 1u64
+        }
+    }
+    if neg { (0.0 - val, i) } else { (val, i) }
+}
+
+priv fn pdf_parse_f64(tok: str) -> f64 {
+    let n = tok.len()
+    if n == 0u64 { return 0.0 }
+    let i: u64 = 0u64
+    let neg = false
+    if tok.byte(0u64) == '-' {
+        neg = true
+        i = 1u64
+    } else if tok.byte(0u64) == '+' {
+        i = 1u64
+    }
+    let val: f64 = 0.0
+    while i < n && tok.byte(i) >= '0' && tok.byte(i) <= '9' {
+        val = val * 10.0 + (tok.byte(i) - '0').to_f64()
+        i += 1u64
+    }
+    if i < n && tok.byte(i) == '.' {
+        i += 1u64
+        let scale: f64 = 0.1
+        while i < n && tok.byte(i) >= '0' && tok.byte(i) <= '9' {
+            val += (tok.byte(i) - '0').to_f64() * scale
+            scale *= 0.1
+            i += 1u64
+        }
+    }
+    if neg { 0.0 - val } else { val }
+}
+
+priv fn pdf_is_num(tok: str) -> bool {
+    if tok.len() == 0u64 { return false }
+    let b = tok.byte(0u64)
+    if b == '-' || b == '+' || b == '.' {
+        return tok.len() > 1u64
+    }
+    b >= '0' && b <= '9'
+}
+
+priv fn pdf_num_str(v: f64) -> str {
+    let r = std.f64.round(v * 1000000000.0) / 1000000000.0
+    if r == std.f64.trunc(r) && r >= -9007199254740992.0 && r <= 9007199254740992.0 {
+        let b = std.text.Builder.new()
+        b.push_i64(r.to_i64())
+        b.finish()
+    } else {
+        "${r}"
+    }
+}
+
+priv fn pdf_hex2(c: f64) -> str {
+    let v = std.f64.round(c * 255.0)
+    let vv = if v < 0.0 { 0u64 } else if v > 255.0 { 255u64 } else { v.to_u64() }
+    let b = std.text.Builder.new()
+    b.push_hex(vv, 2u64, .Lower)
+    b.finish()
+}
+
+priv fn pdf_bytes_to_ascii(bytes: [u8]) -> str {
+    let b = std.text.Builder.with_capacity(bytes.len())
+    for x in bytes {
+        if x < 128u8 {
+            b.push_byte(x)
+        } else {
+            b.push_byte('?')
+        }
+    }
+    b.finish()
+}
+
+priv fn pdf_inflate(bytes: [u8]) -> Option<Vec<u8>> {
+    try {
+        let out = std.compress.deflate.inflate_zlib(bytes, std.compress.deflate.Options.default())?
+        .Some(out)
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn pdf_mat_mul(
+    ma: f64, mb: f64, mc: f64, md: f64, me: f64, mf: f64,
+    na: f64, nb: f64, nc: f64, nd: f64, ne: f64, nf: f64,
+) -> (f64, f64, f64, f64, f64, f64) {
+    // Apply M first, then N.
+    let a = na * ma + nc * mb
+    let b = nb * ma + nd * mb
+    let c = na * mc + nc * md
+    let d = nb * mc + nd * md
+    let e = na * me + nc * mf + ne
+    let f = nb * me + nd * mf + nf
+    (a, b, c, d, e, f)
+}
+
+priv fn pdf_to_svg(bytes: [u8]) -> Option<(str, u64, u64)> {
+    // MediaBox.
+    let mb_pos = pdf_find_bytes(bytes, "/MediaBox", 0u64)?
+    let lb = pdf_find_bytes(bytes, "[", mb_pos)?
+    let (x0, i1) = pdf_read_num_at(bytes, lb + 1u64)
+    let (y0, i2) = pdf_read_num_at(bytes, i1)
+    let (x1, i3) = pdf_read_num_at(bytes, i2)
+    let (y1, _i4) = pdf_read_num_at(bytes, i3)
+    let page_w = x1 - x0
+    let page_h = y1 - y0
+
+    // Contents stream.
+    let cpos = pdf_find_bytes(bytes, "/Contents", 0u64)?
+    let (obj_num, _) = pdf_read_num_at(bytes, cpos + 9u64)
+    let obj_int = obj_num.to_i64()
+    let hb = std.text.Builder.new()
+    hb.push_i64(obj_int)
+    hb.push_byte(' ')
+    hb.push_i64(0i64)
+    hb.push_str(" obj")
+    let obj_needle = hb.finish()
+    let obj_pos = pdf_find_bytes(bytes, obj_needle, 0u64)?
+    let stream_pos = pdf_find_bytes(bytes, "stream", obj_pos)?
+    let data_start = stream_pos + 6u64
+    if data_start < bytes.len() && bytes[data_start] == 0x0Du8 { data_start += 1u64 }
+    if data_start < bytes.len() && bytes[data_start] == 0x0Au8 { data_start += 1u64 }
+    let end_pos = pdf_find_bytes(bytes, "endstream", data_start)?
+    let data_end = end_pos
+    if data_end > data_start && bytes[data_end - 1u64] == 0x0Au8 { data_end -= 1u64 }
+    if data_end > data_start && bytes[data_end - 1u64] == 0x0Du8 { data_end -= 1u64 }
+    let raw: Vec<u8> = Vec.with_capacity(data_end - data_start)
+    for k in data_start..data_end {
+        raw.push(bytes[k])
+    }
+    let head_has_flate = pdf_find_bytes(bytes, "/FlateDecode", obj_pos) is .Some(_)
+    let content_bytes: Vec<u8> = if head_has_flate {
+        pdf_inflate(raw.view_of())?
+    } else {
+        raw.clone()
+    }
+    let content = pdf_bytes_to_ascii(content_bytes.view_of())
+
+    // Tokenize.
+    let toks: Vec<str> = []
+    let n = content.len()
+    let ti: u64 = 0u64
+    while ti < n {
+        let b = content.byte(ti)
+        if b == ' ' || b == '\n' || b == '\r' || b == '\t' || b == 0x0Cu8 {
+            ti += 1u64
+            continue
+        }
+        let st = ti
+        while ti < n {
+            let c = content.byte(ti)
+            if c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == 0x0Cu8 { break }
+            ti += 1u64
+        }
+        let v: view str = content[st..ti]
+        toks.push(v.to_owned())
+    }
+
+    let svg = std.text.Builder.new()
+    svg.push_str("<svg viewBox=\"0 0 ")
+    svg.push_str(pdf_num_str(page_w))
+    svg.push_byte(' ')
+    svg.push_str(pdf_num_str(page_h))
+    svg.push_str("\" width=\"")
+    svg.push_str(pdf_num_str(page_w))
+    svg.push_str("\" height=\"")
+    svg.push_str(pdf_num_str(page_h))
+    svg.push_str("\" xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\">\n")
+
+    let ca: f64 = 1.0
+    let cb: f64 = 0.0
+    let cc: f64 = 0.0
+    let cd: f64 = 1.0
+    let ce: f64 = 0.0
+    let cf: f64 = 0.0
+    let stack: Vec<(f64, f64, f64, f64, f64, f64)> = []
+    let sr: f64 = 0.0
+    let sg: f64 = 0.0
+    let sb: f64 = 0.0
+    let fr: f64 = 0.0
+    let fg: f64 = 0.0
+    let fb: f64 = 0.0
+    let ops: Vec<str> = []
+    let cmds: Vec<str> = []
+
+    for tok in toks {
+        if tok.len() > 0u64 && tok.byte(0u64) == '/' {
+            ops.push(tok.clone())
+            continue
+        }
+        if pdf_is_num(tok.clone()) {
+            ops.push(tok.clone())
+            continue
+        }
+        let op = tok.clone()
+        if op == "cm" {
+            if ops.len() >= 6u64 {
+                let base = ops.len() - 6u64
+                let ma = pdf_parse_f64(ops[base])
+                let mb = pdf_parse_f64(ops[base + 1u64])
+                let mc = pdf_parse_f64(ops[base + 2u64])
+                let md = pdf_parse_f64(ops[base + 3u64])
+                let me = pdf_parse_f64(ops[base + 4u64])
+                let mf = pdf_parse_f64(ops[base + 5u64])
+                let (na, nb, nc, nd, ne, nf) = pdf_mat_mul(ma, mb, mc, md, me, mf, ca, cb, cc, cd, ce, cf)
+                ca = na; cb = nb; cc = nc; cd = nd; ce = ne; cf = nf
+            }
+        } else if op == "q" {
+            stack.push((ca, cb, cc, cd, ce, cf))
+        } else if op == "Q" {
+            if stack.len() > 0u64 {
+                let v = stack[stack.len() - 1u64]
+                stack.truncate(stack.len() - 1u64)
+                ca = v.0; cb = v.1; cc = v.2; cd = v.3; ce = v.4; cf = v.5
+            }
+        } else if op == "m" || op == "l" {
+            if ops.len() >= 2u64 {
+                let x = pdf_parse_f64(ops[ops.len() - 2u64])
+                let y = pdf_parse_f64(ops[ops.len() - 1u64])
+                let cbld = std.text.Builder.new()
+                cbld.push_byte(if op == "m" { 'M' } else { 'L' })
+                cbld.push_str(pdf_num_str(x))
+                cbld.push_byte(',')
+                cbld.push_str(pdf_num_str(y))
+                cmds.push(cbld.finish())
+            }
+        } else if op == "c" {
+            if ops.len() >= 6u64 {
+                let base = ops.len() - 6u64
+                let x1 = pdf_parse_f64(ops[base])
+                let y1 = pdf_parse_f64(ops[base + 1u64])
+                let x2 = pdf_parse_f64(ops[base + 2u64])
+                let y2 = pdf_parse_f64(ops[base + 3u64])
+                let x3 = pdf_parse_f64(ops[base + 4u64])
+                let y3 = pdf_parse_f64(ops[base + 5u64])
+                let cbld = std.text.Builder.new()
+                cbld.push_byte('C')
+                cbld.push_str(pdf_num_str(x1)); cbld.push_byte(','); cbld.push_str(pdf_num_str(y1))
+                cbld.push_byte(' ')
+                cbld.push_str(pdf_num_str(x2)); cbld.push_byte(','); cbld.push_str(pdf_num_str(y2))
+                cbld.push_byte(' ')
+                cbld.push_str(pdf_num_str(x3)); cbld.push_byte(','); cbld.push_str(pdf_num_str(y3))
+                cmds.push(cbld.finish())
+            }
+        } else if op == "h" {
+            cmds.push("Z".clone())
+        } else if op == "SCN" || op == "SC" || op == "scn" || op == "sc" {
+            let is_stroke = op == "SCN" || op == "SC"
+            if ops.len() >= 3u64 {
+                let r = pdf_parse_f64(ops[ops.len() - 3u64])
+                let g = pdf_parse_f64(ops[ops.len() - 2u64])
+                let b = pdf_parse_f64(ops[ops.len() - 1u64])
+                if is_stroke { sr = r; sg = g; sb = b } else { fr = r; fg = g; fb = b }
+            } else if ops.len() == 1u64 {
+                let g = pdf_parse_f64(ops[0])
+                if is_stroke { sr = g; sg = g; sb = g } else { fr = g; fg = g; fb = g }
+            }
+        } else if op == "RG" || op == "rg" {
+            let is_stroke = op == "RG"
+            if ops.len() >= 3u64 {
+                let r = pdf_parse_f64(ops[ops.len() - 3u64])
+                let g = pdf_parse_f64(ops[ops.len() - 2u64])
+                let b = pdf_parse_f64(ops[ops.len() - 1u64])
+                if is_stroke { sr = r; sg = g; sb = b } else { fr = r; fg = g; fb = b }
+            }
+        } else if op == "G" || op == "g" {
+            let is_stroke = op == "G"
+            if ops.len() >= 1u64 {
+                let g = pdf_parse_f64(ops[ops.len() - 1u64])
+                if is_stroke { sr = g; sg = g; sb = g } else { fr = g; fg = g; fb = g }
+            }
+        } else if op == "S" || op == "s" || op == "f" || op == "F" || op == "f*" || op == "B" || op == "B*" || op == "b" || op == "b*" {
+            if !cmds.is_empty() {
+                let d_b = std.text.Builder.new()
+                let first = true
+                for cmd in cmds.clone() {
+                    if !first { d_b.push_byte(' ') }
+                    d_b.push_str(cmd)
+                    first = false
+                }
+                let dstr = d_b.finish()
+                let do_stroke = op == "S" || op == "s" || op == "B" || op == "B*" || op == "b" || op == "b*"
+                let do_fill = op == "f" || op == "F" || op == "f*" || op == "B" || op == "B*" || op == "b" || op == "b*"
+                svg.push_str("    <path d=\"")
+                svg.push_str(dstr)
+                svg.push_byte('"')
+                if do_fill {
+                    svg.push_str(" fill=\"#")
+                    svg.push_str(pdf_hex2(fr)); svg.push_str(pdf_hex2(fg)); svg.push_str(pdf_hex2(fb))
+                    svg.push_byte('"')
+                } else {
+                    svg.push_str(" fill=\"none\"")
+                }
+                if do_stroke {
+                    svg.push_str(" stroke=\"#")
+                    svg.push_str(pdf_hex2(sr)); svg.push_str(pdf_hex2(sg)); svg.push_str(pdf_hex2(sb))
+                    svg.push_byte('"')
+                }
+                // SVG transform = Flip * CTM.
+                let ta = ca
+                let tb = 0.0 - cb
+                let tc = cc
+                let td = 0.0 - cd
+                let te = ce
+                let tf = page_h - cf
+                let is_translate = ta == 1.0 && tb == 0.0 && tc == 0.0 && td == 1.0
+                if is_translate && (te != 0.0 || tf != 0.0) {
+                    svg.push_str(" transform=\"translate(")
+                    svg.push_str(pdf_num_str(te)); svg.push_byte(' '); svg.push_str(pdf_num_str(tf))
+                    svg.push_str(")\"")
+                } else if !(is_translate && te == 0.0 && tf == 0.0) {
+                    svg.push_str(" transform=\"matrix(")
+                    svg.push_str(pdf_num_str(ta)); svg.push_byte(' ')
+                    svg.push_str(pdf_num_str(tb)); svg.push_byte(' ')
+                    svg.push_str(pdf_num_str(tc)); svg.push_byte(' ')
+                    svg.push_str(pdf_num_str(td)); svg.push_byte(' ')
+                    svg.push_str(pdf_num_str(te)); svg.push_byte(' ')
+                    svg.push_str(pdf_num_str(tf))
+                    svg.push_str(")\"")
+                }
+                svg.push_str("/>\n")
+            }
+            cmds.clear()
+        } else if op == "n" {
+            cmds.clear()
+        }
+        ops.clear()
+    }
+
+    svg.push_str("</svg>\n")
+    .Some((svg.finish(), std.f64.round(page_w).to_u64(), std.f64.round(page_h).to_u64()))
 }
 
 pub fn decode_image_info(source_bytes: Vec<u8>, format_val: Option<library.Value>) -> Option<ImageInfo> {
@@ -216,6 +598,16 @@ pub fn decode_image_info(source_bytes: Vec<u8>, format_val: Option<library.Value
         return .Some(ImageInfo { mime: "image/webp".clone(), data: source_bytes.clone(), width: 0u64, height: 0u64 })
     } else if fmt == "svg" {
         return .Some(ImageInfo { mime: "image/svg+xml".clone(), data: source_bytes.clone(), width: 0u64, height: 0u64 })
+    } else if fmt == "pdf" {
+        match pdf_to_svg(source_bytes.view_of()) {
+            .Some(res) => {
+                let svg_bytes: Vec<u8> = Vec.with_capacity(res.0.len())
+                let svg_s = res.0
+                for i in 0..svg_s.len() { svg_bytes.push(svg_s.byte(i)) }
+                return .Some(ImageInfo { mime: "image/svg+xml".clone(), data: svg_bytes, width: res.1, height: res.2 })
+            }
+            .None => {}
+        }
     }
     .None
 }
