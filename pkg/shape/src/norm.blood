@@ -1,0 +1,208 @@
+namespace shape
+
+// ---------------------------------------------------------------------------
+// Unicode canonical normalization for OpenType shaping
+// ---------------------------------------------------------------------------
+
+pub fn canonical_combining_class(cp: u32) -> u32 {
+    let n = CCC_RANGES.len() / 3u64
+    loop (lo: u64 = 0u64, hi: u64 = n) {
+        if lo >= hi {
+            break 0u32
+        }
+        let mid = lo + (hi - lo) / 2u64
+        let a = CCC_RANGES[mid * 3u64]
+        let b = CCC_RANGES[mid * 3u64 + 1u64]
+        if cp < a {
+            continue(lo, mid)
+        } else if cp > b {
+            continue(mid + 1u64, hi)
+        } else {
+            break CCC_RANGES[mid * 3u64 + 2u64]
+        }
+    }
+}
+
+priv fn lookup_decomp_pair(cp: u32) -> Option<(u32, u32)> {
+    let n = DECOMP_KEYS.len()
+    loop (lo: u64 = 0u64, hi: u64 = n) {
+        if lo >= hi {
+            break .None
+        }
+        let mid = lo + (hi - lo) / 2u64
+        let k = DECOMP_KEYS[mid]
+        if cp < k {
+            continue(lo, mid)
+        } else if cp > k {
+            continue(mid + 1u64, hi)
+        } else {
+            let v = DECOMP_VALS[mid]
+            break .Some(((v >> 32u64).to_u32(), (v & 0xFFFFFFFFu64).to_u32()))
+        }
+    }
+}
+
+priv fn lookup_singleton(cp: u32) -> Option<u32> {
+    let n = SINGLE_KEYS.len()
+    loop (lo: u64 = 0u64, hi: u64 = n) {
+        if lo >= hi {
+            break .None
+        }
+        let mid = lo + (hi - lo) / 2u64
+        let k = SINGLE_KEYS[mid]
+        if cp < k {
+            continue(lo, mid)
+        } else if cp > k {
+            continue(mid + 1u64, hi)
+        } else {
+            break .Some(SINGLE_VALS[mid])
+        }
+    }
+}
+
+priv fn hangul_compose(a: u32, b: u32) -> Option<u32> {
+    // L + V -> LV syllable
+    if a >= 0x1100u32 && a < 0x1113u32 && b >= 0x1161u32 && b < 0x1176u32 {
+        let li = a - 0x1100u32
+        let vi = b - 0x1161u32
+        return .Some(0xAC00u32 + (li * 21u32 + vi) * 28u32)
+    }
+    // LV + T -> LVT syllable
+    if a >= 0xAC00u32 && a <= 0xD7A3u32 && (a - 0xAC00u32) % 28u32 == 0u32 {
+        if b > 0x11A7u32 && b < 0x11C3u32 {
+            return .Some(a + (b - 0x11A7u32))
+        }
+    }
+    .None
+}
+
+priv fn lookup_compose_pair(a: u32, b: u32) -> Option<u32> {
+    if hangul_compose(a, b) is .Some(h) {
+        return .Some(h)
+    }
+    let key = (a.to_u64() << 32u64) | b.to_u64()
+    let n = COMP_KEYS.len()
+    loop (lo: u64 = 0u64, hi: u64 = n) {
+        if lo >= hi {
+            break .None
+        }
+        let mid = lo + (hi - lo) / 2u64
+        let k = COMP_KEYS[mid]
+        if key < k {
+            continue(lo, mid)
+        } else if key > k {
+            continue(mid + 1u64, hi)
+        } else {
+            break .Some(COMP_VALS[mid])
+        }
+    }
+}
+
+priv fn push_decomposed(
+    mut out: Vec<CharItem>,
+    cp: u32,
+    cluster: u32,
+    depth: u64,
+) {
+    if depth > 24u64 {
+        out.push(CharItem { cp, cluster })
+        return
+    }
+    if cp >= 0xAC00u32 && cp <= 0xD7A3u32 {
+        let si = cp - 0xAC00u32
+        let l = 0x1100u32 + si / 588u32
+        let v = 0x1161u32 + (si % 588u32) / 28u32
+        let t = si % 28u32
+        out.push(CharItem { cp: l, cluster })
+        out.push(CharItem { cp: v, cluster })
+        if t != 0u32 {
+            out.push(CharItem { cp: 0x11A7u32 + t, cluster })
+        }
+        return
+    }
+    if lookup_decomp_pair(cp) is .Some(pair) {
+        push_decomposed(mut out, pair.0, cluster, depth + 1u64)
+        push_decomposed(mut out, pair.1, cluster, depth + 1u64)
+        return
+    }
+    if lookup_singleton(cp) is .Some(single) {
+        push_decomposed(mut out, single, cluster, depth + 1u64)
+        return
+    }
+    out.push(CharItem { cp, cluster })
+}
+
+/// Canonical decomposition + canonical ordering + font-aware recomposition.
+/// Mirrors HarfBuzz's default normalization phase: pairs are recomposed only
+/// when the font maps the composed scalar to a non-zero glyph.
+pub fn normalize_chars_for_font(face: otf.Face, input: Vec<CharItem>) -> Vec<CharItem> {
+    let decomposed: Vec<CharItem> = []
+    for item in input {
+        push_decomposed(mut decomposed, item.cp, item.cluster, 0u64)
+    }
+
+    // Canonical ordering of combining marks (stable by combining class).
+    let n = decomposed.len()
+    let i: u64 = 1u64
+    while i < n {
+        let item = decomposed[i]
+        let cc = canonical_combining_class(item.cp)
+        if cc != 0u32 {
+            let j: u64 = i
+            let moving = true
+            while moving && j > 0u64 {
+                let prev = decomposed[j - 1u64]
+                let pcc = canonical_combining_class(prev.cp)
+                if pcc > cc {
+                    decomposed[j] = prev
+                    decomposed[j - 1u64] = item
+                    j -= 1u64
+                } else {
+                    moving = false
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    // Canonical composition.
+    let out: Vec<CharItem> = []
+    let starter: i64 = -1i64
+    let last_cc: u32 = 0u32
+    for item in decomposed {
+        let cc = canonical_combining_class(item.cp)
+        let composed = false
+        if starter >= 0i64 {
+            let si = starter.to_u64()
+            if last_cc == 0u32 || last_cc < cc {
+                let starter_cp = out[si].cp
+                let maybe = lookup_compose_pair(starter_cp, item.cp)
+                if maybe is .Some(comp) {
+                    if face.glyph_index(comp) is .Some(_) {
+                        let updated = out[si]
+                        updated.cp = comp
+                        if item.cluster < updated.cluster {
+                            updated.cluster = item.cluster
+                        }
+                        out[si] = updated
+                        composed = true
+                    }
+                }
+            }
+        }
+        if composed {
+            // Keep last_cc unchanged so subsequent marks may still compose
+            // with the newly composed starter (e.g. a + circumflex + acute).
+            continue
+        }
+        let idx = out.len().to_i64()
+        out.push(item)
+        if cc == 0u32 {
+            starter = idx
+            last_cc = 0u32
+        } else {
+            last_cc = cc
+        }
+    }
+    out
+}
