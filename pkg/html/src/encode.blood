@@ -1,0 +1,471 @@
+namespace html
+
+priv struct EncWriter {
+    level: u64
+    pretty: bool
+}
+
+priv enum RawMode {
+    Keep
+    Wrap
+    Indent
+}
+
+priv fn enc_err(span: syntax.Span, move message: str) -> library.SourceError {
+    library.SourceError.single(library.err_at(span, move message))
+}
+
+priv fn enc_err_hint(span: syntax.Span, move message: str, move hint: str) -> library.SourceError {
+    let d = library.err_at(span, move message).with_hint(move hint)
+    library.SourceError.single(move d)
+}
+
+/// Encodes an HTML document into a string.
+pub fn encode_html(doc: HtmlDocument, pretty: bool) -> Result<str, library.SourceError> {
+    let b = std.text.Builder.new()
+    let w = EncWriter { level: 0, pretty }
+    encode_impl(mut b, mut w, doc.root)
+}
+
+pub fn encode_root(root: HtmlElement, pretty: bool) -> Result<str, library.SourceError> {
+    let b = std.text.Builder.new()
+    let w = EncWriter { level: 0, pretty }
+    encode_impl(mut b, mut w, root)
+}
+
+priv fn encode_impl(mut b: std.text.Builder, mut w: EncWriter, root: HtmlElement) -> Result<str, library.SourceError> {
+    b.push_str("<!DOCTYPE html>")
+    write_indent(mut b, w)
+    write_element(mut b, mut w, root)?
+    if w.pretty {
+        b.push_byte('\n')
+    }
+    let out_builder = std.mem.replace(mut b, std.text.Builder.new())
+    .Ok(out_builder.finish())
+}
+
+priv fn write_indent(mut b: std.text.Builder, w: EncWriter) {
+    if w.pretty {
+        b.push_byte('\n')
+        for _ in 0..w.level {
+            b.push_str("  ")
+        }
+    }
+}
+
+priv fn write_indent_mut(mut b: std.text.Builder, mut w: EncWriter) {
+    if w.pretty {
+        b.push_byte('\n')
+        for _ in 0..w.level {
+            b.push_str("  ")
+        }
+    }
+}
+
+priv fn write_node(mut b: std.text.Builder, mut w: EncWriter, node: HtmlNode, escape_text: bool) -> Result<(), library.SourceError> {
+    match node {
+        .Tag(_) => {}
+        .Text(text) => write_text(mut b, text, escape_text)?
+        .Element(element) => write_element(mut b, mut w, element)?
+        .Frame(frame) => write_frame(mut b, mut w, frame)
+    }
+    .Ok(())
+}
+
+priv fn write_text(mut b: std.text.Builder, text: str, escape: bool) -> Result<(), library.SourceError> {
+    for c in text.chars() {
+        let cp: u32 = c
+        if escape || !is_valid_in_normal_element_text(cp) {
+            write_escape(mut b, cp)?
+        } else {
+            b.push_scalar(cp)
+        }
+    }
+    .Ok(())
+}
+
+priv fn write_element(mut b: std.text.Builder, mut w: EncWriter, element: HtmlElement) -> Result<(), library.SourceError> {
+    b.push_byte('<')
+    b.push_str(element.tag)
+
+    for pair in element.attrs {
+        let attr = pair.0
+        let value = pair.1
+        b.push_byte(' ')
+        b.push_str(attr)
+        if !value.is_empty() {
+            b.push_byte('=')
+            b.push_byte('"')
+            for c in value.chars() {
+                let cp: u32 = c
+                if is_valid_in_attribute_value(cp) {
+                    b.push_scalar(cp)
+                } else {
+                    write_escape(mut b, cp)?
+                }
+            }
+            b.push_byte('"')
+        }
+    }
+
+    if is_foreign_self_closing(element.tag) {
+        b.push_byte('/')
+    }
+    b.push_byte('>')
+
+    if is_void(element.tag) || is_foreign_self_closing(element.tag) {
+        if !element.children.is_empty() {
+            return .Err(enc_err(syntax.Span.detached(), "HTML void elements must not have children"))
+        }
+        return .Ok(())
+    }
+
+    if (element.tag == "pre" || element.tag == "textarea") && starts_with_newline(element.children) {
+        b.push_byte('\n')
+    }
+
+    if is_raw(element.tag) {
+        write_raw(mut b, mut w, element)?
+    } else if is_escapable_raw(element.tag) {
+        write_escapable_raw(mut b, element)?
+    } else if !element.children.is_empty() {
+        write_children(mut b, mut w, element)?
+    }
+
+    b.push_str("</")
+    b.push_str(element.tag)
+    b.push_byte('>')
+    .Ok(())
+}
+
+priv fn write_children(mut b: std.text.Builder, mut w: EncWriter, element: HtmlElement) -> Result<(), library.SourceError> {
+    let pretty = w.pretty
+    let pretty_inside = allows_pretty_inside(element.tag)
+        && has_pretty_child(element.children)
+
+    w.pretty = w.pretty && pretty_inside
+    let indent = w.pretty
+
+    w.level += 1
+    let indent_now = indent
+    for c in element.children {
+        let pretty_around = match c {
+            .Tag(_) => continue
+            .Element(child) => w.pretty && wants_pretty_around(child)
+            .Text(_) => false
+            .Frame(_) => false
+        }
+        if take_bool(indent_now) || pretty_around {
+            write_indent_mut(mut b, mut w)
+        }
+        write_node(mut b, mut w, c, element.preformatted)?
+        indent_now = pretty_around
+    }
+    w.level -= 1
+
+    write_indent_mut(mut b, mut w)
+    w.pretty = pretty
+    .Ok(())
+}
+
+priv fn take_bool(v: bool) -> bool {
+    v
+}
+
+// Blood has no mutable local yet? Locals are mutable by default; `indent_now`
+// is reassigned below. This helper exists to mirror Rust's `mem::take`
+// semantics for bools.
+priv fn has_pretty_child(children: Vec<HtmlNode>) -> bool {
+    for node in children {
+        match node {
+            .Element(child) => {
+                if wants_pretty_around(child) {
+                    return true
+                }
+            }
+            .Frame(_) => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn starts_with_newline(children: Vec<HtmlNode>) -> bool {
+    for child in children {
+        match child {
+            .Tag(_) => {}
+            .Text(text) => {
+                if text.is_empty() {
+                    return false
+                }
+                let b0 = text.byte(0)
+                return b0 == '\n' || b0 == '\r'
+            }
+            _ => return false
+        }
+    }
+    false
+}
+
+priv fn write_raw(mut b: std.text.Builder, mut w: EncWriter, element: HtmlElement) -> Result<(), library.SourceError> {
+    let text = collect_raw_text(element)?
+    match find_closing_tag(text, element.tag) {
+        .Some(closing) => {
+            return .Err(enc_err_hint(
+                syntax.Span.detached(),
+                "HTML raw text element cannot contain its own closing tag",
+                "the sequence `$closing` appears in the raw text",
+            ))
+        }
+        .None => {}
+    }
+    let mode = if w.pretty { raw_mode_of(element, text) } else { RawMode.Keep }
+    match mode {
+        .Keep => b.push_str(text)
+        .Wrap => {
+            b.push_byte('\n')
+            b.push_str(text)
+            write_indent_mut(mut b, mut w)
+        }
+        .Indent => {
+            w.level += 1
+            let lines = split_lines(text)
+            for line in lines {
+                write_indent_mut(mut b, mut w)
+                b.push_str(line)
+            }
+            w.level -= 1
+            write_indent_mut(mut b, mut w)
+        }
+    }
+    .Ok(())
+}
+
+priv fn write_escapable_raw(mut b: std.text.Builder, element: HtmlElement) -> Result<(), library.SourceError> {
+    walk_raw_text(mut b, element, false)
+}
+
+priv fn walk_raw_text(mut b: std.text.Builder, element: HtmlElement, escape: bool) -> Result<(), library.SourceError> {
+    for c in element.children {
+        match c {
+            .Tag(_) => {}
+            .Text(text) => write_text(mut b, text, escape)?
+            .Element(_) => {
+                return .Err(enc_err(syntax.Span.detached(), "HTML raw text element cannot have non-text children"))
+            }
+            .Frame(_) => {
+                return .Err(enc_err(syntax.Span.detached(), "HTML raw text element cannot have non-text children"))
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn collect_raw_text(element: HtmlElement) -> Result<str, library.SourceError> {
+    let out = std.text.Builder.new()
+    for c in element.children {
+        match c {
+            .Tag(_) => {}
+            .Text(text) => {
+                for ch in text.chars() {
+                    let cp: u32 = ch
+                    if !is_w3c_text_char(cp) {
+                        return .Err(enc_err(
+                            syntax.Span.detached(),
+                            "the character `${library.escape_str(std.text.from_scalar(cp))}` cannot be encoded in HTML",
+                        ))
+                    }
+                }
+                out.push_str(text)
+            }
+            .Element(_) => {
+                return .Err(enc_err(syntax.Span.detached(), "HTML raw text element cannot have non-text children"))
+            }
+            .Frame(_) => {
+                return .Err(enc_err(syntax.Span.detached(), "HTML raw text element cannot have non-text children"))
+            }
+        }
+    }
+    .Ok(out.finish())
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn find_closing_tag(text: str, tag: str) -> Option<str> {
+    let idx: u64 = 0
+    let len = tag.len()
+    while idx + 1 < text.len() {
+        if text.byte(idx) == '<' && text.byte(idx + 1) == '/' {
+            let rest_start = idx + 2
+            let rest_len = text.len() - rest_start
+            if rest_len >= len {
+                let same = true
+                for k in 0..len {
+                    let a = ascii_lower_byte(text.byte(rest_start + k))
+                    let b = ascii_lower_byte(tag.byte(k))
+                    if a != b {
+                        same = false
+                        break
+                    }
+                }
+                if same {
+                    let next_idx = rest_start + len
+                    let disallowed = next_idx < text.len()
+                        && (text.byte(next_idx) == '\t'
+                            || text.byte(next_idx) == '\n'
+                            || text.byte(next_idx) == 0x0Cu8
+                            || text.byte(next_idx) == '\r'
+                            || text.byte(next_idx) == ' '
+                            || text.byte(next_idx) == '>'
+                            || text.byte(next_idx) == '/')
+                    if disallowed {
+                        let v: view str = text[idx..rest_start + len]
+                        return .Some(v.to_owned())
+                    }
+                }
+            }
+        }
+        idx += 1
+    }
+    .None
+}
+
+priv fn raw_mode_of(element: HtmlElement, text: str) -> RawMode {
+    if element.tag == "script" {
+        for pair in element.attrs {
+            if pair.0 == "type" && pair.1 != "text/javascript" {
+                return .Keep
+            }
+        }
+        if text.contains("`") {
+            return .Wrap
+        }
+        return .Indent
+    }
+    if element.tag == "style" {
+        return .Indent
+    }
+    RawMode.Keep
+}
+
+priv fn split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.is_empty() {
+        return out
+    }
+    let start: u64 = 0
+    let idx: u64 = 0
+    while idx < text.len() {
+        if text.byte(idx) == '\n' {
+            let mut_end = idx
+            if mut_end > start && text.byte(mut_end - 1) == '\r' {
+                mut_end -= 1
+            }
+            let v: view str = text[start..mut_end]
+            out.push(v.to_owned())
+            start = idx + 1
+            if start == text.len() {
+                return out
+            }
+        }
+        idx += 1
+    }
+    if start < text.len() {
+        let v: view str = text[start..text.len()]
+        out.push(v.to_owned())
+    }
+    out
+}
+
+priv fn allows_pretty_inside(tag: str) -> bool {
+    if mathml_is_mathml(tag) && !mathml_is_token(tag) {
+        return true
+    }
+    match Display.default_for(tag) {
+        .Some(display) => {
+            (display == .Block && tag != "pre")
+                || display.is_tabular()
+                || display == .ListItem
+                || tag == "head"
+        }
+        .None => false
+    }
+}
+
+priv fn wants_pretty_around(element: HtmlElement) -> bool {
+    if element.tag == "math" {
+        match element.get_attr("display") {
+            .Some(v) => v == "block"
+            .None => false
+        }
+    } else if mathml_is_mathml(element.tag) {
+        true
+    } else if element.tag == "pre" {
+        true
+    } else if is_metadata_content(element.tag) {
+        true
+    } else {
+        allows_pretty_inside(element.tag)
+    }
+}
+
+priv fn write_escape(mut b: std.text.Builder, cp: u32) -> Result<(), library.SourceError> {
+    if cp == 0x26u32 {
+        b.push_str("&amp;")
+    } else if cp == 0x3Cu32 {
+        b.push_str("&lt;")
+    } else if cp == 0x3Eu32 {
+        b.push_str("&gt;")
+    } else if cp == 0x22u32 {
+        b.push_str("&quot;")
+    } else if cp == 0x27u32 {
+        b.push_str("&apos;")
+    } else if is_w3c_text_char(cp) && cp != 0x0Du32 {
+        b.push_str("&#x")
+        b.push_hex(cp.to_u64(), 1, .Lower)
+        b.push_byte(';')
+    } else {
+        return .Err(enc_err(
+            syntax.Span.detached(),
+            "the character `${library.escape_str(std.text.from_scalar(cp))}` cannot be encoded in HTML",
+        ))
+    }
+    .Ok(())
+}
+
+priv fn write_frame(mut b: std.text.Builder, mut w: EncWriter, svg: str) {
+    if w.pretty {
+        let lines = split_lines(svg)
+        for i in 0..lines.len() {
+            if i != 0 {
+                write_indent_mut(mut b, mut w)
+            }
+            b.push_str(lines[i])
+        }
+    } else {
+        b.push_str(svg)
+    }
+}
+
+test "encode basic document" {
+    let head = HtmlElement.new("head")
+        .with_children([
+            .Element(HtmlElement.new("meta").with_attr("charset", "utf-8"))
+        ])
+    let body = HtmlElement.new("body").with_children([.Text("Hi & <there>")])
+    let root = HtmlElement.new("html")
+        .with_attr("lang", "en")
+        .with_children([.Element(head), .Element(body)])
+    let doc = HtmlDocument { info_title: .None, root }
+    let encoded = encode_html(doc, true).unwrap_or("")
+    assert encoded.starts_with("<!DOCTYPE html>\n<html lang=\"en\">\n")
+    assert encoded.contains("    <meta charset=\"utf-8\">\n")
+    assert encoded.contains("  <body>Hi &amp; &lt;there></body>\n")
+    assert encoded.ends_with("</html>\n")
+}
