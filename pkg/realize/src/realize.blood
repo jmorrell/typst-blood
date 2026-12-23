@@ -223,6 +223,8 @@ pub fn realize_with_world_introspector(
         warnings: []
         delayed: []
         show_depth: 0
+        par_depth: 0
+        root_styles: styles.clone()
         next_loc: 1
         next_link_id: 1
         eq_counter: 0u64
@@ -291,6 +293,8 @@ priv fn realize_inner(
         warnings: []
         delayed: []
         show_depth: 0
+        par_depth: 0
+        root_styles: styles.clone()
         next_loc: 1
         next_link_id: 1
         eq_counter: 0u64
@@ -304,6 +308,31 @@ priv fn realize_inner(
     }
     visit(mut s, content, styles)?
     finish(mut s)?
+    if s.world is .None && s.kind == .LayoutFragment && s.sink.len() > 1u64 {
+        let root_depth = s.root_styles.links.len()
+        let first_styles = s.sink[0u64].styles.clone()
+        let any_diff = false
+        for pi in 1..s.sink.len() {
+            if s.sink[pi].content.elem != .TagElem && !chain_eq(first_styles.clone(), s.sink[pi].styles.clone()) {
+                any_diff = true
+                break
+            }
+        }
+        if any_diff {
+            for pi in 0..s.sink.len() {
+                if s.sink[pi].content.elem == .TagElem {
+                    continue
+                }
+                let delta = s.sink[pi].styles.suffix(root_depth)
+                if !delta.is_empty() {
+                    let wrapped = library.Content.styled(s.sink[pi].content.clone(), move delta)
+                    s.sink[pi] = Pair { content: wrapped, styles: s.root_styles.clone() }
+                } else {
+                    s.sink[pi] = Pair { content: s.sink[pi].content.clone(), styles: s.root_styles.clone() }
+                }
+            }
+        }
+    }
     let pairs = std.mem.replace(mut s.sink, [])
     let info = std.mem.replace(mut s.info, DocumentInfo.new())
     let warnings = std.mem.replace(mut s.warnings, [])
@@ -412,6 +441,18 @@ priv fn list_elem_for(rule: RuleId) -> library.ElemId {
     }
 }
 
+priv fn rz_wraps_par_elem(c: library.Content, depth: u64) -> bool {
+    if depth >= 8u64 { return false }
+    if c.elem == .ParElem || c.elem == .BlockElem { return true }
+    match c.field("body") {
+        .Some(.Content(b)) => rz_wraps_par_elem(b, depth + 1u64)
+        _ => match c.field("child") {
+            .Some(.Content(ch)) => rz_wraps_par_elem(ch, depth + 1u64)
+            _ => false
+        }
+    }
+}
+
 priv fn grouping_effect(rule: RuleId, content: library.Content, in_layout: bool) -> GroupingEffect {
     match rule {
         .Textual => {
@@ -437,6 +478,16 @@ priv fn grouping_effect(rule: RuleId, content: library.Content, in_layout: bool)
                     .Some(.Bool(true)) => .Interrupt
                     _ => .Trigger
                 }
+            } else if in_layout && content.elem == .RawElem {
+                match content.field("block") {
+                    .Some(.Bool(true)) => .Interrupt
+                    _ => .Trigger
+                }
+            } else if in_layout && content.elem == .QuoteElem {
+                match content.field("block") {
+                    .Some(.Bool(true)) => .Interrupt
+                    _ => .Trigger
+                }
             } else if in_layout && (
                 content.elem == .LinkElem
                 || content.elem == .DirectLinkElem
@@ -444,8 +495,14 @@ priv fn grouping_effect(rule: RuleId, content: library.Content, in_layout: bool)
                 || content.elem == .StrongElem
                 || content.elem == .SubElem
                 || content.elem == .SuperElem
+                || content.elem == .HighlightElem
+                || content.elem == .SmallcapsElem
+                || content.elem == .TextUnderlineElem
+                || content.elem == .TextOverlineElem
+                || content.elem == .StrikeElem
+                || content.elem == .HideElem
             ) {
-                .Trigger
+                if rz_wraps_par_elem(content, 0u64) { .Interrupt } else { .Trigger }
             } else if content.elem == .SpaceElem {
                 .Inner
             } else if content.elem == .HtmlElem {
@@ -493,6 +550,8 @@ struct State {
     warnings: Vec<library.SourceDiagnostic>
     delayed: Vec<library.SourceDiagnostic>
     show_depth: u64
+    par_depth: u64
+    root_styles: StyleChain
     next_loc: u64
     next_link_id: u64
     eq_counter: u64
@@ -608,11 +667,188 @@ priv fn visit(mut s: State, content0: library.Content, styles: StyleChain) -> Re
 
     let final_content = if in_layout && s.world is .Some(_) && content.elem == .EquationElem {
         transform_math_context(mut s, content.clone(), styles.clone())?
+    } else if in_layout && s.world is .Some(_) && s.show_depth < 32 && rz_is_container_elem(content.elem) && !content.has("__inner_realized") {
+        rz_realize_container_body(mut s, content.clone(), styles.clone())?
     } else {
         content.clone()
     }
     s.sink.push(Pair { content: final_content, styles: styles.clone() })
     .Ok(())
+}
+
+priv fn rz_is_container_elem(elem: library.ElemId) -> bool {
+    elem == .BlockElem || elem == .BoxElem || elem == .RectElem || elem == .PadElem
+        || elem == .AlignElem || elem == .StackElem || elem == .SquareElem
+        || elem == .EllipseElem || elem == .CircleElem
+}
+
+priv fn rz_has_realizable_descendant(c: library.Content, depth: u64) -> bool {
+    if depth >= 6u64 {
+        return false
+    }
+    match c.elem {
+        .RawLine | .RawElem | .QuoteElem | .OutlineElem | .OutlineEntry
+        | .ListElem | .EnumElem | .TermsElem | .HeadingElem | .FigureElem | .FigureCaption
+        | .ContextElem | .RefElem | .CiteElem | .CiteGroup | .CounterDisplayElem => return true
+        _ => {}
+    }
+    if !c.guarded.is_empty() {
+        return true
+    }
+    if c.elem == .SequenceElem {
+        match c.to_sequence_children() {
+            .Some(items) => {
+                for it in items {
+                    if it is .Content(ch) && rz_has_realizable_descendant(ch, depth + 1u64) {
+                        return true
+                    }
+                }
+            }
+            .None => {}
+        }
+        return false
+    }
+    if c.elem == .StyledElem {
+        return match c.field("child") {
+            .Some(.Content(ch)) => rz_has_realizable_descendant(ch, depth + 1u64)
+            _ => false
+        }
+    }
+    for pair in c.fields {
+        match pair.1.clone() {
+            .Content(ch) => {
+                if rz_has_realizable_descendant(ch, depth + 1u64) {
+                    return true
+                }
+            }
+            .Array(items) => {
+                for it in items {
+                    if it is .Content(ch) && rz_has_realizable_descendant(ch, depth + 1u64) {
+                        return true
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn rz_realize_subcontent(
+    mut s: State,
+    sub: library.Content,
+    styles: StyleChain,
+) -> Result<library.Content, library.SourceError> {
+    let saved_kind = s.kind
+    let saved_sink = std.mem.replace(mut s.sink, [])
+    let saved_groupings = std.mem.replace(mut s.groupings, [])
+    let saved_outside = s.outside
+    let saved_may_attach = s.may_attach
+    let saved_saw_parbreak = s.saw_parbreak
+    let saved_frag = s.fragment_kind
+    s.kind = .LayoutFragment
+    s.rules = rules_for(.LayoutFragment)
+    s.outside = false
+    s.may_attach = false
+    s.saw_parbreak = false
+    s.fragment_kind = .Block
+    s.show_depth += 1
+    let res = visit(mut s, sub.clone(), styles.clone())
+    if res is .Ok(_) && s.measure_misses.is_empty() {
+        res = finish(mut s)
+    }
+    s.show_depth -= 1
+    let realized_pairs = std.mem.replace(mut s.sink, saved_sink)
+    let _ = std.mem.replace(mut s.groupings, saved_groupings)
+    s.kind = saved_kind
+    s.rules = rules_for(saved_kind)
+    s.outside = saved_outside
+    s.may_attach = saved_may_attach
+    s.saw_parbreak = saved_saw_parbreak
+    s.fragment_kind = saved_frag
+    res?
+    let out_parts: Vec<library.Content> = []
+    for rp in realized_pairs {
+        if rp.content.elem == .TagElem {
+            continue
+        }
+        let suffix = rp.styles.suffix(styles.links.len())
+        if suffix.is_empty() {
+            out_parts.push(rp.content.clone())
+        } else {
+            out_parts.push(library.Content.styled(rp.content.clone(), suffix))
+        }
+    }
+    if out_parts.is_empty() {
+        .Ok(library.Content.empty())
+    } else if out_parts.len() == 1u64 {
+        .Ok(out_parts[0u64].clone())
+    } else {
+        .Ok(library.Content.sequence(move out_parts).spanned(sub.span))
+    }
+}
+
+priv fn rz_realize_container_body(
+    mut s: State,
+    content: library.Content,
+    styles: StyleChain,
+) -> Result<library.Content, library.SourceError> {
+    let out = content.clone()
+    let inner_styles = styles.clone()
+    if out.elem == .AlignElem {
+        match out.field("alignment") {
+            .Some(av) => {
+                let st = library.Styles.new()
+                st.push(.Property {
+                    elem: .AlignElem
+                    field: "alignment"
+                    value: av
+                    span: syntax.Span.detached()
+                })
+                inner_styles = inner_styles.chain(st)
+            }
+            .None => {}
+        }
+    }
+    if out.elem == .StackElem {
+        match out.field("children") {
+            .Some(.Array(items)) => {
+                let any = false
+                for it in items {
+                    if it is .Content(ch) && rz_has_realizable_descendant(ch, 0u64) {
+                        any = true
+                        break
+                    }
+                }
+                if !any {
+                    return .Ok(out)
+                }
+                out.set_field("__inner_realized", .Bool(true))
+                let new_items: Vec<library.Value> = Vec.with_capacity(items.len())
+                for it in items {
+                    match it.clone() {
+                        .Content(ch) if rz_has_realizable_descendant(ch, 0u64) => {
+                            let rch = rz_realize_subcontent(mut s, ch, inner_styles.clone())?
+                            new_items.push(.Content(rch))
+                        }
+                        other => new_items.push(other)
+                    }
+                }
+                out.set_field("children", .Array(new_items))
+                return .Ok(out)
+            }
+            _ => return .Ok(out)
+        }
+    }
+    match out.field("body") {
+        .Some(.Content(body)) if rz_has_realizable_descendant(body, 0u64) => {
+            out.set_field("__inner_realized", .Bool(true))
+            let rbody = rz_realize_subcontent(mut s, body, inner_styles)?
+            out.set_field("body", .Content(rbody))
+            .Ok(out)
+        }
+        _ => .Ok(out)
+    }
 }
 
 priv fn transform_math_context(mut s: State, content: library.Content, styles: StyleChain) -> Result<library.Content, library.SourceError> {
@@ -787,7 +1023,7 @@ priv fn verdict(s: State, content: library.Content, styles: StyleChain) -> Optio
     } else {
         false
     }
-    let in_layout = s.measure_cache is .Some(_) || !s.introspector.is_empty
+    let in_layout = (s.measure_cache is .Some(_) || !s.introspector.is_empty) && s.kind != .HtmlDocument && s.kind != .HtmlFragment
     let list_layout = in_layout || (s.world is .None && s.kind == .LayoutFragment)
     if step is .None && content.elem == .ContextElem && s.world is .Some(_) {
         step = .Some(ShowStep.BuiltinContext)
@@ -797,6 +1033,12 @@ priv fn verdict(s: State, content: library.Content, styles: StyleChain) -> Optio
         step = .Some(ShowStep.BuiltinRef)
     } else if step is .None && heading_has_num && s.world is .Some(_) && in_layout {
         step = .Some(ShowStep.BuiltinHeading)
+    } else if step is .None && content.elem == .RawElem && s.world is .Some(_) && in_layout {
+        step = .Some(ShowStep.BuiltinRaw)
+    } else if step is .None && content.elem == .RawLine && s.world is .Some(_) && in_layout {
+        step = .Some(ShowStep.BuiltinRawLine)
+    } else if step is .None && content.elem == .QuoteElem && s.world is .Some(_) && in_layout {
+        step = .Some(ShowStep.BuiltinQuote)
     } else if step is .None && content.elem == .FigureElem && s.world is .Some(_) && in_layout && !content.has("__figure_realized") {
         step = .Some(ShowStep.BuiltinFigure)
     } else if step is .None && content.elem == .FigureCaption && s.world is .Some(_) && in_layout && !content.has("__caption_realized") {
@@ -843,6 +1085,9 @@ priv enum ShowStep {
     BuiltinCounterDisplay
     BuiltinRef
     BuiltinHeading
+    BuiltinRaw
+    BuiltinRawLine
+    BuiltinQuote
     BuiltinFigure
     BuiltinFigureCaption
     BuiltinOutline
@@ -1551,6 +1796,17 @@ priv fn visit_show_rules(mut s: State, content: library.Content, styles: StyleCh
             let res = mdl_eval_heading_with_numbering(mut s, output.clone(), chained)
             output = delay_result(mut s, move res)
         }
+        .Some(.BuiltinRaw) => {
+            let chained = styles.chain(map.clone())
+            output = rl_eval_raw(output.clone(), chained, styles.clone())
+        }
+        .Some(.BuiltinRawLine) => {
+            output = rl_eval_raw_line(output.clone())
+        }
+        .Some(.BuiltinQuote) => {
+            let chained = styles.chain(map.clone())
+            output = mdl_eval_quote(output.clone(), chained)
+        }
         .Some(.BuiltinFigure) => {
             let chained = styles.chain(map.clone())
             let orig_cap_body: Option<library.Content> = match output.field("caption") {
@@ -1565,11 +1821,9 @@ priv fn visit_show_rules(mut s: State, content: library.Content, styles: StyleCh
             output.set_field("__figure_realized", .Bool(true))
         }
         .Some(.BuiltinFigureCaption) => {
-            let body = match output.field("body") {
-                .Some(.Content(b)) => b,
-                _ => library.Content.empty()
-            }
-            output = library.Content.elem(.BlockElem, [("body", .Content(body))], output.span)
+            let chained = styles.chain(map.clone())
+            let res = mdl_eval_figure_caption(mut s, output.clone(), chained)
+            output = delay_result(mut s, move res)
             output.set_field("__caption_realized", .Bool(true))
         }
         .Some(.BuiltinOutline) => {
@@ -2079,7 +2333,7 @@ priv fn visit_grouping_rules(mut s: State, content: library.Content, styles: Sty
 
         finish_innermost_grouping(mut s)?
         i += 1
-        if i > 512 {
+        if i > 512 || s.par_depth > 48u64 {
             return .Err(library.SourceError.single(library.err_at(content.span, "maximum grouping depth exceeded")))
         }
     }
@@ -2106,6 +2360,9 @@ priv fn visit_filter_rules(mut s: State, content: library.Content, styles: Style
     if content.elem == .ParbreakElem {
         s.may_attach = false
         s.saw_parbreak = true
+        if s.groupings.is_empty() && s.show_depth == 0u64 {
+            s.par_depth = 0u64
+        }
         return .Ok(true)
     }
     if !s.may_attach && content.elem == .VElem {
@@ -2745,6 +3002,10 @@ priv fn finish_par(mut s: State, start: u64) -> Result<(), library.SourceError> 
     collapse_spaces(mut s.sink, start)
     let elems = slice_from(s.sink.clone(), start)
     let span = select_span(elems.clone())
+    if s.par_depth > 64u64 {
+        return .Err(library.SourceError.single(library.err_at(span, "maximum grouping depth exceeded")))
+    }
+    s.par_depth += 1u64
     let packed = repack(elems)
     let body = packed.0
     let trunk = packed.1

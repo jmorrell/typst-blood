@@ -702,3 +702,283 @@ pub fn synthesize_raw_lines_with_world(mut out: library.Content, full: StyleChai
     }
     out.set_field("lines", .Array(line_vals))
 }
+
+/// Collect show-set styles matching `rl` and check whether any transformational
+/// (non-style) recipe matches `rl`.
+priv fn rl_match_raw_line_recipes(rl: library.Content, styles: StyleChain) -> (bool, library.Styles) {
+    let has_transform = false
+    let map = library.Styles.new()
+    for recipe in styles.recipes() {
+        let matches = match recipe.selector.clone() {
+            .Some(sel) => selector_matches(sel, rl.clone(), styles.clone())
+            .None => false
+        }
+        if !matches {
+            continue
+        }
+        match recipe.transform.clone() {
+            .Style(st) => map.apply(st)
+            _ => has_transform = true
+        }
+    }
+    (has_transform, map)
+}
+
+priv fn rl_fold_text_size_pt(styles: StyleChain) -> Option<f64> {
+    let entries = styles.entries()
+    let cur: f64 = 11.0
+    let seen = false
+    let i = entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        match entries[i].clone() {
+            .Property { elem: .TextElem, field: "size", value: .Length(l), .. } => {
+                seen = true
+                cur = l.abs.to_pt() + l.em.get() * cur
+            }
+            .Property { elem: .TextElem, field: "size", value: .Relative(r), .. } => {
+                seen = true
+                cur = r.abs.abs.to_pt() + r.abs.em.get() * cur + r.rel.get() * cur
+            }
+            _ => {}
+        }
+    }
+    if seen && cur > 0.0 { .Some(cur) } else { .None }
+}
+
+priv fn rl_only_span_offset(st: library.Styles) -> bool {
+    for item in st.items {
+        match item {
+            .Property { elem: .TextElem, field: "span-offset", .. } => {}
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn rl_unwrap_plain_text(c: library.Content) -> Option<str> {
+    if c.elem == .TextElem {
+        if c.fields.len() == 1u64 {
+            return match c.field("text") {
+                .Some(.Str(t)) => .Some(t)
+                _ => .None
+            }
+        }
+        return .None
+    }
+    if c.elem == .StyledElem {
+        let st_ok = match c.field("styles") {
+            .Some(.Styles(st)) => rl_only_span_offset(st)
+            _ => false
+        }
+        if !st_ok {
+            return .None
+        }
+        return match c.field("child") {
+            .Some(.Content(ch)) => rl_unwrap_plain_text(ch)
+            _ => .None
+        }
+    }
+    .None
+}
+
+priv fn rl_merge_plain_runs(body: library.Content) -> library.Content {
+    if body.elem != .SequenceElem {
+        return body.clone()
+    }
+    let items = match body.to_sequence_children() {
+        .Some(xs) => xs
+        .None => return body.clone()
+    }
+    let out: Vec<library.Content> = Vec.with_capacity(items.len())
+    let pending = ""
+    let has_pending = false
+    let pending_span = body.span
+    for it in items {
+        match it.clone() {
+            .Content(ch) => match rl_unwrap_plain_text(ch.clone()) {
+                .Some(t) => {
+                    if !has_pending {
+                        pending = t
+                        pending_span = ch.span
+                        has_pending = true
+                    } else {
+                        pending.push(t)
+                    }
+                }
+                .None => {
+                    if has_pending {
+                        out.push(library.Content.text(pending.clone()).spanned(pending_span))
+                        pending = ""
+                        has_pending = false
+                    }
+                    out.push(ch)
+                }
+            }
+            _ => {}
+        }
+    }
+    if has_pending {
+        out.push(library.Content.text(pending).spanned(pending_span))
+    }
+    if out.is_empty() {
+        library.Content.empty()
+    } else if out.len() == 1u64 {
+        out[0u64].clone()
+    } else {
+        library.Content.sequence(move out).spanned(body.span)
+    }
+}
+
+priv fn rl_resolve_par_spacing_pt(styles: StyleChain) -> f64 {
+    let fs = rl_fold_text_size_pt(styles.clone()) ?? 11.0
+    match styles.resolve_prop(.ParElem, "spacing") {
+        .Some(.Length(l)) => l.abs.to_pt() + l.em.get() * fs
+        _ => 1.2 * fs
+    }
+}
+
+priv fn rl_resolve_par_leading_pt(styles: StyleChain, fs_pt: f64) -> f64 {
+    match styles.resolve_prop(.ParElem, "leading") {
+        .Some(.Length(l)) => l.abs.to_pt() + l.em.get() * fs_pt
+        _ => 0.65 * fs_pt
+    }
+}
+
+/// Realize a `RawElem` into its sequence of `RawLine` elements separated by
+/// `LinebreakElem`, aligned and wrapped in a `BlockElem` when `block: true`.
+/// When no transformational `raw.line` show rule is active, each `RawLine` is
+/// unwrapped inline (preserving any `show raw.line: set ...` styles) so flow
+/// layout keeps all lines in a single paragraph without inserting `par.spacing`
+/// between lines.
+/// Port of upstream `typst-layout/src/rules.rs::RAW_RULE`.
+pub fn rl_eval_raw(content: library.Content, styles: StyleChain, _outer_styles: StyleChain) -> library.Content {
+    let span = content.span
+    let lines_val: Vec<library.Value> = match content.field("lines") {
+        .Some(.Array(items)) => items
+        _ => []
+    }
+    let has_any_transform = false
+    let cap = if lines_val.len() > 0u64 { 2u64 * lines_val.len() - 1u64 } else { 0u64 }
+    let seq: Vec<library.Content> = Vec.with_capacity(cap)
+    let is_typst_raw = match content.field("lang") {
+        .Some(.Str(l)) => {
+            let ll = lowercase_ascii_raw(l)
+            ll == "typ" || ll == "typst" || ll == "typc" || ll == "typm"
+        }
+        _ => false
+    }
+    for i in 0..lines_val.len() {
+        if i != 0u64 {
+            seq.push(library.Content.elem(.LinebreakElem, [], span))
+        }
+        match lines_val[i].clone() {
+            .Content(rl) => {
+                let (has_transform, line_styles) = rl_match_raw_line_recipes(rl.clone(), styles.clone())
+                if has_transform {
+                    has_any_transform = true
+                    seq.push(rl)
+                } else {
+                    let raw_body = match rl.field("body") {
+                        .Some(.Content(b)) => b
+                        _ => library.Content.empty()
+                    }
+                    let body = if is_typst_raw { rl_merge_plain_runs(raw_body) } else { raw_body }
+                    if !line_styles.is_empty() {
+                        body = library.Content.styled(body, line_styles)
+                    }
+                    seq.push(body)
+                }
+            }
+            _ => {}
+        }
+    }
+    let realized = if seq.is_empty() {
+        library.Content.empty()
+    } else if seq.len() == 1u64 {
+        seq[0u64].clone()
+    } else {
+        library.Content.sequence(move seq).spanned(span)
+    }
+    let is_block = match content.field("block") {
+        .Some(.Bool(b)) => b
+        _ => match styles.resolve_prop(.RawElem, "block") {
+            .Some(.Bool(b)) => b
+            _ => false
+        }
+    }
+    // Fold `text.size` into an explicit pt length (and `par.leading` for block
+    // raws) so layout's non-folding `resolve_font_size` computes the exact
+    // leading (e.g. `0.8em` of `10pt` = `8pt`, not `0.8em` of `11pt` = `8.8pt`).
+    let folded_pt = rl_fold_text_size_pt(styles.clone())
+    match folded_pt {
+        .Some(pt) => {
+            let sz_styles = library.Styles.new()
+            sz_styles.push(.Property {
+                elem: .TextElem
+                field: "size"
+                value: .Length(library.Length.pt(pt))
+                span: syntax.Span.detached()
+            })
+            if is_block && !has_any_transform {
+                let lead_pt = rl_resolve_par_leading_pt(styles.clone(), pt)
+                sz_styles.push(.Property {
+                    elem: .ParElem
+                    field: "leading"
+                    value: .Length(library.Length.pt(lead_pt))
+                    span: syntax.Span.detached()
+                })
+            }
+            realized = library.Content.styled(realized, sz_styles)
+        }
+        .None => {}
+    }
+    if is_block {
+        let align_val = match content.field("align") {
+            .Some(v) => v
+            .None => styles.resolve_prop(.RawElem, "align") ?? .Dyn(.Alignment(library.Alignment.start()))
+        }
+        let sp_pt = rl_resolve_par_spacing_pt(styles.clone())
+        realized = library.Content.elem(.AlignElem, [("alignment", align_val), ("body", .Content(realized))], span)
+        realized = library.Content.elem(
+            .BlockElem,
+            [
+                ("above", .Length(library.Length.pt(sp_pt))),
+                ("below", .Length(library.Length.pt(sp_pt))),
+                ("body", .Content(realized)),
+            ],
+            span
+        )
+        match folded_pt {
+            .Some(pt) => {
+                let blk_styles = library.Styles.new()
+                blk_styles.push(.Property {
+                    elem: .TextElem
+                    field: "size"
+                    value: .Length(library.Length.pt(pt))
+                    span: syntax.Span.detached()
+                })
+                if !has_any_transform {
+                    let lead_pt = rl_resolve_par_leading_pt(styles.clone(), pt)
+                    blk_styles.push(.Property {
+                        elem: .ParElem
+                        field: "leading"
+                        value: .Length(library.Length.pt(lead_pt))
+                        span: syntax.Span.detached()
+                    })
+                }
+                realized = library.Content.styled(realized, blk_styles)
+            }
+            .None => {}
+        }
+    }
+    realized
+}
+
+/// Realize a `RawLine` into its highlighted body content.
+pub fn rl_eval_raw_line(content: library.Content) -> library.Content {
+    match content.field("body") {
+        .Some(.Content(b)) => rl_merge_plain_runs(b)
+        _ => library.Content.empty()
+    }
+}
