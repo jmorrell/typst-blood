@@ -67,6 +67,12 @@ priv struct FsState {
     pub size: frame.Size
 }
 
+priv struct FrameMarkers {
+    pub links: Map<u64, str>
+    pub labels: Map<u64, str>
+    pub next_raw: u64
+}
+
 priv fn fs_pre_translate(state: FsState, pos: frame.Point) -> FsState {
     let t = frame.Transform.translate(pos.x, pos.y)
     FsState { transform: state.transform.pre_concat(t), size: state.size }
@@ -114,7 +120,7 @@ priv fn fs_render_shape(mut d: svg.Doc, state: FsState, shape: frame.Shape) {
     d.end_empty()
 }
 
-priv fn fs_render_frame(mut d: svg.Doc, state: FsState, fr: frame.Frame) {
+priv fn fs_render_frame(mut d: svg.Doc, state: FsState, fr: frame.Frame, links: Map<u64, str>, labels: Map<u64, str>, mut anchors: Vec<(frame.Point, str)>) {
     let items = fr.items.clone()
     for entry in move items {
         let st = fs_pre_translate(state, entry.0)
@@ -129,25 +135,54 @@ priv fn fs_render_frame(mut d: svg.Doc, state: FsState, fr: frame.Frame) {
                     }
                     d.end_empty()
                 } else if !needs_group {
-                    fs_render_frame(mut d, FsState { transform: combined, size: st.size }, group.frame)
+                    fs_render_frame(mut d, FsState { transform: combined, size: st.size }, group.frame, links.clone(), labels.clone(), mut anchors)
                 } else {
                     d.open("g")
                     if !combined.is_identity() {
                         d.attr("transform", svg.transform_str(combined))
                     }
                     d.end_open()
-                    fs_render_frame(mut d, FsState { transform: frame.Transform.identity(), size: st.size }, group.frame)
+                    fs_render_frame(mut d, FsState { transform: frame.Transform.identity(), size: st.size }, group.frame, links.clone(), labels.clone(), mut anchors)
                     d.close("g")
                 }
             }
-            .Shape(shape) => fs_render_shape(mut d, st, shape)
+            .Shape(shape) => {
+                let raw = shape.span_raw
+                let link_dest = links.lookup(raw)
+                let label_id = labels.lookup(raw)
+                let shape_size = match shape.geometry.clone() {
+                    .Rect(s) => s
+                    _ => frame.Size.zero()
+                }
+                fs_render_shape(mut d, st.clone(), shape)
+                if link_dest is .Some(dest) {
+                    let href = dest.clone()
+                    d.open("a")
+                    if !st.transform.is_identity() {
+                        d.attr("transform", svg.transform_str(st.transform))
+                    }
+                    d.attr("href", href.clone())
+                    d.attr("xlink:href", href)
+                    d.end_open()
+                    d.open("rect")
+                    d.attr_num("width", shape_size.x.to_pt())
+                    d.attr_num("height", shape_size.y.to_pt())
+                    d.attr("fill", "transparent")
+                    d.attr("stroke", "none")
+                    d.end_empty()
+                    d.close("a")
+                }
+                if label_id is .Some(lbl) {
+                    anchors.push((frame.Point.new(library.Abs.pt(st.transform.tx.to_pt()), library.Abs.pt(st.transform.ty.to_pt())), lbl.clone()))
+                }
+            }
             .Link(size, dest) => {
                 d.open("a")
-                d.attr("href", dest)
-                d.attr("xlink:href", dest)
                 if !st.transform.is_identity() {
                     d.attr("transform", svg.transform_str(st.transform))
                 }
+                d.attr("href", dest.clone())
+                d.attr("xlink:href", dest)
                 d.end_open()
                 d.open("rect")
                 d.attr_num("width", size.x.to_pt())
@@ -162,7 +197,7 @@ priv fn fs_render_frame(mut d: svg.Doc, state: FsState, fr: frame.Frame) {
     }
 }
 
-priv fn frame_to_svg(fr: frame.Frame, text_size: f64) -> str {
+priv fn frame_to_svg(fr: frame.Frame, text_size: f64, links: Map<u64, str>, labels: Map<u64, str>) -> str {
     let d = svg.Doc.new()
     let size = frame.Size.max(fr.size, frame.Size.splat(library.Abs.pt(1.0)))
     d.open("svg")
@@ -191,16 +226,81 @@ priv fn frame_to_svg(fr: frame.Frame, text_size: f64) -> str {
     d.attr("xmlns:xlink", "http://www.w3.org/1999/xlink")
     d.attr("xmlns:h5", "http://www.w3.org/1999/xhtml")
     d.end_open()
+    let anchors: Vec<(frame.Point, str)> = []
     if fr.items.is_empty() {
         d.open("g")
         d.end_empty()
     } else {
-        fs_render_frame(mut d, FsState { transform: frame.Transform.identity(), size: fr.size }, fr)
+        fs_render_frame(mut d, FsState { transform: frame.Transform.identity(), size: fr.size }, fr, links, labels, mut anchors)
+    }
+    for a in anchors {
+        d.open("g")
+        d.attr("id", a.1.clone())
+        if !a.0.is_zero() {
+            d.attr("transform", svg.transform_str(frame.Transform.translate(a.0.x, a.0.y)))
+        }
+        d.end_empty()
     }
     d.close("svg")
     d.finish()
 }
 
+
+priv fn frame_marker_raw(st: FrameMarkers, id: u64) -> u64 {
+    let _ = st
+    0x7F00u64 * 0x100000000u64 + id
+}
+
+priv fn frame_prep_content(content: library.Content, mut st: FrameMarkers) -> library.Content {
+    if content.elem == .LinkElem {
+        let dest_opt: Option<str> = match content.field("dest") {
+            .Some(.Label(l)) => .Some("#${l.name}")
+            .Some(.Str(u)) => .Some(u.clone())
+            _ => .None
+        }
+        let body = match content.field("body") {
+            .Some(.Content(b)) => b
+            _ => library.Content.empty()
+        }
+        let out = frame_prep_content(body, mut st)
+        if dest_opt is .Some(dest) {
+            let raw = frame_marker_raw(st, st.next_raw)
+            st.next_raw += 1u64
+            st.links.insert(raw, dest.clone())
+            let marked = out.clone()
+            marked.span = syntax.Span.from_raw(raw)
+            return marked
+        }
+        return out
+    }
+    let out = content.clone()
+    let new_fields: Vec<(str, library.Value)> = []
+    for pair in content.fields.clone() {
+        let val: library.Value = match pair.1.clone() {
+            .Content(c) => .Content(frame_prep_content(c, mut st))
+            .Array(items) => {
+                let arr: Vec<library.Value> = []
+                for it in items.clone() {
+                    match it.clone() {
+                        .Content(c) => arr.push(.Content(frame_prep_content(c, mut st)))
+                        other => arr.push(other.clone())
+                    }
+                }
+                .Array(arr)
+            }
+            other => other.clone()
+        }
+        new_fields.push((pair.0.clone(), val))
+    }
+    out.fields = new_fields
+    if content.label is .Some(lbl) {
+        let raw = frame_marker_raw(st, st.next_raw)
+        st.next_raw += 1u64
+        st.labels.insert(raw, lbl.clone())
+        out.span = syntax.Span.from_raw(raw)
+    }
+    out
+}
 
 priv fn layout_frame_natural(body: library.Content, styles: realize.StyleChain, book: layout.FontBook) -> Result<frame.Frame, library.SourceError> {
     let pieces = layout.collect_pieces(body, styles, library.Abs.pt(1000000.0), book)?
@@ -337,8 +437,14 @@ pub fn html_report_with(rel_path: str, tc: TestCase, prelude: library.Scope) -> 
                 })
                 let chain = realize.StyleChain.new(library.Styles.new()).chain(fstyles)
                 for pair in frame_bodies {
-                    let svg_str = match layout_frame_natural(pair.1.clone(), chain.clone(), book.clone()) {
-                        .Ok(fr) => frame_to_svg(fr, 10.0)
+                    let markers = FrameMarkers {
+                        links: Map.new<u64, str>()
+                        labels: Map.new<u64, str>()
+                        next_raw: 0u64
+                    }
+                    let prepped = frame_prep_content(pair.1.clone(), mut markers)
+                    let svg_str = match layout_frame_natural(prepped, chain.clone(), book.clone()) {
+                        .Ok(fr) => frame_to_svg(fr, 10.0, markers.links.clone(), markers.labels.clone())
                         .Err(_) => "".clone()
                     }
                     frames.insert(pair.0, svg_str)
