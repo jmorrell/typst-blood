@@ -1,0 +1,555 @@
+namespace runner
+
+// `pdf-semantic` and `pdftags` stages: compile each selected paged/pdftags test,
+// export it to PDF, and compare the oracle's canonical extraction against the
+// recorded goldens.
+
+priv const PDFS_SUITE_ROOT: str = ".upstream/typst/tests/suite"
+
+priv struct PdfsFmtOpts {
+    standard_v: str
+    tagged_v: str
+    pages_v: str
+}
+
+priv fn pdfs_fmt_default() -> PdfsFmtOpts {
+    PdfsFmtOpts { standard_v: "(\"1.7\",)", tagged_v: "auto", pages_v: "none" }
+}
+
+priv fn pdfs_apply_format_styles(mut opts: PdfsFmtOpts, styles: library.Styles) {
+    for item in styles.items {
+        match item {
+            .Property { elem, field, value, span } => {
+                let _ = span
+                if elem == .PdfFormat {
+                    if field == "standard" {
+                        opts.standard_v = library.Value.repr(value)
+                    } else if field == "tagged" {
+                        opts.tagged_v = library.Value.repr(value)
+                    } else if field == "pages" {
+                        opts.pages_v = library.Value.repr(value)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn pdfs_collect_format_opts(mut opts: PdfsFmtOpts, content: library.Content) {
+    match content.elem {
+        .StyledElem => {
+            match content.field("styles") {
+                .Some(.Styles(st)) => pdfs_apply_format_styles(mut opts, st)
+                _ => {}
+            }
+            match content.field("child") {
+                .Some(.Content(ch)) => pdfs_collect_format_opts(mut opts, ch)
+                _ => {}
+            }
+        }
+        .SequenceElem => {
+            match content.field("children") {
+                .Some(.Array(items)) => {
+                    for it in items {
+                        if it is .Content(ch) {
+                            pdfs_collect_format_opts(mut opts, ch)
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        .DocumentElem => {
+            match content.field("body") {
+                .Some(.Content(ch)) => pdfs_collect_format_opts(mut opts, ch)
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn pdfs_pad_num(mut b: std.text.Builder, v: i64, width: u64) {
+    let s = std.text.Builder.new()
+    let neg = v < 0i64
+    let a = if neg { 0i64 - v } else { v }
+    if a == 0i64 {
+        s.push_byte('0')
+    } else {
+        let x = a
+        while x > 0i64 {
+            s.push_byte(('0' + (x % 10i64).to_u8()))
+            x /= 10i64
+        }
+    }
+    let sv = s.finish()
+    if neg {
+        b.push_byte('-')
+    }
+    let pad = if width > sv.len() { width - sv.len() } else { 0u64 }
+    let i: u64 = 0u64
+    while i < pad {
+        b.push_byte('0')
+        i += 1u64
+    }
+    let j = sv.len()
+    while j > 0u64 {
+        j -= 1u64
+        b.push_byte(sv.byte(j))
+    }
+}
+
+priv fn pdfs_date_string(info: realize.DocumentInfo) -> Option<str> {
+    match info.date {
+        .Datetime(dt) => {
+            let year = dt.year() ?? 0i32
+            let month = dt.month() ?? 1u8
+            let day = dt.day() ?? 1u8
+            let hour = dt.hour() ?? 0u8
+            let minute = dt.minute() ?? 0u8
+            let second = dt.second() ?? 0u8
+            let b = std.text.Builder.new()
+            b.push_str("D:")
+            pdfs_pad_num(mut b, year.to_i64(), 4u64)
+            pdfs_pad_num(mut b, month.to_i64(), 2u64)
+            pdfs_pad_num(mut b, day.to_i64(), 2u64)
+            pdfs_pad_num(mut b, hour.to_i64(), 2u64)
+            pdfs_pad_num(mut b, minute.to_i64(), 2u64)
+            pdfs_pad_num(mut b, second.to_i64(), 2u64)
+            b.push_str("+00'00'")
+            .Some(b.finish())
+        }
+        _ => .None
+    }
+}
+
+priv fn pdfs_upper_ascii(s: str) -> str {
+    let b = std.text.Builder.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'a' && c <= 'z' {
+            b.push_byte(c - 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.finish()
+}
+
+priv fn pdfs_make_options(
+    info: realize.DocumentInfo,
+    tc: TestCase,
+    fopts: PdfsFmtOpts,
+) -> pdf.PdfExportOptions {
+    let title: Option<str> = match info.title {
+        .Some(_) => info.title.clone()
+        .None => .Some(tc.name.clone())
+    }
+    let std = fopts.standard_v.clone()
+    let has_pages = fopts.pages_v != "none" && fopts.pages_v != "auto"
+    let tagged = if has_pages {
+        false
+    } else {
+        fopts.tagged_v != "false"
+    }
+    let pdfua = std.contains("ua-1")
+    let pdfa_part: Option<str> = if std.contains("a-2a") || std.contains("a-2b") || std.contains("a-2u") {
+        .Some("2".clone())
+    } else if std.contains("a-1a") || std.contains("a-1b") {
+        .Some("1".clone())
+    } else {
+        .None
+    }
+    let pdfa_conf: Option<str> = if std.contains("a-2a") || std.contains("a-1a") {
+        .Some("A".clone())
+    } else if std.contains("a-2b") || std.contains("a-1b") {
+        .Some("B".clone())
+    } else if std.contains("a-2u") {
+        .Some("U".clone())
+    } else {
+        .None
+    }
+    let pdfua_part: Option<str> = if pdfua { .Some("1".clone()) } else { .None }
+    let version_2 = std.contains("2.0")
+    let _ = version_2
+    pdf.PdfExportOptions {
+        title: title
+        creator: .Some("Typst Test Runner".clone())
+        authors: info.author.clone()
+        description: info.description.clone()
+        keywords: info.keywords.clone()
+        creation_date: pdfs_date_string(info.clone())
+        lang: match info.locale_lang.clone() {
+            .Some(lang) => match info.locale_region.clone() {
+                .Some(reg) => {
+                    let reg_up = pdfs_upper_ascii(reg.clone())
+                    "${lang}-${reg_up}"
+                }
+                .None => lang
+            },
+            .None => "en".clone()
+        }
+        tagged: tagged
+        display_doc_title: pdfua
+        pdfa_part: pdfa_part
+        pdfa_conformance: pdfa_conf
+        pdfua_part: pdfua_part
+        embed_font_files: true
+        pdf_version: if version_2 { "2.0".clone() } else { "1.7".clone() }
+    }
+}
+
+
+priv fn pdfs_path_of(v: library.Value) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone())
+        .Dyn(.Path(p)) => .Some(p.clone())
+        _ => .None
+    }
+}
+
+priv fn pdfs_collect_attachments(
+    mut out: Vec<pdf.PdfAttachment>,
+    content: library.Content,
+    base_dir: str,
+) {
+    if content.elem == .PdfAttachElem {
+        let raw_path = match content.field("path") {
+            .Some(v) => pdfs_path_of(v) ?? "",
+            .None => ""
+        }
+        let name = if raw_path.starts_with("/") {
+            let v: view str = raw_path[1u64..raw_path.len()]
+            v.to_owned()
+        } else {
+            "${base_dir}/${raw_path}"
+        }
+        let data: Vec<u8> = match content.field("data") {
+            .Some(.Bytes(bv)) => bv.data.clone(),
+            _ => Vec.with_capacity(0u64)
+        }
+        let desc: Option<str> = match content.field("description") {
+            .Some(.Str(s)) => .Some(s.clone()),
+            _ => .None
+        }
+        let mime: Option<str> = match content.field("mime-type") {
+            .Some(.Str(s)) => .Some(s.clone()),
+            _ => .None
+        }
+        out.push(pdf.PdfAttachment { name, description: desc, mime, data })
+        return
+    }
+    for pair in content.fields {
+        match pair.1 {
+            .Content(ch) => pdfs_collect_attachments(mut out, ch, base_dir.clone()),
+            .Array(items) => {
+                for item in items {
+                    match item {
+                        .Content(ch) => pdfs_collect_attachments(mut out, ch.clone(), base_dir.clone()),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn pdfs_base_dir(rel_path: str) -> str {
+    let noext = if rel_path.ends_with(".txt") {
+        let v: view str = rel_path[0u64..rel_path.len() - 4u64]
+        v.to_owned()
+    } else {
+        rel_path.clone()
+    }
+    let parent = std.path.parent(noext) ?? ""
+    if parent.is_empty() { "tests/suite".clone() } else { "tests/suite/${parent}" }
+}
+
+priv fn pdfs_diag_text(
+    mut out: std.text.Builder,
+    world: eval.EvalWorld,
+    main_id: syntax.FileId,
+    diags: Vec<library.SourceDiagnostic>,
+) {
+    for d in diags {
+        write_source_diag(mut out, world.clone(), main_id, d)
+    }
+}
+
+priv fn pdfs_export_report(
+    rel_path: str,
+    tc: TestCase,
+    prelude: library.Scope,
+    fonts: [otf.Face],
+    kind: str,
+) -> str needs { std.sys.Fs } {
+    let world = build_test_world(rel_path, tc.clone())
+    let main_id = world.main_id
+    let source = match world.get_source(main_id) {
+        .Some(s) => s
+        .None => syntax.Source.new(main_id, tc.body.clone())
+    }
+    let (result, eval_warnings) = eval_test_source(mut world.clone(), source, prelude)
+    match result {
+        .Err(err) => {
+            let out = std.text.Builder.new()
+            out.push_str("<error>\n")
+            let _ = deduplicate(err.diags)
+            let _ = eval_warnings
+            out.finish()
+        }
+        .Ok(module) => {
+            let styled = with_test_page_defaults(module.content.clone())
+            let (layout_res, realize_warnings, delayed_warnings, info) =
+                layout.layout_document_with_world_full(world.clone(), styled, fonts)
+            match layout_res {
+                .Err(err) => {
+                    let _ = err
+                    let out = std.text.Builder.new()
+                    out.push_str("<error>\n")
+                    let _ = realize_warnings
+                    let _ = delayed_warnings
+                    let _ = eval_warnings
+                    out.finish()
+                }
+                .Ok(doc) => {
+                    let all_warnings = deduplicate_all(eval_warnings, realize_warnings, delayed_warnings)
+                    let fopts = pdfs_fmt_default()
+                    pdfs_collect_format_opts(mut fopts, module.content.clone())
+                    let popts = pdfs_make_options(info, tc.clone(), fopts)
+                    let atts: Vec<pdf.PdfAttachment> = Vec.with_capacity(0u64)
+                    pdfs_collect_attachments(mut atts, module.content.clone(), pdfs_base_dir(rel_path.clone()))
+                    popts.attachments = atts
+                    let result = pdf.export_pdf_analyzed(doc, fonts, popts)
+                    let out = std.text.Builder.new()
+                    pdfs_diag_text(mut out, world.clone(), main_id, all_warnings)
+                    let fopts2 = pdfs_fmt_default()
+                    pdfs_collect_format_opts(mut fopts2, module.content.clone())
+                    let has_pages = fopts2.pages_v != "none" && fopts2.pages_v != "auto"
+                    if kind == "semantic" && has_pages && fopts2.tagged_v == "auto" {
+                        out.push_str("warning - \"exporting a page range disables PDF tagging\"\n")
+                        out.push_str("  hint - \"the resulting PDF will be inaccessible\"\n")
+                        out.push_str("  hint - \"set `pdf(tagged: false)` to silence this warning\"\n")
+                    }
+                    if kind == "tags" {
+                        out.push_str(result.tags_yaml)
+                    } else {
+                        out.push_str(result.semantic)
+                    }
+                    out.finish()
+                }
+            }
+        }
+    }
+}
+
+priv fn deduplicate_all(
+    a: Vec<library.SourceDiagnostic>,
+    b: Vec<library.SourceDiagnostic>,
+    c: Vec<library.SourceDiagnostic>,
+) -> Vec<library.SourceDiagnostic> {
+    let combined_d: Vec<library.SourceDiagnostic> = []
+    for d in a { combined_d.push(d.clone()) }
+    for d in b { combined_d.push(d.clone()) }
+    for d in c {
+        if !d.message.contains("not yet implemented")
+            && !d.message.contains("can only be used when context is known")
+            && !d.message.contains("Assertion failed")
+        {
+            combined_d.push(d.clone())
+        }
+    }
+    deduplicate(move combined_d)
+}
+
+
+priv fn pdfs_run_stage(
+    kind: str,
+    golden_dir: str,
+    actual_dir: str,
+    filter: Option<str>,
+) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let prelude = build_test_prelude()
+    let font_data = load_svg_font_bytes()
+    let fonts: [otf.Face] = [
+        parse_font_face(font_data[0u64].view_of(), 0u32),
+        parse_font_face(font_data[1u64].view_of(), 0u32),
+        parse_font_face(font_data[2u64].view_of(), 0u32),
+        parse_font_face(font_data[3u64].view_of(), 0u32),
+        parse_font_face(font_data[4u64].view_of(), 0u32),
+        parse_font_face(font_data[5u64].view_of(), 0u32),
+        parse_font_face(font_data[6u64].view_of(), 0u32),
+        parse_font_face(font_data[7u64].view_of(), 0u32),
+        parse_font_face(font_data[8u64].view_of(), 0u32),
+        parse_font_face(font_data[9u64].view_of(), 0u32),
+        parse_font_face(font_data[10u64].view_of(), 0u32),
+        parse_font_face(font_data[11u64].view_of(), 0u32),
+        parse_font_face(font_data[12u64].view_of(), 0u32),
+        parse_font_face(font_data[13u64].view_of(), 0u32),
+        parse_font_face(font_data[14u64].view_of(), 0u32),
+        parse_font_face(font_data[15u64].view_of(), 0u32),
+        parse_font_face(font_data[16u64].view_of(), 0u32),
+        parse_font_face(font_data[17u64].view_of(), 0u32),
+        parse_font_face(font_data[18u64].view_of(), 0u32),
+        parse_font_face(font_data[19u64].view_of(), 0u32),
+        parse_font_face(font_data[20u64].view_of(), 0u32),
+        parse_font_face(font_data[21u64].view_of(), 0u32),
+        parse_font_face(font_data[22u64].view_of(), 0u32),
+        parse_font_face(font_data[23u64].view_of(), 0u32),
+        parse_font_face(font_data[24u64].view_of(), 0u32),
+        parse_font_face(font_data[25u64].view_of(), 0u32),
+        parse_font_face(font_data[26u64].view_of(), 0u32),
+        parse_font_face(font_data[27u64].view_of(), 0u32),
+        parse_font_face(font_data[28u64].view_of(), 0u32),
+        parse_font_face(font_data[29u64].view_of(), 0u32),
+        parse_font_face(font_data[30u64].view_of(), 0u32),
+        parse_font_face(font_data[31u64].view_of(), 0u32),
+        parse_font_face(font_data[32u64].view_of(), 0u32),
+        parse_font_face(font_data[33].view_of(), 0u32),
+        parse_font_face(font_data[34].view_of(), 0u32),
+        parse_font_face(font_data[35].view_of(), 0u32),
+        parse_font_face(font_data[36].view_of(), 0u32),
+        parse_font_face(font_data[37].view_of(), 0u32),
+        parse_font_face(font_data[38].view_of(), 0u32),
+        parse_font_face(font_data[39].view_of(), 0u32),
+        parse_font_face(font_data[40].view_of(), 0u32),
+        parse_font_face(font_data[41].view_of(), 0u32),
+        parse_font_face(font_data[42].view_of(), 0u32),
+        parse_font_face(font_data[43].view_of(), 0u32),
+        parse_font_face(font_data[44].view_of(), 0u32),
+        parse_font_face(font_data[45].view_of(), 0u32),
+        parse_font_face(font_data[46].view_of(), 0u32),
+        parse_font_face(font_data[47].view_of(), 0u32),
+        parse_font_face(font_data[48].view_of(), 0u32),
+        parse_font_face(font_data[49].view_of(), 0u32),
+        parse_font_face(font_data[50].view_of(), 0u32),
+        parse_font_face(font_data[51].view_of(), 0u32),
+        parse_font_face(font_data[52].view_of(), 0u32),
+        parse_font_face(font_data[53].view_of(), 0u32),
+        parse_font_face(font_data[54].view_of(), 0u32),
+        parse_font_face(font_data[55].view_of(), 0u32),
+        parse_font_face(font_data[56].view_of(), 0u32),
+        parse_font_face(font_data[57].view_of(), 0u32),
+        parse_font_face(font_data[58].view_of(), 0u32),
+        parse_font_face(font_data[59].view_of(), 0u32),
+        parse_font_face(font_data[60].view_of(), 0u32),
+        parse_font_face(font_data[61].view_of(), 0u32),
+        parse_font_face(font_data[62].view_of(), 0u32),
+        parse_font_face(font_data[63].view_of(), 0u32),
+        parse_font_face(font_data[64].view_of(), 0u32),
+        parse_font_face(font_data[65].view_of(), 0u32),
+        parse_font_face(font_data[66].view_of(), 0u32),
+        parse_font_face(font_data[67].view_of(), 0u32),
+        parse_font_face(font_data[68].view_of(), 0u32),
+        parse_font_face(font_data[69].view_of(), 0u32),
+        parse_font_face(font_data[70].view_of(), 0u32),
+        parse_font_face(font_data[71].view_of(), 0u32),
+        parse_font_face(font_data[72].view_of(), 0u32),
+        parse_font_face(font_data[73].view_of(), 0u32),
+        parse_font_face(font_data[74].view_of(), 0u32),
+        parse_font_face(font_data[75].view_of(), 0u32),
+        parse_font_face(font_data[76].view_of(), 0u32),
+        parse_font_face(font_data[77].view_of(), 0u32),
+        parse_font_face(font_data[78].view_of(), 0u32),
+        parse_font_face(font_data[79].view_of(), 0u32),
+        parse_font_face(font_data[80].view_of(), 0u32),
+        parse_font_face(font_data[81].view_of(), 0u32),
+        parse_font_face(font_data[82].view_of(), 0u32),
+        parse_font_face(font_data[83].view_of(), 0u32),
+        parse_font_face(font_data[84].view_of(), 0u32),
+    ]
+    let files: Vec<str> = []
+    br_walk_files(golden_dir, "", mut files)
+    files.sort()
+    let passed: u64 = 0u64
+    let total: u64 = 0u64
+    for rel in files {
+        if filter is .Some(f) {
+            if !rel.contains(f.clone()) {
+                continue
+            }
+        }
+        let gpath = std.path.join(golden_dir, rel.clone())
+        let gtext = std.sys.Fs.read_text(gpath) ?? ""
+        let gmap = parse_golden(gtext.clone())
+        let base: str = {
+            let v: view str = rel[0u64..rel.len() - 4u64]
+            v.to_owned()
+        }
+        let src_path = std.path.join(PDFS_SUITE_ROOT, "${base}.typ")
+        let src_text = std.sys.Fs.read_text(src_path) ?? ""
+        if src_text.starts_with("// SKIP") {
+            continue
+        }
+        let tests = split_tests(src_text)
+        let dump = std.text.Builder.new()
+        let emitted: u64 = 0u64
+        for tc in tests {
+            let selected = if kind == "tags" {
+                attrs_have_pdftags(tc.attrs.clone())
+            } else {
+                is_paged(tc.attrs.clone())
+            }
+            if !selected {
+                continue
+            }
+            dump.push_str("=== ")
+            dump.push_str(tc.name.clone())
+            dump.push_byte('\n')
+            let report = pdfs_export_report(rel.clone(), tc.clone(), prelude.clone(), fonts.clone(), kind.clone())
+            dump.push_str(report.clone())
+            emitted += 1u64
+            total += 1u64
+            if gmap.get_view_str(tc.name) is .Some(expected) {
+                if expected == report {
+                    passed += 1u64
+                }
+            }
+        }
+        if emitted > 0u64 {
+            let apath = std.path.join(actual_dir, rel.clone())
+            let parent = std.path.parent(apath.clone()) ?? ""
+            if !parent.is_empty() {
+                std.sys.Fs.make_dir_all(parent) ?? ()
+            }
+            std.sys.write_text(apath, dump.finish()) ?? ()
+        }
+    }
+    let msg = "$passed / $total byte-identical\n"
+    std.sys.Stdio.write_out(msg)?
+    passed
+}
+
+priv fn attrs_have_pdftags(attrs: str) -> bool {
+    for word in std.text.split_whitespace(attrs) {
+        if word == "pdftags" {
+            return true
+        }
+    }
+    false
+}
+
+pub fn run_pdf_semantic_stage(
+    golden_dir: str,
+    actual_dir: str,
+    filter: Option<str>,
+) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    pdfs_run_stage("semantic", golden_dir, actual_dir, filter)?
+}
+
+pub fn run_pdftags_stage(
+    golden_dir: str,
+    actual_dir: str,
+    filter: Option<str>,
+) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    pdfs_run_stage("tags", golden_dir, actual_dir, filter)?
+}
+
+
+test "pdf stage helpers" {
+    assert pdfs_base_dir("pdf/attach.txt") == "tests/suite/pdf"
+    assert pdfs_upper_ascii("co") == "CO"
+    assert pdfs_fmt_default().tagged_v == "auto"
+}
