@@ -1,0 +1,1247 @@
+namespace shape
+
+// ---------------------------------------------------------------------------
+// GSUB execution
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct GsubState {
+    pub next_lig_id: u32
+}
+
+pub fn GsubState.new() -> GsubState {
+    GsubState { next_lig_id: 1u32 }
+}
+
+priv struct GsubContext {
+    gdef: Option<Gdef>
+    layout: LayoutTable
+    runs: Vec<FeatureRun>
+    default_on: bool
+}
+
+@derive(Copy)
+priv struct GsubResult {
+    matched: bool
+    advance: u64
+    delta: i64
+}
+
+priv fn gsub_matched(advance: u64, delta: i64) -> GsubResult {
+    GsubResult { matched: true, advance, delta }
+}
+
+priv fn gsub_nomatch() -> GsubResult {
+    GsubResult { matched: false, advance: 1u64, delta: 0i64 }
+}
+
+pub fn apply_gsub_feature(
+    gdef: Option<Gdef>,
+    layout: LayoutTable,
+    langsys: Option<LangSys>,
+    feature_tag: u32,
+    default_on: bool,
+    move runs: Vec<FeatureRun>,
+    mut glyphs: Vec<GlyphItem>,
+    mut state: GsubState,
+    mut applied: Vec<u16>,
+) {
+    let ctx = GsubContext { gdef, layout, runs, default_on }
+    let f_indices = feature_indices_for_tag(layout, langsys, feature_tag)
+    for fi in f_indices {
+        if layout.feature_list.feature_at(fi) is .Some(feat) {
+            for li in feat.lookup_indices() {
+                if !u16_vec_contains(applied, li) {
+                    applied.push(li)
+                    apply_gsub_lookup(ctx, li, mut glyphs, mut state)
+                }
+            }
+        }
+    }
+}
+
+priv fn apply_gsub_lookup(
+    ctx: GsubContext,
+    lookup_index: u16,
+    mut glyphs: Vec<GlyphItem>,
+    mut state: GsubState,
+) {
+    let lk = match ctx.layout.lookup_list.get(lookup_index) {
+        .Some(l) => l,
+        .None => return,
+    }
+    let effective_type = lk.lookup_type
+    if lk.lookup_type == 7u16 && lk.subtable_count > 0u16 {
+        if lk.subtable_offset(0u16) is .Some(st0) {
+            if (otf.read_u16_at(lk.data, st0) ?? 0u16) == 1u16 {
+                effective_type = otf.read_u16_at(lk.data, st0 + 2u64) ?? lk.lookup_type
+            }
+        }
+    }
+    if effective_type == 8u16 {
+        let idx = glyphs.len()
+        while idx > 0u64 {
+            idx -= 1u64
+            apply_gsub_at(ctx, lk, mut glyphs, idx, mut state, 0u64)
+        }
+        return
+    }
+    let idx: u64 = 0u64
+    while idx < glyphs.len() {
+        let res = apply_gsub_at(ctx, lk, mut glyphs, idx, mut state, 0u64)
+        if res.matched {
+            let step = if res.advance == 0u64 { 1u64 } else { res.advance }
+            idx += step
+        } else {
+            idx += 1u64
+        }
+    }
+}
+
+priv fn apply_gsub_at(
+    ctx: GsubContext,
+    lk: LayoutLookup,
+    mut glyphs: Vec<GlyphItem>,
+    pos: u64,
+    mut state: GsubState,
+    depth: u64,
+) -> GsubResult {
+    if depth > 32u64 || pos >= glyphs.len() {
+        return gsub_nomatch()
+    }
+    if glyph_ignored(ctx.gdef, lk.flag, lk.mark_filtering_set, glyphs[pos].glyph_id) {
+        return gsub_nomatch()
+    }
+    let val = effective_feature_value(ctx.default_on, ctx.runs, glyphs[pos].cluster)
+    if val == 0u32 {
+        return gsub_nomatch()
+    }
+    let si: u64 = 0u64
+    while si < lk.subtable_count.to_u64() {
+        if lk.subtable_offset(si.to_u16()) is .Some(st) {
+            let stype = lk.lookup_type
+            let sstart = st
+            let ok_ext = true
+            if lk.lookup_type == 7u16 {
+                let fmt = otf.read_u16_at(lk.data, sstart) ?? 0u16
+                if fmt == 1u16 {
+                    stype = otf.read_u16_at(lk.data, sstart + 2u64) ?? 0u16
+                    let off = otf.read_u32_at(lk.data, sstart + 4u64) ?? 0u32
+                    sstart = sstart + off.to_u64()
+                } else {
+                    ok_ext = false
+                }
+            }
+            if ok_ext {
+                let res = apply_gsub_subtable(
+                    ctx,
+                    lk,
+                    stype,
+                    sstart,
+                    mut glyphs,
+                    pos,
+                    val,
+                    mut state,
+                    depth,
+                )
+                if res.matched {
+                    return res
+                }
+            }
+        }
+        si += 1u64
+    }
+    gsub_nomatch()
+}
+
+priv fn apply_gsub_subtable(
+    ctx: GsubContext,
+    lk: LayoutLookup,
+    stype: u16,
+    st: u64,
+    mut glyphs: Vec<GlyphItem>,
+    pos: u64,
+    val: u32,
+    mut state: GsubState,
+    depth: u64,
+) -> GsubResult {
+    let flag = lk.flag
+    let mark_set = lk.mark_filtering_set
+    let data = lk.data
+    match stype {
+        1u16 => sub_single(data, st, mut glyphs, pos),
+        2u16 => sub_multiple(data, st, mut glyphs, pos),
+        3u16 => sub_alternate(data, st, mut glyphs, pos, val),
+        4u16 => sub_ligature(ctx, data, st, flag, mark_set, mut glyphs, pos, mut state),
+        5u16 => sub_context(ctx, data, st, flag, mark_set, mut glyphs, pos, val, mut state, depth),
+        6u16 => sub_chain_context(ctx, data, st, flag, mark_set, mut glyphs, pos, val, mut state, depth),
+        8u16 => sub_reverse_chain(data, st, ctx.gdef, flag, mark_set, mut glyphs, pos),
+        _ => gsub_nomatch(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Type 1: Single substitution
+// ---------------------------------------------------------------------------
+
+priv fn sub_single(data: [u8], st: u64, mut glyphs: Vec<GlyphItem>, pos: u64) -> GsubResult {
+    let fmt = otf.read_u16_at(data, st) ?? 0u16
+    let cov_off = otf.read_u16_at(data, st + 2u64) ?? 0u16
+    let cov = match parse_coverage(data, st + cov_off.to_u64()) {
+        .Some(c) => c,
+        .None => return gsub_nomatch(),
+    }
+    let g = glyphs[pos]
+    let idx = match cov.index(g.glyph_id) {
+        .Some(i) => i,
+        .None => return gsub_nomatch(),
+    }
+    let new_gid: u16 = if fmt == 1u16 {
+        let delta = otf.read_i16_at(data, st + 4u64) ?? 0i16
+        let v: i32 = g.glyph_id.to_i32() + delta.to_i32()
+        (v & 0xFFFFi32).to_u16()
+    } else if fmt == 2u16 {
+        let count = otf.read_u16_at(data, st + 4u64) ?? 0u16
+        if idx >= count {
+            return gsub_nomatch()
+        }
+        otf.read_u16_at(data, st + 6u64 + idx.to_u64() * 2u64) ?? 0u16
+    } else {
+        return gsub_nomatch()
+    }
+    let updated = g
+    updated.glyph_id = new_gid
+    updated.lig_id = 0u32
+    updated.lig_comp = 0u16
+    glyphs[pos] = updated
+    gsub_matched(1u64, 0i64)
+}
+
+// ---------------------------------------------------------------------------
+// Type 2: Multiple substitution
+// ---------------------------------------------------------------------------
+
+priv fn sub_multiple(data: [u8], st: u64, mut glyphs: Vec<GlyphItem>, pos: u64) -> GsubResult {
+    let fmt = otf.read_u16_at(data, st) ?? 0u16
+    if fmt != 1u16 {
+        return gsub_nomatch()
+    }
+    let cov_off = otf.read_u16_at(data, st + 2u64) ?? 0u16
+    let cov = match parse_coverage(data, st + cov_off.to_u64()) {
+        .Some(c) => c,
+        .None => return gsub_nomatch(),
+    }
+    let g = glyphs[pos]
+    let idx = match cov.index(g.glyph_id) {
+        .Some(i) => i,
+        .None => return gsub_nomatch(),
+    }
+    let seq_count = otf.read_u16_at(data, st + 4u64) ?? 0u16
+    if idx >= seq_count {
+        return gsub_nomatch()
+    }
+    let seq_off = otf.read_u16_at(data, st + 6u64 + idx.to_u64() * 2u64) ?? 0u16
+    let seq_base = st + seq_off.to_u64()
+    let count = otf.read_u16_at(data, seq_base) ?? 0u16
+    if count == 0u16 {
+        glyph_vec_remove(mut glyphs, pos)
+        return gsub_matched(1u64, -1i64)
+    }
+    let first_gid = otf.read_u16_at(data, seq_base + 2u64) ?? 0u16
+    let new_first = g
+    new_first.glyph_id = first_gid
+    new_first.lig_id = 0u32
+    new_first.lig_comp = 0u16
+    glyphs[pos] = new_first
+    let k: u64 = 1u64
+    while k < count.to_u64() {
+        let gid = otf.read_u16_at(data, seq_base + 2u64 + k * 2u64) ?? 0u16
+        let item = GlyphItem.new(gid, g.cluster, 0i32)
+        glyph_vec_insert(mut glyphs, pos + k, item)
+        k += 1u64
+    }
+    gsub_matched(count.to_u64(), (count.to_u64() - 1u64).to_i64())
+}
+
+// ---------------------------------------------------------------------------
+// Type 3: Alternate substitution
+// ---------------------------------------------------------------------------
+
+priv fn sub_alternate(
+    data: [u8],
+    st: u64,
+    mut glyphs: Vec<GlyphItem>,
+    pos: u64,
+    val: u32,
+) -> GsubResult {
+    let fmt = otf.read_u16_at(data, st) ?? 0u16
+    if fmt != 1u16 {
+        return gsub_nomatch()
+    }
+    let cov_off = otf.read_u16_at(data, st + 2u64) ?? 0u16
+    let cov = match parse_coverage(data, st + cov_off.to_u64()) {
+        .Some(c) => c,
+        .None => return gsub_nomatch(),
+    }
+    let g = glyphs[pos]
+    let idx = match cov.index(g.glyph_id) {
+        .Some(i) => i,
+        .None => return gsub_nomatch(),
+    }
+    let set_count = otf.read_u16_at(data, st + 4u64) ?? 0u16
+    if idx >= set_count {
+        return gsub_nomatch()
+    }
+    let set_off = otf.read_u16_at(data, st + 6u64 + idx.to_u64() * 2u64) ?? 0u16
+    let set_base = st + set_off.to_u64()
+    let count = otf.read_u16_at(data, set_base) ?? 0u16
+    if count == 0u16 {
+        return gsub_nomatch()
+    }
+    let alt_idx: u64 = 0u64
+    if val > 1u32 {
+        alt_idx = (val - 1u32).to_u64()
+        if alt_idx >= count.to_u64() {
+            alt_idx = count.to_u64() - 1u64
+        }
+    }
+    let gid = otf.read_u16_at(data, set_base + 2u64 + alt_idx * 2u64) ?? 0u16
+    let updated = g
+    updated.glyph_id = gid
+    glyphs[pos] = updated
+    gsub_matched(1u64, 0i64)
+}
+
+// ---------------------------------------------------------------------------
+// Type 4: Ligature substitution
+// ---------------------------------------------------------------------------
+
+priv fn sub_ligature(
+    ctx: GsubContext,
+    data: [u8],
+    st: u64,
+    flag: u16,
+    mark_set: u16,
+    mut glyphs: Vec<GlyphItem>,
+    pos: u64,
+    mut state: GsubState,
+) -> GsubResult {
+    let fmt = otf.read_u16_at(data, st) ?? 0u16
+    if fmt != 1u16 {
+        return gsub_nomatch()
+    }
+    let cov_off = otf.read_u16_at(data, st + 2u64) ?? 0u16
+    let cov = match parse_coverage(data, st + cov_off.to_u64()) {
+        .Some(c) => c,
+        .None => return gsub_nomatch(),
+    }
+    let first_gid = glyphs[pos].glyph_id
+    let cov_idx = match cov.index(first_gid) {
+        .Some(i) => i,
+        .None => return gsub_nomatch(),
+    }
+    let set_count = otf.read_u16_at(data, st + 4u64) ?? 0u16
+    if cov_idx >= set_count {
+        return gsub_nomatch()
+    }
+    let set_off = otf.read_u16_at(data, st + 6u64 + cov_idx.to_u64() * 2u64) ?? 0u16
+    let set_base = st + set_off.to_u64()
+    let lig_count = otf.read_u16_at(data, set_base) ?? 0u16
+    let li: u64 = 0u64
+    while li < lig_count.to_u64() {
+        let lig_off = otf.read_u16_at(data, set_base + 2u64 + li * 2u64) ?? 0u16
+        let lig_base = set_base + lig_off.to_u64()
+        let lig_glyph = otf.read_u16_at(data, lig_base) ?? 0u16
+        let comp_count = otf.read_u16_at(data, lig_base + 2u64) ?? 0u16
+        if comp_count == 0u16 {
+            li += 1u64
+            continue
+        }
+        let comp_needed = comp_count.to_u64() - 1u64
+        let positions: Vec<u64> = []
+        positions.push(pos)
+        let cursor = pos + 1u64
+        let failed = false
+        let ci: u64 = 0u64
+        while ci < comp_needed && !failed {
+            let expected = otf.read_u16_at(data, lig_base + 4u64 + ci * 2u64) ?? 0u16
+            if next_included(glyphs, cursor, ctx.gdef, flag, mark_set) is .Some(p) {
+                if glyphs[p].glyph_id == expected {
+                    positions.push(p)
+                    cursor = p + 1u64
+                } else {
+                    failed = true
+                }
+            } else {
+                failed = true
+            }
+            ci += 1u64
+        }
+        if !failed {
+            let last_pos = positions[positions.len() - 1u64]
+            let min_cluster = glyphs[pos].cluster
+            let k = pos
+            while k <= last_pos {
+                if glyphs[k].cluster < min_cluster {
+                    min_cluster = glyphs[k].cluster
+                }
+                k += 1u64
+            }
+            let new_lig = state.next_lig_id
+            state.next_lig_id += 1u32
+            let lig_item = glyphs[pos]
+            lig_item.glyph_id = lig_glyph
+            lig_item.cluster = min_cluster
+            lig_item.lig_id = new_lig
+            lig_item.lig_comp = 0u16
+            glyphs[pos] = lig_item
+            // Mark skipped glyphs between components as belonging to the ligature.
+            let c: u64 = 1u64
+            while c < positions.len() {
+                let prev_p = positions[c - 1u64]
+                let next_p = positions[c]
+                let m = prev_p + 1u64
+                while m < next_p {
+                    let item = glyphs[m]
+                    item.cluster = min_cluster
+                    item.lig_id = new_lig
+                    item.lig_comp = (c - 1u64).to_u16()
+                    glyphs[m] = item
+                    m += 1u64
+                }
+                c += 1u64
+            }
+            // Remove merged component glyphs (except the first) from right to left.
+            let j = positions.len()
+            while j > 1u64 {
+                j -= 1u64
+                glyph_vec_remove(mut glyphs, positions[j])
+            }
+            return gsub_matched(1u64, -(comp_needed.to_i64()))
+        }
+        li += 1u64
+    }
+    gsub_nomatch()
+}
+
+// ---------------------------------------------------------------------------
+// Sequence / context matching helpers
+// ---------------------------------------------------------------------------
+
+priv fn match_input_ids(
+    data: [u8],
+    arr_at: u64,
+    count: u64,
+    gdef: Option<Gdef>,
+    flag: u16,
+    mark_set: u16,
+    glyphs: Vec<GlyphItem>,
+    pos: u64,
+) -> Option<Vec<u64>> {
+    let positions: Vec<u64> = []
+    positions.push(pos)
+    let cursor = pos + 1u64
+    let ci: u64 = 0u64
+    while ci < count {
+        let expected = otf.read_u16_at(data, arr_at + ci * 2u64)?
+        let p = next_included(glyphs, cursor, gdef, flag, mark_set)?
+        if glyphs[p].glyph_id != expected {
+            return .None
+        }
+        positions.push(p)
+        cursor = p + 1u64
+        ci += 1u64
+    }
+    .Some(positions)
+}
+
+priv fn match_input_classes(
+    data: [u8],
+    arr_at: u64,
+    count: u64,
+    cd: ClassDef,
+    gdef: Option<Gdef>,
+    flag: u16,
+    mark_set: u16,
+    glyphs: Vec<GlyphItem>,
+    pos: u64,
+) -> Option<Vec<u64>> {
+    let positions: Vec<u64> = []
+    positions.push(pos)
+    let cursor = pos + 1u64
+    let ci: u64 = 0u64
+    while ci < count {
+        let expected = otf.read_u16_at(data, arr_at + ci * 2u64)?
+        let p = next_included(glyphs, cursor, gdef, flag, mark_set)?
+        if cd.class_of(glyphs[p].glyph_id) != expected {
+            return .None
+        }
+        positions.push(p)
+        cursor = p + 1u64
+        ci += 1u64
+    }
+    .Some(positions)
+}
+
+priv fn match_input_coverage_offsets(
+    data: [u8],
+    st: u64,
+    arr_at: u64,
+    glyph_count: u64,
+    gdef: Option<Gdef>,
+    flag: u16,
+    mark_set: u16,
+    glyphs: Vec<GlyphItem>,
+    pos: u64,
+) -> Option<Vec<u64>> {
+    let positions: Vec<u64> = []
+    positions.push(pos)
+    let cursor = pos
+    let ci: u64 = 0u64
+    while ci < glyph_count {
+        let off = otf.read_u16_at(data, arr_at + ci * 2u64)?
+        let cov = parse_coverage(data, st + off.to_u64())?
+        let p = if ci == 0u64 {
+            pos
+        } else {
+            next_included(glyphs, cursor, gdef, flag, mark_set)?
+        }
+        if cov.index(glyphs[p].glyph_id) is .None {
+            return .None
+        }
+        if ci > 0u64 {
+            positions.push(p)
+            cursor = p + 1u64
+        }
+        ci += 1u64
+    }
+    .Some(positions)
+}
+
+priv fn match_backtrack_ids(
+    data: [u8],
+    arr_at: u64,
+    count: u64,
+    gdef: Option<Gdef>,
+    flag: u16,
+    mark_set: u16,
+    glyphs: Vec<GlyphItem>,
+    pos: u64,
+) -> bool {
+    let cursor = pos
+    let ci: u64 = 0u64
+    while ci < count {
+        let expected = otf.read_u16_at(data, arr_at + ci * 2u64) ?? 0u16
+        let p = match prev_included(glyphs, cursor, gdef, flag, mark_set) {
+            .Some(v) => v,
+            .None => return false,
+        }
+        if glyphs[p].glyph_id != expected {
+            return false
+        }
+        cursor = p
+        ci += 1u64
+    }
+    true
+}
+
+priv fn match_backtrack_classes(
+    data: [u8],
+    arr_at: u64,
+    count: u64,
+    cd: ClassDef,
+    gdef: Option<Gdef>,
+    flag: u16,
+    mark_set: u16,
+    glyphs: Vec<GlyphItem>,
+    pos: u64,
+) -> bool {
+    let cursor = pos
+    let ci: u64 = 0u64
+    while ci < count {
+        let expected = otf.read_u16_at(data, arr_at + ci * 2u64) ?? 0u16
+        let p = match prev_included(glyphs, cursor, gdef, flag, mark_set) {
+            .Some(v) => v,
+            .None => return false,
+        }
+        if cd.class_of(glyphs[p].glyph_id) != expected {
+            return false
+        }
+        cursor = p
+        ci += 1u64
+    }
+    true
+}
+
+priv fn match_backtrack_coverage_offsets(
+    data: [u8],
+    st: u64,
+    arr_at: u64,
+    count: u64,
+    gdef: Option<Gdef>,
+    flag: u16,
+    mark_set: u16,
+    glyphs: Vec<GlyphItem>,
+    pos: u64,
+) -> bool {
+    let cursor = pos
+    let ci: u64 = 0u64
+    while ci < count {
+        let off = otf.read_u16_at(data, arr_at + ci * 2u64) ?? 0u16
+        let cov = match parse_coverage(data, st + off.to_u64()) {
+            .Some(c) => c,
+            .None => return false,
+        }
+        let p = match prev_included(glyphs, cursor, gdef, flag, mark_set) {
+            .Some(v) => v,
+            .None => return false,
+        }
+        if cov.index(glyphs[p].glyph_id) is .None {
+            return false
+        }
+        cursor = p
+        ci += 1u64
+    }
+    true
+}
+
+priv fn match_lookahead_ids(
+    data: [u8],
+    arr_at: u64,
+    count: u64,
+    gdef: Option<Gdef>,
+    flag: u16,
+    mark_set: u16,
+    glyphs: Vec<GlyphItem>,
+    from: u64,
+) -> bool {
+    let cursor = from
+    let ci: u64 = 0u64
+    while ci < count {
+        let expected = otf.read_u16_at(data, arr_at + ci * 2u64) ?? 0u16
+        let p = match next_included(glyphs, cursor, gdef, flag, mark_set) {
+            .Some(v) => v,
+            .None => return false,
+        }
+        if glyphs[p].glyph_id != expected {
+            return false
+        }
+        cursor = p + 1u64
+        ci += 1u64
+    }
+    true
+}
+
+priv fn match_lookahead_classes(
+    data: [u8],
+    arr_at: u64,
+    count: u64,
+    cd: ClassDef,
+    gdef: Option<Gdef>,
+    flag: u16,
+    mark_set: u16,
+    glyphs: Vec<GlyphItem>,
+    from: u64,
+) -> bool {
+    let cursor = from
+    let ci: u64 = 0u64
+    while ci < count {
+        let expected = otf.read_u16_at(data, arr_at + ci * 2u64) ?? 0u16
+        let p = match next_included(glyphs, cursor, gdef, flag, mark_set) {
+            .Some(v) => v,
+            .None => return false,
+        }
+        if cd.class_of(glyphs[p].glyph_id) != expected {
+            return false
+        }
+        cursor = p + 1u64
+        ci += 1u64
+    }
+    true
+}
+
+priv fn match_lookahead_coverage_offsets(
+    data: [u8],
+    st: u64,
+    arr_at: u64,
+    count: u64,
+    gdef: Option<Gdef>,
+    flag: u16,
+    mark_set: u16,
+    glyphs: Vec<GlyphItem>,
+    from: u64,
+) -> bool {
+    let cursor = from
+    let ci: u64 = 0u64
+    while ci < count {
+        let off = otf.read_u16_at(data, arr_at + ci * 2u64) ?? 0u16
+        let cov = match parse_coverage(data, st + off.to_u64()) {
+            .Some(c) => c,
+            .None => return false,
+        }
+        let p = match next_included(glyphs, cursor, gdef, flag, mark_set) {
+            .Some(v) => v,
+            .None => return false,
+        }
+        if cov.index(glyphs[p].glyph_id) is .None {
+            return false
+        }
+        cursor = p + 1u64
+        ci += 1u64
+    }
+    true
+}
+
+/// Applies nested SubstLookupRecords. Returns the net length change.
+priv fn apply_gsub_records(
+    ctx: GsubContext,
+    data: [u8],
+    records_at: u64,
+    count: u16,
+    positions: Vec<u64>,
+    mut glyphs: Vec<GlyphItem>,
+    mut state: GsubState,
+    depth: u64,
+) -> i64 {
+    let delta: i64 = 0i64
+    let ri: u64 = 0u64
+    while ri < count.to_u64() {
+        let seq_idx = otf.read_u16_at(data, records_at + ri * 4u64) ?? 0xFFFFu16
+        let lookup_idx = otf.read_u16_at(data, records_at + ri * 4u64 + 2u64) ?? 0xFFFFu16
+        if seq_idx.to_u64() < positions.len() && lookup_idx != 0xFFFFu16 {
+            let target_i = positions[seq_idx.to_u64()].to_i64() + delta
+            if target_i >= 0i64 && target_i.to_u64() < glyphs.len() {
+                if ctx.layout.lookup_list.get(lookup_idx) is .Some(nested) {
+                    let old_len = glyphs.len().to_i64()
+                    apply_gsub_at(
+                        ctx,
+                        nested,
+                        mut glyphs,
+                        target_i.to_u64(),
+                        mut state,
+                        depth + 1u64,
+                    )
+                    delta += glyphs.len().to_i64() - old_len
+                }
+            }
+        }
+        ri += 1u64
+    }
+    delta
+}
+
+priv fn context_result(pos: u64, positions: Vec<u64>, delta: i64) -> GsubResult {
+    let last = positions[positions.len() - 1u64]
+    let end_i = last.to_i64() + delta
+    let advance: u64 = if end_i >= pos.to_i64() {
+        (end_i - pos.to_i64()).to_u64() + 1u64
+    } else {
+        1u64
+    }
+    gsub_matched(advance, delta)
+}
+
+// ---------------------------------------------------------------------------
+// Type 5: Context substitution
+// ---------------------------------------------------------------------------
+
+priv fn sub_context(
+    ctx: GsubContext,
+    data: [u8],
+    st: u64,
+    flag: u16,
+    mark_set: u16,
+    mut glyphs: Vec<GlyphItem>,
+    pos: u64,
+    val: u32,
+    mut state: GsubState,
+    depth: u64,
+) -> GsubResult {
+    let fmt = otf.read_u16_at(data, st) ?? 0u16
+    let gid = glyphs[pos].glyph_id
+    if fmt == 1u16 {
+        let cov_off = otf.read_u16_at(data, st + 2u64) ?? 0u16
+        let cov = match parse_coverage(data, st + cov_off.to_u64()) {
+            .Some(c) => c,
+            .None => return gsub_nomatch(),
+        }
+        let cov_idx = match cov.index(gid) {
+            .Some(i) => i,
+            .None => return gsub_nomatch(),
+        }
+        let set_count = otf.read_u16_at(data, st + 4u64) ?? 0u16
+        if cov_idx >= set_count {
+            return gsub_nomatch()
+        }
+        let set_off = otf.read_u16_at(data, st + 6u64 + cov_idx.to_u64() * 2u64) ?? 0u16
+        let set_base = st + set_off.to_u64()
+        let rule_count = otf.read_u16_at(data, set_base) ?? 0u16
+        let ri: u64 = 0u64
+        while ri < rule_count.to_u64() {
+            let rule_off = otf.read_u16_at(data, set_base + 2u64 + ri * 2u64) ?? 0u16
+            let rule_base = set_base + rule_off.to_u64()
+            let glyph_count = otf.read_u16_at(data, rule_base) ?? 0u16
+            let subst_count = otf.read_u16_at(data, rule_base + 2u64) ?? 0u16
+            if glyph_count >= 1u16 {
+                let need = glyph_count.to_u64() - 1u64
+                if match_input_ids(
+                    data,
+                    rule_base + 4u64,
+                    need,
+                    ctx.gdef,
+                    flag,
+                    mark_set,
+                    glyphs,
+                    pos,
+                ) is .Some(positions) {
+                    let rec_at = rule_base + 4u64 + need * 2u64
+                    let delta = apply_gsub_records(
+                        ctx,
+                        data,
+                        rec_at,
+                        subst_count,
+                        positions.clone(),
+                        mut glyphs,
+                        mut state,
+                        depth,
+                    )
+                    return context_result(pos, positions, delta)
+                }
+            }
+            ri += 1u64
+        }
+        return gsub_nomatch()
+    } else if fmt == 2u16 {
+        let cov_off = otf.read_u16_at(data, st + 2u64) ?? 0u16
+        let cov = match parse_coverage(data, st + cov_off.to_u64()) {
+            .Some(c) => c,
+            .None => return gsub_nomatch(),
+        }
+        if cov.index(gid) is .None {
+            return gsub_nomatch()
+        }
+        let cd_off = otf.read_u16_at(data, st + 4u64) ?? 0u16
+        let cd = match parse_class_def(data, st + cd_off.to_u64()) {
+            .Some(c) => c,
+            .None => return gsub_nomatch(),
+        }
+        let cls = cd.class_of(gid)
+        let set_count = otf.read_u16_at(data, st + 6u64) ?? 0u16
+        if cls >= set_count {
+            return gsub_nomatch()
+        }
+        let set_off = otf.read_u16_at(data, st + 8u64 + cls.to_u64() * 2u64) ?? 0u16
+        let set_base = st + set_off.to_u64()
+        let rule_count = otf.read_u16_at(data, set_base) ?? 0u16
+        let ri: u64 = 0u64
+        while ri < rule_count.to_u64() {
+            let rule_off = otf.read_u16_at(data, set_base + 2u64 + ri * 2u64) ?? 0u16
+            let rule_base = set_base + rule_off.to_u64()
+            let glyph_count = otf.read_u16_at(data, rule_base) ?? 0u16
+            let subst_count = otf.read_u16_at(data, rule_base + 2u64) ?? 0u16
+            if glyph_count >= 1u16 {
+                let need = glyph_count.to_u64() - 1u64
+                if match_input_classes(
+                    data,
+                    rule_base + 4u64,
+                    need,
+                    cd,
+                    ctx.gdef,
+                    flag,
+                    mark_set,
+                    glyphs,
+                    pos,
+                ) is .Some(positions) {
+                    let rec_at = rule_base + 4u64 + need * 2u64
+                    let delta = apply_gsub_records(
+                        ctx,
+                        data,
+                        rec_at,
+                        subst_count,
+                        positions.clone(),
+                        mut glyphs,
+                        mut state,
+                        depth,
+                    )
+                    return context_result(pos, positions, delta)
+                }
+            }
+            ri += 1u64
+        }
+        return gsub_nomatch()
+    } else if fmt == 3u16 {
+        let glyph_count = otf.read_u16_at(data, st + 2u64) ?? 0u16
+        let subst_count = otf.read_u16_at(data, st + 4u64) ?? 0u16
+        if glyph_count == 0u16 {
+            return gsub_nomatch()
+        }
+        let cov_at = st + 6u64
+        if match_input_coverage_offsets(
+            data,
+            st,
+            cov_at,
+            glyph_count.to_u64(),
+            ctx.gdef,
+            flag,
+            mark_set,
+            glyphs,
+            pos,
+        ) is .Some(positions) {
+            let rec_at = cov_at + glyph_count.to_u64() * 2u64
+            let delta = apply_gsub_records(
+                ctx,
+                data,
+                rec_at,
+                subst_count,
+                positions.clone(),
+                mut glyphs,
+                mut state,
+                depth,
+            )
+            return context_result(pos, positions, delta)
+        }
+        return gsub_nomatch()
+    }
+    gsub_nomatch()
+}
+
+// ---------------------------------------------------------------------------
+// Type 6: Chaining contextual substitution
+// ---------------------------------------------------------------------------
+
+priv fn sub_chain_context(
+    ctx: GsubContext,
+    data: [u8],
+    st: u64,
+    flag: u16,
+    mark_set: u16,
+    mut glyphs: Vec<GlyphItem>,
+    pos: u64,
+    val: u32,
+    mut state: GsubState,
+    depth: u64,
+) -> GsubResult {
+    let fmt = otf.read_u16_at(data, st) ?? 0u16
+    let gid = glyphs[pos].glyph_id
+    if fmt == 1u16 {
+        let cov_off = otf.read_u16_at(data, st + 2u64) ?? 0u16
+        let cov = match parse_coverage(data, st + cov_off.to_u64()) {
+            .Some(c) => c,
+            .None => return gsub_nomatch(),
+        }
+        let cov_idx = match cov.index(gid) {
+            .Some(i) => i,
+            .None => return gsub_nomatch(),
+        }
+        let set_count = otf.read_u16_at(data, st + 4u64) ?? 0u16
+        if cov_idx >= set_count {
+            return gsub_nomatch()
+        }
+        let set_off = otf.read_u16_at(data, st + 6u64 + cov_idx.to_u64() * 2u64) ?? 0u16
+        let set_base = st + set_off.to_u64()
+        let rule_count = otf.read_u16_at(data, set_base) ?? 0u16
+        let ri: u64 = 0u64
+        while ri < rule_count.to_u64() {
+            let rule_off = otf.read_u16_at(data, set_base + 2u64 + ri * 2u64) ?? 0u16
+            let rule_base = set_base + rule_off.to_u64()
+            let bt_count = otf.read_u16_at(data, rule_base) ?? 0u16
+            let bt_at = rule_base + 2u64
+            let in_count_at = bt_at + bt_count.to_u64() * 2u64
+            let in_count = otf.read_u16_at(data, in_count_at) ?? 0u16
+            if in_count >= 1u16 {
+                let in_need = in_count.to_u64() - 1u64
+                let in_at = in_count_at + 2u64
+                let la_count_at = in_at + in_need * 2u64
+                let la_count = otf.read_u16_at(data, la_count_at) ?? 0u16
+                let la_at = la_count_at + 2u64
+                let subst_count_at = la_at + la_count.to_u64() * 2u64
+                let subst_count = otf.read_u16_at(data, subst_count_at) ?? 0u16
+                let rec_at = subst_count_at + 2u64
+                if match_backtrack_ids(
+                    data,
+                    bt_at,
+                    bt_count.to_u64(),
+                    ctx.gdef,
+                    flag,
+                    mark_set,
+                    glyphs,
+                    pos,
+                ) {
+                    if match_input_ids(
+                        data,
+                        in_at,
+                        in_need,
+                        ctx.gdef,
+                        flag,
+                        mark_set,
+                        glyphs,
+                        pos,
+                    ) is .Some(positions) {
+                        let last_in = positions[positions.len() - 1u64]
+                        if match_lookahead_ids(
+                            data,
+                            la_at,
+                            la_count.to_u64(),
+                            ctx.gdef,
+                            flag,
+                            mark_set,
+                            glyphs,
+                            last_in + 1u64,
+                        ) {
+                            let delta = apply_gsub_records(
+                                ctx,
+                                data,
+                                rec_at,
+                                subst_count,
+                                positions.clone(),
+                                mut glyphs,
+                                mut state,
+                                depth,
+                            )
+                            return context_result(pos, positions, delta)
+                        }
+                    }
+                }
+            }
+            ri += 1u64
+        }
+        return gsub_nomatch()
+    } else if fmt == 2u16 {
+        let cov_off = otf.read_u16_at(data, st + 2u64) ?? 0u16
+        let cov = match parse_coverage(data, st + cov_off.to_u64()) {
+            .Some(c) => c,
+            .None => return gsub_nomatch(),
+        }
+        if cov.index(gid) is .None {
+            return gsub_nomatch()
+        }
+        let bt_cd_off = otf.read_u16_at(data, st + 4u64) ?? 0u16
+        let in_cd_off = otf.read_u16_at(data, st + 6u64) ?? 0u16
+        let la_cd_off = otf.read_u16_at(data, st + 8u64) ?? 0u16
+        let bt_cd = match parse_class_def(data, st + bt_cd_off.to_u64()) {
+            .Some(c) => c,
+            .None => return gsub_nomatch(),
+        }
+        let in_cd = match parse_class_def(data, st + in_cd_off.to_u64()) {
+            .Some(c) => c,
+            .None => return gsub_nomatch(),
+        }
+        let la_cd = match parse_class_def(data, st + la_cd_off.to_u64()) {
+            .Some(c) => c,
+            .None => return gsub_nomatch(),
+        }
+        let cls = in_cd.class_of(gid)
+        let set_count = otf.read_u16_at(data, st + 10u64) ?? 0u16
+        if cls >= set_count {
+            return gsub_nomatch()
+        }
+        let set_off = otf.read_u16_at(data, st + 12u64 + cls.to_u64() * 2u64) ?? 0u16
+        let set_base = st + set_off.to_u64()
+        let rule_count = otf.read_u16_at(data, set_base) ?? 0u16
+        let ri: u64 = 0u64
+        while ri < rule_count.to_u64() {
+            let rule_off = otf.read_u16_at(data, set_base + 2u64 + ri * 2u64) ?? 0u16
+            let rule_base = set_base + rule_off.to_u64()
+            let bt_count = otf.read_u16_at(data, rule_base) ?? 0u16
+            let bt_at = rule_base + 2u64
+            let in_count_at = bt_at + bt_count.to_u64() * 2u64
+            let in_count = otf.read_u16_at(data, in_count_at) ?? 0u16
+            if in_count >= 1u16 {
+                let in_need = in_count.to_u64() - 1u64
+                let in_at = in_count_at + 2u64
+                let la_count_at = in_at + in_need * 2u64
+                let la_count = otf.read_u16_at(data, la_count_at) ?? 0u16
+                let la_at = la_count_at + 2u64
+                let subst_count_at = la_at + la_count.to_u64() * 2u64
+                let subst_count = otf.read_u16_at(data, subst_count_at) ?? 0u16
+                let rec_at = subst_count_at + 2u64
+                if match_backtrack_classes(
+                    data,
+                    bt_at,
+                    bt_count.to_u64(),
+                    bt_cd,
+                    ctx.gdef,
+                    flag,
+                    mark_set,
+                    glyphs,
+                    pos,
+                ) {
+                    if match_input_classes(
+                        data,
+                        in_at,
+                        in_need,
+                        in_cd,
+                        ctx.gdef,
+                        flag,
+                        mark_set,
+                        glyphs,
+                        pos,
+                    ) is .Some(positions) {
+                        let last_in = positions[positions.len() - 1u64]
+                        if match_lookahead_classes(
+                            data,
+                            la_at,
+                            la_count.to_u64(),
+                            la_cd,
+                            ctx.gdef,
+                            flag,
+                            mark_set,
+                            glyphs,
+                            last_in + 1u64,
+                        ) {
+                            let delta = apply_gsub_records(
+                                ctx,
+                                data,
+                                rec_at,
+                                subst_count,
+                                positions.clone(),
+                                mut glyphs,
+                                mut state,
+                                depth,
+                            )
+                            return context_result(pos, positions, delta)
+                        }
+                    }
+                }
+            }
+            ri += 1u64
+        }
+        return gsub_nomatch()
+    } else if fmt == 3u16 {
+        let bt_count = otf.read_u16_at(data, st + 2u64) ?? 0u16
+        let bt_at = st + 4u64
+        let in_count_at = bt_at + bt_count.to_u64() * 2u64
+        let in_count = otf.read_u16_at(data, in_count_at) ?? 0u16
+        if in_count == 0u16 {
+            return gsub_nomatch()
+        }
+        let in_at = in_count_at + 2u64
+        let la_count_at = in_at + in_count.to_u64() * 2u64
+        let la_count = otf.read_u16_at(data, la_count_at) ?? 0u16
+        let la_at = la_count_at + 2u64
+        let subst_count_at = la_at + la_count.to_u64() * 2u64
+        let subst_count = otf.read_u16_at(data, subst_count_at) ?? 0u16
+        let rec_at = subst_count_at + 2u64
+        if match_backtrack_coverage_offsets(
+            data,
+            st,
+            bt_at,
+            bt_count.to_u64(),
+            ctx.gdef,
+            flag,
+            mark_set,
+            glyphs,
+            pos,
+        ) {
+            if match_input_coverage_offsets(
+                data,
+                st,
+                in_at,
+                in_count.to_u64(),
+                ctx.gdef,
+                flag,
+                mark_set,
+                glyphs,
+                pos,
+            ) is .Some(positions) {
+                let last_in = positions[positions.len() - 1u64]
+                if match_lookahead_coverage_offsets(
+                    data,
+                    st,
+                    la_at,
+                    la_count.to_u64(),
+                    ctx.gdef,
+                    flag,
+                    mark_set,
+                    glyphs,
+                    last_in + 1u64,
+                ) {
+                    let delta = apply_gsub_records(
+                        ctx,
+                        data,
+                        rec_at,
+                        subst_count,
+                        positions.clone(),
+                        mut glyphs,
+                        mut state,
+                        depth,
+                    )
+                    return context_result(pos, positions, delta)
+                }
+            }
+        }
+        return gsub_nomatch()
+    }
+    gsub_nomatch()
+}
+
+// ---------------------------------------------------------------------------
+// Type 8: Reverse chaining contextual single substitution
+// ---------------------------------------------------------------------------
+
+priv fn sub_reverse_chain(
+    data: [u8],
+    st: u64,
+    gdef: Option<Gdef>,
+    flag: u16,
+    mark_set: u16,
+    mut glyphs: Vec<GlyphItem>,
+    pos: u64,
+) -> GsubResult {
+    let fmt = otf.read_u16_at(data, st) ?? 0u16
+    if fmt != 1u16 {
+        return gsub_nomatch()
+    }
+    let cov_off = otf.read_u16_at(data, st + 2u64) ?? 0u16
+    let cov = match parse_coverage(data, st + cov_off.to_u64()) {
+        .Some(c) => c,
+        .None => return gsub_nomatch(),
+    }
+    let gid = glyphs[pos].glyph_id
+    let cov_idx = match cov.index(gid) {
+        .Some(i) => i,
+        .None => return gsub_nomatch(),
+    }
+    let bt_count = otf.read_u16_at(data, st + 4u64) ?? 0u16
+    let bt_at = st + 6u64
+    let la_count_at = bt_at + bt_count.to_u64() * 2u64
+    let la_count = otf.read_u16_at(data, la_count_at) ?? 0u16
+    let la_at = la_count_at + 2u64
+    let glyph_count_at = la_at + la_count.to_u64() * 2u64
+    let glyph_count = otf.read_u16_at(data, glyph_count_at) ?? 0u16
+    let subs_at = glyph_count_at + 2u64
+    if !match_backtrack_coverage_offsets(
+        data,
+        st,
+        bt_at,
+        bt_count.to_u64(),
+        gdef,
+        flag,
+        mark_set,
+        glyphs,
+        pos,
+    ) {
+        return gsub_nomatch()
+    }
+    if !match_lookahead_coverage_offsets(
+        data,
+        st,
+        la_at,
+        la_count.to_u64(),
+        gdef,
+        flag,
+        mark_set,
+        glyphs,
+        pos + 1u64,
+    ) {
+        return gsub_nomatch()
+    }
+    if cov_idx >= glyph_count {
+        return gsub_nomatch()
+    }
+    let new_gid = otf.read_u16_at(data, subs_at + cov_idx.to_u64() * 2u64) ?? 0u16
+    let updated = glyphs[pos]
+    updated.glyph_id = new_gid
+    glyphs[pos] = updated
+    gsub_matched(1u64, 0i64)
+}
