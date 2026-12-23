@@ -415,33 +415,202 @@ pub fn ShpFace.glyph_v_origin(sf: ShpFace, gid: u16) -> i32 {
     }
 }
 
-/// Simple bounding box query for fallback mark positioning.
-/// Returns `(x_min, y_min, x_max, y_max)` if available (glyf/head).
-pub fn ShpFace.glyph_extents(sf: ShpFace, gid: u16) -> Option<(i32, i32, i32, i32)> {
+// ---------------------------------------------------------------------------
+// Raster glyph extents (sbix / CBDT+CBLC) matching rustybuzz/ttf-parser order.
+// ---------------------------------------------------------------------------
+
+priv const TAG_SBIX: u32 = 0x73626978u32
+
+@derive(Copy)
+priv struct ShpRasterInfo {
+    x: i16
+    y: i16
+    width: u16
+    height: u16
+    pixels_per_em: u16
+    is_png: bool
+}
+
+priv fn shp_sbix_strike_off(table: [u8], ppem_req: u16) -> Option<u64> {
+    if table.len() < 8u64 {
+        return .None
+    }
+    let version = otf.read_u16_at(table, 0u64)?
+    if version != 1u16 {
+        return .None
+    }
+    let strikes_count = otf.read_u32_at(table, 4u64)?.to_u64()
+    if strikes_count == 0u64 || 8u64 + strikes_count * 4u64 > table.len() {
+        return .None
+    }
+    let idx: u64 = 0u64
+    let max_ppem: u16 = 0u16
+    let found = false
+    let i: u64 = 0u64
+    while i < strikes_count {
+        let off = otf.read_u32_at(table, 8u64 + i * 4u64)?.to_u64()
+        if off + 4u64 <= table.len() {
+            let ppem = otf.read_u16_at(table, off)?
+            if (ppem_req <= ppem && ppem < max_ppem)
+                || (ppem_req > max_ppem && ppem > max_ppem)
+            {
+                idx = i
+                max_ppem = ppem
+                found = true
+            }
+        }
+        i += 1u64
+    }
+    if !found {
+        return .None
+    }
+    .Some(otf.read_u32_at(table, 8u64 + idx * 4u64)?.to_u64())
+}
+
+priv fn shp_sbix_glyph_at(
+    table: [u8],
+    strike_off: u64,
+    num_glyphs: u16,
+    gid: u16,
+) -> Option<ShpRasterInfo> {
+    if strike_off + 4u64 > table.len() {
+        return .None
+    }
+    let ppem = otf.read_u16_at(table, strike_off)?
+    let offsets_at = strike_off + 4u64
+    let count = num_glyphs.to_u64() + 1u64
+    if offsets_at + count * 4u64 > table.len() {
+        return .None
+    }
+    let cur_gid = gid.to_u64()
+    let depth: u64 = 0u64
+    while depth < 10u64 {
+        if cur_gid + 1u64 >= count {
+            return .None
+        }
+        let start = otf.read_u32_at(table, offsets_at + cur_gid * 4u64)?.to_u64()
+        let end = otf.read_u32_at(table, offsets_at + (cur_gid + 1u64) * 4u64)?.to_u64()
+        if end <= start {
+            return .None
+        }
+        let gstart = strike_off + start
+        let gend = strike_off + end
+        if gend > table.len() || gstart + 8u64 > table.len() {
+            return .None
+        }
+        let x = otf.read_i16_at(table, gstart)?
+        let y = otf.read_i16_at(table, gstart + 2u64)?
+        let t0 = otf.read_u8_at(table, gstart + 4u64)?
+        let t1 = otf.read_u8_at(table, gstart + 5u64)?
+        let t2 = otf.read_u8_at(table, gstart + 6u64)?
+        let t3 = otf.read_u8_at(table, gstart + 7u64)?
+        // "png " = 70 6E 67 20
+        if t0 == 0x70u8 && t1 == 0x6Eu8 && t2 == 0x67u8 && t3 == 0x20u8 {
+            let img = gstart + 8u64
+            if gend < img + 24u64 || gend > table.len() {
+                return .None
+            }
+            let w32 = otf.read_u32_at(table, img + 16u64)?
+            let h32 = otf.read_u32_at(table, img + 20u64)?
+            if w32 > 0xFFFFu32 || h32 > 0xFFFFu32 {
+                return .None
+            }
+            return .Some(ShpRasterInfo {
+                x,
+                y,
+                width: w32.to_u16(),
+                height: h32.to_u16(),
+                pixels_per_em: ppem,
+                is_png: true,
+            })
+        }
+        // "dupe" = 64 75 70 65
+        if t0 == 0x64u8 && t1 == 0x75u8 && t2 == 0x70u8 && t3 == 0x65u8 {
+            if gend - gstart != 10u64 {
+                return .None
+            }
+            let ref_gid = otf.read_u16_at(table, gstart + 8u64)?
+            cur_gid = ref_gid.to_u64()
+            depth += 1u64
+            continue
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn shp_face_glyph_extents(
+    face: otf.Face,
+    units_per_em: u16,
+    num_glyphs: u16,
+    gid: u16,
+) -> Option<(i32, i32, i32, i32)> {
     // Returns (x_bearing, y_bearing, width, height) matching hb_glyph_extents_t.
     // rustybuzz checks bitmap/COLR tables before glyf.
-    if sf.face.table(0x434F4C52u32) is .Some(cd) {
-        if cd.len() >= 2u64 {
-            let major = otf.read_u16_at(cd, 0u64) ?? 0u16
-            if major >= 1u16 {
-                // COLR v1 without a clip box/paint extents path: treat as no extents.
-                return .None
+    let pixels_per_em: u16 = 0xFFFFu16
+    let raster: Option<ShpRasterInfo> = .None
+    let sbix_used = false
+    if face.table(TAG_SBIX) is .Some(st) {
+        if shp_sbix_strike_off(st, pixels_per_em) is .Some(so) {
+            sbix_used = true
+            raster = shp_sbix_glyph_at(st, so, num_glyphs, gid)
+        }
+    }
+    if !sbix_used {
+        if face.has_table(otf.TAG_CBLC) && face.has_table(otf.TAG_CBDT) {
+            if face.raster_image(gid, pixels_per_em) is .Some(img) {
+                let is_png = match img.format {
+                    .PNG => true
+                    _ => false
+                }
+                raster = .Some(ShpRasterInfo {
+                    x: img.x,
+                    y: img.y,
+                    width: img.width,
+                    height: img.height,
+                    pixels_per_em: img.pixels_per_em,
+                    is_png,
+                })
             }
         }
     }
-    let glyf_data = match sf.face.table(0x676C7966u32) {
+    let has_raster = raster.is_some()
+    if raster is .Some(ri) {
+        if ri.is_png && ri.pixels_per_em != 0u16 {
+            let scale = units_per_em.to_f32() / ri.pixels_per_em.to_f32()
+            let xb = shp_round_f32_to_i32(ri.x.to_f32() * scale)
+            let yb = shp_round_f32_to_i32(
+                (ri.y.to_f32() + ri.height.to_f32()) * scale,
+            )
+            let w = shp_round_f32_to_i32(ri.width.to_f32() * scale)
+            let h = shp_round_f32_to_i32(-ri.height.to_f32() * scale)
+            return .Some((xb, yb, w, h))
+        }
+    }
+    if !has_raster {
+        if face.table(0x434F4C52u32) is .Some(cd) {
+            if cd.len() >= 2u64 {
+                let major = otf.read_u16_at(cd, 0u64) ?? 0u16
+                if major >= 1u16 {
+                    // COLR v1 without a clip box/paint extents path: treat as no extents.
+                    return .None
+                }
+            }
+        }
+    }
+    let glyf_data = match face.table(0x676C7966u32) {
         .Some(d) => d
         .None => return .None,
     }
-    if gid.to_u64() >= sf.num_glyphs.to_u64() {
+    if gid.to_u64() >= num_glyphs.to_u64() {
         return .Some((0i32, 0i32, 0i32, 0i32))
     }
     let empty = (0i32, 0i32, 0i32, 0i32)
-    let loca_data = match sf.face.table(0x6C6F6361u32) {
+    let loca_data = match face.table(0x6C6F6361u32) {
         .Some(d) => d
         .None => return .Some(empty),
     }
-    let head = match sf.face.head() {
+    let head = match face.head() {
         .Some(h) => h
         .None => return .Some(empty),
     }
@@ -463,6 +632,20 @@ pub fn ShpFace.glyph_extents(sf: ShpFace, gid: u16) -> Option<(i32, i32, i32, i3
     let x_max = match otf.read_i16_at(glyf_data, off + 6u64) { .Some(v) => v.to_i32(), .None => 0i32 }
     let y_max = match otf.read_i16_at(glyf_data, off + 8u64) { .Some(v) => v.to_i32(), .None => 0i32 }
     .Some((x_min, y_max, x_max - x_min, y_min - y_max))
+}
+
+/// Simple bounding box query for fallback mark positioning.
+/// Returns `(x_bearing, y_bearing, width, height)` if available.
+pub fn ShpFace.glyph_extents(sf: ShpFace, gid: u16) -> Option<(i32, i32, i32, i32)> {
+    shp_face_glyph_extents(sf.face, sf.units_per_em, sf.num_glyphs, gid)
+}
+
+pub fn shp_otf_glyph_extents(face: otf.Face, gid: u16) -> (i32, i32, i32, i32) {
+    let e = shp_face_glyph_extents(face, face.units_per_em(), face.number_of_glyphs(), gid)
+    match e {
+        .Some(v) => v
+        .None => (0i32, 0i32, 0i32, 0i32)
+    }
 }
 
 /// Convert `Feature` list into `otf.Feature`-like array with normalized end.
