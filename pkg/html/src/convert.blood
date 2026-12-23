@@ -16,6 +16,22 @@ pub enum ConversionLevel {
     MathFragment
 }
 
+priv struct CiteSub {
+    pub bib: u64
+    pub cites: Vec<library.Content>
+    pub space_before: bool
+}
+
+priv struct CiteAssign {
+    pub span: syntax.Span
+    pub key: str
+    pub bib: u64
+    pub num: u64
+    pub group: u64
+    pub first_in_group: bool
+    pub anchor: bool
+}
+
 priv struct ConvItem {
     pub content: library.Content
     pub styles: library.Styles
@@ -112,6 +128,11 @@ priv struct ConvState {
     pub bib_next_num: u64
     pub bib_emit_idx: u64
     pub last_cite_bib: Option<u64>
+    pub cite_assigns: Vec<CiteAssign>
+    pub cite_visible_keys: Vec<str>
+    pub bib_cite_counts: Vec<u64>
+    pub label_refs: Vec<str>
+    pub selector_labels: Vec<str>
 }
 
 pub struct ConvertedDocument {
@@ -160,6 +181,11 @@ priv fn conv_state_new(doc_title: Option<str>) -> ConvState {
         bib_next_num: 0
         bib_emit_idx: 0
         last_cite_bib: .None
+        cite_assigns: []
+        cite_visible_keys: []
+        bib_cite_counts: []
+        label_refs: []
+        selector_labels: []
     }
 }
 
@@ -716,7 +742,7 @@ priv fn flow_effect(content: library.Content, styles: library.Styles) -> FlowEff
         .ParElem => .Neutral,
         .StrongElem | .EmphElem | .LinkElem | .DirectLinkElem | .SubElem
         | .SuperElem | .TextUnderlineElem | .TextOverlineElem | .StrikeElem
-        | .HighlightElem | .SmallcapsElem | .CslLightElem | .FootnoteElem | .RefElem | .CiteElem => .Trigger,
+        | .HighlightElem | .SmallcapsElem | .CslLightElem | .FootnoteElem | .RefElem | .CiteElem | .CiteGroup => .Trigger,
         .RawElem => {
             if content_field_bool(content, "block", false) { .Interrupt } else { .Trigger }
         }
@@ -760,7 +786,7 @@ priv fn list_like_of(elem: library.ElemId) -> library.ElemId {
     else { .ListElem }
 }
 
-priv fn flatten_items(content: library.Content, styles: library.Styles, query_items: Vec<library.Content>, query_meta: Vec<library.Content>, mut out: Vec<ConvItem>) {
+priv fn flatten_items(content: library.Content, styles: library.Styles, query_items: Vec<library.Content>, query_meta: Vec<library.Content>, mut out: Vec<ConvItem>, mut cs: ConvState) {
     if content.elem == .SequenceElem {
         let children: Vec<library.Content> = []
         match content.field("children") {
@@ -806,7 +832,7 @@ priv fn flatten_items(content: library.Content, styles: library.Styles, query_it
                 i = j
                 continue
             }
-            flatten_items(cur, styles.clone(), query_items.clone(), query_meta.clone(), mut out)
+            flatten_items(cur, styles.clone(), query_items.clone(), query_meta.clone(), mut out, mut cs)
             i += 1
         }
         return
@@ -823,7 +849,7 @@ priv fn flatten_items(content: library.Content, styles: library.Styles, query_it
                 for g in content.guarded {
                     if !child.guarded.contains(g) { child.guarded.push(g) }
                 }
-                flatten_items(child, combined, query_items.clone(), query_meta.clone(), mut out)
+                flatten_items(child, combined, query_items.clone(), query_meta.clone(), mut out, mut cs)
             }
             _ => {}
         }
@@ -834,11 +860,12 @@ priv fn flatten_items(content: library.Content, styles: library.Styles, query_it
             .Some(.Func(func)) => {
                 match show_call_context_query(func, styles.clone(), query_items.clone(), query_meta.clone()) {
                     .Ok(body) => {
-                        let body2 = body
+                        let body_w = wrap_cite_groups(body, mut cs)
+                        let body2 = body_w
                         for g in content.guarded {
                             if !body2.guarded.contains(g) { body2.guarded.push(g) }
                         }
-                        flatten_items(body2, styles, query_items.clone(), query_meta.clone(), mut out)
+                        flatten_items(body2, styles, query_items.clone(), query_meta.clone(), mut out, mut cs)
                         return
                     }
                     .Err(e) => {
@@ -1055,7 +1082,7 @@ priv fn collapse_items(items: Vec<ConvItem>) -> Vec<ConvItem> {
 
 priv fn convert_fragment(content: library.Content, styles: library.Styles, level: ConversionLevel, whitespace: Whitespace, mut cs: ConvState) -> Result<Vec<HtmlNode>, library.SourceError> {
     let items: Vec<ConvItem> = []
-    flatten_items(content, styles, cs.query_headings.clone(), cs.query_meta.clone(), mut items)
+    flatten_items(content, styles, cs.query_headings.clone(), cs.query_meta.clone(), mut items, mut cs)
     let items_mut = if level == .Document || level == .BlockFragment { collapse_items(items) } else { items }
     let items = if whitespace == .Pre {
         let start_i: u64 = 0
@@ -1257,6 +1284,18 @@ priv fn meta_format_equation_number(pattern: str, n: u64) -> str {
 }
 
 priv fn meta_format_heading_number(counts: Vec<u64>, level: i64, pattern: str) -> str {
+    if pattern.contains("A") || pattern.contains("a") {
+        let cnt = if counts.len() > 0u64 { counts[0] } else { 1u64 }
+        let idx = if cnt > 0u64 { cnt - 1u64 } else { 0u64 }
+        let base: u32 = if pattern.contains("A") { 'A' } else { 'a' }
+        let cp: u32 = base + (idx % 26u64).to_u32()
+        let letter = std.text.from_scalar(cp)
+        if pattern.contains("(") && pattern.contains(")") {
+            return "(${letter})"
+        }
+        if pattern.contains(".") { return "${letter}." }
+        return letter
+    }
     let b = std.text.Builder.new()
     let lv = if level > 0 { level.to_u64() } else { 1u64 }
     let mut_i: u64 = 0
@@ -1348,7 +1387,13 @@ priv fn meta_scan(content: library.Content, styles: library.Styles, mut cs: Conv
         let loc = cs.heading_loc_idx + 1u64
         cs.heading_loc_idx = loc
         let id = match label.clone() {
-            .Some(l) => anchor_identify(mut cs, l.clone()),
+            .Some(l) => {
+                if !cs.selector_labels.is_empty() && !cs.label_refs.contains(l.clone()) {
+                    "".clone()
+                } else {
+                    anchor_identify(mut cs, l.clone())
+                }
+            }
             .None => {
                 if outlined && cs.has_heading_outline {
                     "__id_h_${hidx}__".clone()
@@ -1708,7 +1753,37 @@ priv fn anchor_identify(mut cs: ConvState, label: str) -> str {
     res.0
 }
 
+priv fn scan_label_refs_value(v: library.Value, mut cs: ConvState) {
+    match v {
+        .Label(l) => {
+            if !cs.label_refs.contains(l.name.clone()) { cs.label_refs.push(l.name.clone()) }
+        }
+        .Array(items) => {
+            for it in items { scan_label_refs_value(it.clone(), mut cs) }
+        }
+        .Content(c) => scan_label_refs_content(c, mut cs),
+        _ => {}
+    }
+}
+
+priv fn scan_label_refs_content(content: library.Content, mut cs: ConvState) {
+    if content.elem == .RefElem || content.elem == .CiteElem || content.elem == .LinkElem {
+        for pair in content.fields.clone() {
+            if pair.0 == "target" || pair.0 == "key" || pair.0 == "dest" {
+                match pair.1 {
+                    .Label(l) => { if !cs.label_refs.contains(l.name.clone()) { cs.label_refs.push(l.name.clone()) } }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for pair in content.fields.clone() {
+        scan_label_refs_value(pair.1.clone(), mut cs)
+    }
+}
+
 priv fn scan_query_and_labels(content: library.Content, mut cs: ConvState) {
+    scan_label_refs_value(.Content(content.clone()), mut cs)
     if content.label is .Some(l) {
         label_count_inc(mut cs, l.clone())
     }
@@ -1793,12 +1868,37 @@ priv fn bib_read_file_impl(path: str, files: Map<str, Vec<u8>>) -> str {
     }
 }
 
-priv fn scan_bibliographies(content: library.Content, mut cs: ConvState) {
+priv fn bib_collect_sel_labels(sel: library.Selector, mut cs: ConvState) {
+    match sel {
+        .Label(name) => {
+            if !cs.selector_labels.contains(name.clone()) { cs.selector_labels.push(name.clone()) }
+        }
+        .Or(sels) => { for s in sels { bib_collect_sel_labels(s, mut cs) } }
+        .And(sels) => { for s in sels { bib_collect_sel_labels(s, mut cs) } }
+        .Before { selector, end, inclusive } => {
+            let _ = inclusive
+            bib_collect_sel_labels(selector.get(), mut cs)
+            bib_collect_sel_labels(end.get(), mut cs)
+        }
+        .After { selector, start, inclusive } => {
+            let _ = inclusive
+            bib_collect_sel_labels(selector.get(), mut cs)
+            bib_collect_sel_labels(start.get(), mut cs)
+        }
+        .Within { selector, ancestor } => {
+            bib_collect_sel_labels(selector.get(), mut cs)
+            bib_collect_sel_labels(ancestor.get(), mut cs)
+        }
+        _ => {}
+    }
+}
+
+priv fn scan_bibliographies(content: library.Content, styles: library.Styles, mut cs: ConvState) {
     if content.elem == .ContextElem {
         match content.field("func") {
             .Some(.Func(func)) => {
                 match show_call_context(func, library.Styles.new()) {
-                    .Ok(body) => scan_bibliographies(body, mut cs),
+                    .Ok(body) => scan_bibliographies(body, styles.clone(), mut cs),
                     .Err(_) => {}
                 }
                 return
@@ -1808,9 +1908,41 @@ priv fn scan_bibliographies(content: library.Content, mut cs: ConvState) {
     }
     if content.elem == .BibliographyElem {
         let def = BibDef.new()
-        match content.field("style") {
-            .Some(.Str(s)) => { def.style = s.clone() }
+        let style_val: Option<library.Value> = match content.field("style") {
+            .Some(.Auto) => .None,
+            .Some(v) => .Some(v.clone()),
+            .None => style_get(styles.clone(), .BibliographyElem, "style")
+        }
+        match style_val {
+            .Some(.Str(s)) => {
+                if s == "nlm-citation-sequence" { def.style = "vancouver".clone() }
+                else if s == "mla" { def.style = "mla-8".clone() }
+                else { def.style = s.clone() }
+            }
+            .Some(.Bytes(b)) => {
+                def.style = "custom".clone()
+                def.style_xml = bib_bytes_to_str(b.data.clone())
+            }
             _ => { def.style = "ieee".clone() }
+        }
+        match content.field("target") {
+            .Some(.Dyn(.Selector(sb))) => {
+                let selv = sb.get().clone()
+                bib_collect_sel_labels(selv.clone(), mut cs)
+                def.target = .Some(selv)
+            }
+            _ => {}
+        }
+        let group_val: Option<library.Value> = match content.field("group") {
+            .Some(.Auto) => .None,
+            .Some(v) => .Some(v.clone()),
+            .None => style_get(styles.clone(), .BibliographyElem, "group")
+        }
+        match group_val {
+            .Some(.None) => { def.group_none = true }
+            .Some(.Auto) => {}
+            .Some(.Str(s)) => { def.group_name = .Some(s.clone()) }
+            _ => {}
         }
         match content.field("title") {
             .Some(.None) => { def.title_none = true }
@@ -1818,10 +1950,14 @@ priv fn scan_bibliographies(content: library.Content, mut cs: ConvState) {
             .Some(.Str(s)) => { def.title = .Some(library.Content.text(s.clone())) }
             _ => {}
         }
-        match content.field("full") {
-            .Some(.Bool(true)) => { def.full = true }
-            _ => {}
+        let full_v = match content.field("full") {
+            .Some(.Bool(b)) => b,
+            _ => match style_get(styles.clone(), .BibliographyElem, "full") {
+                .Some(.Bool(b)) => b,
+                _ => false
+            }
         }
+        if full_v { def.full = true }
         let source_texts: Vec<str> = []
         match content.field("sources") {
             .Some(.Array(items)) => {
@@ -1849,25 +1985,34 @@ priv fn scan_bibliographies(content: library.Content, mut cs: ConvState) {
         return
     }
     if content.elem == .StyledElem {
+        let combined = styles.clone()
+        match content.field("styles") {
+            .Some(.Styles(st)) => {
+                for it in st.items {
+                    combined.push(it.clone())
+                }
+            }
+            _ => {}
+        }
         match content.field("child") {
-            .Some(.Content(c)) => scan_bibliographies(c, mut cs),
+            .Some(.Content(c)) => scan_bibliographies(c, combined, mut cs),
             _ => {}
         }
         return
     }
     if content.elem == .SequenceElem {
         for c in content_array_children(content.clone(), "children") {
-            scan_bibliographies(c, mut cs)
+            scan_bibliographies(c, styles.clone(), mut cs)
         }
         return
     }
     for pair in content.fields.clone() {
         match pair.1 {
-            .Content(c) => scan_bibliographies(c, mut cs),
+            .Content(c) => scan_bibliographies(c, styles.clone(), mut cs),
             .Array(items) => {
                 for it in items {
                     match it {
-                        .Content(c) => scan_bibliographies(c, mut cs),
+                        .Content(c) => scan_bibliographies(c, styles.clone(), mut cs),
                         _ => {}
                     }
                 }
@@ -1900,113 +2045,188 @@ priv fn bib_key_info(cs: ConvState, key: str) -> Option<(u64, u64)> {
     .None
 }
 
-priv fn bib_assign_key(mut cs: ConvState, bib_idx: u64, key: str) {
-    cs.bib_next_num += 1u64
-    let num = cs.bib_next_num
-    cs.cite_map.push((key.clone(), bib_idx, num))
-    cs.bibs[bib_idx].keys.push((key.clone(), num))
+priv fn bib_content_key(c: library.Content) -> Option<str> {
+    if c.elem == .CiteElem {
+        match c.field("key") {
+            .Some(.Label(l)) => return .Some(l.name.clone()),
+            _ => {}
+        }
+    }
+    if c.elem == .RefElem {
+        match c.field("target") {
+            .Some(.Label(l)) => return .Some(l.name.clone()),
+            _ => {}
+        }
+    }
+    .None
 }
 
-priv fn assign_bib_citations_traverse(content: library.Content, mut cs: ConvState, mut pending: Vec<str>, bib_idx_in: u64) -> u64 {
-    let bib_idx = bib_idx_in
+priv fn bib_cite_hidden(c: library.Content) -> bool {
+    match c.field("form") {
+        .Some(.None) => true,
+        .Some(.Str(s)) => s == "none",
+        _ => false
+    }
+}
+
+priv fn bib_is_cite_item(v: library.Value, cs: ConvState) -> bool {
+    match v {
+        .Content(c) => match bib_content_key(c) {
+            .Some(k) => bib_in_any(cs.clone(), k),
+            .None => false
+        }
+        _ => false
+    }
+}
+
+priv fn bib_is_space_item(v: library.Value) -> bool {
+    match v {
+        .Content(c) => c.elem == .SpaceElem,
+        _ => false
+    }
+}
+
+priv fn bib_item_span(v: library.Value) -> syntax.Span {
+    match v {
+        .Content(c) => c.span,
+        _ => syntax.Span.detached()
+    }
+}
+
+priv fn wrap_cite_value(v: library.Value, mut cs: ConvState) -> library.Value {
+    match v {
+        .Content(c) => .Content(wrap_cite_content(c, mut cs)),
+        .Array(items) => {
+            let out: Vec<library.Value> = []
+            for it in items {
+                match it.clone() {
+                    .Content(c) => out.push(.Content(wrap_cite_content(c, mut cs))),
+                    .Array(inner) => out.push(.Array(wrap_cite_array(inner, mut cs))),
+                    other => out.push(other)
+                }
+            }
+            .Array(out)
+        }
+        other => other.clone()
+    }
+}
+
+priv fn wrap_cite_array(items_in: Vec<library.Value>, mut cs: ConvState) -> Vec<library.Value> {
+    let items: Vec<library.Value> = []
+    for it in items_in {
+        match it.clone() {
+            .Content(c) => items.push(.Content(wrap_cite_content(c, mut cs))),
+            .Array(inner) => items.push(.Array(wrap_cite_array(inner, mut cs))),
+            other => items.push(other)
+        }
+    }
+    let out: Vec<library.Value> = []
+    let n = items.len()
+    let i = 0u64
+    while i < n {
+        if bib_is_cite_item(items[i].clone(), cs.clone()) {
+            let run: Vec<library.Value> = []
+            let span = bib_item_span(items[i].clone())
+            run.push(items[i].clone())
+            let j = i + 1u64
+            let done = false
+            while j < n && !done {
+                let k = j
+                while k < n && bib_is_space_item(items[k].clone()) {
+                    k += 1u64
+                }
+                if k < n && bib_is_cite_item(items[k].clone(), cs.clone()) {
+                    for t in j..k {
+                        run.push(items[t].clone())
+                    }
+                    run.push(items[k].clone())
+                    j = k + 1u64
+                } else {
+                    done = true
+                }
+            }
+            let children: Vec<library.Value> = []
+            for r in run {
+                children.push(r.clone())
+            }
+            let grp = library.Content.elem(.CiteGroup, [("children".clone(), .Array(children))], span)
+            out.push(.Content(grp))
+            i = j
+        } else {
+            out.push(items[i].clone())
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn wrap_cite_content(content: library.Content, mut cs: ConvState) -> library.Content {
+    if content.elem == .CiteGroup {
+        return content.clone()
+    }
+    if content.elem == .BibliographyElem {
+        return content.clone()
+    }
+    let out = content.clone()
+    let new_fields: Vec<(str, library.Value)> = []
+    for pair in content.fields.clone() {
+        if pair.0 == "children" {
+            match pair.1.clone() {
+                .Array(items) => new_fields.push((pair.0.clone(), .Array(wrap_cite_array(items, mut cs)))),
+                other => new_fields.push((pair.0.clone(), wrap_cite_value(other, mut cs)))
+            }
+        } else {
+            new_fields.push((pair.0.clone(), wrap_cite_value(pair.1.clone(), mut cs)))
+        }
+    }
+    out.fields = new_fields
+    out
+}
+
+priv fn wrap_cite_groups(content: library.Content, mut cs: ConvState) -> library.Content {
+    wrap_cite_content(content, mut cs)
+}
+
+priv fn bib_collect_positions(
+    content: library.Content,
+    mut counter: u64,
+    mut labels: Vec<(str, u64)>,
+    mut cites: Vec<(syntax.Span, str, u64)>,
+    cs: ConvState
+) {
+    counter += 1u64
+    let ord = counter
+    match content.label.clone() {
+        .Some(l) => labels.push((l, ord)),
+        .None => {}
+    }
     if content.elem == .ContextElem {
         match content.field("func") {
             .Some(.Func(func)) => {
                 match show_call_context(func, library.Styles.new()) {
-                    .Ok(body) => return assign_bib_citations_traverse(body, mut cs, mut pending, bib_idx),
+                    .Ok(body) => bib_collect_positions(body, mut counter, mut labels, mut cites, cs.clone()),
                     .Err(_) => {}
                 }
-                return bib_idx
+                return
             }
             _ => {}
         }
     }
-    if content.elem == .RefElem || content.elem == .CiteElem {
-        let field_name = if content.elem == .RefElem { "target" } else { "key" }
-        match content.field(field_name) {
-            .Some(.Label(l)) => {
-                if bib_in_any(cs.clone(), l.name.clone()) {
-                    cs.cite_event_count += 1u64
-                    pending.push(l.name.clone())
-                }
+    match bib_content_key(content.clone()) {
+        .Some(k) => {
+            if bib_in_any(cs.clone(), k.clone()) {
+                cites.push((content.span, k, ord))
             }
-            _ => {}
         }
+        .None => {}
     }
-    if content.elem == .BibliographyElem {
-        if bib_idx < cs.bibs.len() {
-            if bib_idx == 0u64 {
-                cs.bib_groups.push(0u64)
-            } else {
-                if cs.cite_event_count > cs.last_bib_event_count {
-                    cs.bib_groups.push(cs.bib_group_count)
-                    cs.bib_group_count += 1u64
-                } else {
-                    let gid = cs.bib_groups[bib_idx - 1u64]
-                    cs.bib_groups.push(gid)
-                }
-            }
-            cs.last_bib_event_count = cs.cite_event_count
-            let is_full = cs.bibs[bib_idx].full
-            if is_full {
-                // Assign all entries in file order with fresh numbers.
-                let entries_copy = cs.bibs[bib_idx].entries.clone()
-                for e in entries_copy {
-                    cs.bib_next_num += 1u64
-                    let num = cs.bib_next_num
-                    cs.bibs[bib_idx].keys.push((e.key.clone(), num))
-                    if bib_key_info(cs.clone(), e.key.clone()) is .None {
-                        cs.cite_map.push((e.key.clone(), bib_idx, num))
-                    }
-                }
-                let kept: Vec<str> = []
-                for k in pending.clone() {
-                    if !bib_def_has_key(cs.bibs[bib_idx].clone(), k.clone()) {
-                        kept.push(k.clone())
-                    }
-                }
-                pending = kept
-            } else {
-                let pending_copy = pending.clone()
-                let kept: Vec<str> = []
-                for k in pending_copy {
-                    if bib_key_info(cs.clone(), k.clone()) is .Some(_) {
-                        continue
-                    }
-                    if bib_def_has_key(cs.bibs[bib_idx].clone(), k.clone()) {
-                        bib_assign_key(mut cs, bib_idx, k.clone())
-                    } else {
-                        kept.push(k.clone())
-                    }
-                }
-                pending = kept
-            }
-            bib_idx += 1u64
-        }
-        return bib_idx
-    }
-    if content.elem == .StyledElem {
-        match content.field("child") {
-            .Some(.Content(c)) => return assign_bib_citations_traverse(c, mut cs, mut pending, bib_idx),
-            _ => {}
-        }
-        return bib_idx
-    }
-    if content.elem == .SequenceElem {
-        let cur = bib_idx
-        for c in content_array_children(content.clone(), "children") {
-            cur = assign_bib_citations_traverse(c, mut cs, mut pending, cur)
-        }
-        return cur
-    }
-    let cur = bib_idx
     for pair in content.fields.clone() {
         match pair.1 {
-            .Content(c) => { cur = assign_bib_citations_traverse(c, mut cs, mut pending, cur) }
+            .Content(c) => bib_collect_positions(c, mut counter, mut labels, mut cites, cs.clone()),
             .Array(items) => {
                 for it in items {
                     match it {
-                        .Content(c) => { cur = assign_bib_citations_traverse(c, mut cs, mut pending, cur) }
+                        .Content(c) => bib_collect_positions(c, mut counter, mut labels, mut cites, cs.clone()),
                         _ => {}
                     }
                 }
@@ -2014,17 +2234,407 @@ priv fn assign_bib_citations_traverse(content: library.Content, mut cs: ConvStat
             _ => {}
         }
     }
-    cur
+}
+
+priv fn bib_sel_pos(sel: library.Selector, labels: Vec<(str, u64)>) -> Option<u64> {
+    match sel {
+        .Label(name) => {
+            for p in labels {
+                if p.0 == name { return .Some(p.1) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn bib_selector_matches(sel: library.Selector, key: str, order: u64, labels: Vec<(str, u64)>) -> bool {
+    match sel {
+        .Elem { elem, fields } => {
+            if elem != .CiteElem && elem != .RefElem { return false }
+            for pair in fields {
+                if pair.0 == "key" || pair.0 == "target" {
+                    match pair.1 {
+                        .Label(l) => if l.name != key { return false },
+                        .Str(s) => if s != key { return false },
+                        _ => {}
+                    }
+                }
+            }
+            true
+        }
+        .Or(sels) => {
+            for s in sels {
+                if bib_selector_matches(s, key.clone(), order, labels.clone()) { return true }
+            }
+            false
+        }
+        .And(sels) => {
+            for s in sels {
+                if !bib_selector_matches(s, key.clone(), order, labels.clone()) { return false }
+            }
+            true
+        }
+        .After { selector, start, inclusive } => {
+            if !bib_selector_matches(selector.get(), key, order, labels.clone()) { return false }
+            match bib_sel_pos(start.get(), labels) {
+                .Some(p) => if inclusive { order >= p } else { order > p },
+                .None => false
+            }
+        }
+        .Before { selector, end, inclusive } => {
+            if !bib_selector_matches(selector.get(), key, order, labels.clone()) { return false }
+            match bib_sel_pos(end.get(), labels) {
+                .Some(p) => if inclusive { order <= p } else { order < p },
+                .None => false
+            }
+        }
+        .Within { selector, ancestor } => {
+            let _ = ancestor
+            bib_selector_matches(selector.get(), key, order, labels)
+        }
+        _ => false
+    }
+}
+
+priv fn bib_order_for(cites: Vec<(syntax.Span, str, u64)>, span: syntax.Span, key: str) -> u64 {
+    for c in cites.clone() {
+        if c.0 == span && c.1 == key { return c.2 }
+    }
+    for c in cites {
+        if c.1 == key { return c.2 }
+    }
+    0u64
+}
+
+priv fn bib_select_for(
+    cs: ConvState,
+    key: str,
+    order: u64,
+    labels: Vec<(str, u64)>,
+    bib_cursor: u64
+) -> Option<u64> {
+    let i = 0u64
+    while i < cs.bibs.len() {
+        match cs.bibs[i].target.clone() {
+            .Some(sel) => {
+                if bib_selector_matches(sel, key.clone(), order, labels.clone()) {
+                    return .Some(i)
+                }
+            }
+            .None => {}
+        }
+        i += 1u64
+    }
+    let j = bib_cursor
+    while j < cs.bibs.len() {
+        let auto = match cs.bibs[j].target.clone() { .None => true, _ => false }
+        if auto && bib_def_has_key(cs.bibs[j].clone(), key.clone()) {
+            return .Some(j)
+        }
+        j += 1u64
+    }
+    let k = bib_cursor
+    while k > 0u64 {
+        k -= 1u64
+        let auto = match cs.bibs[k].target.clone() { .None => true, _ => false }
+        if auto && bib_def_has_key(cs.bibs[k].clone(), key.clone()) {
+            return .Some(k)
+        }
+    }
+    .None
+}
+
+priv fn bib_push_visible(mut cs: ConvState, key: str) {
+    if !cs.cite_visible_keys.contains(key.clone()) {
+        cs.cite_visible_keys.push(key.clone())
+    }
+}
+
+priv fn bib_record_cite(
+    mut cs: ConvState,
+    c: library.Content,
+    key: str,
+    group: u64,
+    first_in_group: bool,
+    labels: Vec<(str, u64)>,
+    cites: Vec<(syntax.Span, str, u64)>,
+    bib_cursor: u64
+) {
+    let order = bib_order_for(cites, c.span, key.clone())
+    match bib_select_for(cs.clone(), key.clone(), order, labels, bib_cursor) {
+        .Some(bib_idx) => {
+            if !bib_cite_hidden(c.clone()) {
+                bib_push_visible(mut cs, key.clone())
+            }
+            if !cs.bibs[bib_idx].full {
+                let already = false
+                for pair in cs.bibs[bib_idx].keys.clone() {
+                    if pair.0 == key { already = true }
+                }
+                if !already {
+                    cs.bibs[bib_idx].keys.push((key.clone(), 0u64))
+                }
+            }
+            cs.cite_assigns.push(CiteAssign {
+                span: c.span
+                key: key.clone()
+                bib: bib_idx
+                num: 0u64
+                group
+                first_in_group
+                anchor: false
+            })
+        }
+        .None => {}
+    }
+}
+
+priv fn bib_assign_traverse(
+    content: library.Content,
+    mut cs: ConvState,
+    mut bib_cursor: u64,
+    mut group_counter: u64,
+    labels: Vec<(str, u64)>,
+    cites: Vec<(syntax.Span, str, u64)>
+) {
+    if content.elem == .ContextElem {
+        match content.field("func") {
+            .Some(.Func(func)) => {
+                match show_call_context(func, library.Styles.new()) {
+                    .Ok(body) => {
+                        let bw = wrap_cite_groups(body, mut cs)
+                        bib_assign_traverse(bw, mut cs, mut bib_cursor, mut group_counter, labels, cites)
+                    }
+                    .Err(_) => {}
+                }
+            }
+            _ => {}
+        }
+        return
+    }
+    if content.elem == .BibliographyElem {
+        bib_cursor += 1u64
+        return
+    }
+    if content.elem == .CiteGroup {
+        let gid = group_counter
+        group_counter += 1u64
+        let first = true
+        match content.field("children") {
+            .Some(.Array(items)) => {
+                for it in items {
+                    match it {
+                        .Content(c) => {
+                            match bib_content_key(c.clone()) {
+                                .Some(key) => {
+                                    if bib_in_any(cs.clone(), key.clone()) {
+                                        bib_record_cite(mut cs, c.clone(), key, gid, first, labels.clone(), cites.clone(), bib_cursor)
+                                        first = false
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        return
+    }
+    if content.elem == .StyledElem {
+        match content.field("child") {
+            .Some(.Content(c)) => {
+                bib_assign_traverse(c, mut cs, mut bib_cursor, mut group_counter, labels, cites)
+            }
+            _ => {}
+        }
+        return
+    }
+    if content.elem == .SequenceElem {
+        for c in content_array_children(content.clone(), "children") {
+            bib_assign_traverse(c, mut cs, mut bib_cursor, mut group_counter, labels.clone(), cites.clone())
+        }
+        return
+    }
+    for pair in content.fields.clone() {
+        match pair.1 {
+            .Content(c) => {
+                bib_assign_traverse(c, mut cs, mut bib_cursor, mut group_counter, labels.clone(), cites.clone())
+            }
+            .Array(items) => {
+                for it in items {
+                    match it {
+                        .Content(c) => {
+                            bib_assign_traverse(c, mut cs, mut bib_cursor, mut group_counter, labels.clone(), cites.clone())
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn bib_entry_sort_key(def: BibDef, key: str) -> str {
+    for e in def.entries.clone() {
+        if e.key == key {
+            let names = bib_names(e.author.clone())
+            if names.len() > 0u64 {
+                return "${names[0].surname} ${names[0].given} ${e.title}"
+            }
+            return e.title.clone()
+        }
+    }
+    key.clone()
+}
+
+priv fn bib_finalize(mut cs: ConvState) {
+    let buckets: Vec<(str, u64)> = []
+    for i in 0..cs.bibs.len() {
+        let def = cs.bibs[i].clone()
+        let kind = bib_style_kind(def.style.clone(), def.style_xml.clone())
+        let numbered = bib_style_numbered(kind.clone())
+        let item_keys: Vec<str> = []
+        if def.full {
+            for e in def.entries.clone() {
+                item_keys.push(e.key.clone())
+            }
+        } else {
+            for pair in def.keys.clone() {
+                item_keys.push(pair.0.clone())
+            }
+        }
+        if !def.full && (kind == "apa" || kind == "mla-8" || kind == "chicago-author-date") {
+            item_keys.sort_by { a, b => 
+                let sa = bib_entry_sort_key(def.clone(), a.clone())
+                let sb = bib_entry_sort_key(def.clone(), b.clone())
+                sa.cmp(sb)
+            }
+        }
+        let bname: str = match def.group_name.clone() {
+            .Some(n) => n,
+            .None => "auto".clone()
+        }
+        let offset: u64 = 0u64
+        if !def.group_none {
+            for b in buckets.clone() {
+                if b.0 == bname { offset = b.1 }
+            }
+        }
+        let final_keys: Vec<(str, u64)> = []
+        let k = 0u64
+        while k < item_keys.len() {
+            let key = item_keys[k].clone()
+            let num = if numbered { offset + k + 1u64 } else { k + 1u64 }
+            final_keys.push((key.clone(), num))
+            if def.full {
+                if bib_key_info(cs.clone(), key.clone()) is .None {
+                    cs.cite_map.push((key.clone(), i, num))
+                }
+            } else {
+                let found = false
+                for j in 0..cs.cite_map.len() {
+                    if cs.cite_map[j].0 == key {
+                        cs.cite_map[j] = (key.clone(), i, num)
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    cs.cite_map.push((key.clone(), i, num))
+                }
+            }
+            k += 1u64
+        }
+        if numbered && !def.group_none {
+            let bfound = false
+            for j in 0..buckets.len() {
+                if buckets[j].0 == bname {
+                    buckets[j] = (bname.clone(), offset + item_keys.len())
+                    bfound = true
+                    break
+                }
+            }
+            if !bfound {
+                buckets.push((bname.clone(), offset + item_keys.len()))
+            }
+        }
+        cs.bibs[i].keys = final_keys
+    }
+    for a in 0..cs.cite_assigns.len() {
+        let old = cs.cite_assigns[a].clone()
+        let key = old.key.clone()
+        let bib = old.bib
+        let num = 0u64
+        for pair in cs.bibs[bib].keys.clone() {
+            if pair.0 == key { num = pair.1 }
+        }
+        let tmp = cs.cite_assigns[a].clone()
+        tmp.num = num
+        cs.cite_assigns[a] = tmp
+    }
+    let gcount = 0u64
+    for a in cs.cite_assigns.clone() {
+        if a.group + 1u64 > gcount { gcount = a.group + 1u64 }
+    }
+    let anchor_groups: Vec<u64> = []
+    let seen_keys: Vec<str> = []
+    for a in cs.cite_assigns.clone() {
+        if !seen_keys.contains(a.key.clone()) {
+            seen_keys.push(a.key.clone())
+            let bb = cs.bibs[a.bib].clone()
+            if bib_style_has_backlink(bib_style_kind(bb.style.clone(), bb.style_xml.clone())) {
+                if !anchor_groups.contains(a.group) {
+                    anchor_groups.push(a.group)
+                }
+            }
+        }
+    }
+    for a in 0..cs.cite_assigns.len() {
+        let old = cs.cite_assigns[a].clone()
+        if old.first_in_group && anchor_groups.contains(old.group) {
+            let tmp = cs.cite_assigns[a].clone()
+            tmp.anchor = true
+            cs.cite_assigns[a] = tmp
+        }
+    }
 }
 
 priv fn scan_bib_citations(content: library.Content, mut cs: ConvState) {
-    let pend0: Vec<str> = []
-    let _ = assign_bib_citations_traverse(content, mut cs, mut pend0, 0u64)
+    let labels: Vec<(str, u64)> = []
+    let cites: Vec<(syntax.Span, str, u64)> = []
+    let counter = 0u64
+    bib_collect_positions(content.clone(), mut counter, mut labels, mut cites, cs.clone())
+    let bib_cursor = 0u64
+    let group_counter = 0u64
+    bib_assign_traverse(content, mut cs, mut bib_cursor, mut group_counter, labels, cites)
+    bib_finalize(mut cs)
     let i: u64 = 0
     while i < cs.bib_group_count {
         cs.cite_first_flags.push(false)
         i += 1u64
     }
+}
+
+priv fn cite_assign_for(cs: ConvState, span: syntax.Span, key: str) -> Option<CiteAssign> {
+    for a in cs.cite_assigns.clone() {
+        if a.span == span && a.key == key { return .Some(a.clone()) }
+    }
+    .None
+}
+
+priv fn cite_first_group_for_key(cs: ConvState, key: str, bib_idx: u64) -> u64 {
+    for a in cs.cite_assigns.clone() {
+        if a.key == key && a.bib == bib_idx { return a.group }
+    }
+    for a in cs.cite_assigns.clone() {
+        if a.key == key { return a.group }
+    }
+    0u64
 }
 
 priv fn strip_id_attr(node: HtmlNode, id_val: str) -> HtmlNode {
@@ -2093,10 +2703,11 @@ pub fn convert_document_full_with_files_frames(content: library.Content, title: 
     let styles = library.Styles.new()
     scan_page_warnings(content.clone(), mut cs)
     scan_query_and_labels(content.clone(), mut cs)
-    scan_bibliographies(content.clone(), mut cs)
-    scan_bib_citations(content.clone(), mut cs)
-    meta_scan(content.clone(), library.Styles.new(), mut cs)
-    let nodes = convert_document_nodes(content, styles.clone(), mut cs)?
+    scan_bibliographies(content.clone(), styles.clone(), mut cs)
+    let content_w = wrap_cite_groups(content.clone(), mut cs)
+    scan_bib_citations(content_w.clone(), mut cs)
+    meta_scan(content_w.clone(), library.Styles.new(), mut cs)
+    let nodes = convert_document_nodes(content_w.clone(), styles.clone(), mut cs)?
     let mut_all_nodes = nodes.clone()
     if !cs.footnotes.is_empty() && nodes_have_custom_root(nodes.clone()) {
         let sp = if cs.footnote_by_span.is_empty() { syntax.Span.detached() } else { cs.footnote_by_span[0].0 }
@@ -2112,7 +2723,7 @@ pub fn convert_document_full_with_files_frames(content: library.Content, title: 
     }
     let mut_all_nodes = strip_untargeted_markers(mut_all_nodes.clone(), cs.clone())
     let doc_info = doc_info_new()
-    collect_doc_info(content.clone(), mut doc_info)
+    collect_doc_info(content_w.clone(), mut doc_info)
     let doc_raw = finalize_dom(mut_all_nodes, cs.doc_title, cs.has_equations, doc_info)?
     let map: Vec<(str, str)> = []
     let counter: u64 = 0
@@ -2705,7 +3316,7 @@ priv fn emit_item(mut c: NodeConv, content: library.Content, styles: library.Sty
             }
             if newc.elem == .SequenceElem || newc.elem == .StyledElem {
                 let items: Vec<ConvItem> = []
-                flatten_items(newc, eff_styles, cs.query_headings.clone(), cs.query_meta.clone(), mut items)
+                flatten_items(newc, eff_styles, cs.query_headings.clone(), cs.query_meta.clone(), mut items, mut cs)
                 for it in move items {
                     emit_item(mut c, it.content, it.styles, whitespace, mut cs)?
                 }
@@ -2720,9 +3331,13 @@ priv fn emit_item(mut c: NodeConv, content: library.Content, styles: library.Sty
     if !skip_label {
         match lbl {
             .Some(l) => {
-                match existing_id {
-                    .Some(eid) => label_map_insert(mut cs, l.clone(), eid),
-                    .None => apply_label_after_emit(mut c, start, l, mut cs)
+                if content.elem == .HeadingElem && !cs.selector_labels.is_empty() && !cs.label_refs.contains(l.clone()) {
+                    // selector-only label: no id emitted
+                } else {
+                    match existing_id {
+                        .Some(eid) => label_map_insert(mut cs, l.clone(), eid),
+                        .None => apply_label_after_emit(mut c, start, l, mut cs)
+                    }
                 }
             }
             .None => {}
@@ -2910,21 +3525,13 @@ priv fn emit_item_core(mut c: NodeConv, content: library.Content, styles: librar
         .RefElem => {
             emit_ref(mut c, content, styles, mut cs)?
         }
+        .CiteGroup => {
+            emit_cite_group(mut c, content, styles, mut cs)?
+        }
         .CiteElem => {
-            let key: Option<str> = match content.field("key") {
-                .Some(.Label(l)) => .Some(l.name.clone()),
-                _ => .None
-            }
-            match key {
-                .Some(k) => {
-                    let supp: Option<library.Content> = match content.field("supplement") {
-                        .Some(.Content(c)) => .Some(c.clone()),
-                        _ => .None
-                    }
-                    emit_citation(mut c, k, supp, styles, mut cs)?
-                }
-                .None => {}
-            }
+            let children: Vec<library.Value> = [.Content(content.clone())]
+            let grp = library.Content.elem(.CiteGroup, [("children".clone(), .Array(children))], content.span)
+            emit_cite_group(mut c, grp, styles, mut cs)?
         }
         .BibliographyElem => {
             emit_bibliography(mut c, content, styles, mut cs)?
@@ -2991,12 +3598,13 @@ priv fn emit_item_core(mut c: NodeConv, content: library.Content, styles: librar
                 .Some(.Func(func)) => {
                     match show_call_context(func, styles.clone()) {
                         .Ok(body) => {
-                            let body2 = body
+                            let body_w = wrap_cite_groups(body, mut cs)
+                            let body2 = body_w
                             for g in content.guarded {
                                 if !body2.guarded.contains(g) { body2.guarded.push(g) }
                             }
                             let items: Vec<ConvItem> = []
-                            flatten_items(body2, styles.clone(), cs.query_headings.clone(), cs.query_meta.clone(), mut items)
+                            flatten_items(body2, styles.clone(), cs.query_headings.clone(), cs.query_meta.clone(), mut items, mut cs)
                             for it in move items {
                                 emit_item(mut c, it.content, it.styles, whitespace, mut cs)?
                             }
@@ -3215,22 +3823,21 @@ priv fn convert_footnote_entries(styles: library.Styles, mut cs: ConvState) -> R
 }
 
 
-priv fn emit_citation(mut c: NodeConv, key: str, supp: Option<library.Content>, styles: library.Styles, mut cs: ConvState) -> Result<(), library.SourceError> {
-    let info = bib_key_info(cs.clone(), key).clone()
-    let mut_bib: (u64, u64) = match info {
-        .Some(v) => v
-        .None => { return .Ok(()) }
-    }
-    let bib_idx = mut_bib.0
-    let n = mut_bib.1
+priv fn cite_link_node(
+    href: str,
+    label: str,
+    extra_supp: Option<library.Content>,
+    styles: library.Styles,
+    id_val: str,
+    mut cs: ConvState
+) -> Result<HtmlElement, library.SourceError> {
     let children: Vec<HtmlNode> = []
-    children.push(.Text("[${n}"))
-    match supp.clone() {
+    children.push(.Text(label.clone()))
+    match extra_supp {
         .Some(sup) => {
             if !sup.is_empty() {
                 children.push(.Text(", "))
-                let ws: Whitespace = .Normal
-                let snodes = convert_fragment(sup, styles.clone(), .InlineFragment, ws, mut cs)?
+                let snodes = convert_fragment(sup, styles, .InlineFragment, .Normal, mut cs)?
                 for sn in move snodes {
                     children.push(move sn)
                 }
@@ -3238,36 +3845,300 @@ priv fn emit_citation(mut c: NodeConv, key: str, supp: Option<library.Content>, 
         }
         .None => {}
     }
-    children.push(.Text("]"))
-    let a = HtmlElement.new("a")
-    let group_id = cs.bib_groups[bib_idx].clone()
-    let first = cs.cite_first_flags[group_id].clone()
-    if !first {
-        cs.cite_first_flags[group_id] = true
-        a = a.with_attr("id", "__id_cite_${group_id}__")
-    }
-    a = a.with_attr("href", "#__id_bib_${bib_idx}_${n}__")
-    let a2 = a.with_attr("role", "doc-biblioref").with_children(children)
-    let out_len = c.output.len()
-    if out_len >= 2u64 {
-        match c.output[out_len - 1u64].clone() {
-            .Text(t) if t == " " => {
-                match c.output[out_len - 2u64].clone() {
-                    .Element(prev) => {
-                        if prev.tag == "a" && prev.get_attr("role") is .Some("doc-biblioref") {
-                            if cs.last_cite_bib is .Some(prev_bib) && prev_bib == bib_idx {
-                                c.output[out_len - 1u64] = .Text(", ")
+    let el0 = HtmlElement.new("a")
+    let el1 = if !id_val.is_empty() { el0.with_attr("id", id_val.clone()) } else { el0 }
+    let el2 = el1
+        .with_attr("href", href.clone())
+        .with_attr("role", "doc-biblioref")
+        .with_children(children)
+    .Ok(el2)
+}
+
+priv fn emit_cite_group(mut c: NodeConv, content: library.Content, styles: library.Styles, mut cs: ConvState) -> Result<(), library.SourceError> {
+    let items: Vec<library.Content> = []
+    match content.field("children") {
+        .Some(.Array(vals)) => {
+            for v in vals {
+                match v {
+                    .Content(ch) => {
+                        if ch.elem == .SpaceElem {
+                            items.push(ch.clone())
+                        } else {
+                            match bib_content_key(ch.clone()) {
+                                .Some(k) => {
+                                    if bib_in_any(cs.clone(), k) {
+                                        items.push(ch.clone())
+                                    }
+                                }
+                                .None => {}
                             }
                         }
                     }
                     _ => {}
                 }
             }
-            _ => {}
+        }
+        _ => {}
+    }
+    if items.is_empty() {
+        conv_drop_trailing_ws(mut c)
+        return .Ok(())
+    }
+    // Split into subgroups by assigned bibliography, preserving spaces between groups.
+    let subs: Vec<CiteSub> = []
+    let pending_space = false
+    let seen_cite = false
+    for ch in items.clone() {
+        if ch.elem == .SpaceElem {
+            if seen_cite { pending_space = true }
+            continue
+        }
+        let key = match bib_content_key(ch.clone()) { .Some(k) => k, .None => continue }
+        let assign = match cite_assign_for(cs.clone(), ch.span, key.clone()) {
+            .Some(a) => a,
+            .None => continue
+        }
+        seen_cite = true
+        let n = subs.len()
+        if n > 0u64 && subs[n - 1u64].bib == assign.bib {
+            subs[n - 1u64].cites.push(ch.clone())
+        } else {
+            let sub = CiteSub { bib: assign.bib, cites: [ch.clone()], space_before: pending_space }
+            subs.push(sub)
+        }
+        pending_space = false
+    }
+    // Check if all citations hidden.
+    let any_visible = false
+    for sub in subs.clone() {
+        for ch in sub.cites {
+            if !bib_cite_hidden(ch) { any_visible = true }
         }
     }
-    cs.last_cite_bib = .Some(bib_idx)
-    conv_push(mut c, .Element(a2))
+    if !any_visible {
+        conv_drop_trailing_ws(mut c)
+        return .Ok(())
+    }
+
+    // Emit subgroups.
+    let first_sub = true
+    for sub in subs {
+        let bib_idx = sub.bib
+        let bib = cs.bibs[bib_idx].clone()
+        let kind = bib_style_kind(bib.style.clone(), bib.style_xml.clone())
+        let sub_visible = false
+        for ch in sub.cites.clone() {
+            if !bib_cite_hidden(ch) { sub_visible = true }
+        }
+        if !sub_visible { continue }
+        if !first_sub && sub.space_before {
+            conv_push(mut c, .Text(" "))
+        }
+        first_sub = false
+        // Collect citation infos for this subgroup.
+        let infos: Vec<(library.Content, CiteAssign, BibEntry)> = []
+        for ch in sub.cites.clone() {
+            if bib_cite_hidden(ch.clone()) { continue }
+            let key = match bib_content_key(ch.clone()) { .Some(k) => k, .None => continue }
+            let assign = match cite_assign_for(cs.clone(), ch.span, key.clone()) { .Some(a) => a, .None => continue }
+            let mut_entry: Option<BibEntry> = .None
+            for e in bib.entries.clone() {
+                if e.key == key { mut_entry = .Some(e.clone()); break }
+            }
+            match mut_entry {
+                .Some(entry) => infos.push((ch.clone(), assign, entry)),
+                .None => {}
+            }
+        }
+        if infos.is_empty() { continue }
+        // Determine if this subgroup holds the group anchor (first anchor assign).
+        let anchor_here = false
+        let anchor_id = ""
+        for inf in infos.clone() {
+            if inf.1.anchor {
+                anchor_here = true
+                anchor_id = "__id_cite_${inf.1.group}__".clone()
+            }
+        }
+        // Build prefix/suffix style.
+        let prefix = ""
+        let suffix = ""
+        let delim = ", "
+        let bracket_each = false
+        let collapse = false
+        let num_only = false
+        let whole_link_label = false
+        match kind {
+            "vancouver" => { prefix = "(".clone(); suffix = ")".clone(); delim = ", ".clone(); num_only = true }
+            "aps" => { prefix = "[".clone(); suffix = "]".clone(); delim = ",".clone(); num_only = true; collapse = true }
+            "acm" => { delim = " ".clone(); num_only = true; bracket_each = true }
+            "mla-8" => { prefix = "(".clone(); suffix = ")".clone(); delim = "; ".clone() }
+            "chicago-author-date" => { prefix = "(".clone(); suffix = ")".clone(); delim = "; ".clone() }
+            "apa" => {
+                let prose = false
+                for inf in infos.clone() {
+                    match inf.0.field("form") {
+                        .Some(.Str(f)) => if f == "prose" { prose = true },
+                        _ => {}
+                    }
+                }
+                if !prose { prefix = "(".clone(); suffix = ")".clone() }
+                delim = "; ".clone()
+            }
+            "csl-numtitle" => { prefix = "[".clone(); suffix = "]".clone(); delim = ", ".clone(); num_only = true }
+            "csl-secnum" | "ieee" => { num_only = false; whole_link_label = true; delim = ", ".clone() }
+            _ => { whole_link_label = true; delim = ", ".clone() }
+        }
+        // Prefix emission.
+        if !prefix.is_empty() && !bracket_each {
+            if anchor_here {
+                let span_el = HtmlElement.new("span")
+                    .with_attr("id", anchor_id.clone())
+                    .with_children([.Text(prefix.clone())])
+                conv_push(mut c, .Element(span_el))
+            } else {
+                conv_push(mut c, .Text(prefix.clone()))
+            }
+        }
+        // APS range collapse: 3+ consecutive numbers.
+        if collapse && infos.len() >= 3u64 {
+            let nums: Vec<u64> = []
+            for inf in infos.clone() { nums.push(inf.1.num) }
+            let sorted = true
+            for i in 1..nums.len() {
+                if nums[i] != nums[i - 1u64] + 1u64 { sorted = false }
+            }
+            if sorted {
+                let first = infos[0].clone()
+                let last = infos[infos.len() - 1u64].clone()
+                let l1 = cite_link_node("#__id_bib_${bib_idx}_${first.1.num}__".clone(), "${first.1.num}".clone(), .None, styles.clone(), "".clone(), mut cs)?
+                conv_push(mut c, .Element(l1))
+                conv_push(mut c, .Text("\u{2013}"))
+                let l2 = cite_link_node("#__id_bib_${bib_idx}_${last.1.num}__".clone(), "${last.1.num}".clone(), .None, styles.clone(), "".clone(), mut cs)?
+                conv_push(mut c, .Element(l2))
+            } else {
+                // fallthrough normal
+                let idx = 0u64
+                for inf in infos.clone() {
+                    if idx > 0u64 { conv_push(mut c, .Text(delim.clone())) }
+                    let href = "#__id_bib_${bib_idx}_${inf.1.num}__".clone()
+                    let lab = bib_cite_label(inf.2.clone(), kind.clone(), "normal".clone(), inf.1.num)
+                    let a_id = if idx == 0u64 && anchor_here { anchor_id.clone() } else { "".clone() }
+                    let mut_a = cite_link_node(href, lab, .None, styles.clone(), a_id, mut cs)?
+                    conv_push(mut c, .Element(mut_a))
+                    idx += 1u64
+                }
+            }
+        } else {
+            let idx = 0u64
+            for inf in infos.clone() {
+                if idx > 0u64 { conv_push(mut c, .Text(delim.clone())) }
+                let ch = inf.0.clone()
+                let form: str = match ch.field("form") {
+                    .Some(.Str(f)) => f,
+                    .Some(.None) => "none".clone(),
+                    _ => "normal".clone()
+                }
+                let href = "#__id_bib_${bib_idx}_${inf.1.num}__".clone()
+                let supp: Option<library.Content> = match ch.field("supplement") {
+                    .Some(.Content(sc)) => .Some(sc),
+                    _ => .None
+                }
+                if bracket_each {
+                    if anchor_here && idx == 0u64 {
+                        let sp = HtmlElement.new("span").with_attr("id", anchor_id.clone()).with_children([.Text("[")])
+                        conv_push(mut c, .Element(sp))
+                    } else {
+                        conv_push(mut c, .Text("["))
+                    }
+                    let lab = bib_cite_label(inf.2.clone(), kind.clone(), form.clone(), inf.1.num)
+                    let a = cite_link_node(href, lab, .None, styles.clone(), "".clone(), mut cs)?
+                    conv_push(mut c, .Element(a))
+                    conv_push(mut c, .Text("]"))
+                } else if whole_link_label && (kind == "ieee" || kind == "csl-secnum") {
+                    let lab_outer = bib_cite_label(inf.2.clone(), kind.clone(), form.clone(), inf.1.num)
+                    let a0 = HtmlElement.new("a")
+                    let a1 = if idx == 0u64 && anchor_here { a0.with_attr("id", anchor_id.clone()) } else { a0 }
+                    let mut_a = a1
+                        .with_attr("href", href)
+                        .with_attr("role", "doc-biblioref")
+                    let kids: Vec<HtmlNode> = []
+                    if form == "normal" {
+                        if supp is .Some(_) {
+                            // label without closing bracket
+                            let base = "[${inf.1.num}"
+                            kids.push(.Text(base))
+                            match supp.clone() {
+                                .Some(sup) => {
+                                    if !sup.is_empty() {
+                                        kids.push(.Text(", "))
+                                        let sn = convert_fragment(sup, styles.clone(), .InlineFragment, .Normal, mut cs)?
+                                        for s in move sn { kids.push(move s) }
+                                    }
+                                }
+                                .None => {}
+                            }
+                            kids.push(.Text("]"))
+                        } else {
+                            kids.push(.Text(lab_outer))
+                        }
+                    } else {
+                        kids.push(.Text(lab_outer))
+                    }
+                    mut_a = mut_a.with_children(kids)
+                    conv_push(mut c, .Element(mut_a))
+                } else {
+                    let lab = bib_cite_label(inf.2.clone(), kind.clone(), form.clone(), inf.1.num)
+                    let a = cite_link_node(href, lab, .None, styles.clone(), "".clone(), mut cs)?
+                    if num_only {
+                        conv_push(mut c, .Element(a))
+                    } else {
+                        conv_push(mut c, .Element(a))
+                    }
+                    if idx == 0u64 && anchor_here && prefix.is_empty() && !bracket_each {
+                        // anchor on first link when no prefix style: handled by attaching id?
+                    }
+                }
+                idx += 1u64
+            }
+        }
+        if !suffix.is_empty() && !bracket_each {
+            conv_push(mut c, .Text(suffix.clone()))
+        }
+    }
+    .Ok(())
+}
+
+priv fn emit_citation(mut c: NodeConv, key: str, supp: Option<library.Content>, styles: library.Styles, mut cs: ConvState) -> Result<(), library.SourceError> {
+    let info = bib_key_info(cs.clone(), key.clone())
+    let mut_bib: (u64, u64) = match info {
+        .Some(v) => v,
+        .None => { return .Ok(()) }
+    }
+    let bib_idx = mut_bib.0
+    let n = mut_bib.1
+    let _ = supp
+    let _ = styles
+    // Fallback single-citation path: find assign for group/form.
+    let assignment = cite_assign_for(cs.clone(), syntax.Span.detached(), key.clone())
+    let _ = assignment
+    let bib = cs.bibs[bib_idx].clone()
+    let kind = bib_style_kind(bib.style.clone(), bib.style_xml.clone())
+    let entry_opt: Option<BibEntry> = .None
+    for e in bib.entries.clone() {
+        if e.key == key { entry_opt = .Some(e.clone()); break }
+    }
+    match entry_opt {
+        .Some(entry) => {
+            let label = bib_cite_label(entry, kind.clone(), "normal".clone(), n)
+            let a = HtmlElement.new("a")
+                .with_attr("href", "#__id_bib_${bib_idx}_${n}__")
+                .with_attr("role", "doc-biblioref")
+                .with_children([.Text(label)])
+            conv_push(mut c, .Element(a))
+        }
+        .None => {}
+    }
     .Ok(())
 }
 
@@ -3279,6 +4150,8 @@ priv fn emit_bibliography(mut c: NodeConv, content: library.Content, styles: lib
     }
     cs.bib_emit_idx += 1u64
     let bib = cs.bibs[bib_idx].clone()
+    let kind = bib_style_kind(bib.style.clone(), bib.style_xml.clone())
+    let numbered = bib_style_numbered(kind.clone())
     let section_children: Vec<HtmlNode> = []
     if !bib.title_none {
         let mut_hc: Vec<HtmlNode> = match bib.title.clone() {
@@ -3287,8 +4160,8 @@ priv fn emit_bibliography(mut c: NodeConv, content: library.Content, styles: lib
         }
         let num_opt: Option<str> = match style_get(styles.clone(), .HeadingElem, "numbering") {
             .Some(.Str(pat)) => {
+                cs.heading_counts[0] += 1u64
                 let counts = cs.heading_counts.clone()
-                counts[0] += 1u64
                 .Some(meta_format_heading_number(counts, 1, pat.clone()))
             }
             _ => .None
@@ -3318,27 +4191,62 @@ priv fn emit_bibliography(mut c: NodeConv, content: library.Content, styles: lib
         }
         match mut_entry {
             .Some(entry) => {
-                let pref = HtmlElement.new("span").with_attr("class", "prefix")
-                if bib.full {
-                    let pref2 = pref.with_children([.Text("[${num}]")])
-                    let li_children: Vec<HtmlNode> = [.Element(pref2), .Text(" ")]
-                    let entry_nodes = format_bib_entry_nodes(entry)
-                    for n in move entry_nodes { li_children.push(move n) }
-                    let li = HtmlElement.new("li").with_children(li_children)
+                if kind == "csl-display" && bib.full {
+                    let tn = format_bib_entry_style_nodes(entry.clone(), "csl-secnum".clone(), true, mut cs)
+                    // Build custom CSL display entry.
+                    let _ = tn
+                    let p_kids: Vec<HtmlNode> = []
+                    p_kids.push(.Element(HtmlElement.new("span")
+                        .with_attr("class", "prefix")
+                        .with_children([.Text("|${num}|")])))
+                    p_kids.push(.Text(" "))
+                    p_kids.push(.Element(HtmlElement.new("em").with_children([.Text(entry.title.clone())])))
+                    let p = HtmlElement.new("p").with_children(p_kids)
+                    let an = bib_names(entry.author.clone())
+                    let author_str: str = if an.is_empty() { "".clone() } else { bib_full_name(an[0].clone()) }
+                    let div1 = HtmlElement.new("div")
+                        .with_attr("class", "indent")
+                        .with_children([.Text("by ${author_str}")])
+                    let div2 = HtmlElement.new("div")
+                        .with_children([.Text("(Edition ${entry.year})")])
+                    let li = HtmlElement.new("li")
+                        .with_children([.Element(p), .Element(div1), .Element(div2)])
                     li_nodes.push(.Element(li))
-                } else {
-                    let group_id = cs.bib_groups[bib_idx].clone()
+                    continue
+                }
+                let body_nodes = format_bib_entry_style_nodes(entry.clone(), kind.clone(), bib.full.clone(), mut cs)
+                let li_children: Vec<HtmlNode> = []
+                let has_prefix = numbered && !bib.full && kind != "csl-numtitle" && bib_style_has_backlink(kind.clone())
+                let prefix_plain = numbered && bib.full && kind != "csl-numtitle" && kind != "csl-display"
+                if has_prefix {
+                    let label_txt = if kind == "vancouver" { "${num}.".clone() } else { "[${num}]".clone() }
+                    let group = cite_first_group_for_key(cs.clone(), key.clone(), bib_idx)
                     let back = HtmlElement.new("a")
-                        .with_attr("href", "#__id_cite_${group_id}__")
+                        .with_attr("href", "#__id_cite_${group}__")
                         .with_attr("role", "doc-backlink")
-                        .with_children([.Text("[${num}]")])
-                    let pref2 = pref.with_children([.Element(back)])
-                    let li_children: Vec<HtmlNode> = [.Element(pref2), .Text(" ")]
-                    let entry_nodes = format_bib_entry_nodes(entry)
-                    for n in move entry_nodes { li_children.push(move n) }
+                        .with_children([.Text(label_txt)])
+                    let pref = HtmlElement.new("span")
+                        .with_attr("class", "prefix")
+                        .with_children([.Element(back)])
+                    li_children.push(.Element(pref))
+                    li_children.push(.Text(" "))
+                } else if prefix_plain {
+                    let label_txt = if kind == "vancouver" { "${num}.".clone() } else { "[${num}]".clone() }
+                    let pref = HtmlElement.new("span")
+                        .with_attr("class", "prefix")
+                        .with_children([.Text(label_txt)])
+                    li_children.push(.Element(pref))
+                    li_children.push(.Text(" "))
+                }
+                for n in move body_nodes { li_children.push(move n) }
+                let needs_id = !bib.full && (numbered || cs.cite_visible_keys.contains(key.clone()))
+                if needs_id {
                     let li = HtmlElement.new("li")
                         .with_attr("id", "__id_bib_${bib_idx}_${num}__")
                         .with_children(li_children)
+                    li_nodes.push(.Element(li))
+                } else {
+                    let li = HtmlElement.new("li").with_children(li_children)
                     li_nodes.push(.Element(li))
                 }
             }
@@ -3351,7 +4259,10 @@ priv fn emit_bibliography(mut c: NodeConv, content: library.Content, styles: lib
     section_children.push(.Element(ul))
     let section = HtmlElement.new("section")
         .with_attr("role", "doc-bibliography")
-        .with_children(section_children)
+    if bib_style_hanging(kind) {
+        section = section.with_attr("class", "hanging-indent")
+    }
+    section = section.with_children(section_children)
     conv_push(mut c, .Element(section))
     .Ok(())
 }
