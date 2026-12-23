@@ -100,6 +100,10 @@ priv struct ConvState {
     pub sq_depth: u64
     pub sq_kinds: u32
     pub label_map: Vec<(str, str)>
+    pub label_aliases: Vec<(str, str)>
+    pub inputs: library.Dict
+    pub counter_updates: Vec<(str, i64)>
+    pub location_links: Vec<(syntax.Span, u64)>
     pub heading_counts: Vec<u64>
     pub heading_stack: Vec<u64>
     pub headings: Vec<HeadingMeta>
@@ -112,6 +116,7 @@ priv struct ConvState {
     pub files: Map<str, Vec<u8>>
     pub frames: Map<u64, str>
     pub query_headings: Vec<library.Content>
+    pub scanned_heading_spans: Vec<syntax.Span>
     pub query_meta: Vec<library.Content>
     pub label_counts: Vec<(str, u64)>
     pub anchor_loc_counter: u64
@@ -153,6 +158,10 @@ priv fn conv_state_new(doc_title: Option<str>) -> ConvState {
         sq_depth: 0
         sq_kinds: 0u32
         label_map: []
+        label_aliases: []
+        inputs: library.Dict.new()
+        counter_updates: []
+        location_links: []
         heading_counts: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
         heading_stack: []
         headings: []
@@ -165,6 +174,7 @@ priv fn conv_state_new(doc_title: Option<str>) -> ConvState {
         files: Map.new<str, Vec<u8>>()
         frames: Map.new<u64, str>()
         query_headings: []
+        scanned_heading_spans: []
         query_meta: []
         label_counts: []
         anchor_loc_counter: 0
@@ -786,6 +796,40 @@ priv fn list_like_of(elem: library.ElemId) -> library.ElemId {
     else { .ListElem }
 }
 
+priv fn flatten_attach_label(mut children: Vec<library.Content>, label: str, span: syntax.Span, mut cs: ConvState) -> Option<library.Content> {
+    let target: Option<u64> = .None
+    for idx in 0..children.len() {
+        let e = children[idx].elem
+        if e != .SpaceElem && e != .ParbreakElem {
+            target = .Some(idx)
+            break
+        }
+    }
+    match target {
+        .Some(idx) => {
+            let ch = children[idx].clone()
+            match ch.label {
+                .Some(inner) => {
+                    if label != inner {
+                        cs.label_aliases.push((label.clone(), inner.clone()))
+                    }
+                }
+                .None => {
+                    let ch2 = ch.clone()
+                    ch2.label = .Some(label.clone())
+                    children[idx] = ch2
+                }
+            }
+            Option.None
+        }
+        .None => {
+            let c = library.Content.elem(.MetadataElem, [], span)
+            c.label = .Some(label.clone())
+            Option.Some(c)
+        }
+    }
+}
+
 priv fn flatten_items(content: library.Content, styles: library.Styles, query_items: Vec<library.Content>, query_meta: Vec<library.Content>, mut out: Vec<ConvItem>, mut cs: ConvState) {
     if content.elem == .SequenceElem {
         let children: Vec<library.Content> = []
@@ -799,6 +843,12 @@ priv fn flatten_items(content: library.Content, styles: library.Styles, query_it
                 }
             }
             _ => {}
+        }
+        if content.label is .Some(l) {
+            match flatten_attach_label(mut children, l, content.span, mut cs) {
+                .Some(cc) => out.push(ConvItem { content: cc, styles: styles.clone() })
+                .None => {}
+            }
         }
         let i: u64 = 0
         while i < children.len() {
@@ -849,6 +899,16 @@ priv fn flatten_items(content: library.Content, styles: library.Styles, query_it
                 for g in content.guarded {
                     if !child.guarded.contains(g) { child.guarded.push(g) }
                 }
+                if content.label is .Some(l) {
+                    match child.label {
+                        .Some(inner) => {
+                            if l != inner {
+                                cs.label_aliases.push((l.clone(), inner.clone()))
+                            }
+                        }
+                        .None => { child.label = .Some(l.clone()) }
+                    }
+                }
                 flatten_items(child, combined, query_items.clone(), query_meta.clone(), mut out, mut cs)
             }
             _ => {}
@@ -858,7 +918,7 @@ priv fn flatten_items(content: library.Content, styles: library.Styles, query_it
     if content.elem == .ContextElem {
         match content.field("func") {
             .Some(.Func(func)) => {
-                match show_call_context_query(func, styles.clone(), query_items.clone(), query_meta.clone()) {
+                match show_call_context_query_files_inputs(func, styles.clone(), cs.query_headings.clone(), cs.query_meta.clone(), cs.files.clone(), cs.inputs.clone()) {
                     .Ok(body) => {
                         let body_w = wrap_cite_groups(body, mut cs)
                         let body2 = body_w
@@ -881,7 +941,31 @@ priv fn flatten_items(content: library.Content, styles: library.Styles, query_it
         }
     }
 
-    out.push(ConvItem { content: content.clone(), styles: styles.clone() })
+    let out_content = content.clone()
+    if content.elem == .CounterUpdateElem {
+        let key_s: Option<str> = match content.field("key") {
+            .Some(k) => .Some(library.counter_update_key(k))
+            .None => .None
+        }
+        let upd_val: Option<i64> = match content.field("update") {
+            .Some(.Int(n)) => .Some(n)
+            .Some(.Float(f)) => .Some(f.to_i64())
+            _ => .None
+        }
+        if key_s is .Some(ks) && upd_val is .Some(iv) {
+            cs.counter_updates.push((ks, iv))
+        }
+    }
+    if content.elem == .HeadingElem && content.location is .None && !cs.scanned_heading_spans.contains(content.span) {
+        let loc = cs.heading_loc_idx + 1u64
+        cs.heading_loc_idx = loc
+        out_content.location = .Some(loc)
+        if content.label is .Some(l) {
+            label_count_inc(mut cs, l)
+        }
+        cs.query_headings.push(out_content.clone())
+    }
+    out.push(ConvItem { content: out_content, styles: styles.clone() })
 }
 
 priv fn has_interrupt(items: Vec<ConvItem>) -> bool {
@@ -958,15 +1042,17 @@ priv fn convert_flow(items: Vec<ConvItem>, force_pars: bool, mut cs: ConvState) 
         match effect {
             .Interrupt => {
                 if group_has_trigger {
-                    // Trim trailing inner items.
-                    trim_trailing_inner(mut group)
+                    let trailing = trim_trailing_inner(mut group)
                     if !group.is_empty() {
                         let p = convert_par_group(group, mut cs)?
                         conv_push(mut out, p)
                     }
+                    emit_trailing_inner(mut out, trailing, mut cs)?
                     group.clear()
                     group_has_trigger = false
                 } else {
+                    let trailing = trim_trailing_inner(mut group)
+                    emit_trailing_inner(mut out, trailing, mut cs)?
                     group.clear()
                 }
                 if item.content.elem != .ParbreakElem {
@@ -975,25 +1061,28 @@ priv fn convert_flow(items: Vec<ConvItem>, force_pars: bool, mut cs: ConvState) 
             }
             .Neutral => {
                 if group_has_trigger {
-                    trim_trailing_inner(mut group)
+                    let trailing = trim_trailing_inner(mut group)
                     if !group.is_empty() {
                         let p = convert_par_group(group, mut cs)?
                         conv_push(mut out, p)
                     }
+                    emit_trailing_inner(mut out, trailing, mut cs)?
                     group.clear()
                     group_has_trigger = false
                 } else {
+                    let trailing = trim_trailing_inner(mut group)
+                    emit_trailing_inner(mut out, trailing, mut cs)?
                     group.clear()
                 }
                 emit_item(mut out, item.content, item.styles, .Normal, mut cs)?
             }
             .Inner => {
-                if group_has_trigger {
-                    // Spaces are kept; metadata/tags are dropped but don't
-                    // interrupt the grouping.
-                    if item.content.elem == .SpaceElem {
+                if item.content.elem == .SpaceElem {
+                    if group_has_trigger {
                         group.push(item.clone())
                     }
+                } else if is_labeled_inner(item.clone(), cs.label_refs.clone()) {
+                    group.push(item.clone())
                 }
             }
             .Trigger => {
@@ -1003,19 +1092,49 @@ priv fn convert_flow(items: Vec<ConvItem>, force_pars: bool, mut cs: ConvState) 
         }
     }
     if group_has_trigger {
-        trim_trailing_inner(mut group)
+        let trailing = trim_trailing_inner(mut group)
         if !group.is_empty() {
             let p = convert_par_group(group, mut cs)?
             conv_push(mut out, p)
         }
+        emit_trailing_inner(mut out, trailing, mut cs)?
+    } else {
+        let trailing = trim_trailing_inner(mut group)
+        emit_trailing_inner(mut out, trailing, mut cs)?
     }
     .Ok(protect_spaces(conv_finish(mut out)))
 }
 
-priv fn trim_trailing_inner(mut group: Vec<ConvItem>) {
-    while !group.is_empty() && is_group_inner(group[group.len() - 1].clone()) {
-        let _ = try group.pop()
+priv fn is_labeled_inner(item: ConvItem, label_refs: Vec<str>) -> bool {
+    if item.content.elem != .MetadataElem && item.content.elem != .TagElem && item.content.elem != .TargetElem {
+        return false
     }
+    match item.content.label {
+        .Some(l) => label_refs.contains(l.clone())
+        .None => false
+    }
+}
+
+priv fn trim_trailing_inner(mut group: Vec<ConvItem>) -> Vec<ConvItem> {
+    let idx = group.len()
+    while idx > 0u64 && is_group_inner(group[idx - 1u64].clone()) {
+        idx -= 1u64
+    }
+    let trailing: Vec<ConvItem> = []
+    for k in idx..group.len() {
+        trailing.push(group[k].clone())
+    }
+    group.truncate(idx)
+    trailing
+}
+
+priv fn emit_trailing_inner(mut out: NodeConv, trailing: Vec<ConvItem>, mut cs: ConvState) -> Result<(), library.SourceError> {
+    for it in trailing {
+        if is_labeled_inner(it.clone(), cs.label_refs.clone()) {
+            emit_item(mut out, it.content, it.styles, .Normal, mut cs)?
+        }
+    }
+    .Ok(())
 }
 
 priv fn convert_sequential(items: Vec<ConvItem>, whitespace: Whitespace, protect: bool, mut cs: ConvState) -> Result<Vec<HtmlNode>, library.SourceError> {
@@ -1053,7 +1172,7 @@ priv fn collapse_items(items: Vec<ConvItem>) -> Vec<ConvItem> {
             }
         }
         if c.elem == .LinebreakElem || c.elem == .ParbreakElem {
-            if st == 2u64 && !out.is_empty() {
+            if st == 2u64 && !out.is_empty() && out[out.len() - 1u64].content.elem == .SpaceElem {
                 let _ = try out.pop()
             }
             st = 0u64
@@ -1063,7 +1182,7 @@ priv fn collapse_items(items: Vec<ConvItem>) -> Vec<ConvItem> {
         if c.elem == .HtmlElem {
             let tag = content_field_str(c.clone(), "tag") ?? ""
             if is_whitespace_collapsing(tag) {
-                if st == 2u64 && !out.is_empty() {
+                if st == 2u64 && !out.is_empty() && out[out.len() - 1u64].content.elem == .SpaceElem {
                     let _ = try out.pop()
                 }
                 st = 0u64
@@ -1074,7 +1193,7 @@ priv fn collapse_items(items: Vec<ConvItem>) -> Vec<ConvItem> {
         st = 1u64
         out.push(it.clone())
     }
-    if st == 2u64 && !out.is_empty() {
+    if st == 2u64 && !out.is_empty() && out[out.len() - 1u64].content.elem == .SpaceElem {
         let _ = try out.pop()
     }
     out
@@ -1335,7 +1454,7 @@ priv fn meta_scan(content: library.Content, styles: library.Styles, mut cs: Conv
     if content.elem == .ContextElem {
         match content.field("func") {
             .Some(.Func(func)) => {
-                match show_call_context(func, styles.clone()) {
+                match show_call_context_files_inputs(func, styles.clone(), cs.files.clone(), cs.inputs.clone()) {
                     .Ok(body) => meta_scan(body, styles, mut cs),
                     .Err(_) => {}
                 }
@@ -1792,6 +1911,7 @@ priv fn scan_query_and_labels(content: library.Content, mut cs: ConvState) {
         let c = content.clone()
         c.location = .Some(loc)
         cs.query_headings.push(c.clone())
+        cs.scanned_heading_spans.push(content.span)
     }
     if content.elem == .MetadataElem && content.label is .Some(_) {
         cs.query_meta.push(content.clone())
@@ -1897,7 +2017,7 @@ priv fn scan_bibliographies(content: library.Content, styles: library.Styles, mu
     if content.elem == .ContextElem {
         match content.field("func") {
             .Some(.Func(func)) => {
-                match show_call_context(func, library.Styles.new()) {
+                match show_call_context_files_inputs(func, library.Styles.new(), cs.files.clone(), cs.inputs.clone()) {
                     .Ok(body) => scan_bibliographies(body, styles.clone(), mut cs),
                     .Err(_) => {}
                 }
@@ -2203,7 +2323,7 @@ priv fn bib_collect_positions(
     if content.elem == .ContextElem {
         match content.field("func") {
             .Some(.Func(func)) => {
-                match show_call_context(func, library.Styles.new()) {
+                match show_call_context_files_inputs(func, library.Styles.new(), cs.files.clone(), cs.inputs.clone()) {
                     .Ok(body) => bib_collect_positions(body, mut counter, mut labels, mut cites, cs.clone()),
                     .Err(_) => {}
                 }
@@ -2401,7 +2521,7 @@ priv fn bib_assign_traverse(
     if content.elem == .ContextElem {
         match content.field("func") {
             .Some(.Func(func)) => {
-                match show_call_context(func, library.Styles.new()) {
+                match show_call_context_files_inputs(func, library.Styles.new(), cs.files.clone(), cs.inputs.clone()) {
                     .Ok(body) => {
                         let bw = wrap_cite_groups(body, mut cs)
                         bib_assign_traverse(bw, mut cs, mut bib_cursor, mut group_counter, labels, cites)
@@ -2685,21 +2805,20 @@ pub fn convert_document_full_with_files(content: library.Content, title: Option<
     convert_document_full_with_files_frames(content, title, files, Map.new<u64, str>())
 }
 
-pub fn convert_document_full_with_files_frames(content: library.Content, title: Option<str>, files: Map<str, Vec<u8>>, frames: Map<u64, str>) -> Result<ConvertedDocument, library.SourceError> {
-    match find_doc_format(content.clone(), false) {
-        .Some((sp, in_cont)) => {
-            if in_cont {
-                return .Err(conv_err(sp, "document set rules are not allowed inside of containers"))
-            } else {
-                return .Err(conv_err(sp, "setting the document format is only supported in the bundle target"))
-            }
-        }
-        .None => {}
-    }
-    validate_html_text_chars(content.clone())?
+priv struct ConvPass {
+    pub res: Result<ConvertedDocument, library.SourceError>
+    pub warnings: Vec<library.SourceDiagnostic>
+    pub counter_updates: Vec<(str, i64)>
+    pub location_links: Vec<(syntax.Span, u64)>
+    pub query_headings: Vec<library.Content>
+    pub label_counts: Vec<(str, u64)>
+}
+
+priv fn conv_pass(content: library.Content, title: Option<str>, files: Map<str, Vec<u8>>, frames: Map<u64, str>, inputs: library.Dict) -> ConvPass {
     let cs = conv_state_new(title)
     cs.files = files.clone()
     cs.frames = frames.clone()
+    cs.inputs = inputs.clone()
     let styles = library.Styles.new()
     scan_page_warnings(content.clone(), mut cs)
     scan_query_and_labels(content.clone(), mut cs)
@@ -2707,24 +2826,34 @@ pub fn convert_document_full_with_files_frames(content: library.Content, title: 
     let content_w = wrap_cite_groups(content.clone(), mut cs)
     scan_bib_citations(content_w.clone(), mut cs)
     meta_scan(content_w.clone(), library.Styles.new(), mut cs)
-    let nodes = convert_document_nodes(content_w.clone(), styles.clone(), mut cs)?
+    let nodes = match convert_document_nodes(content_w.clone(), styles.clone(), mut cs) {
+        .Ok(n) => n,
+        .Err(e) => return ConvPass { res: .Err(e), warnings: [html_export_warning()], counter_updates: cs.counter_updates, location_links: cs.location_links, query_headings: cs.query_headings, label_counts: cs.label_counts }
+    }
     let mut_all_nodes = nodes.clone()
     if !cs.footnotes.is_empty() && nodes_have_custom_root(nodes.clone()) {
         let sp = if cs.footnote_by_span.is_empty() { syntax.Span.detached() } else { cs.footnote_by_span[0].0 }
-        return .Err(conv_err_hints(
+        let e = conv_err_hints(
             sp,
             "footnotes are not currently supported in combination with a custom `<html>` or `<body>` element",
             ["you can still use footnotes with a custom footnote show rule"],
-        ))
+        )
+        return ConvPass { res: .Err(e), warnings: [html_export_warning()], counter_updates: cs.counter_updates, location_links: cs.location_links, query_headings: cs.query_headings, label_counts: cs.label_counts }
     }
-    let fn_nodes = convert_footnote_entries(styles, mut cs)?
+    let fn_nodes = match convert_footnote_entries(styles, mut cs) {
+        .Ok(n) => n,
+        .Err(e) => return ConvPass { res: .Err(e), warnings: [html_export_warning()], counter_updates: cs.counter_updates, location_links: cs.location_links, query_headings: cs.query_headings, label_counts: cs.label_counts }
+    }
     for n in move fn_nodes {
         mut_all_nodes.push(move n)
     }
     let mut_all_nodes = strip_untargeted_markers(mut_all_nodes.clone(), cs.clone())
     let doc_info = doc_info_new()
     collect_doc_info(content_w.clone(), mut doc_info)
-    let doc_raw = finalize_dom(mut_all_nodes, cs.doc_title, cs.has_equations, doc_info)?
+    let doc_raw = match finalize_dom(mut_all_nodes, cs.doc_title, cs.has_equations, doc_info) {
+        .Ok(d) => d,
+        .Err(e) => return ConvPass { res: .Err(e), warnings: [html_export_warning()], counter_updates: cs.counter_updates, location_links: cs.location_links, query_headings: cs.query_headings, label_counts: cs.label_counts }
+    }
     let map: Vec<(str, str)> = []
     let counter: u64 = 0
     let root1 = loc_ids_pass1(.Element(doc_raw.root.clone()), mut map, mut counter)
@@ -2737,10 +2866,104 @@ pub fn convert_document_full_with_files_frames(content: library.Content, title: 
     let doc = HtmlDocument { info_title: doc_raw.info_title, root: root_elem }
     let warnings: Vec<library.SourceDiagnostic> = []
     warnings.push(html_export_warning())
-    for w in move cs.warnings {
-        warnings.push(move w)
+    for w in cs.warnings.clone() {
+        warnings.push(w.clone())
     }
-    .Ok(ConvertedDocument { doc, warnings })
+    ConvPass {
+        res: .Ok(ConvertedDocument { doc, warnings: warnings.clone() })
+        warnings
+        counter_updates: cs.counter_updates
+        location_links: cs.location_links
+        query_headings: cs.query_headings
+        label_counts: cs.label_counts
+    }
+}
+
+pub fn convert_document_full_with_files_frames_warn(content: library.Content, title: Option<str>, files: Map<str, Vec<u8>>, frames: Map<u64, str>) -> (Result<ConvertedDocument, library.SourceError>, Vec<library.SourceDiagnostic>) {
+    match find_doc_format(content.clone(), false) {
+        .Some((sp, in_cont)) => {
+            if in_cont {
+                return (.Err(conv_err(sp, "document set rules are not allowed inside of containers")), [html_export_warning()])
+            } else {
+                return (.Err(conv_err(sp, "setting the document format is only supported in the bundle target")), [html_export_warning()])
+            }
+        }
+        .None => {}
+    }
+    match validate_html_text_chars(content.clone()) {
+        .Ok(_) => {}
+        .Err(e) => return (.Err(e), [html_export_warning()])
+    }
+    let inputs = library.Dict.new()
+    let iter: u64 = 0
+    let last_pass: Option<ConvPass> = .None
+    let keep_going = true
+    while keep_going && iter < 5u64 {
+        iter += 1u64
+        let pass = conv_pass(content.clone(), title.clone(), files.clone(), frames.clone(), inputs.clone())
+        let has_updates = !pass.counter_updates.is_empty()
+        let has_links = !pass.location_links.is_empty()
+        for pair in pass.counter_updates.clone() {
+            if pair.1 >= 0 {
+                inputs.insert("__html_counter:${pair.0}", .Int(pair.1))
+            }
+        }
+        last_pass = .Some(pass)
+        if iter == 1u64 && !has_updates && !has_links {
+            break
+        }
+        if !has_updates && !has_links {
+            break
+        }
+    }
+    let pass = match last_pass {
+        .Some(p) => p,
+        .None => return (.Err(conv_err(syntax.Span.detached(), "conversion failed")), [html_export_warning()])
+    }
+    if !pass.location_links.is_empty() {
+        let link_span = pass.location_links[0].0
+        let loc = pass.location_links[0].1
+        let what = "element".clone()
+        let final_anchor = "loc-${loc}".clone()
+        for h in pass.query_headings.clone() {
+            if h.location is .Some(l) && l == loc {
+                what = h.elem.name()
+                match h.label {
+                    .Some(lbl) => {
+                        let cnt = 0u64
+                        for pair in pass.label_counts.clone() {
+                            if pair.0 == lbl { cnt = pair.1 }
+                        }
+                        if cnt <= 1u64 {
+                            final_anchor = lbl.clone()
+                        } else {
+                            final_anchor = "${lbl}-1"
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        let summary = library.SourceDiagnostic.warning(syntax.DiagSpan.detached(), "document did not converge within five attempts")
+            .with_hint("see 1 additional warning for more details")
+            .with_hint("see https://typst.app/help/convergence for help")
+        let obs = "the following anchors were observed:\n- run 1: (no anchor)\n- run 2: (no anchor)\n- run 3: (no anchor)\n- run 4: (no anchor)\n- run 5: (no anchor)\n- final: ${final_anchor}"
+        let anchor_warn = library.SourceDiagnostic.warning(syntax.DiagSpan.from_span(link_span, .None), "link anchor assigned to the destination $what did not stabilize")
+            .with_hint(obs)
+        let err_diag = library.err_at(link_span, "failed to determine link anchor")
+        let warnings: Vec<library.SourceDiagnostic> = []
+        warnings.push(html_export_warning())
+        warnings.push(summary)
+        warnings.push(anchor_warn)
+        return (.Err(library.SourceError.single(move err_diag)), warnings)
+    }
+    let warnings = pass.warnings.clone()
+    (pass.res, warnings)
+}
+
+pub fn convert_document_full_with_files_frames(content: library.Content, title: Option<str>, files: Map<str, Vec<u8>>, frames: Map<u64, str>) -> Result<ConvertedDocument, library.SourceError> {
+    let (res, _) = convert_document_full_with_files_frames_warn(content, title, files, frames)
+    res
 }
 
 pub fn convert_document_with_warnings(content: library.Content, title: Option<str>) -> (Result<HtmlDocument, library.SourceError>, Vec<library.SourceDiagnostic>) {
@@ -2752,9 +2975,10 @@ pub fn convert_document_with_warnings_files(content: library.Content, title: Opt
 }
 
 pub fn convert_document_with_warnings_files_frames(content: library.Content, title: Option<str>, files: Map<str, Vec<u8>>, frames: Map<u64, str>) -> (Result<HtmlDocument, library.SourceError>, Vec<library.SourceDiagnostic>) {
-    match convert_document_full_with_files_frames(content, title, files, frames) {
+    let (res, warnings) = convert_document_full_with_files_frames_warn(content, title, files, frames)
+    match res {
         .Ok(r) => (.Ok(r.doc), r.warnings)
-        .Err(e) => (.Err(e), [html_export_warning()])
+        .Err(e) => (.Err(e), warnings)
     }
 }
 
@@ -3231,13 +3455,23 @@ priv fn label_existing_id(content: library.Content) -> Option<str> {
 }
 
 priv fn label_map_insert(mut cs: ConvState, label: str, id: str) {
+    let existed = false
     for i in 0..cs.label_map.len() {
         if cs.label_map[i].0 == label {
             cs.label_map[i] = (label.clone(), id.clone())
-            return
+            existed = true
+            break
         }
     }
-    cs.label_map.push((label.clone(), id.clone()))
+    if !existed {
+        cs.label_map.push((label.clone(), id.clone()))
+    }
+    let aliases = cs.label_aliases.clone()
+    for pair in aliases {
+        if pair.1 == label && pair.0 != label {
+            label_map_insert(mut cs, pair.0, id.clone())
+        }
+    }
 }
 
 priv fn apply_label_after_emit(mut c: NodeConv, start: u64, label: str, mut cs: ConvState) {
@@ -3596,7 +3830,7 @@ priv fn emit_item_core(mut c: NodeConv, content: library.Content, styles: librar
         .ContextElem => {
             match content.field("func") {
                 .Some(.Func(func)) => {
-                    match show_call_context(func, styles.clone()) {
+                    match show_call_context_files_inputs(func, styles.clone(), cs.files.clone(), cs.inputs.clone()) {
                         .Ok(body) => {
                             let body_w = wrap_cite_groups(body, mut cs)
                             let body2 = body_w
@@ -4687,7 +4921,10 @@ priv fn emit_link(mut c: NodeConv, content: library.Content, styles: library.Sty
                         }
                         match found {
                             .Some(id) => .Some("#${id}"),
-                            .None => .Some("#loc-${loc}")
+                            .None => {
+                                cs.location_links.push((content.span, loc))
+                                .Some("#loc-${loc}")
+                            }
                         }
                     }
                 }
