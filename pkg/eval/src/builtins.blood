@@ -70,8 +70,34 @@ pub fn dispatch_native(
         .Fn_State_update => return builtin_state_update(mut args, span)
         .Fn_State_get | .Fn_State_at | .Fn_State_final_ => return builtin_requires_context(span)
         .Fn_Layout_layout => return builtin_layout_func(mut args, span)
+        .Fn_Array_pop => return builtin_array_pop_standalone(mut args, span)
+        .Fn_PolygonElem_regular => return builtin_polygon_regular(mut args, span)
+        .Fn_PdfFormat_header_cell => return builtin_pdf_header_cell(mut args, span)
+        .Fn_PdfFormat_data_cell => return builtin_pdf_data_cell(mut args, span)
+        .Fn_PdfFormat_table_summary => return builtin_pdf_table_summary(mut args, span)
+        .Fn_Dict_construct => {
+            let a = match expect_arg(mut args, "value") {
+                .Ok(x) => x
+                .Err(e) => return .Err(e)
+            }
+            match finish_args(args) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+            match a {
+                .Module(m) => {
+                    let d = library.Dict.new()
+                    for pair in m.view().scope.entries {
+                        if pair.1.is_enabled(vm.world.features.clone()) {
+                            d.insert(pair.0.clone(), pair.1.value.clone())
+                        }
+                    }
+                    return .Ok(.Dict(d))
+                }
+                other => return .Err(hinted_err_at(span, expected_type_err("module", other)))
+            }
+        }
         .Fn_Args_filter => return builtin_args_filter(mut vm, mut args, span)
         .Fn_Args_map => return builtin_args_map(mut vm, mut args, span)
+        .Fn_Dict_filter => return builtin_dict_filter(mut vm, mut args, span)
+        .Fn_Dict_map => return builtin_dict_map(mut vm, mut args, span)
         .Fn_Loading_read => return builtin_read(mut vm, mut args, span)
         .Fn_Loading_json | .Fn_Loading_toml | .Fn_Loading_yaml | .Fn_Loading_csv | .Fn_Loading_xml | .Fn_Loading_cbor => {
             return builtin_load_data(mut vm, id, mut args, span)
@@ -428,27 +454,29 @@ priv fn builtin_array_filter(mut vm: Vm, mut args: library.Args, span: syntax.Sp
 priv fn builtin_array_fold(mut vm: Vm, mut args: library.Args, span: syntax.Span) -> Result<library.Value, library.SourceError> {
     let v = match expect_arg(mut args, "array") { .Ok(x) => x, .Err(e) => return .Err(e) }
     let init = match expect_arg(mut args, "init") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let fv_span = match args.items.get_view(0) { .Some(a) => a.span, .None => span }
     let fv = match expect_arg(mut args, "folder") { .Ok(x) => x, .Err(e) => return .Err(e) }
     match finish_args(args) { .Ok(_) => {}, .Err(e) => return .Err(e) }
     let arr = match expect_array_val(v, span) { .Ok(a) => a, .Err(e) => return .Err(e) }
-    let func = match expect_func_val(fv, span) { .Ok(f) => f, .Err(e) => return .Err(e) }
+    let func = match expect_func_val(fv, fv_span) { .Ok(f) => f, .Err(e) => return .Err(e) }
     let acc = init
     for item in move arr {
-        acc = match call_two(mut vm, func.clone(), move acc, move item, span) { .Ok(r) => r, .Err(e) => return .Err(e) }
+        acc = match call_two(mut vm, func.clone(), move acc, move item, fv_span) { .Ok(r) => r, .Err(e) => return .Err(e) }
     }
     .Ok(acc)
 }
 
 priv fn builtin_array_reduce(mut vm: Vm, mut args: library.Args, span: syntax.Span) -> Result<library.Value, library.SourceError> {
     let v = match expect_arg(mut args, "array") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let fv_span = match args.items.get_view(0) { .Some(a) => a.span, .None => span }
     let fv = match expect_arg(mut args, "reducer") { .Ok(x) => x, .Err(e) => return .Err(e) }
     match finish_args(args) { .Ok(_) => {}, .Err(e) => return .Err(e) }
     let arr = match expect_array_val(v, span) { .Ok(a) => a, .Err(e) => return .Err(e) }
-    let func = match expect_func_val(fv, span) { .Ok(f) => f, .Err(e) => return .Err(e) }
+    let func = match expect_func_val(fv, fv_span) { .Ok(f) => f, .Err(e) => return .Err(e) }
     if arr.is_empty() { return .Ok(.None) }
     let acc = arr[0].clone()
     for i in 1..arr.len() {
-        acc = match call_two(mut vm, func.clone(), move acc, arr[i].clone(), span) { .Ok(r) => r, .Err(e) => return .Err(e) }
+        acc = match call_two(mut vm, func.clone(), move acc, arr[i].clone(), fv_span) { .Ok(r) => r, .Err(e) => return .Err(e) }
     }
     .Ok(acc)
 }
@@ -530,13 +558,27 @@ priv fn builtin_array_sorted(mut vm: Vm, mut args: library.Args, span: syntax.Sp
                         .Ok(r) => r
                         .Err(e) => return .Err(e)
                     }
-                    let le = match expect_bool(res, span) { .Ok(b) => b, .Err(e) => return .Err(e) }
+                    let le = match res {
+                        .Bool(b) => b
+                        other => {
+                            let got = library.type_long_name(other.ty())
+                            return .Err(Vm.error_at(span, "expected boolean from `by` function, got $got"))
+                        }
+                    }
                     !le
                 }
                 .None => {
                     let ord = match library.compare_values(keys[j - 1], key) {
                         .Ok(o) => o
-                        .Err(e) => return .Err(hinted_err_at(span, move e))
+                        .Err(e) => {
+                            let he = if key_opt is .Some(_) {
+                                library.HintedErr.new(e.message)
+                                    .with_hint("consider defining the comparison with `by` or choosing a different `key`")
+                            } else {
+                                e
+                            }
+                            return .Err(hinted_err_at(span, move he))
+                        }
                     }
                     ord == .Greater
                 }
@@ -588,6 +630,157 @@ priv fn builtin_array_dedup(mut vm: Vm, mut args: library.Args, span: syntax.Spa
         }
     }
     .Ok(.Array(out))
+}
+
+priv fn builtin_dict_filter(mut vm: Vm, mut args: library.Args, span: syntax.Span) -> Result<library.Value, library.SourceError> {
+    let v = match expect_arg(mut args, "dict") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let fv = match expect_arg(mut args, "test") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    match finish_args(args) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    let dict = match v {
+        .Dict(d) => d
+        other => return .Err(hinted_err_at(span, expected_type_err("dictionary", other)))
+    }
+    let func = match expect_func_val(fv, span) { .Ok(f) => f, .Err(e) => return .Err(e) }
+    let out = library.Dict.new()
+    for pair in dict.entries {
+        let k = pair.0.clone()
+        let val = pair.1.clone()
+        let res = match call_one(mut vm, func.clone(), val.clone(), span) {
+            .Ok(r) => r
+            .Err(e) => return .Err(e)
+        }
+        let keep = match expect_bool(res, span) { .Ok(b) => b, .Err(e) => return .Err(e) }
+        if keep {
+            out.insert(move k, move val)
+        }
+    }
+    .Ok(.Dict(out))
+}
+
+priv fn builtin_dict_map(mut vm: Vm, mut args: library.Args, span: syntax.Span) -> Result<library.Value, library.SourceError> {
+    let v = match expect_arg(mut args, "dict") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let fv = match expect_arg(mut args, "func") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    match finish_args(args) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    let dict = match v {
+        .Dict(d) => d
+        other => return .Err(hinted_err_at(span, expected_type_err("dictionary", other)))
+    }
+    let func = match expect_func_val(fv, span) { .Ok(f) => f, .Err(e) => return .Err(e) }
+    let out = library.Dict.new()
+    for pair in dict.entries {
+        let k = pair.0.clone()
+        let val = pair.1.clone()
+        let res = match call_one(mut vm, func.clone(), val.clone(), span) {
+            .Ok(r) => r
+            .Err(e) => return .Err(e)
+        }
+        out.insert(move k, move res)
+    }
+    .Ok(.Dict(out))
+}
+
+priv fn builtin_array_pop_standalone(mut args: library.Args, span: syntax.Span) -> Result<library.Value, library.SourceError> {
+    let v = match expect_arg(mut args, "array") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    match finish_args(args) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    let arr = match expect_array_val(v, span) { .Ok(a) => a, .Err(e) => return .Err(e) }
+    if arr.is_empty() {
+        return .Err(Vm.error_at(span, "array is empty"))
+    }
+    match (try arr.pop()) {
+        .Ok(val) => .Ok(val)
+        .Err(_) => .Err(Vm.error_at(span, "array is empty"))
+    }
+}
+
+priv fn builtin_polygon_regular(mut args: library.Args, span: syntax.Span) -> Result<library.Value, library.SourceError> {
+    let fill_opt = args.named("fill")
+    let stroke_opt = args.named("stroke")
+    let size: library.Length = match args.named("size") {
+        .Some(.Length(l)) => l
+        .Some(other) => return .Err(hinted_err_at(span, expected_type_err("length", other)))
+        .None => library.Length.em(1.0)
+    }
+    let vertices: u64 = match args.named("vertices") {
+        .Some(.Int(n)) if n >= 0 => n.to_u64()
+        .Some(.Int(_)) => return .Err(Vm.error_at(span, "number must be at least zero"))
+        .Some(other) => return .Err(hinted_err_at(span, expected_type_err("integer", other)))
+        .None => 3u64
+    }
+    match finish_args(args) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+
+    let r_abs = size.abs.raw / 2.0
+    let r_em = size.em.raw / 2.0
+    let vf = vertices.to_f64()
+    let offset = std.f64.PI * (0.5 - 1.0 / vf)
+    let min_x_abs = r_abs
+    let min_y_abs = r_abs
+    let min_x_em = r_em
+    let min_y_em = r_em
+    let i: u64 = 0
+    while i <= vertices {
+        let ang = offset + 2.0 * std.f64.PI * (i.to_f64() / vf)
+        let ca = std.f64.cos(ang)
+        let sa = std.f64.sin(ang)
+        let vx_abs = r_abs * ca + r_abs
+        let vy_abs = r_abs * sa + r_abs
+        let vx_em = r_em * ca + r_em
+        let vy_em = r_em * sa + r_em
+        if vx_abs < min_x_abs || (vx_abs == min_x_abs && vx_em < min_x_em) { min_x_abs = vx_abs; min_x_em = vx_em }
+        if vy_abs < min_y_abs || (vy_abs == min_y_abs && vy_em < min_y_em) { min_y_abs = vy_abs; min_y_em = vy_em }
+        i += 1
+    }
+    let pts: Vec<library.Value> = Vec.with_capacity(vertices + 1)
+    let j: u64 = 0
+    while j <= vertices {
+        let ang = offset + 2.0 * std.f64.PI * (j.to_f64() / vf)
+        let ca = std.f64.cos(ang)
+        let sa = std.f64.sin(ang)
+        let px = library.Length {
+            abs: library.Abs.pt(r_abs * ca + r_abs - min_x_abs),
+            em: library.Em.new(r_em * ca + r_em - min_x_em),
+        }
+        let py = library.Length {
+            abs: library.Abs.pt(r_abs * sa + r_abs - min_y_abs),
+            em: library.Em.new(r_em * sa + r_em - min_y_em),
+        }
+        pts.push(.Array([.Relative(library.Rel.from_length(px)), .Relative(library.Rel.from_length(py))]))
+        j += 1
+    }
+    let fields: Vec<(str, library.Value)> = []
+    if fill_opt is .Some(fv) { fields.push(("fill", fv)) }
+    if stroke_opt is .Some(sv) { fields.push(("stroke", sv)) }
+    fields.push(("vertices", .Array(move pts)))
+    .Ok(.Content(library.Content.elem(.PolygonElem, move fields, span)))
+}
+
+priv fn builtin_pdf_header_cell(mut args: library.Args, span: syntax.Span) -> Result<library.Value, library.SourceError> {
+    let _ = args.named("level")
+    let _ = args.named("scope")
+    let cell_v = match expect_arg(mut args, "cell") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    match finish_args(args) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    match cell_v {
+        .Content(c) if c.elem == .TableCell => .Ok(.Content(c))
+        other => .Ok(.Content(library.Content.elem(.TableCell, [("body", .Content(other.display()))], span)))
+    }
+}
+
+priv fn builtin_pdf_data_cell(mut args: library.Args, span: syntax.Span) -> Result<library.Value, library.SourceError> {
+    let cell_v = match expect_arg(mut args, "cell") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    match finish_args(args) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    match cell_v {
+        .Content(c) if c.elem == .TableCell => .Ok(.Content(c))
+        other => .Ok(.Content(library.Content.elem(.TableCell, [("body", .Content(other.display()))], span)))
+    }
+}
+
+priv fn builtin_pdf_table_summary(mut args: library.Args, span: syntax.Span) -> Result<library.Value, library.SourceError> {
+    let _ = args.named("summary")
+    let tbl_v = match expect_arg(mut args, "table") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    match finish_args(args) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    match tbl_v {
+        .Content(c) if c.elem == .TableElem => .Ok(.Content(c))
+        other => .Err(hinted_err_at(span, expected_type_err("table", other)))
+    }
 }
 
 // --- Str.replace with function replacement ---
@@ -702,7 +895,15 @@ priv fn read_world_bytes(vm: Vm, path: str, span: syntax.Span) -> Result<Vec<u8>
     let resolved = resolve_path_with_diags(vm, path, span)?
     match vm.world.get_file(resolved) {
         .Some(bytes) => .Ok(bytes)
-        .None => .Err(Vm.error_at(span, "file not found (searched at $resolved)"))
+        .None => {
+            let disp = if resolved.starts_with("/") {
+                let rv: view str = resolved[1..resolved.len()]
+                rv.to_owned()
+            } else {
+                resolved.clone()
+            }
+            .Err(Vm.error_at(span, "file not found (searched at $disp)"))
+        }
     }
 }
 

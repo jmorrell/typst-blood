@@ -43,11 +43,63 @@ pub fn eval_set_rule(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Styl
     library.set_elem(elem, mut args, node.span())
 }
 
+/// Check whether a regex pattern can match the empty string (covers top-level
+/// alternation with an empty branch like `(A||B)` and empty pattern).
+priv fn regex_matches_empty(pat: str) -> bool {
+    if pat.is_empty() { return true }
+    let inner = pat.clone()
+    if inner.starts_with("(") && inner.ends_with(")") {
+        let depth: i64 = 0
+        let wraps_all = true
+        for i in 0..inner.len() {
+            let b = inner.byte(i)
+            if b == '(' { depth += 1 }
+            else if b == ')' { depth -= 1 }
+            if depth == 0 && i + 1 < inner.len() { wraps_all = false; break }
+        }
+        if wraps_all {
+            let v: view str = inner[1..inner.len() - 1]
+            inner = v.to_owned()
+        }
+    }
+    let depth: i64 = 0
+    let branch_len: u64 = 0
+    let i: u64 = 0
+    while i < inner.len() {
+        let b = inner.byte(i)
+        if b == '\\' {
+            branch_len += 1
+            i += 2
+            continue
+        }
+        if b == '(' { depth += 1; branch_len += 1 }
+        else if b == ')' { depth -= 1; branch_len += 1 }
+        else if b == '|' && depth == 0 {
+            if branch_len == 0 { return true }
+            branch_len = 0
+        } else {
+            branch_len += 1
+        }
+        i += 1
+    }
+    branch_len == 0
+}
+
 /// Convert a Typst value into a show-rule `Selector`.
 pub fn value_to_selector(v: library.Value, span: syntax.Span) -> Result<library.Selector, library.SourceError> {
     match v {
         .Func(.Element(e)) => .Ok(.Elem { elem: e, fields: [] })
-        .Dyn(.Selector(sb)) => .Ok(sb.get())
+        .Dyn(.Selector(sb)) => {
+            let sel = sb.get()
+            match sel {
+                .Within { .. } => {
+                    let d = library.err_at(span, "this selector cannot currently be used with show")
+                        .with_hint("support for this is planned for the future")
+                    .Err(single_diag_err(move d))
+                }
+                other => .Ok(other)
+            }
+        }
         .Label(l) => .Ok(.Label(l.name.clone()))
         .Str(s) => {
             if s.is_empty() {
@@ -56,11 +108,20 @@ pub fn value_to_selector(v: library.Value, span: syntax.Span) -> Result<library.
                 .Ok(.Regex(s.clone()))
             }
         }
-        .Dyn(.Regex(r)) => .Ok(.Regex(r.pattern.clone()))
+        .Dyn(.Regex(r)) => {
+            if r.pattern.is_empty() {
+                .Err(Vm.error_at(span, "regex selector is empty"))
+            } else if regex_matches_empty(r.pattern) {
+                .Err(Vm.error_at(span, "regex matches empty text"))
+            } else {
+                .Ok(.Regex(r.pattern.clone()))
+            }
+        }
         .Symbol(sym) => .Ok(.Regex(sym.get() ?? ""))
+        .Func(_) => .Err(Vm.error_at(span, "only element functions can be used as selectors"))
         other => {
             let got = library.type_long_name(other.ty())
-            .Err(Vm.error_at(span, "expected element function, selector, label, or string, found $got"))
+            .Err(Vm.error_at(span, "expected symbol, string, label, function, regex, or selector, found $got"))
         }
     }
 }
@@ -76,7 +137,14 @@ pub fn eval_show_rule(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Rec
             }
             match value_to_selector(sel_val, sel_node.span()) {
                 .Ok(s) => .Some(s)
-                .Err(e) => return .Err(e)
+                .Err(e) => {
+                    if !e.diags.is_empty() {
+                        let d0 = e.diags[0].clone()
+                        let he = hint_if_shadowed_std(vm, sel_node, library.HintedErr.new(d0.message))
+                        return .Err(hinted_err_at(sel_node.span(), move he))
+                    }
+                    return .Err(e)
+                }
             }
         }
         .None => .None
@@ -106,9 +174,34 @@ pub fn eval_show_rule(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Rec
     .Ok(recipe)
 }
 
-/// Wrap `content` in a `StyledElem` holding `recipe`.
-pub fn apply_recipe(move content: library.Content, move recipe: library.Recipe) -> library.Content {
-    library.Content.styled_one(move content, .Recipe(move recipe))
+/// Apply a show-rule `Recipe` to `content`, eagerly executing selector-less
+/// rules (`#show: f`) to match upstream `Content::styled_with_recipe`.
+pub fn apply_recipe(
+    mut vm: Vm,
+    move content: library.Content,
+    move recipe: library.Recipe,
+) -> Result<library.Content, library.SourceError> {
+    if recipe.selector is .Some(_) {
+        return .Ok(library.Content.styled_one(move content, .Recipe(move recipe)))
+    }
+    let span = recipe.span
+    let out: library.Content = match move recipe.transform {
+        .Content(c) => c
+        .Style(styles) => library.Content.styled(move content, move styles)
+        .Func(f) => {
+            let args = library.Args.new(span)
+            args.push(.Content(move content))
+            match call_func(mut vm, move f, move args, span) {
+                .Ok(v) => v.display()
+                .Err(e) => return .Err(e)
+            }
+        }
+    }
+    if out.span.is_detached() {
+        .Ok(out.spanned(span))
+    } else {
+        .Ok(out)
+    }
 }
 
 priv fn check_show_page_rule(mut vm: Vm, recipe: library.Recipe) {
