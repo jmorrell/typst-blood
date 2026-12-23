@@ -1,0 +1,181 @@
+namespace render
+
+// ---------------------------------------------------------------------------
+// Tiling pattern rendering (port of typst-render/src/paint.rs Tiling branches).
+// ---------------------------------------------------------------------------
+
+priv fn rrt_transform(tf: frame.TilingFrame) -> RTransform {
+    let ox = tf.offset.x.to_pt().to_f32()
+    let oy = tf.offset.y.to_pt().to_f32()
+    let cos = tf.angle.cos().to_f32()
+    let sin = tf.angle.sin().to_f32()
+    // Match `Transform::translate(offset.x, offset.y).pre_concat(Transform::rotate(angle))`
+    let tr = rr_from_row(1.0f32, 0.0f32, 0.0f32, 1.0f32, ox, oy)
+    let rot = rr_from_row(cos, sin, 0.0f32 - sin, cos, 0.0f32, 0.0f32)
+    rr_pre_concat(tr, rot)
+}
+
+priv fn rrt_is_parent(relative: u8, on_text: bool) -> bool {
+    if relative == 2u8 {
+        true
+    } else if relative == 1u8 {
+        false
+    } else {
+        on_text
+    }
+}
+
+priv fn rrt_render_tiling_frame(
+    state: RState,
+    tf: frame.TilingFrame,
+    fonts: [otf.Face],
+) -> Option<RCanvas> {
+    let sx = tf.size.x.to_pt() + tf.spacing.x.to_pt()
+    let sy = tf.size.y.to_pt() + tf.spacing.y.to_pt()
+    let wf = std.f32.round(sx.to_f32() * state.pixel_per_pt)
+    let hf = std.f32.round(sy.to_f32() * state.pixel_per_pt)
+    if !std.f32.is_finite(wf) || !std.f32.is_finite(hf) || wf <= 0.0f32 || hf <= 0.0f32 {
+        return .None
+    }
+    let w = std.f32.to_i32_sat(wf)
+    let h = std.f32.to_i32_sat(hf)
+    if w <= 0i32 || h <= 0i32 {
+        return .None
+    }
+    let canvas = rr_canvas_new(w.to_u32(), h.to_u32())
+    let ts = rr_from_row(state.pixel_per_pt, 0.0f32, 0.0f32, state.pixel_per_pt, 0.0f32, 0.0f32)
+    let temp_state = rr_state_new(tf.size.x.to_pt(), tf.size.y.to_pt(), ts, state.pixel_per_pt)
+    rr_render_frame(mut canvas, temp_state, tf.frame, fonts)
+    .Some(canvas)
+}
+
+priv fn rrt_build_tiling_shader(
+    tf: frame.TilingFrame,
+    state: RState,
+    on_text: bool,
+    has_shape: bool,
+    shape_geometry: frame.Geometry,
+    bbox_min_x: f64,
+    bbox_min_y: f64,
+    bbox_w: f64,
+    bbox_h: f64,
+    path_ts: RTransform,
+    fonts: [otf.Face],
+) -> RShader {
+    let .Some(canvas) = rrt_render_tiling_frame(state.clone(), tf.clone(), fonts) else {
+        return rrp_shader_none()
+    }
+    let is_parent = rrt_is_parent(tf.relative, on_text)
+    let fill_transform: RTransform = if is_parent {
+        let inv_t = match rr_invert(state.transform) {
+            .Some(v) => v
+            .None => rr_identity()
+        }
+        rr_post_concat(state.container_transform, inv_t)
+    } else if has_shape {
+        rr_from_row(1.0f32, 0.0f32, 0.0f32, 1.0f32, bbox_min_x.to_f32(), bbox_min_y.to_f32())
+    } else {
+        rr_identity()
+    }
+    let base_ox: f32 = 0.0f32
+    let base_oy: f32 = 0.0f32
+    if !is_parent && has_shape {
+        match shape_geometry {
+            .Rect(size) => {
+                let ppp = state.pixel_per_pt
+                if size.x.to_pt() < 0.0 {
+                    base_ox = bbox_w.to_f32() * ppp
+                }
+                if size.y.to_pt() < 0.0 {
+                    base_oy = bbox_h.to_f32() * ppp
+                }
+            }
+            _ => {}
+        }
+    }
+    let pat_ts = rrt_transform(tf)
+    let inv_ppp = 1.0f32 / state.pixel_per_pt
+    let t0 = rr_pre_concat(fill_transform, pat_ts)
+    let t1 = rr_pre_scale(t0, inv_ppp, inv_ppp)
+    let t2 = rr_pre_translate(t1, base_ox, base_oy)
+    let final_ts = rr_post_concat(t2, path_ts)
+    rrp_shader_pattern(move canvas.px, canvas.w, canvas.h, true, final_ts)
+}
+
+priv fn rrt_rem_euclid(a: f32, m: f32) -> f32 {
+    if m <= 0.0f32 {
+        return 0.0f32
+    }
+    let q = std.f32.floor(a / m)
+    let r = a - q * m
+    if r < 0.0f32 {
+        let r2 = r + m
+        if r2 >= m { 0.0f32 } else { r2 }
+    } else if r >= m {
+        0.0f32
+    } else {
+        r
+    }
+}
+
+priv fn rr_write_bitmap_tiling(
+    mut rc: RCanvas,
+    bmp: PgBitmap,
+    tile: RCanvas,
+    size_x: f32,
+    size_y: f32,
+    tx_to_parent: RTransform,
+    ppt: f32,
+    mask: Option<Vec<u8>>,
+) {
+    let cw = rc.w.to_i64()
+    let ch = rc.h.to_i64()
+    let mw = bmp.width.to_i64()
+    let left = bmp.left.to_i64()
+    let top = bmp.top.to_i64()
+    let right = left + mw
+    let bottom = top + bmp.height.to_i64()
+    let x0 = if left < 0i64 { 0i64 } else { left }
+    let x1 = if right > cw { cw } else { right }
+    let y0 = if top < 0i64 { 0i64 } else { top }
+    let y1 = if bottom > ch { ch } else { bottom }
+    let tw = tile.w
+    let th = tile.h
+    if tw == 0u32 || th == 0u32 {
+        return
+    }
+    let x = x0
+    while x < x1 {
+        let y = y0
+        while y < y1 {
+            let ai = ((y - top) * mw + (x - left)).to_u64()
+            let cov = bmp.coverage[ai].to_u32()
+            if cov != 0u32 {
+                let px_f = x.to_f32()
+                let py_f = y.to_f32()
+                let qx = px_f * tx_to_parent.sx + py_f * tx_to_parent.kx + tx_to_parent.tx
+                let qy = px_f * tx_to_parent.ky + py_f * tx_to_parent.sy + tx_to_parent.ty
+                let rx = std.f32.floor(rrt_rem_euclid(qx * ppt, size_x))
+                let ry = std.f32.floor(rrt_rem_euclid(qy * ppt, size_y))
+                let ix = std.f32.to_i32_sat(rx).to_u32()
+                let iy = std.f32.to_i32_sat(ry).to_u32()
+                let sx = if ix >= tw { tw - 1u32 } else { ix }
+                let sy = if iy >= th { th - 1u32 } else { iy }
+                let color = tile.px[sy.to_u64() * tw.to_u64() + sx.to_u64()]
+                let pi = y.to_u64() * rc.w.to_u64() + x.to_u64()
+                if mask is .None && cov == 255u32 && (color & 0xFFu32) == 255u32 {
+                    rc.px[pi] = color
+                } else if mask is .Some(m) {
+                    let applied = rr_alpha_mul(color, cov)
+                    rs_highp_mask_blend_u8(mut rc, x.to_i32(), y.to_i32(), applied, m)
+                } else {
+                    let applied = rr_alpha_mul(color, cov)
+                    let dst = rc.px[pi]
+                    rc.px[pi] = rr_blend_src_over(applied, dst)
+                }
+            }
+            y += 1i64
+        }
+        x += 1i64
+    }
+}

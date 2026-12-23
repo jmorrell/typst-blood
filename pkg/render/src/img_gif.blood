@@ -1,0 +1,297 @@
+namespace render
+
+// ---------------------------------------------------------------------------
+// Pure-Blood GIF decoder (GIF87a / GIF89a, LZW, interlacing, GCE transparency).
+// ---------------------------------------------------------------------------
+
+priv fn rgif_decode_lzw(data: [u8], min_code_size: u8, expected: u64) -> Option<Vec<u8>> {
+    if min_code_size < 2u8 || min_code_size > 11u8 {
+        return .None
+    }
+    let clear_code: u32 = 1u32 << min_code_size.to_u32()
+    let end_code: u32 = clear_code + 1u32
+    let code_size: u32 = min_code_size.to_u32() + 1u32
+    let next_code: u32 = end_code + 1u32
+
+    let prefix: Vec<u16> = Vec.with_capacity(4096u64)
+    let suffix: Vec<u8> = Vec.with_capacity(4096u64)
+    let i: u64 = 0u64
+    while i < 4096u64 {
+        prefix.push(0u16)
+        suffix.push(if i < clear_code.to_u64() { i.to_u8() } else { 0u8 })
+        i += 1u64
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(expected)
+    let stack: Vec<u8> = Vec.with_capacity(4096u64)
+
+    let pos: u64 = 0u64
+    let bit_buf: u32 = 0u32
+    let bit_cnt: u32 = 0u32
+    let prev_code: u32 = 4096u32
+    let first_byte: u8 = 0u8
+
+    while out.len() < expected {
+        while bit_cnt < code_size {
+            if pos >= data.len() {
+                return .Some(out)
+            }
+            bit_buf = bit_buf | (data[pos].to_u32() << bit_cnt)
+            bit_cnt += 8u32
+            pos += 1u64
+        }
+        let mask = (1u32 << code_size) - 1u32
+        let code = bit_buf & mask
+        bit_buf = bit_buf >> code_size
+        bit_cnt -= code_size
+
+        if code == clear_code {
+            code_size = min_code_size.to_u32() + 1u32
+            next_code = end_code + 1u32
+            prev_code = 4096u32
+            continue
+        }
+        if code == end_code {
+            break
+        }
+        if prev_code == 4096u32 {
+            if code < clear_code {
+                out.push(code.to_u8())
+                first_byte = code.to_u8()
+                prev_code = code
+            } else {
+                return .None
+            }
+            continue
+        }
+        stack.clear()
+        let cur = code
+        if cur >= next_code {
+            if cur == next_code {
+                stack.push(first_byte)
+                cur = prev_code
+            } else {
+                return .None
+            }
+        }
+        while cur >= clear_code {
+            if cur >= 4096u32 || stack.len() >= 4096u64 {
+                return .None
+            }
+            stack.push(suffix[cur.to_u64()])
+            cur = prefix[cur.to_u64()].to_u32()
+        }
+        first_byte = cur.to_u8()
+        stack.push(first_byte)
+        let si = stack.len()
+        while si > 0u64 {
+            si -= 1u64
+            if out.len() < expected {
+                out.push(stack[si])
+            }
+        }
+        if next_code < 4096u32 {
+            prefix[next_code.to_u64()] = prev_code.to_u16()
+            suffix[next_code.to_u64()] = first_byte
+            next_code += 1u32
+            if next_code == (1u32 << code_size) && code_size < 12u32 {
+                code_size += 1u32
+            }
+        }
+        prev_code = code
+    }
+    .Some(out)
+}
+
+/// Decode the first frame of a GIF image to straight RGBA8 pixels.
+pub fn decode_gif(data: [u8]) -> Option<RImage> {
+    if data.len() < 14u64 {
+        return .None
+    }
+    if data[0u64] != 'G' || data[1u64] != 'I' || data[2u64] != 'F' || data[3u64] != '8'
+        || (data[4u64] != '7' && data[4u64] != '9') || data[5u64] != 'a'
+    {
+        return .None
+    }
+    let width = rimg_le_u16(data, 6u64).to_u64()
+    let height = rimg_le_u16(data, 8u64).to_u64()
+    if width == 0u64 || height == 0u64 {
+        return .None
+    }
+    let packed = data[10u64]
+    let pos: u64 = 13u64
+    let gct: Vec<u8> = []
+    if (packed & 0x80u8) != 0u8 {
+        let gct_size = 1u64 << ((packed & 7u8).to_u64() + 1u64)
+        let bytes = gct_size * 3u64
+        if pos + bytes > data.len() {
+            return .None
+        }
+        let j: u64 = 0u64
+        while j < bytes {
+            gct.push(data[pos + j])
+            j += 1u64
+        }
+        pos += bytes
+    }
+
+    let has_trans = false
+    let trans_idx: u8 = 0u8
+
+    while pos < data.len() {
+        let intro = data[pos]
+        pos += 1u64
+        if intro == 0x3Bu8 {
+            break
+        }
+        if intro == 0x21u8 {
+            if pos >= data.len() {
+                break
+            }
+            let label = data[pos]
+            pos += 1u64
+            if label == 0xF9u8 && pos + 5u64 <= data.len() && data[pos] == 4u8 {
+                let gce_packed = data[pos + 1u64]
+                has_trans = (gce_packed & 1u8) != 0u8
+                trans_idx = data[pos + 4u64]
+                pos += 5u64
+                if pos < data.len() && data[pos] == 0u8 {
+                    pos += 1u64
+                }
+            } else {
+                while pos < data.len() {
+                    let bsize = data[pos].to_u64()
+                    pos += 1u64
+                    if bsize == 0u64 {
+                        break
+                    }
+                    if pos + bsize > data.len() {
+                        return .None
+                    }
+                    pos += bsize
+                }
+            }
+        } else if intro == 0x2Cu8 {
+            if pos + 9u64 > data.len() {
+                return .None
+            }
+            let left = rimg_le_u16(data, pos).to_u64()
+            let top = rimg_le_u16(data, pos + 2u64).to_u64()
+            let fw = rimg_le_u16(data, pos + 4u64).to_u64()
+            let fh = rimg_le_u16(data, pos + 6u64).to_u64()
+            let ipacked = data[pos + 8u64]
+            pos += 9u64
+            let interlaced = (ipacked & 0x40u8) != 0u8
+            let lct: Vec<u8> = []
+            let use_lct = (ipacked & 0x80u8) != 0u8
+            if use_lct {
+                let lct_size = 1u64 << ((ipacked & 7u8).to_u64() + 1u64)
+                let bytes = lct_size * 3u64
+                if pos + bytes > data.len() {
+                    return .None
+                }
+                let j: u64 = 0u64
+                while j < bytes {
+                    lct.push(data[pos + j])
+                    j += 1u64
+                }
+                pos += bytes
+            }
+            if pos >= data.len() {
+                return .None
+            }
+            let min_code_size = data[pos]
+            pos += 1u64
+            let lzw_data: Vec<u8> = []
+            while pos < data.len() {
+                let bsize = data[pos].to_u64()
+                pos += 1u64
+                if bsize == 0u64 {
+                    break
+                }
+                if pos + bsize > data.len() {
+                    return .None
+                }
+                let j: u64 = 0u64
+                while j < bsize {
+                    lzw_data.push(data[pos + j])
+                    j += 1u64
+                }
+                pos += bsize
+            }
+            let indices = rgif_decode_lzw(lzw_data.view_of(), min_code_size, fw * fh)?
+            let rgba: Vec<u8> = Vec.with_capacity(width * height * 4u64)
+            let z: u64 = 0u64
+            while z < width * height * 4u64 {
+                rgba.push(0u8)
+                z += 1u64
+            }
+            let pal = if use_lct { lct.view_of() } else { gct.view_of() }
+            let starts: [u64; 4] = [0u64, 4u64, 2u64, 1u64]
+            let steps: [u64; 4] = [8u64, 8u64, 4u64, 2u64]
+            let src_y: u64 = 0u64
+            if interlaced {
+                let p: u64 = 0u64
+                while p < 4u64 {
+                    let y = starts[p]
+                    while y < fh {
+                        let dy = top + y
+                        if dy < height {
+                            let x: u64 = 0u64
+                            while x < fw {
+                                let dx = left + x
+                                let si = src_y * fw + x
+                                if dx < width && si < indices.len() {
+                                    let ci = indices[si]
+                                    if !(has_trans && ci == trans_idx) {
+                                        let po = ci.to_u64() * 3u64
+                                        if po + 2u64 < pal.len() {
+                                            let di = (dy * width + dx) * 4u64
+                                            rgba[di] = pal[po]
+                                            rgba[di + 1u64] = pal[po + 1u64]
+                                            rgba[di + 2u64] = pal[po + 2u64]
+                                            rgba[di + 3u64] = 255u8
+                                        }
+                                    }
+                                }
+                                x += 1u64
+                            }
+                        }
+                        src_y += 1u64
+                        y += steps[p]
+                    }
+                    p += 1u64
+                }
+            } else {
+                let y: u64 = 0u64
+                while y < fh {
+                    let dy = top + y
+                    if dy < height {
+                        let x: u64 = 0u64
+                        while x < fw {
+                            let dx = left + x
+                            let si = y * fw + x
+                            if dx < width && si < indices.len() {
+                                let ci = indices[si]
+                                if !(has_trans && ci == trans_idx) {
+                                    let po = ci.to_u64() * 3u64
+                                    if po + 2u64 < pal.len() {
+                                        let di = (dy * width + dx) * 4u64
+                                        rgba[di] = pal[po]
+                                        rgba[di + 1u64] = pal[po + 1u64]
+                                        rgba[di + 2u64] = pal[po + 2u64]
+                                        rgba[di + 3u64] = 255u8
+                                    }
+                                }
+                            }
+                            x += 1u64
+                        }
+                    }
+                    y += 1u64
+                }
+            }
+            return .Some(RImage { width: width.to_u32(), height: height.to_u32(), rgba })
+        }
+    }
+    .None
+}
