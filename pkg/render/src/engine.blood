@@ -302,13 +302,13 @@ priv fn rr_color_premul_u8_opacity(color: library.Color, opacity: f32) -> u32 {
 // State and frames
 // ---------------------------------------------------------------------------
 
-@derive(Copy)
 priv struct RState {
     pub transform: RTransform
     pub container_transform: RTransform
     pub pixel_per_pt: f32
     pub size_x: f64
     pub size_y: f64
+    pub mask: Option<Vec<u8>>
 }
 
 priv fn rr_state_new(size_x: f64, size_y: f64, t: RTransform, ppt: f32) -> RState {
@@ -318,6 +318,7 @@ priv fn rr_state_new(size_x: f64, size_y: f64, t: RTransform, ppt: f32) -> RStat
         pixel_per_pt: ppt
         size_x
         size_y
+        mask: .None
     }
 }
 
@@ -330,6 +331,7 @@ priv fn rr_state_pre_translate(s: RState, x: f64, y: f64) -> RState {
         pixel_per_pt: s.pixel_per_pt
         size_x: s.size_x
         size_y: s.size_y
+        mask: s.mask.clone()
     }
 }
 
@@ -340,6 +342,7 @@ priv fn rr_state_pre_concat(s: RState, t: RTransform) -> RState {
         pixel_per_pt: s.pixel_per_pt
         size_x: s.size_x
         size_y: s.size_y
+        mask: s.mask.clone()
     }
 }
 
@@ -350,6 +353,7 @@ priv fn rr_state_pre_concat_container(s: RState, t: RTransform) -> RState {
         pixel_per_pt: s.pixel_per_pt
         size_x: s.size_x
         size_y: s.size_y
+        mask: s.mask.clone()
     }
 }
 
@@ -360,6 +364,7 @@ priv fn rr_state_with_size(s: RState, sx: f64, sy: f64) -> RState {
         pixel_per_pt: s.pixel_per_pt
         size_x: sx
         size_y: sy
+        mask: s.mask.clone()
     }
 }
 
@@ -397,10 +402,86 @@ priv fn rr_should_outline(face: otf.Face, gid: u16) -> bool {
     true
 }
 
+priv fn rr_glyph_grad_sample(
+    g: library.Gradient,
+    inv: RTransform,
+    is_parent: bool,
+    cw: f32,
+    ch: f32,
+    x: i32,
+    y: i32,
+) -> u32 {
+    let px = x.to_f32()
+    let py = y.to_f32()
+    let tx = if is_parent { px * inv.sx + py * inv.kx + inv.tx } else { px }
+    let ty = if is_parent { px * inv.ky + py * inv.sy + inv.ty } else { py }
+    if cw == 0.0f32 || ch == 0.0f32 {
+        return 0u32
+    }
+    let color = rrp_sample_at(g, tx, ty, cw, ch)
+    rr_color_sk_u8(color)
+}
+
+priv fn rr_write_bitmap_grad(
+    mut rc: RCanvas,
+    bmp: PgBitmap,
+    g: library.Gradient,
+    inv: RTransform,
+    is_parent: bool,
+    cw: f32,
+    ch: f32,
+    mask: Option<Vec<u8>>,
+) {
+    let cw_c = rc.w.to_i64()
+    let ch_c = rc.h.to_i64()
+    let mw = bmp.width.to_i64()
+    let left = bmp.left.to_i64()
+    let top = bmp.top.to_i64()
+    let right = left + mw
+    let bottom = top + bmp.height.to_i64()
+    let x0 = if left < 0i64 { 0i64 } else { left }
+    let x1 = if right > cw_c { cw_c } else { right }
+    let y0 = if top < 0i64 { 0i64 } else { top }
+    let y1 = if bottom > ch_c { ch_c } else { bottom }
+    let x = x0
+    while x < x1 {
+        let y = y0
+        while y < y1 {
+            let ai = ((y - top) * mw + (x - left)).to_u64()
+            let cov = bmp.coverage[ai].to_u32()
+            if cov != 0u32 {
+                let pi = y.to_u64() * rc.w.to_u64() + x.to_u64()
+                let color = rr_glyph_grad_sample(
+                    g,
+                    inv,
+                    is_parent,
+                    cw,
+                    ch,
+                    x.to_i32(),
+                    y.to_i32(),
+                )
+                if mask is .None && cov == 255u32 && (color & 0xFFu32) == 255u32 {
+                    rc.px[pi] = color
+                } else if mask is .Some(m) {
+                    let applied = rr_alpha_mul(color, cov)
+                    rs_highp_mask_blend_u8(mut rc, x.to_i32(), y.to_i32(), applied, m)
+                } else {
+                    let applied = rr_alpha_mul(color, cov)
+                    let dst = rc.px[pi]
+                    rc.px[pi] = rr_blend_src_over(applied, dst)
+                }
+            }
+            y += 1i64
+        }
+        x += 1i64
+    }
+}
+
 priv fn rr_write_bitmap(
     mut rc: RCanvas,
     bmp: PgBitmap,
     color: u32,
+    mask: Option<Vec<u8>>,
 ) {
     let cw = rc.w.to_i64()
     let ch = rc.h.to_i64()
@@ -421,8 +502,11 @@ priv fn rr_write_bitmap(
             let cov = bmp.coverage[ai].to_u32()
             if cov != 0u32 {
                 let pi = y.to_u64() * cw.to_u64() + x.to_u64()
-                if cov == 255u32 && (color & 0xFFu32) == 255u32 {
+                if mask is .None && cov == 255u32 && (color & 0xFFu32) == 255u32 {
                     rc.px[pi] = color
+                } else if mask is .Some(m) {
+                    let applied = rr_alpha_mul(color, cov)
+                    rs_highp_mask_blend_u8(mut rc, x.to_i32(), y.to_i32(), applied, m)
                 } else {
                     let applied = rr_alpha_mul(color, cov)
                     let dst = rc.px[pi]
@@ -820,8 +904,126 @@ priv fn rr_treat_hairline(ts: RTransform, width: f32) -> Option<f32> {
     }
 }
 
+priv fn rr_gradient_anti_alias(g: library.Gradient) -> bool {
+    match g {
+        .Linear { anti_alias, .. } => anti_alias,
+        .Radial { anti_alias, .. } => anti_alias,
+        .Conic { anti_alias, .. } => anti_alias,
+    }
+}
+
+priv fn rr_stroke_shape_draw(
+    mut rc: RCanvas,
+    st: RState,
+    shape: frame.Shape,
+    stroke: library.Stroke,
+    width: f64,
+    color_in: u32,
+    base_color: library.Color,
+    shader_in: RShader,
+    use_shader: bool,
+    anti_alias_in: bool,
+) {
+    let cap_code: i8 = match stroke.cap {
+        .Some(.Round) => 1i8
+        .Some(.Square) => 2i8
+        _ => 0i8
+    }
+    let join_code: i8 = match stroke.join {
+        .Some(.Round) => 1i8
+        .Some(.Bevel) => 2i8
+        _ => 0i8
+    }
+    let miter_limit: f32 = match stroke.miter_limit {
+        .Some(v) => v.to_f32()
+        .None => 4.0f32
+    }
+    let res_scale = st_compute_resolution_scale(st.transform)
+    let hairline: Option<f32> = if anti_alias_in {
+        rr_treat_hairline(st.transform, width.to_f32())
+    } else {
+        .None
+    }
+    match rs_builder_from_geometry(shape.geometry.clone()) {
+        .Some(raw_path) => {
+            let dashed: Option<RPath> = match stroke.dash {
+                .Some(.Some(dp)) => {
+                    if dp.array.is_empty() {
+                        .Some(raw_path.clone())
+                    } else {
+                        let n0 = dp.array.len()
+                        let pat: Vec<f32> = Vec.with_capacity(n0 * 2u64)
+                        for l in dp.array {
+                            if l.abs.is_zero() && l.em.is_zero() {
+                                pat.push(width.to_f32())
+                            } else {
+                                pat.push(l.at(library.Abs.zero()).to_pt().to_f32())
+                            }
+                        }
+                        if (n0 % 2u64) == 1u64 {
+                            let j: u64 = 0u64
+                            while j < n0 {
+                                let v = pat[j]
+                                pat.push(v)
+                                j += 1u64
+                            }
+                        }
+                        dsh_dash_path(raw_path.clone(), pat, dp.phase.at(library.Abs.zero()).to_pt().to_f32(), res_scale)
+                    }
+                }
+                _ => .Some(raw_path.clone())
+            }
+            if dashed is .Some(dp_path) {
+                if hairline is .Some(cov) {
+                    if use_shader {
+                        if cov != 1.0f32 {
+                            // Pattern apply_opacity: handled via shader pixel path is rare.
+                        }
+                        if rs_path_transform(dp_path, st.transform) is .Some(tp) {
+                            let _ = hl_stroke_path_shader(mut rc, tp, shader_in, cap_code)
+                        }
+                    } else {
+                        let color = color_in
+                        if cov != 1.0f32 {
+                            let scale = std.f32.to_i32_sat(cov * 256.0f32)
+                            let new_alpha = (255i32 * scale) >> 8i32
+                            let opacity = new_alpha.to_f32() / 255.0f32
+                            color = rr_color_premul_u8_opacity(base_color, opacity)
+                        }
+                        if rs_path_transform(dp_path, st.transform) is .Some(tp) {
+                            let _ = hl_stroke_path(mut rc, tp, color, cap_code)
+                        }
+                    }
+                } else if st_stroke_path(dp_path, width.to_f32(), cap_code, join_code, miter_limit, res_scale) is .Some(stroked) {
+                    if rs_path_transform(stroked, st.transform) is .Some(tp) {
+                        if use_shader {
+                            rs_fill_path_shader(
+                                mut rc,
+                                tp,
+                                .NonZero,
+                                shader_in.clone(),
+                                anti_alias_in,
+                                st.mask.clone(),
+                            )
+                        } else {
+                            rs_fill_path_solid(
+                                mut rc,
+                                tp,
+                                .NonZero,
+                                color_in,
+                                anti_alias_in,
+                                st.mask.clone(),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
 priv fn rr_render_shape(mut rc: RCanvas, st: RState, shape: frame.Shape) {
-    let handled_fill = false
     match shape.fill {
         .Some(fill) => {
             match fill {
@@ -832,14 +1034,50 @@ priv fn rr_render_shape(mut rc: RCanvas, st: RState, shape: frame.Shape) {
                         .Some(raw_path) => {
                             match rs_path_transform(raw_path, st.transform) {
                                 .Some(path) => {
-                                    rs_fill_path_solid(mut rc, path, shape.fill_rule, color, anti_alias, .None)
+                                    rs_fill_path_solid(mut rc, path, shape.fill_rule, color, anti_alias, st.mask.clone())
                                 }
                                 .None => {}
                             }
                         }
                         .None => {}
                     }
-                    handled_fill = true
+                }
+                .Gradient(g) => {
+                    let (bx, by, bw, bh) = rrp_shape_bbox(shape.clone(), false)
+                    let ga = rr_gradient_anti_alias(g.view())
+                    let anti_alias = match shape.geometry { .Rect(_) => false, _ => ga }
+                    let sh = rrp_build_gradient_shader(
+                        g.get(),
+                        st,
+                        false,
+                        true,
+                        shape.geometry.clone(),
+                        bx,
+                        by,
+                        bw,
+                        bh,
+                        st.transform,
+                    )
+                    if sh.valid {
+                        match rs_builder_from_geometry(shape.geometry.clone()) {
+                            .Some(raw_path) => {
+                                match rs_path_transform(raw_path, st.transform) {
+                                    .Some(path) => {
+                                        rs_fill_path_shader(
+                                            mut rc,
+                                            path,
+                                            shape.fill_rule,
+                                            sh,
+                                            anti_alias,
+                                            st.mask.clone(),
+                                        )
+                                    }
+                                    .None => {}
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
                 }
                 _ => {
                     let contours = rr_geometry_contours(shape.geometry.clone(), st.transform)
@@ -850,13 +1088,11 @@ priv fn rr_render_shape(mut rc: RCanvas, st: RState, shape: frame.Shape) {
                         shape.fill_rule,
                         rr_color_premul_u8(library.Color.black()),
                     )
-                    handled_fill = true
                 }
             }
         }
         .None => {}
     }
-    let _ = handled_fill
     match shape.stroke {
         .Some(stroke) => {
             let width = match stroke.thickness {
@@ -870,76 +1106,51 @@ priv fn rr_render_shape(mut rc: RCanvas, st: RState, shape: frame.Shape) {
                 }
                 match paint {
                     .Color(c0) => {
-                        let cap_code: i8 = match stroke.cap {
-                            .Some(.Round) => 1i8
-                            .Some(.Square) => 2i8
-                            _ => 0i8
-                        }
-                        let join_code: i8 = match stroke.join {
-                            .Some(.Round) => 1i8
-                            .Some(.Bevel) => 2i8
-                            _ => 0i8
-                        }
-                        let miter_limit: f32 = match stroke.miter_limit {
-                            .Some(v) => v.to_f32()
-                            .None => 4.0f32
-                        }
-                        let res_scale = st_compute_resolution_scale(st.transform)
-                        let hairline = rr_treat_hairline(st.transform, width.to_f32())
-                        match rs_builder_from_geometry(shape.geometry.clone()) {
-                            .Some(raw_path) => {
-                                let dashed: Option<RPath> = match stroke.dash {
-                                    .Some(.Some(dp)) => {
-                                        if dp.array.is_empty() {
-                                            .Some(raw_path.clone())
-                                        } else {
-                                            let n0 = dp.array.len()
-                                            let pat: Vec<f32> = Vec.with_capacity(n0 * 2u64)
-                                            for l in dp.array {
-                                                if l.abs.is_zero() && l.em.is_zero() {
-                                                    pat.push(width.to_f32())
-                                                } else {
-                                                    pat.push(l.at(library.Abs.zero()).to_pt().to_f32())
-                                                }
-                                            }
-                                            if (n0 % 2u64) == 1u64 {
-                                                let j: u64 = 0u64
-                                                while j < n0 {
-                                                    let v = pat[j]
-                                                    pat.push(v)
-                                                    j += 1u64
-                                                }
-                                            }
-                                            dsh_dash_path(raw_path.clone(), pat, dp.phase.at(library.Abs.zero()).to_pt().to_f32(), res_scale)
-                                        }
-                                    }
-                                    _ => .Some(raw_path.clone())
-                                }
-                                if dashed is .Some(dp_path) {
-                                    if hairline is .Some(cov) {
-                                        let color = rr_color_premul_u8(c0)
-                                        if cov != 1.0f32 {
-                                            let scale = std.f32.to_i32_sat(cov * 256.0f32)
-                                            let new_alpha = (255i32 * scale) >> 8i32
-                                            let opacity = new_alpha.to_f32() / 255.0f32
-                                            color = rr_color_premul_u8_opacity(c0, opacity)
-                                        }
-                                        if rs_path_transform(dp_path, st.transform) is .Some(tp) {
-                                            rc = hl_stroke_path(mut rc, tp, color, cap_code)
-                                        }
-                                    } else if st_stroke_path(dp_path, width.to_f32(), cap_code, join_code, miter_limit, res_scale) is .Some(stroked) {
-                                        if rs_path_transform(stroked, st.transform) is .Some(tp) {
-                                            let color = rr_color_premul_u8(c0)
-                                            rs_fill_path_solid(mut rc, tp, .NonZero, color, true, .None)
-                                        }
-                                    }
-                                }
-                            }
-                            .None => {}
+                        let color = rr_color_premul_u8(c0)
+                        rr_stroke_shape_draw(
+                            mut rc,
+                            st,
+                            shape.clone(),
+                            stroke.clone(),
+                            width,
+                            color,
+                            c0,
+                            rrp_shader_none(),
+                            false,
+                            true,
+                        )
+                    }
+                    .Gradient(g) => {
+                        let (bx, by, bw, bh) = rrp_shape_bbox(shape.clone(), true)
+                        let aa = rr_gradient_anti_alias(g.view())
+                        let sh = rrp_build_gradient_shader(
+                            g.get(),
+                            st,
+                            false,
+                            true,
+                            shape.geometry.clone(),
+                            bx,
+                            by,
+                            bw,
+                            bh,
+                            st.transform,
+                        )
+                        if sh.valid {
+                            rr_stroke_shape_draw(
+                                mut rc,
+                                st,
+                                shape.clone(),
+                                stroke.clone(),
+                                width,
+                                0u32,
+                                library.Color.black(),
+                                sh,
+                                true,
+                                aa,
+                            )
                         }
                     }
                     _ => {
-                        // Gradient/tiling stroke fallback: black approximate.
                         let contours = rr_geometry_contours(shape.geometry.clone(), st.transform)
                         let det_scale = std.f64.sqrt(std.f64.abs(
                             st.transform.sx.to_f64() * st.transform.sy.to_f64()
@@ -1009,6 +1220,39 @@ priv fn rr_render_text(
         _ => 0u32
     }
     let is_solid = match fill.clone() { .Color(_) => true, _ => false }
+    let grad_opt: Option<library.Gradient> = match fill.clone() {
+        .Gradient(g) => .Some(g.get())
+        _ => .None
+    }
+    let is_gradient = grad_opt is .Some(_)
+    // GradientSampler setup for fast pixglyph path (relative parent on text).
+    let g_is_parent = match grad_opt {
+        .Some(g) => match g {
+            .Linear { relative, .. } => match relative {
+                .Some(.Self_) => false
+                _ => true
+            }
+            .Radial { relative, .. } => match relative {
+                .Some(.Self_) => false
+                _ => true
+            }
+            .Conic { relative, .. } => match relative {
+                .Some(.Self_) => false
+                _ => true
+            }
+        }
+        .None => true
+    }
+    let g_cw: f32 = if g_is_parent { st.size_x.to_f32() } else { 0.0f32 }
+    let g_ch: f32 = if g_is_parent { st.size_y.to_f32() } else { 0.0f32 }
+    let g_inv: RTransform = if g_is_parent {
+        match rr_invert(st.container_transform) {
+            .Some(v) => v
+            .None => rr_identity()
+        }
+    } else {
+        rr_identity()
+    }
     let glyphs = text.glyphs.clone()
     for glyph in move glyphs {
         let x_off = x.add(glyph.x_offset.at(size))
@@ -1019,7 +1263,6 @@ priv fn rr_render_text(
             let ppem = size.to_pt().to_f32() * ts.sy
             if ppem > 100.0f32 || ppem < 0.0f32 || ts.kx != 0.0f32 || ts.ky != 0.0f32
                 || ts.sx != ts.sy || has_stroke
-                || !is_solid
             {
                 // Outline glyph path (exact tiny-skia fill).
                 if is_solid {
@@ -1029,23 +1272,95 @@ priv fn rr_render_text(
                             let scale = size.to_pt().to_f32() / upem
                             let ts_font = rr_pre_scale(ts, scale, 0.0f32 - scale)
                             if rs_path_transform(raw_glyph, ts_font) is .Some(gp) {
-                                rs_fill_path_solid(mut rc, gp, .NonZero, fill_color, true, .None)
+                                rs_fill_path_solid(mut rc, gp, .NonZero, fill_color, true, st2.mask.clone())
+                            }
+                        }
+                    }
+                } else if grad_opt is .Some(g) {
+                    if rr_glyph_outline_path(face.clone(), glyph.id) is .Some(raw_glyph) {
+                        let upem = face.units_per_em().to_f32()
+                        if upem > 0.0f32 {
+                            let scale = size.to_pt().to_f32() / upem
+                            let scale_t = rr_from_row(scale, 0.0f32, 0.0f32, 0.0f32 - scale, 0.0f32, 0.0f32)
+                            let ts_font = rr_pre_scale(ts, scale, 0.0f32 - scale)
+                            let state_ts = rr_state_pre_concat(st2, scale_t)
+                            let sh = rrp_build_gradient_shader(
+                                g,
+                                state_ts,
+                                true,
+                                false,
+                                .Rect(frame.Size.zero()),
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                ts_font,
+                            )
+                            if sh.valid {
+                                if rs_path_transform(raw_glyph, ts_font) is .Some(gp) {
+                                    rs_fill_path_shader(
+                                        mut rc,
+                                        gp,
+                                        .NonZero,
+                                        sh,
+                                        rr_gradient_anti_alias(g),
+                                        st2.mask.clone(),
+                                    )
+                                }
                             }
                         }
                     }
                 }
             } else if is_solid {
                 if pg_rasterize(face.clone(), glyph.id, ts.tx, ts.ty, ppem) is .Some(bmp) {
-                    rr_write_bitmap(mut rc, bmp, fill_color)
+                    rr_write_bitmap(mut rc, bmp, fill_color, st2.mask.clone())
+                }
+            } else if grad_opt is .Some(g) {
+                if pg_rasterize(face.clone(), glyph.id, ts.tx, ts.ty, ppem) is .Some(bmp) {
+                    rr_write_bitmap_grad(
+                        mut rc,
+                        bmp,
+                        g,
+                        g_inv,
+                        g_is_parent,
+                        g_cw,
+                        g_ch,
+                        st2.mask.clone(),
+                    )
                 }
             } else {
-                // Gradient/tiling glyph fallback: approximate with black.
                 if pg_rasterize(face.clone(), glyph.id, ts.tx, ts.ty, ppem) is .Some(bmp) {
-                    rr_write_bitmap(mut rc, bmp, rr_color_sk_u8(library.Color.black()))
+                    rr_write_bitmap(mut rc, bmp, rr_color_sk_u8(library.Color.black()), st2.mask.clone())
                 }
             }
         }
         x = x.add(glyph.x_advance.at(size))
+    }
+}
+
+priv fn rr_mask_from_path(w: u32, h: u32, path: RPath) -> Vec<u8> {
+    let tmp = rr_canvas_new(w, h)
+    let white = rr_color_premul_u8(library.Color.white())
+    rs_fill_path_solid(mut tmp, path, .NonZero, white, true, .None)
+    let out: Vec<u8> = Vec.with_capacity(tmp.px.len())
+    for px in tmp.px {
+        out.push(((px >> 24u32) & 0xFFu32).to_u8())
+    }
+    out
+}
+
+priv fn rr_mask_intersect_path(
+    mut m: Vec<u8>,
+    w: u32,
+    h: u32,
+    path: RPath,
+) {
+    let sub = rr_mask_from_path(w, h, path)
+    let i: u64 = 0u64
+    let n = if m.len() < sub.len() { m.len() } else { sub.len() }
+    while i < n {
+        m[i] = rr_premul_u8(m[i], sub[i])
+        i += 1u64
     }
 }
 
@@ -1096,6 +1411,35 @@ priv fn rr_render_frame(
                     let base = rr_state_pre_translate(st, pos.x.to_pt(), pos.y.to_pt())
                     rr_state_pre_concat(base, skt)
                 }
+                match group.clip {
+                    .Some(curve) => {
+                        if !curve.items.is_empty() {
+                            match rs_builder_from_geometry(.Curve(curve.clone())) {
+                                .Some(raw) => match rs_path_transform(raw, st2.transform) {
+                                    .Some(cp) => {
+                                        let w = rc.w
+                                        let h = rc.h
+                                        let prev = st2.mask.clone()
+                                        match prev {
+                                            .Some(pv) => {
+                                                let mm = pv
+                                                rr_mask_intersect_path(mut mm, w, h, cp)
+                                                st2.mask = .Some(mm)
+                                            }
+                                            .None => {
+                                                let m = rr_mask_from_path(w, h, cp)
+                                                st2.mask = .Some(m)
+                                            }
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                    .None => {}
+                }
                 rr_render_frame(mut rc, st2, group.frame, fonts)
             }
             .Link(_size, _dest) => {}
@@ -1112,6 +1456,8 @@ pub fn rr_render_page_px(page: frame.Page, ppi: f64, fonts: [otf.Face]) -> RCanv
     let w = if wf < 1.0f32 { 1u32 } else { std.f32.to_i32_sat(wf).to_u32() }
     let h = if hf < 1.0f32 { 1u32 } else { std.f32.to_i32_sat(hf).to_u32() }
     let rc = rr_canvas_new(w, h)
+    let ts = rr_from_row(ppt, 0.0f32, 0.0f32, ppt, 0.0f32, 0.0f32)
+    let st = rr_state_new(sx, sy, ts, ppt)
     let has_fill: Option<library.Paint> = match page.fill {
         .Some(p) => .Some(p.clone())
         .None => if page.fill_none { .None } else { .Some(.Color(library.Color.white())) }
@@ -1122,19 +1468,14 @@ pub fn rr_render_page_px(page: frame.Page, ppi: f64, fonts: [otf.Face]) -> RCanv
                 rr_canvas_fill(mut rc, rr_color_premul_u8(c))
             }
             other => {
-                // Page gradient/tiling fallback: first stop color.
-                let (br, bgc, bb, ba) = paint_rgba(other)
-                rr_canvas_fill(mut rc, rr_pack(
-                    (br * 255.0).to_i32().to_u32(),
-                    (bgc * 255.0).to_i32().to_u32(),
-                    (bb * 255.0).to_i32().to_u32(),
-                    (ba * 255.0).to_i32().to_u32(),
-                ))
+                let shape = frame.Shape.filled(
+                    .Rect(frame.Size.new(page.frame.size.x, page.frame.size.y)),
+                    other,
+                )
+                rr_render_shape(mut rc, st.clone(), shape)
             }
         }
     }
-    let ts = rr_from_row(ppt, 0.0f32, 0.0f32, ppt, 0.0f32, 0.0f32)
-    let st = rr_state_new(sx, sy, ts, ppt)
     rr_render_frame(mut rc, st, page.frame, fonts)
     rc
 }
