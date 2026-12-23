@@ -53,6 +53,25 @@ pub fn dispatch_native(
                 return builtin_numbering_func(mut vm, mut args, span)
             }
         }
+        .Fn_RootedPath_construct => return builtin_path_construct(vm, mut args, span)
+        .Fn_Color_components => return builtin_spot_or_color_components(mut vm, mut args, span)
+        .Fn_Color_space => return builtin_spot_or_color_space(mut vm, mut args, span)
+        .Fn_Color_lighten => return builtin_spot_or_color_scale(mut vm, mut args, span, true)
+        .Fn_Color_darken => return builtin_spot_or_color_scale(mut vm, mut args, span, false)
+        .Fn_Color_negate => return builtin_spot_or_color_negate(mut vm, mut args, span)
+        .Fn_SpotColorant_construct => return builtin_spot_construct(mut args, span)
+        .Fn_SpotColorant_tint => return builtin_spot_tint(mut args, span)
+        .Fn_Counter_construct => return builtin_counter_construct(mut args, span)
+        .Fn_Counter_step => return builtin_counter_step(mut args, span)
+        .Fn_Counter_update => return builtin_counter_update(mut args, span)
+        .Fn_Counter_display => return builtin_counter_display(mut args, span)
+        .Fn_Counter_get | .Fn_Counter_at | .Fn_Counter_final_ => return builtin_requires_context(span)
+        .Fn_State_construct => return builtin_state_construct(mut args, span)
+        .Fn_State_update => return builtin_state_update(mut args, span)
+        .Fn_State_get | .Fn_State_at | .Fn_State_final_ => return builtin_requires_context(span)
+        .Fn_Layout_layout => return builtin_layout_func(mut args, span)
+        .Fn_Args_filter => return builtin_args_filter(mut vm, mut args, span)
+        .Fn_Args_map => return builtin_args_map(mut vm, mut args, span)
         .Fn_Loading_read => return builtin_read(mut vm, mut args, span)
         .Fn_Loading_json | .Fn_Loading_toml | .Fn_Loading_yaml | .Fn_Loading_csv | .Fn_Loading_xml | .Fn_Loading_cbor => {
             return builtin_load_data(mut vm, id, mut args, span)
@@ -130,6 +149,13 @@ pub fn dispatch_native(
 
     // --- 7. primitives ---
     match library.call_primitive_func(id, .None, mut args, span) {
+        .Ok(.Some(v)) => return .Ok(v)
+        .Ok(.None) => {}
+        .Err(e) => return .Err(e)
+    }
+
+    // --- 8. math ---
+    match library.call_math_func(id, mut args, span) {
         .Ok(.Some(v)) => return .Ok(v)
         .Ok(.None) => {}
         .Err(e) => return .Err(e)
@@ -308,6 +334,10 @@ priv fn expect_dict_val(v: library.Value, span: syntax.Span) -> Result<library.D
 priv fn expect_func_val(v: library.Value, span: syntax.Span) -> Result<library.Func, library.SourceError> {
     match v {
         .Func(f) => .Ok(f.clone())
+        .Type(t) => match type_constructor(t) {
+            .Some(cid) => .Ok(.Native(cid))
+            .None => .Err(Vm.error_at(span, "type ${library.type_long_name(t)} does not have a constructor"))
+        }
         other => .Err(hinted_err_at(span, expected_type_err("function", other)))
     }
 }
@@ -639,12 +669,37 @@ priv fn builtin_numbering_func(mut vm: Vm, mut args: library.Args, span: syntax.
 
 // --- World-backed file loading (`read`, `json`, `toml`, `yaml`, `csv`, `xml`, `cbor`) ---
 
-priv fn read_world_bytes(vm: Vm, path: str, span: syntax.Span) -> Result<Vec<u8>, library.SourceError> {
-    let from_id = span.id() ?? vm.world.main_id
-    let resolved = match vm.world.resolve_import_path(from_id, path) {
-        .Ok(p) => p
-        .Err(msg) => return .Err(Vm.error_at(span, move msg))
+priv fn resolve_path_with_diags(vm: Vm, raw: str, arg_span: syntax.Span) -> Result<str, library.SourceError> {
+    if raw.contains("\\") {
+        let fixed = raw.replace("\\", "/")
+        let d = library.err_at(arg_span, "path must not contain a backslash")
+            .with_hint("use forward slashes instead: `${library.escape_str(fixed)}`")
+            .with_hint("in earlier Typst versions, backslashes indicated path separators on Windows")
+            .with_hint("this behavior is no longer supported as it is not portable")
+        return .Err(single_diag_err(move d))
     }
+    let from_id = arg_span.id() ?? vm.world.main_id
+    let base_path = vm.world.id_to_path.lookup(from_id.into_raw()) ?? "/main.typ"
+    let kind = if base_path.starts_with("@") { "package" } else { "project" }
+    match vm.world.resolve_import_path(from_id, raw) {
+        .Ok(resolved) => .Ok(resolved)
+        .Err(msg) => {
+            if msg.contains("escape") {
+                let d = library.err_at(arg_span, "path `${library.escape_str(raw)}` would escape the $kind root")
+                    .with_hint("cannot access files outside of the $kind sandbox")
+                if kind == "project" {
+                    d = d.with_hint("you can adjust the project root with the `--root` argument")
+                }
+                .Err(single_diag_err(move d))
+            } else {
+                .Err(Vm.error_at(arg_span, msg))
+            }
+        }
+    }
+}
+
+priv fn read_world_bytes(vm: Vm, path: str, span: syntax.Span) -> Result<Vec<u8>, library.SourceError> {
+    let resolved = resolve_path_with_diags(vm, path, span)?
     match vm.world.get_file(resolved) {
         .Some(bytes) => .Ok(bytes)
         .None => .Err(Vm.error_at(span, "file not found (searched at $resolved)"))
@@ -663,15 +718,22 @@ priv fn decode_utf8_err(move bytes: Vec<u8>, span: syntax.Span) -> Result<str, l
 }
 
 priv fn builtin_read(mut vm: Vm, mut args: library.Args, span: syntax.Span) -> Result<library.Value, library.SourceError> {
+    let path_span = span
+    for i in 0..args.items.len() {
+        if args.items[i].name is .None {
+            path_span = args.items[i].span
+            break
+        }
+    }
     let src_val = match expect_arg(mut args, "path") { .Ok(x) => x, .Err(e) => return .Err(e) }
     let encoding = args.named("encoding")
     match finish_args(args) { .Ok(_) => {}, .Err(e) => return .Err(e) }
     let path = match src_val {
         .Str(p) => p.clone()
         .Dyn(.Path(p)) => p.clone()
-        other => return .Err(hinted_err_at(span, expected_type_err("path or string", other)))
+        other => return .Err(hinted_err_at(path_span, expected_type_err("path or string", other)))
     }
-    let bytes = match read_world_bytes(vm, path, span) { .Ok(b) => b, .Err(e) => return .Err(e) }
+    let bytes = match read_world_bytes(vm, path, path_span) { .Ok(b) => b, .Err(e) => return .Err(e) }
     match encoding {
         .Some(.None) => .Ok(.Bytes(library.BytesVal.new(move bytes)))
         .None => match decode_utf8_err(move bytes, span) { .Ok(s) => .Ok(.Str(s)), .Err(e) => .Err(e) }
@@ -719,5 +781,389 @@ priv fn builtin_load_data(
         .Ok(.Some(v)) => .Ok(v)
         .Ok(.None) => .Err(Vm.error_at(span, "native function `${id.name()}` is not yet implemented"))
         .Err(e) => .Err(e)
+    }
+}
+
+priv fn builtin_path_construct(
+    vm: Vm,
+    mut args: library.Args,
+    span: syntax.Span,
+) -> Result<library.Value, library.SourceError> {
+    let arg_span = span
+    for i in 0..args.items.len() {
+        if args.items[i].name is .None {
+            arg_span = args.items[i].span
+            break
+        }
+    }
+    let val = match expect_arg(mut args, "path") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    match finish_args(args) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    match val {
+        .Dyn(.Path(p)) => .Ok(.Dyn(.Path(p.clone())))
+        .Str(raw) => {
+            let resolved = resolve_path_with_diags(vm, raw, arg_span)?
+            .Ok(.Dyn(.Path(resolved)))
+        }
+        other => .Err(hinted_err_at(arg_span, expected_type_err("path or string", other)))
+    }
+}
+
+priv fn builtin_counter_construct(
+    mut args: library.Args,
+    span: syntax.Span,
+) -> Result<library.Value, library.SourceError> {
+    let key_val = match expect_arg(mut args, "key") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    match finish_args(args) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    let key: library.CounterKey = match key_val {
+        .Func(.Element(.PageElem)) => .Page
+        .Func(.Element(eid)) => .Selector(Box.new(.Elem { elem: eid, fields: [] }))
+        .Label(l) => .Label(l.name.clone())
+        .Str(s) => .Label(s.clone())
+        .Dyn(.Selector(sb)) => .Selector(sb.clone())
+        other => return .Err(hinted_err_at(span, expected_type_err("string, function, label, or selector", other)))
+    }
+    .Ok(.Dyn(.Counter(Box.new(library.CounterVal { key }))))
+}
+
+priv fn builtin_state_construct(
+    mut args: library.Args,
+    span: syntax.Span,
+) -> Result<library.Value, library.SourceError> {
+    let key_val = match expect_arg(mut args, "key") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let init: library.Value = match args.eat() {
+        .Some(v) => v
+        .None => .None
+    }
+    match finish_args(args) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    let key = match key_val {
+        .Str(s) => s.clone()
+        other => return .Err(hinted_err_at(span, expected_type_err("string", other)))
+    }
+    .Ok(.Dyn(.State(Box.new(library.StateVal { key, init }))))
+}
+
+priv fn builtin_requires_context(span: syntax.Span) -> Result<library.Value, library.SourceError> {
+    let d = library.err_at(span, "can only be used when context is known")
+        .with_hint("try wrapping this in a `context` expression")
+        .with_hint("the `context` expression should wrap everything that depends on this function")
+    .Err(single_diag_err(move d))
+}
+
+priv fn counter_key_to_value(key: library.CounterKey) -> library.Value {
+    match key {
+        .Page => .Dyn(.Counter(Box.new(library.CounterVal { key: .Page })))
+        .Label(name) => .Str(name.clone())
+        .Selector(sb) => .Dyn(.Selector(sb.clone()))
+    }
+}
+
+priv fn builtin_spot_or_color_components(mut vm: Vm, mut args: library.Args, span: syntax.Span) -> Result<library.Value, library.SourceError> {
+    let first_is_spot = false
+    for item in args.items {
+        if item.name is .None {
+            first_is_spot = item.value is .Dyn(.SpotColor(_))
+            break
+        }
+    }
+    if first_is_spot {
+        let recv = match expect_arg(mut args, "color") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let _ = args.named("alpha")
+        match finish_args(args) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+        match recv {
+            .Dyn(.SpotColor(sc)) => return .Ok(.Array([.Ratio(sc.view().tint)]))
+            _ => {}
+        }
+    }
+    let recv = match pop_first_pos(mut args) {
+        .Some(a) => a
+        .None => return .Err(Vm.error_at(span, "missing argument: self"))
+    }
+    match library.call_visualize_or_layout_func(.Fn_Color_components, .Some(recv.value), mut args, span) {
+        .Ok(.Some(v)) => .Ok(v)
+        .Ok(.None) => .Err(Vm.error_at(span, "native function `components` is not yet implemented"))
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn builtin_spot_or_color_space(mut vm: Vm, mut args: library.Args, span: syntax.Span) -> Result<library.Value, library.SourceError> {
+    let first_is_spot = false
+    for item in args.items {
+        if item.name is .None {
+            first_is_spot = item.value is .Dyn(.SpotColor(_))
+            break
+        }
+    }
+    if first_is_spot {
+        let recv = match expect_arg(mut args, "color") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        match finish_args(args) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+        match recv {
+            .Dyn(.SpotColor(sc)) => return .Ok(.Dyn(.SpotColorant(Box.new(sc.view().colorant.clone()))))
+            _ => {}
+        }
+    }
+    let recv = match pop_first_pos(mut args) {
+        .Some(a) => a
+        .None => return .Err(Vm.error_at(span, "missing argument: self"))
+    }
+    match library.call_visualize_or_layout_func(.Fn_Color_space, .Some(recv.value), mut args, span) {
+        .Ok(.Some(v)) => .Ok(v)
+        .Ok(.None) => .Err(Vm.error_at(span, "native function `space` is not yet implemented"))
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn builtin_spot_or_color_scale(mut vm: Vm, mut args: library.Args, span: syntax.Span, is_lighten: bool) -> Result<library.Value, library.SourceError> {
+    let first_is_spot = false
+    for item in args.items {
+        if item.name is .None {
+            first_is_spot = item.value is .Dyn(.SpotColor(_))
+            break
+        }
+    }
+    if first_is_spot {
+        let recv = match expect_arg(mut args, "color") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let amt = match expect_arg(mut args, "amount") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        match finish_args(args) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+        let factor = match amt {
+            .Ratio(r) => r.get()
+            other => return .Err(hinted_err_at(span, expected_type_err("ratio", other)))
+        }
+        match recv {
+            .Dyn(.SpotColor(sb)) => {
+                let sc = sb.get()
+                let t = sc.tint.get()
+                let next = if is_lighten {
+                    t * (1.0 - factor)
+                } else {
+                    t + (1.0 - t) * factor
+                }
+                let clamped = if next < 0.0 { 0.0 } else if next > 1.0 { 1.0 } else { next }
+                return .Ok(.Dyn(.SpotColor(Box.new(library.SpotColorVal { colorant: sc.colorant, tint: library.Ratio.new(clamped) }))))
+            }
+            _ => {}
+        }
+    }
+    let id: library.NativeFuncId = if is_lighten { .Fn_Color_lighten } else { .Fn_Color_darken }
+    let recv = match pop_first_pos(mut args) {
+        .Some(a) => a
+        .None => return .Err(Vm.error_at(span, "missing argument: self"))
+    }
+    match library.call_visualize_or_layout_func(id, .Some(recv.value), mut args, span) {
+        .Ok(.Some(v)) => .Ok(v)
+        .Ok(.None) => .Err(Vm.error_at(span, "native function `${id.name()}` is not yet implemented"))
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn builtin_spot_or_color_negate(mut vm: Vm, mut args: library.Args, span: syntax.Span) -> Result<library.Value, library.SourceError> {
+    let first_is_spot = false
+    for item in args.items {
+        if item.name is .None {
+            first_is_spot = item.value is .Dyn(.SpotColor(_))
+            break
+        }
+    }
+    if first_is_spot {
+        let recv = match expect_arg(mut args, "color") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        match finish_args(args) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+        match recv {
+            .Dyn(.SpotColor(sb)) => {
+                let sc = sb.get()
+                let next = 1.0 - sc.tint.get()
+                return .Ok(.Dyn(.SpotColor(Box.new(library.SpotColorVal { colorant: sc.colorant, tint: library.Ratio.new(next) }))))
+            }
+            _ => {}
+        }
+    }
+    let recv = match pop_first_pos(mut args) {
+        .Some(a) => a
+        .None => return .Err(Vm.error_at(span, "missing argument: self"))
+    }
+    match library.call_visualize_or_layout_func(.Fn_Color_negate, .Some(recv.value), mut args, span) {
+        .Ok(.Some(v)) => .Ok(v)
+        .Ok(.None) => .Err(Vm.error_at(span, "native function `negate` is not yet implemented"))
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn builtin_spot_construct(
+    mut args: library.Args,
+    span: syntax.Span,
+) -> Result<library.Value, library.SourceError> {
+    let name_val = match expect_arg(mut args, "name") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let fb_val = match expect_arg(mut args, "fallback") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    match finish_args(args) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    let name: Option<str> = match name_val {
+        .None => .None
+        .Str(s) => .Some(s.clone())
+        other => return .Err(hinted_err_at(span, expected_type_err("string or none", other)))
+    }
+    let fallback: library.Color = match fb_val {
+        .Color(c) => c
+        .Dyn(.SpotColor(_)) => return .Err(Vm.error_at(span, "spot color found where process color is required"))
+        other => return .Err(hinted_err_at(span, expected_type_err("color", other)))
+    }
+    .Ok(.Dyn(.SpotColorant(Box.new(library.SpotColorantVal { name, fallback }))))
+}
+
+priv fn builtin_spot_tint(
+    mut args: library.Args,
+    span: syntax.Span,
+) -> Result<library.Value, library.SourceError> {
+    let recv = match expect_arg(mut args, "self") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let val_span = span
+    for i in 0..args.items.len() {
+        if args.items[i].name is .None {
+            val_span = args.items[i].span
+            break
+        }
+    }
+    let val = match expect_arg(mut args, "value") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    match finish_args(args) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    let sc = match recv {
+        .Dyn(.SpotColorant(b)) => b.get()
+        other => return .Err(hinted_err_at(span, expected_type_err("spot colorant", other)))
+    }
+    let tint = match val {
+        .Ratio(r) => r
+        other => return .Err(hinted_err_at(val_span, expected_type_err("ratio", other)))
+    }
+    if tint.get() < 0.0 {
+        return .Err(Vm.error_at(val_span, "spot color tint must be positive"))
+    }
+    if tint.get() > 1.0 {
+        return .Err(Vm.error_at(val_span, "spot color tint must not exceed 100%"))
+    }
+    .Ok(.Dyn(.SpotColor(Box.new(library.SpotColorVal { colorant: sc, tint }))))
+}
+
+priv fn builtin_counter_step(
+    mut args: library.Args,
+    span: syntax.Span,
+) -> Result<library.Value, library.SourceError> {
+    let recv = match expect_arg(mut args, "self") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let level: i64 = match args.named("level") {
+        .Some(.Int(n)) if n > 0 => n
+        .Some(.Int(_)) => return .Err(Vm.error_at(span, "number must be greater than zero"))
+        .Some(other) => return .Err(hinted_err_at(span, expected_type_err("integer", other)))
+        .None => 1
+    }
+    match finish_args(args) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    let key_val = match recv {
+        .Dyn(.Counter(cb)) => counter_key_to_value(cb.view().key)
+        other => return .Err(hinted_err_at(span, expected_type_err("counter", other)))
+    }
+    .Ok(.Content(library.Content.elem(.CounterUpdateElem, [("key", key_val), ("update", .Int(level))], span)))
+}
+
+priv fn builtin_counter_update(
+    mut args: library.Args,
+    span: syntax.Span,
+) -> Result<library.Value, library.SourceError> {
+    let recv = match expect_arg(mut args, "self") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let update = match expect_arg(mut args, "update") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    match finish_args(args) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    let key_val = match recv {
+        .Dyn(.Counter(cb)) => counter_key_to_value(cb.view().key)
+        other => return .Err(hinted_err_at(span, expected_type_err("counter", other)))
+    }
+    .Ok(.Content(library.Content.elem(.CounterUpdateElem, [("key", key_val), ("update", update)], span)))
+}
+
+priv fn builtin_counter_display(
+    mut args: library.Args,
+    span: syntax.Span,
+) -> Result<library.Value, library.SourceError> {
+    let recv = match expect_arg(mut args, "self") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let numbering: library.Value = match args.eat() {
+        .Some(v) => v
+        .None => .Auto
+    }
+    let both: bool = match args.named("both") {
+        .Some(.Bool(b)) => b
+        .Some(other) => return .Err(hinted_err_at(span, expected_type_err("boolean", other)))
+        .None => false
+    }
+    match finish_args(args) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    match recv {
+        .Dyn(.Counter(_)) => {
+            .Ok(.Content(library.Content.elem(
+                .CounterDisplayElem,
+                [("counter", recv), ("numbering", numbering), ("both", .Bool(both))],
+                span,
+            )))
+        }
+        other => .Err(hinted_err_at(span, expected_type_err("counter", other)))
+    }
+}
+
+priv fn builtin_state_update(
+    mut args: library.Args,
+    span: syntax.Span,
+) -> Result<library.Value, library.SourceError> {
+    let recv = match expect_arg(mut args, "self") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let update = match expect_arg(mut args, "update") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    match finish_args(args) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    let key = match recv {
+        .Dyn(.State(sb)) => sb.view().key.clone()
+        other => return .Err(hinted_err_at(span, expected_type_err("state", other)))
+    }
+    .Ok(.Content(library.Content.elem(.StateUpdateElem, [("key", .Str(key)), ("update", update)], span)))
+}
+
+priv fn builtin_args_filter(
+    mut vm: Vm,
+    mut args: library.Args,
+    span: syntax.Span,
+) -> Result<library.Value, library.SourceError> {
+    let recv = match expect_arg(mut args, "self") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let fv = match expect_arg(mut args, "test") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    match finish_args(args) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    let src = match recv {
+        .Args(ab) => ab.get()
+        other => return .Err(hinted_err_at(span, expected_type_err("arguments", other)))
+    }
+    let func = match expect_func_val(fv, span) { .Ok(f) => f, .Err(e) => return .Err(e) }
+    let kept: Vec<library.Arg> = []
+    for item in src.items {
+        let res = match call_one(mut vm, func.clone(), item.value.clone(), span) { .Ok(r) => r, .Err(e) => return .Err(e) }
+        let keep = match expect_bool(res, span) { .Ok(b) => b, .Err(e) => return .Err(e) }
+        if keep {
+            kept.push(item.clone())
+        }
+    }
+    .Ok(.Args(Box.new(library.Args { span: src.span, items: kept })))
+}
+
+priv fn builtin_args_map(
+    mut vm: Vm,
+    mut args: library.Args,
+    span: syntax.Span,
+) -> Result<library.Value, library.SourceError> {
+    let recv = match expect_arg(mut args, "self") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let fv = match expect_arg(mut args, "func") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    match finish_args(args) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    let src = match recv {
+        .Args(ab) => ab.get()
+        other => return .Err(hinted_err_at(span, expected_type_err("arguments", other)))
+    }
+    let func = match expect_func_val(fv, span) { .Ok(f) => f, .Err(e) => return .Err(e) }
+    let mapped_items: Vec<library.Arg> = Vec.with_capacity(src.items.len())
+    for item in src.items {
+        let mapped = match call_one(mut vm, func.clone(), item.value.clone(), span) { .Ok(r) => r, .Err(e) => return .Err(e) }
+        mapped_items.push(library.Arg { span: item.span, name: item.name.clone(), value: move mapped })
+    }
+    .Ok(.Args(Box.new(library.Args { span: src.span, items: mapped_items })))
+}
+
+priv fn builtin_layout_func(
+    mut args: library.Args,
+    span: syntax.Span,
+) -> Result<library.Value, library.SourceError> {
+    let f_val = match expect_arg(mut args, "func") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    match finish_args(args) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    match f_val {
+        .Func(_) => .Ok(.Content(library.Content.elem(.LayoutElem, [("func", f_val)], span)))
+        other => .Err(hinted_err_at(span, expected_type_err("function", other)))
     }
 }
