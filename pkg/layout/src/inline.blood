@@ -170,7 +170,8 @@ priv fn inl_parse_script_tag(v: Option<library.Value>) -> u32 {
     if s.len() < 3u64 || s.len() > 4u64 {
         return 0u32
     }
-    let b0 = s.byte(0u64).to_u32()
+    let b0_raw = s.byte(0u64).to_u32()
+    let b0: u32 = if b0_raw >= 0x61u32 && b0_raw <= 0x7Au32 { b0_raw - 0x20u32 } else { b0_raw }
     let b1 = s.byte(1u64).to_u32()
     let b2 = s.byte(2u64).to_u32()
     let b3: u32 = if s.len() >= 4u64 { s.byte(3u64).to_u32() } else { 0x20u32 }
@@ -1699,6 +1700,19 @@ priv fn inl_add_arabic_joining(mut opts: shape.ShapeOptions, text: str) {
     }
 }
 
+priv fn inl_shape_lang(style: TextStyle) -> str {
+    let b = std.text.Builder.new()
+    b.push_str(lower_ascii(style.lang.clone()))
+    match style.region_code {
+        .Some(r) => {
+            b.push_byte('-')
+            b.push_str(lower_ascii(r))
+        }
+        .None => {}
+    }
+    b.finish()
+}
+
 priv fn inl_shape_run_into(
     mut glyphs: Vec<frame.TextGlyph>,
     face: otf.Face,
@@ -1714,10 +1728,12 @@ priv fn inl_shape_run_into(
     let sub_text = sub.to_owned()
     let sub_len = sub_text.len()
     let opts = inl_build_shape_opts(style.clone(), rtl)
-    if style.script_tag == 0u32 || style.script_tag == 0x61726162u32 {
+    if style.script_tag == 0u32 || style.script_tag == 0x41726162u32 {
         inl_add_arabic_joining(mut opts, sub_text.clone())
     }
-    let shaped = shape.shape_text(face, sub_text.clone(), opts)
+    let dir: u8 = if rtl { shape.SHP_DIR_RTL } else { shape.SHP_DIR_LTR }
+    let empty_coords: [i16] = []
+    let shaped = shape.shape_full(face, empty_coords, sub_text.clone(), dir, opts.script_tag, opts.script_tag, inl_shape_lang(style.clone()), opts.features.view_of(), shape.SHP_BUF_FLAG_REMOVE_DEFAULT_IGNORABLES, shape.SHP_CLUSTER_MONOTONE_GRAPHEMES)
     let n = shaped.len()
     if n == 0u64 {
         return library.Abs.zero()
@@ -1757,9 +1773,18 @@ priv fn inl_shape_run_into(
         let ge = run_start + local_end
         if ge > run_end { ge = run_end }
         if ge < gs { ge = gs }
-        let dd = std.text.decode_char(sub_text, local_c)
-        let cp_g: u32 = dd.c
-        if unicode.is_default_ignorable(cp_g) {
+        let cp_g: u32 = 0u32
+        let scan = local_c
+        while scan < local_end {
+            let dd = std.text.decode_char(sub_text.clone(), scan)
+            let c_try: u32 = dd.c
+            if !unicode.is_default_ignorable(c_try) {
+                cp_g = c_try
+                break
+            }
+            scan += dd.len
+        }
+        if cp_g == 0u32 {
             continue
         }
         if cp_g == 0xA0u32 {
@@ -2250,6 +2275,15 @@ priv fn inl_apply_case(move text: str, v: Option<library.Value>) -> str {
     }
 }
 
+priv fn inl_chain_tag(styles: realize.StyleChain) -> u64 {
+    let h: u64 = styles.depth() + 1u64
+    for i in 0..styles.link_ids.len() {
+        h = std.u64.wrapping_mul(h, 1000003u64)
+        h = std.u64.wrapping_add(h, styles.link_ids[i])
+    }
+    h
+}
+
 priv fn inl_flatten_children_ctx(
     mut out: Vec<InlineAtom>,
     mut qs: QuoteState,
@@ -2289,7 +2323,7 @@ priv fn inl_flatten_children_ctx(
                 InlCtx {
                     hide: ctx.hide, smallcaps: ctx.smallcaps, deco_flags: ctx.deco_flags,
                     extra_baseline_pt: ctx.extra_baseline_pt, saw_empty_text: ctx.saw_empty_text,
-                    tag: styles.depth() * 1000000u64 + qs.style_seq,
+                    tag: inl_tag_mix(inl_tag_mix(inl_chain_tag(styles.clone()), ctx.tag), qs.style_seq),
                 }
             }
             inl_flatten_children_ctx(mut out, mut qs, child, styles.chain(local), width, book, use_ctx)?
@@ -2432,7 +2466,23 @@ priv fn inl_flatten_children_ctx(
             let fw = f.size.x
             let asc = match f.baseline { .Some(b) => b, .None => library.Abs.pt(h.to_pt() * 0.8) }
             let desc = abs_sub_clamp(h, asc)
-            out.push(InlineAtom.FrameAtom { frame: f, width: fw, height: h, ascent: asc, descent: desc, hide: ctx.hide })
+            let b_sz = inl_resolve_font_size(styles.clone())
+            let tb_pt = match sv(styles.clone(), .TextElem, "baseline") {
+                .Some(v) => match val_abs(v, b_sz, b_sz) {
+                    .Some(a) => a.to_pt()
+                    .None => 0.0
+                }
+                .None => 0.0
+            } + ctx.extra_baseline_pt
+            let use_f = if tb_pt != 0.0 {
+                let wrap = frame.Frame.new(frame.Size.new(fw, h))
+                wrap.baseline = f.baseline
+                wrap.push_frame(frame.Point.new(library.Abs.zero(), library.Abs.pt(tb_pt)), move f)
+                wrap
+            } else {
+                f
+            }
+            out.push(InlineAtom.FrameAtom { frame: use_f, width: fw, height: h, ascent: asc, descent: desc, hide: ctx.hide })
         }
         .EquationElem => {
             qs.last = .Some(0xFFFCu32)
@@ -2576,6 +2626,10 @@ priv fn inl_flatten_children_ctx(
     .Ok(())
 }
 
+priv fn inl_tag_mix(a: u64, b: u64) -> u64 {
+    std.u64.wrapping_add(std.u64.wrapping_mul(a, 1000003u64), b)
+}
+
 priv fn flatten_children(
     mut out: Vec<InlineAtom>,
     mut qs: QuoteState,
@@ -2583,11 +2637,12 @@ priv fn flatten_children(
     styles: realize.StyleChain,
     width: library.Abs,
     book: FontBook,
+    epoch: u64,
 ) -> Result<(), library.SourceError> {
     let ctx = InlCtx {
         hide: false, smallcaps: 0u8, deco_flags: 0u8,
         extra_baseline_pt: 0.0, saw_empty_text: false,
-        tag: styles.depth(),
+        tag: inl_tag_mix(inl_chain_tag(styles.clone()), epoch),
     }
     inl_flatten_children_ctx(mut out, mut qs, c, styles, width, book, ctx)
 }
@@ -2651,33 +2706,33 @@ priv fn inl_script_compatible(a: str, b: str) -> bool {
 }
 
 priv fn inl_script_tag_for(s: str) -> u32 {
-    if s == "Latin" { 0x6C61746Eu32 }
-    else if s == "Devanagari" { 0x64657661u32 }
-    else if s == "Cyrillic" { 0x6379726Cu32 }
-    else if s == "Greek" { 0x6772656Bu32 }
-    else if s == "Arabic" { 0x61726162u32 }
-    else if s == "Hebrew" { 0x68656272u32 }
-    else if s == "Han" { 0x68616E69u32 }
-    else if s == "Hiragana" { 0x68697261u32 }
-    else if s == "Katakana" { 0x6B616E61u32 }
-    else if s == "Hangul" { 0x68616E67u32 }
-    else if s == "Bengali" { 0x62656E67u32 }
-    else if s == "Tamil" { 0x74616D6Cu32 }
-    else if s == "Thai" { 0x74686169u32 }
-    else if s == "Myanmar" { 0x6D796D72u32 }
-    else if s == "Khmer" { 0x6B686D72u32 }
-    else if s == "Georgian" { 0x67656F72u32 }
-    else if s == "Armenian" { 0x61726D6Eu32 }
-    else if s == "Ethiopic" { 0x65746869u32 }
-    else if s == "Gurmukhi" { 0x67757275u32 }
-    else if s == "Gujarati" { 0x67756A72u32 }
-    else if s == "Oriya" { 0x6F727961u32 }
-    else if s == "Telugu" { 0x74656C75u32 }
-    else if s == "Kannada" { 0x6B6E6461u32 }
-    else if s == "Malayalam" { 0x6D6C796Du32 }
-    else if s == "Sinhala" { 0x73696E68u32 }
-    else if s == "Lao" { 0x6C616F20u32 }
-    else if s == "Tibetan" { 0x74696274u32 }
+    if s == "Latin" { 0x4C61746Eu32 }
+    else if s == "Devanagari" { 0x44657661u32 }
+    else if s == "Cyrillic" { 0x4379726Cu32 }
+    else if s == "Greek" { 0x4772656Bu32 }
+    else if s == "Arabic" { 0x41726162u32 }
+    else if s == "Hebrew" { 0x48656272u32 }
+    else if s == "Han" { 0x48616E69u32 }
+    else if s == "Hiragana" { 0x48697261u32 }
+    else if s == "Katakana" { 0x4B616E61u32 }
+    else if s == "Hangul" { 0x48616E67u32 }
+    else if s == "Bengali" { 0x42656E67u32 }
+    else if s == "Tamil" { 0x54616D6Cu32 }
+    else if s == "Thai" { 0x54686169u32 }
+    else if s == "Myanmar" { 0x4D796D72u32 }
+    else if s == "Khmer" { 0x4B686D72u32 }
+    else if s == "Georgian" { 0x47656F72u32 }
+    else if s == "Armenian" { 0x41726D6Eu32 }
+    else if s == "Ethiopic" { 0x45746869u32 }
+    else if s == "Gurmukhi" { 0x47757275u32 }
+    else if s == "Gujarati" { 0x47756A72u32 }
+    else if s == "Oriya" { 0x4F727961u32 }
+    else if s == "Telugu" { 0x54656C75u32 }
+    else if s == "Kannada" { 0x4B6E6461u32 }
+    else if s == "Malayalam" { 0x4D6C796Du32 }
+    else if s == "Sinhala" { 0x53696E68u32 }
+    else if s == "Lao" { 0x4C616F6Fu32 }
+    else if s == "Tibetan" { 0x54696274u32 }
     else { 0u32 }
 }
 
@@ -4345,9 +4400,18 @@ priv fn tokens_from_atoms(atoms: Vec<InlineAtom>, book: FontBook, par_justify: b
     inl_apply_cjk_adjustability(mut tokens, base.clone())
     let post: Vec<InlineToken> = []
     let nt = tokens.len()
+    let prev_frame = false
     for i in 0..nt {
         let tok = tokens[i].clone()
         let add_break = false
+        let cur_frame = match tok.clone() {
+            .FrameToken { .. } => true
+            _ => false
+        }
+        if cur_frame && prev_frame {
+            post.push(.Penalty { penalty: 0.0, flagged: false })
+        }
+        prev_frame = cur_frame
         match tok.clone() {
             .Word(sw) => {
                 if i + 1u64 < nt && inl_word_ends_hard_dash(sw.text.clone()) {
@@ -4500,7 +4564,17 @@ priv fn push_text_group(
     )
     item.lang = lang.clone()
     item.region_code = region_code.clone()
-    f.push_text(frame.Point.new(start, ascent), move item)
+    let inner = frame.Frame.zero()
+    inner.push_text(frame.Point.new(start, ascent), move item)
+    f.items.push((frame.Point.zero(), .Group(frame.GroupItem.new(move inner, frame.Transform.identity(), .None))))
+}
+
+priv fn inl_glyph_has_ink(face: otf.Face, gid: u16) -> bool {
+    if face.glyph_bbox(gid) is .Some(_) { return true }
+    if face.is_color_glyph(gid) { return true }
+    if face.svg_document(gid) is .Some(_) { return true }
+    if face.raster_image(gid, 1024u16) is .Some(_) { return true }
+    false
 }
 
 priv fn inl_flush_group(
@@ -4528,7 +4602,7 @@ priv fn inl_flush_group(
         .Some(face) => {
             let ink = false
             for g in glyphs.clone() {
-                if face.glyph_bbox(g.id) is .Some(_) { ink = true; break }
+                if inl_glyph_has_ink(face, g.id) { ink = true; break }
             }
             mut_draw = ink
         }
@@ -5908,7 +5982,9 @@ priv fn inl_render_line_ext_sp(
         }
         let hwords: Vec<str> = ["-".clone()]
         let hglyphs = hw.glyphs.clone()
-        inl_flush_group(mut f, x, ascent, hw.width, hw.font_index, hw.size, hw.fill.clone(), .None, move hwords, move hglyphs, base.lang.clone(), base.region_code.clone(), false, 0u8, book)
+        let hframe = frame.Frame.zero()
+        inl_flush_group(mut hframe, x, ascent, hw.width, hw.font_index, hw.size, hw.fill.clone(), .None, move hwords, move hglyphs, base.lang.clone(), base.region_code.clone(), false, 0u8, book)
+        f.items.push((frame.Point.zero(), .Group(frame.GroupItem.new(move hframe, frame.Transform.identity(), .None))))
     }
     if has_group && !group_glyphs.is_empty() {
         let flush_g = group_glyphs
@@ -6672,8 +6748,13 @@ pub fn layout_lines(
     let pairs = realize.realize_content(.LayoutPar, content.clone(), styles.clone())?
     let atoms: Vec<InlineAtom> = []
     let qs = quote_state_new()
+    let pair_epoch: u64 = 0u64
     for pair in pairs {
-        flatten_children(mut atoms, mut qs, pair.content.clone(), pair.styles.clone(), width, book)?
+        if pair.content.elem == .TagElem {
+            pair_epoch += 1u64
+            continue
+        }
+        flatten_children(mut atoms, mut qs, pair.content.clone(), pair.styles.clone(), width, book, pair_epoch)?
     }
     if atoms.is_empty() {
         return .Ok([])
