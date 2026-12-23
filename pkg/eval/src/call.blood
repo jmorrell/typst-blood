@@ -15,6 +15,50 @@ priv enum FieldCallee {
     NonFunc(library.Value, library.HintedErr)
 }
 
+pub fn fix_named_arg_err_span(
+    move err: library.SourceError,
+    args_node: syntax.SyntaxNode,
+) -> library.SourceError {
+    if err.diags.len() != 1 {
+        return err
+    }
+    let msg = err.diags[0].message
+    let target_name: Option<str> = if msg.starts_with("unexpected argument: ") {
+        let v: view str = msg[21..msg.len()]
+        .Some(v.to_owned())
+    } else if msg.starts_with("the argument `") && msg.ends_with("` is positional") {
+        let v: view str = msg[14..msg.len() - 15]
+        .Some(v.to_owned())
+    } else {
+        .None
+    }
+    let .Some(name) = target_name else { return err }
+    let cur_sp = err.diags[0].span
+    let items: Vec<syntax.Arg> = if args_node.kind() == .Args {
+        syntax.args_items(args_node)
+    } else if args_node.kind() == .MathArgs {
+        let ma = syntax.math_args_arg_items(args_node)
+        let out: Vec<syntax.Arg> = []
+        for m in ma { out.push(m.arg) }
+        out
+    } else {
+        return err
+    }
+    for it in items {
+        if it is .Named(nloc) {
+            let nnode = ast_child(args_node, nloc)
+            let name_node = ast_child(nnode, syntax.named_name(nnode))
+            let expr_node = ast_child(nnode, syntax.named_expr(nnode))
+            if syntax.ident_get(name_node) == name && expr_node.span() == cur_sp.span {
+                let d0 = err.diags[0].clone()
+                d0.span = syntax.DiagSpan.from_span(nnode.span(), .None)
+                return library.SourceError.single(move d0)
+            }
+        }
+    }
+    err
+}
+
 /// Evaluate a code-mode function call `callee(args)`.
 pub fn eval_func_call(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Value, library.SourceError> {
     let span = node.span()
@@ -60,7 +104,10 @@ pub fn eval_func_call(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Val
                     }
                 }
                 args.span = span
-                call_func(mut vm, move func, move args, span)
+                match call_func(mut vm, move func, move args, span) {
+                    .Ok(v) => .Ok(v)
+                    .Err(e) => .Err(fix_named_arg_err_span(move e, args_node))
+                }
             }
             .Method(func, self_val) => {
                 let args = match maybe_args {
@@ -72,7 +119,10 @@ pub fn eval_func_call(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Val
                 }
                 args.span = span
                 prepend_pos_arg(mut args, target_node.span(), move self_val)
-                call_func(mut vm, move func, move args, span)
+                match call_func(mut vm, move func, move args, span) {
+                    .Ok(v) => .Ok(v)
+                    .Err(e) => .Err(fix_named_arg_err_span(move e, args_node))
+                }
             }
             .SymbolFunc(sym) => {
                 let args = match maybe_args {
@@ -84,8 +134,11 @@ pub fn eval_func_call(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Val
                 }
                 args.span = span
                 match library.call_symbol(sym, mut args, span) {
-                    .Some(res) => res
-                    .None => .Err(Vm.error_at(callee_node.span(), "expected function, found symbol"))
+                    .Some(res) => match res {
+                        .Ok(v) => .Ok(v)
+                        .Err(e) => .Err(fix_named_arg_err_span(move e, args_node))
+                    }
+                    .None => .Err(Vm.error_at(callee_node.span(), "symbol ${sym.get() ?? ""} is not callable"))
                 }
             }
             .NonFunc(_, err) => .Err(hinted_err_at(callee_node.span(), move err))
@@ -102,8 +155,11 @@ pub fn eval_func_call(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Val
             }
             args.span = span
             return match library.call_symbol(sym, mut args, span) {
-                .Some(res) => res
-                .None => .Err(Vm.error_at(callee_node.span(), "expected function, found symbol"))
+                .Some(res) => match res {
+                    .Ok(v) => .Ok(v)
+                    .Err(e) => .Err(fix_named_arg_err_span(move e, args_node))
+                }
+                .None => .Err(Vm.error_at(callee_node.span(), "symbol ${sym.get() ?? ""} is not callable"))
             }
         }
         let func = match move callee_val {
@@ -115,7 +171,10 @@ pub fn eval_func_call(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Val
                 }
             }
             other => {
-                let err = hint_if_shadowed_std(vm, callee_node, expected_type_err("function", other))
+                let err = hint_if_shadowed_std(vm, callee_node, expected_type_err("function", other.clone()))
+                if other is .Symbol(sym) {
+                    return .Err(Vm.error_at(callee_node.span(), "symbol ${sym.get() ?? ""} is not callable"))
+                }
                 return .Err(hinted_err_at(callee_node.span(), move err))
             }
         }
@@ -123,8 +182,25 @@ pub fn eval_func_call(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Val
             .Ok(a) => a
             .Err(e) => return .Err(e)
         }
+        if func is .Native(.Fn_Decimal_construct) {
+            let aitems = syntax.args_items(args_node)
+            if aitems.len() == 1 {
+                if aitems[0] is .Pos(ploc) {
+                    let pnode = ast_child(args_node, ploc)
+                    if pnode.kind() == .Float {
+                        let raw = pnode.leaf_text()
+                        let w = library.warn_at(pnode.span(), "creating a decimal using imprecise float literal")
+                            .with_hint("use a string in the decimal constructor to avoid loss of precision: `decimal(\"$raw\")`")
+                        vm.sink.warn(move w)
+                    }
+                }
+            }
+        }
         args.span = span
-        call_func(mut vm, move func, move args, span)
+        match call_func(mut vm, move func, move args, span) {
+            .Ok(v) => .Ok(v)
+            .Err(e) => .Err(fix_named_arg_err_span(move e, args_node))
+        }
     }
 }
 
@@ -239,7 +315,10 @@ pub fn eval_math_call(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Val
                 .Err(e) => return .Err(e)
             }
             args.span = span
-            call_func(mut vm, move func, move args, span)
+            match call_func(mut vm, move func, move args, span) {
+                .Ok(v) => .Ok(v)
+                .Err(e) => .Err(fix_named_arg_err_span(move e, args_node))
+            }
         }
         .Method(func, self_val) => {
             let args = match eval_math_args(mut vm, args_node) {
@@ -257,8 +336,11 @@ pub fn eval_math_call(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Val
             }
             args.span = span
             match library.call_symbol(sym, mut args, span) {
-                .Some(res) => res
-                .None => .Err(Vm.error_at(callee_node.span(), "expected function, found symbol"))
+                .Some(res) => match res {
+                    .Ok(v) => .Ok(v)
+                    .Err(e) => .Err(fix_named_arg_err_span(move e, args_node))
+                }
+                .None => .Err(Vm.error_at(callee_node.span(), "symbol ${sym.get() ?? ""} is not callable"))
             }
         }
         .NonFunc(callee_val, _) => {
@@ -547,6 +629,30 @@ pub fn eval_math_args(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Arg
             drain_into_array(mut pos, start, node.span())
         }
     }
+    // Check `math_args_content_items` for standalone semicolons (`mat(;)`) and
+    // trailing comma after a semicolon (`mat(..nums;,)`), which `math_args_arg_items`
+    // doesn't emit as separate `MathArg` entries.
+    let citems = syntax.math_args_content_items(node)
+    let has_semi = false
+    let trailing_comma_after_semi = false
+    let seen_any_arg = false
+    let last_sig: u8 = 0 // 0=none, 1=arg, 2=semi, 3=comma
+    for ci in citems {
+        match ci {
+            .Arg(_) => { seen_any_arg = true; last_sig = 1 }
+            .Semicolon { .. } => { has_semi = true; last_sig = 2 }
+            .Comma { .. } => {
+                if last_sig == 2 { trailing_comma_after_semi = true }
+                last_sig = 3
+            }
+            _ => {}
+        }
+    }
+    if has_semi && !seen_any_arg && pos.is_empty() {
+        pos.push(library.Arg { span: node.span(), name: .None, value: .Array([]) })
+    } else if has_semi && trailing_comma_after_semi {
+        pos.push(library.Arg { span: node.span(), name: .None, value: .Array([]) })
+    }
 
     for p in move pos {
         named.push(move p)
@@ -731,6 +837,15 @@ pub fn call_func(
                         }
                     }
                 }
+            }
+            if id == .BibliographyElem {
+                maybe_validate_bibliography(vm, args, span)?
+            }
+            if id == .ImageElem {
+                check_image_source(vm, args)?
+            }
+            if id == .PdfAttachElem {
+                maybe_load_pdf_attach_data(vm, mut args)?
             }
             match construct_elem(id, mut args, span) {
                 .Ok(c) => .Ok(.Content(move c))
@@ -965,7 +1080,22 @@ priv fn capture_ident(
         external.get_binding(name)
     }
     if binding_opt is .Some(b) {
-        st.captures.define_binding(name.clone(), b)
+        let cb = if !b.is_detached() {
+            let k = match st.capturer {
+                .Function => library.BindingKind.CapturedFunc
+                .Context => library.BindingKind.CapturedContext
+            }
+            library.Binding {
+                value: move b.value
+                span: b.span
+                kind: k
+                deprecation: move b.deprecation
+                feature: move b.feature
+            }
+        } else {
+            b
+        }
+        st.captures.define_binding(name.clone(), move cb)
     }
 }
 
