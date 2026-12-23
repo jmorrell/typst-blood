@@ -1,6 +1,6 @@
 namespace syntax
 
-/// Temporary Lexer stub defining the exact public API for parallel development.
+/// An iterator over a source code string which returns tokens.
 pub struct Lexer {
     pub s: Scanner
     pub mode: SyntaxMode
@@ -42,26 +42,1538 @@ pub fn Lexer.column(l: Lexer, idx: u64) -> u64 {
     col
 }
 
+/// Construct a full-positioned syntax error.
+priv fn Lexer.error(mut l: Lexer, move message: str) -> SyntaxKind {
+    l.err_msg = .Some(move message)
+    l.err_hints = []
+    .Error
+}
+
+/// If the current node is an error, adds a hint.
+priv fn Lexer.hint(mut l: Lexer, move message: str) {
+    l.err_hints.push(move message)
+}
+
 pub fn Lexer.next(mut l: Lexer) -> (SyntaxKind, SyntaxNode) {
-    if l.s.done() {
-        return (.End, SyntaxNode.leaf(.End, ""))
-    }
     let start = l.s.cursor()
-    let _ = l.s.eat()
-    let txt = l.s.from_str(start)
-    (.Text, SyntaxNode.leaf(.Text, move txt))
+    let kind = SyntaxKind.End
+
+    if l.s.eat() is .Some(c) {
+        if is_space(c, l.mode) {
+            kind = l.whitespace(start, c)
+        } else if c == '#' && start == 0 && l.s.eat_if_char('!') {
+            kind = l.shebang()
+        } else if c == '/' && l.s.eat_if_char('/') {
+            kind = l.line_comment()
+        } else if c == '/' && l.s.eat_if_char('*') {
+            kind = l.block_comment()
+        } else if c == '*' && l.s.eat_if_char('/') {
+            kind = l.error("unexpected end of block comment")
+            l.hint("consider escaping the `*` with a backslash or opening the block comment with `/*`")
+        } else if c == '`' && l.mode != .Math {
+            return l.raw()
+        } else if l.mode == .Markup {
+            kind = l.markup(start, c)
+        } else if l.mode == .Math {
+            let res = l.math(start, c)
+            kind = res.0
+            let node_opt = res.1
+            match move node_opt {
+                .Some(node) => return (kind, node),
+                .None => {}
+            }
+        } else {
+            kind = l.code(start, c)
+        }
+    }
+
+    let text = l.s.from_str(start)
+    let msg_opt = std.mem.replace(mut l.err_msg, .None)
+    match move msg_opt {
+        .Some(message) => {
+            let hints = std.mem.replace(mut l.err_hints, [])
+            let node = SyntaxNode.error(move message, move text)
+            (kind, SyntaxNode.with_hints(move node, move hints))
+        }
+        .None => (kind, SyntaxNode.leaf(kind, move text))
+    }
 }
 
+/// Eat whitespace characters greedily.
+priv fn Lexer.whitespace(mut l: Lexer, start: u64, c: u32) -> SyntaxKind {
+    let more_start = l.s.cursor()
+    let mode = l.mode
+    let _ = l.s.eat_while_pred { ch => is_space(ch, mode) }
+    let more_empty = l.s.cursor() == more_start
+    let newlines: u64 = if c == ' ' && more_empty {
+        0
+    } else {
+        count_newlines(l.s.from_str(start))
+    }
+    if mode == .Markup && newlines >= 2 {
+        .Parbreak
+    } else if newlines > 0 {
+        .SpaceWithNewline
+    } else {
+        .SpaceNoNewline
+    }
+}
+
+priv fn Lexer.shebang(mut l: Lexer) -> SyntaxKind {
+    let _ = l.s.eat_until_pred { c => is_newline(c) }
+    .Shebang
+}
+
+priv fn Lexer.line_comment(mut l: Lexer) -> SyntaxKind {
+    let _ = l.s.eat_until_pred { c => is_newline(c) }
+    .LineComment
+}
+
+priv fn Lexer.block_comment(mut l: Lexer) -> SyntaxKind {
+    let state: u32 = '_'
+    let depth: u64 = 1
+    while l.s.eat() is .Some(c) {
+        if state == '*' && c == '/' {
+            depth -= 1
+            if depth == 0 {
+                break
+            }
+            state = '_'
+        } else if state == '/' && c == '*' {
+            depth += 1
+            state = '_'
+        } else {
+            state = c
+        }
+    }
+    .BlockComment
+}
+
+/// Raw.
+priv fn Lexer.raw(mut l: Lexer) -> (SyntaxKind, SyntaxNode) {
+    let start = l.s.cursor() - 1
+
+    // Determine number of opening backticks.
+    let backticks: u64 = 1
+    while l.s.eat_if_char('`') {
+        backticks += 1
+    }
+
+    // Special case for ``.
+    if backticks == 2 {
+        let nodes: Vec<SyntaxNode> = [
+            SyntaxNode.leaf(.RawDelim, "`"),
+            SyntaxNode.leaf(.RawDelim, "`"),
+        ]
+        return (.Raw, SyntaxNode.inner(.Raw, move nodes))
+    }
+
+    // Find end of raw text.
+    let found: u64 = 0
+    while found < backticks {
+        if l.s.eat() is .Some(c) {
+            if c == '`' {
+                found += 1
+            } else {
+                found = 0
+            }
+        } else {
+            let error = SyntaxNode.error("unclosed raw text", l.s.from_str(start))
+            return (.Error, error)
+        }
+    }
+    let end = l.s.cursor()
+
+    let inner_text = l.s.slice_str(start + backticks, end - backticks)
+    let inner_len = inner_text.len()
+    let inner = Scanner.from_owned(move inner_text)
+
+    let delim_text = l.s.slice_str(end - backticks, end)
+    let nodes: Vec<SyntaxNode> = [
+        SyntaxNode.leaf(.RawDelim, delim_text.clone()),
+    ]
+
+    let tag: Option<str> = .None
+    let diff_future_tag_len: Option<u64> = .None
+    if backticks >= 3 {
+        let res = raw_lang_tag(mut inner)
+        tag = res.0
+        diff_future_tag_len = res.1
+        match tag {
+            .Some(t) => {
+                nodes.push(SyntaxNode.leaf(.RawLang, t.clone()))
+            }
+            .None => {}
+        }
+        blocky_raw(mut inner, mut nodes)
+    } else {
+        inline_raw(mut inner, mut nodes)
+    }
+
+    // Closing delimiter.
+    nodes.push(SyntaxNode.leaf(.RawDelim, move delim_text))
+
+    let raw = SyntaxNode.inner(.Raw, move nodes)
+    add_raw_warnings(mut raw, backticks, diff_future_tag_len, tag, inner_len)
+    (.Raw, raw)
+}
+
+/// Lex the raw language tag into an optional string and return the length
+/// of the future language tag if it will differ in the next version.
+priv fn raw_lang_tag(mut s: Scanner) -> (Option<str>, Option<u64>) {
+    let start = s.cursor()
+    let _ = s.eat_until_pred { c => unicode.is_whitespace(c) || c == '`' }
+    let future = s.from_str(start)
+    if future.is_empty() {
+        return (.None, .None)
+    }
+    s.jump(start)
+    let tag: Option<str> = .None
+    if (s.eat_if_pred { c => is_id_start(c) }) {
+        let _ = s.eat_while_pred { c => is_id_continue(c) }
+        tag = .Some(s.from_str(start))
+    }
+    let diff: Option<u64> = match tag {
+        .Some(t) => {
+            if t.len() != future.len() {
+                .Some(future.len())
+            } else {
+                .None
+            }
+        }
+        .None => .Some(future.len()),
+    }
+    (tag, diff)
+}
+
+priv fn all_whitespace(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if !unicode.is_whitespace(d.c) {
+            return false
+        }
+        i += d.len
+    }
+    true
+}
+
+priv fn leading_whitespace_count(s: str) -> u64 {
+    let i: u64 = 0
+    let count: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if !unicode.is_whitespace(d.c) {
+            break
+        }
+        i += d.len
+        count += 1
+    }
+    count
+}
+
+priv fn first_chars_bytes(s: str, count: u64) -> u64 {
+    let i: u64 = 0
+    let taken: u64 = 0
+    while i < s.len() && taken < count {
+        let d = std.text.decode_char(s, i)
+        i += d.len
+        taken += 1
+    }
+    i
+}
+
+priv fn trim_end_byte_index(s: str) -> u64 {
+    let i: u64 = 0
+    let end: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        i += d.len
+        if !unicode.is_whitespace(d.c) {
+            end = i
+        }
+    }
+    end
+}
+
+/// Raw blocks parse a language tag, have smart behavior for trimming
+/// whitespace in the start/end lines, and trim common leading whitespace
+/// from all other lines as the "dedent".
+priv fn blocky_raw(mut s: Scanner, mut nodes: Vec<SyntaxNode>) {
+    let after = s.after_str()
+    let lines = split_newlines(after)
+
+    // Determine dedent level.
+    let dedent: u64 = 0
+    let has_dedent = false
+    let line_count = lines.len()
+    let i: u64 = 1
+    while i < line_count {
+        let line = lines[i].clone()
+        if !all_whitespace(line) {
+            let c = leading_whitespace_count(line)
+            if !has_dedent {
+                dedent = c
+                has_dedent = true
+            } else if c < dedent {
+                dedent = c
+            }
+        }
+        i += 1
+    }
+    if line_count > 0 {
+        let last_line = lines[line_count - 1].clone()
+        let c = leading_whitespace_count(last_line)
+        if !has_dedent {
+            dedent = c
+            has_dedent = true
+        } else if c < dedent {
+            dedent = c
+        }
+    }
+
+    // Trim whitespace from the last line.
+    if line_count > 0 {
+        let last_idx = line_count - 1
+        let last = lines[last_idx].clone()
+        if all_whitespace(last) {
+            lines.truncate(last_idx)
+        } else {
+            let trim_end = trim_end_byte_index(last)
+            if trim_end > 0 && last.byte(trim_end - 1) == '`' {
+                let new_last = if last.ends_with(" ") {
+                    let sub: view str = last[0..last.len() - 1]
+                    sub.to_owned()
+                } else {
+                    last.clone()
+                }
+                let _old = std.mem.replace(mut lines[last_idx], move new_last)
+            }
+        }
+    }
+
+    let prev = s.cursor()
+
+    // Handle the first line: trim if all whitespace, or trim a single space
+    // at the start.
+    let idx: u64 = 0
+    if lines.len() > 0 {
+        let first_line = lines[0].clone()
+        if all_whitespace(first_line) {
+            s.advance(first_line.len())
+        } else {
+            let line_end = s.cursor() + first_line.len()
+            if s.eat_if_char(' ') {
+                nodes.push(SyntaxNode.leaf(.RawTrimmed, s.from_str(prev)))
+                prev = s.cursor()
+            }
+            s.jump(line_end)
+            nodes.push(SyntaxNode.leaf(.Text, s.from_str(prev)))
+            prev = s.cursor()
+        }
+        idx = 1
+    }
+
+    // Add lines.
+    while idx < lines.len() {
+        let line = lines[idx].clone()
+        let offset = first_chars_bytes(line, dedent)
+        let _ = s.eat_newline()
+        s.advance(offset)
+        nodes.push(SyntaxNode.leaf(.RawTrimmed, s.from_str(prev)))
+        prev = s.cursor()
+        s.advance(line.len() - offset)
+        nodes.push(SyntaxNode.leaf(.Text, s.from_str(prev)))
+        prev = s.cursor()
+        idx += 1
+    }
+
+    // Add final trimmed.
+    if !s.done() {
+        nodes.push(SyntaxNode.leaf(.RawTrimmed, s.after_str()))
+    }
+}
+
+/// Inline raw text is split on lines with non-newlines as `Text` kinds and
+/// newlines as `RawTrimmed`.
+priv fn inline_raw(mut s: Scanner, mut nodes: Vec<SyntaxNode>) {
+    let prev = s.cursor()
+    while !s.done() {
+        let is_nl = match s.peek() {
+            .Some(c) => is_newline(c),
+            .None => false,
+        }
+        if is_nl {
+            nodes.push(SyntaxNode.leaf(.Text, s.from_str(prev)))
+            prev = s.cursor()
+            let _ = s.eat_newline()
+            nodes.push(SyntaxNode.leaf(.RawTrimmed, s.from_str(prev)))
+            prev = s.cursor()
+        } else {
+            let _ = s.eat()
+        }
+    }
+    nodes.push(SyntaxNode.leaf(.Text, s.from_str(prev)))
+}
+
+/// Add warnings if the raw language tag will differ in the next version of
+/// Typst or if there is a language tag but the raw text is empty.
+priv fn add_raw_warnings(
+    mut raw: SyntaxNode,
+    backticks: u64,
+    diff_future_tag_len: Option<u64>,
+    tag: Option<str>,
+    inner_len: u64,
+) {
+    match diff_future_tag_len {
+        .Some(future_tag_len) => {
+            let future_range = Range.new(backticks, backticks + future_tag_len)
+            match tag {
+                .Some(tag_str) => {
+                    let tag_s = tag_str.clone()
+                    raw.warn_at(future_range, "no whitespace between language tag and raw text")
+                    raw.hint("currently, Typst is treating `$tag_s` as the language tag")
+                    raw.hint(
+                        "in the next version of Typst, this will change and we will treat all text until the first whitespace as the language tag"
+                    )
+                    let tag_range = Range.new(backticks, backticks + tag_s.len())
+                    raw.hint_at(
+                        tag_range,
+                        "if the current behavior is correct, please add a space after `$tag_s`"
+                    )
+                    raw.hint_at(
+                        tag_range,
+                        "otherwise, add a space or newline after the initial backticks"
+                    )
+                }
+                .None => {
+                    raw.warn_at(future_range, "no whitespace before raw text")
+                    raw.hint(
+                        "in the next version of Typst, this text will be treated as the language tag for this element"
+                    )
+                    raw.hint("to avoid this, add a space after the initial backticks")
+                }
+            }
+        }
+        .None => {
+            match tag {
+                .Some(tag_str) => {
+                    if inner_len == tag_str.len() {
+                        let tag_s = tag_str.clone()
+                        raw.warn("empty raw text")
+                        raw.hint("Typst is treating `$tag_s` as the language tag")
+                        let tag_range = Range.new(backticks, backticks + tag_s.len())
+                        raw.hint_at(
+                            tag_range,
+                            "to treat this as text, add a space after the initial backticks"
+                        )
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
+/// Markup.
+priv fn Lexer.markup(mut l: Lexer, start: u64, c: u32) -> SyntaxKind {
+    if c == '\\' {
+        return l.backslash()
+    }
+    if c == 'h' && l.s.eat_if_str("ttp://") {
+        return l.link()
+    }
+    if c == 'h' && l.s.eat_if_str("ttps://") {
+        return l.link()
+    }
+    if c == '<' && (l.s.at_pred { x => is_id_continue(x) }) {
+        return l.label()
+    }
+    if c == '@' && (l.s.at_pred { x => is_id_continue(x) }) {
+        return l.ref_marker()
+    }
+    if c == '.' && l.s.eat_if_str("..") {
+        return .Shorthand
+    }
+    if c == '-' && l.s.eat_if_str("--") {
+        return .Shorthand
+    }
+    if c == '-' && l.s.eat_if_char('-') {
+        return .Shorthand
+    }
+    if c == '-' && l.s.eat_if_char('?') {
+        return .Shorthand
+    }
+    if c == '-' && (l.s.at_pred { x => unicode.is_numeric(x) }) {
+        return .Shorthand
+    }
+    if c == '*' && !l.in_word() {
+        return .Star
+    }
+    if c == '_' && !l.in_word() {
+        return .Underscore
+    }
+    if c == '#' {
+        return .Hash
+    }
+    if c == '[' {
+        return .LeftBracket
+    }
+    if c == ']' {
+        return .RightBracket
+    }
+    if c == '\'' {
+        return .SmartQuote
+    }
+    if c == '"' {
+        return .SmartQuote
+    }
+    if c == '$' {
+        return .Dollar
+    }
+    if c == '~' {
+        return .Shorthand
+    }
+    if c == ':' {
+        return .Colon
+    }
+    if c == '=' {
+        let _ = l.s.eat_while_char('=')
+        if space_or_end(l.s) {
+            return .HeadingMarker
+        } else {
+            return l.text()
+        }
+    }
+    if c == '-' && space_or_end(l.s) {
+        return .ListMarker
+    }
+    if c == '+' && space_or_end(l.s) {
+        return .EnumMarker
+    }
+    if c == '/' && space_or_end(l.s) {
+        return .TermMarker
+    }
+    if c >= '0' && c <= '9' {
+        return l.numbering(start)
+    }
+    l.text()
+}
+
+priv fn Lexer.backslash(mut l: Lexer) -> SyntaxKind {
+    if l.s.eat_if_str("u{") {
+        let hex_start = l.s.cursor()
+        let _ = l.s.eat_while_pred { c => is_ascii_alphanumeric(c) }
+        let hex = l.s.from_str(hex_start)
+        if !l.s.eat_if_char('}') {
+            return l.error("unclosed Unicode escape sequence")
+        }
+        if parse_unicode_hex(hex) is .None {
+            return l.error("invalid Unicode codepoint: $hex")
+        }
+        return .Escape
+    }
+
+    if l.s.done() || (l.s.at_pred { c => unicode.is_whitespace(c) }) {
+        .Linebreak
+    } else {
+        let _ = l.s.eat()
+        .Escape
+    }
+}
+
+priv fn Lexer.link(mut l: Lexer) -> SyntaxKind {
+    let after = l.s.after_str()
+    let res = link_prefix(after)
+    let link = res.0
+    let balanced = res.1
+    l.s.advance(link.len())
+    if !balanced {
+        return l.error(
+            "automatic links cannot contain unbalanced brackets, use the `link` function instead"
+        )
+    }
+    .Link
+}
+
+priv fn Lexer.numbering(mut l: Lexer, start: u64) -> SyntaxKind {
+    let _ = l.s.eat_while_pred { c => is_ascii_digit(c) }
+    let read = l.s.from_str(start)
+    if l.s.eat_if_char('.') {
+        if space_or_end(l.s) && parse_u64_ok(read) {
+            return .EnumMarker
+        }
+    }
+    l.text()
+}
+
+priv fn Lexer.ref_marker(mut l: Lexer) -> SyntaxKind {
+    let _ = l.s.eat_while_pred { c => is_valid_in_label_literal(c) }
+
+    // Don't include the trailing characters likely to be part of text.
+    let trimming = true
+    while trimming {
+        if l.s.scout(-1) is .Some(c) {
+            if c == '.' || c == ':' {
+                let _ = l.s.uneat()
+            } else {
+                trimming = false
+            }
+        } else {
+            trimming = false
+        }
+    }
+    .RefMarker
+}
+
+priv fn Lexer.label(mut l: Lexer) -> SyntaxKind {
+    let p0 = l.s.cursor()
+    let _ = l.s.eat_while_pred { c => is_valid_in_label_literal(c) }
+    if l.s.cursor() == p0 {
+        return l.error("label cannot be empty")
+    }
+    if !l.s.eat_if_char('>') {
+        return l.error("unclosed label")
+    }
+    .Label
+}
+
+priv fn is_text_stop(c: u32) -> bool {
+    if c < 128 {
+        c == 0x20
+            || c == 0x09
+            || c == 0x0A
+            || c == 0x0B
+            || c == 0x0C
+            || c == 0x0D
+            || c == 0x5C
+            || c == 0x2F
+            || c == 0x5B
+            || c == 0x5D
+            || c == 0x7E
+            || c == 0x2D
+            || c == 0x2E
+            || c == 0x27
+            || c == 0x22
+            || c == 0x2A
+            || c == 0x5F
+            || c == 0x3A
+            || c == 0x68
+            || c == 0x60
+            || c == 0x24
+            || c == 0x3C
+            || c == 0x3E
+            || c == 0x40
+            || c == 0x23
+    } else {
+        unicode.is_whitespace(c)
+    }
+}
+
+priv fn Lexer.text(mut l: Lexer) -> SyntaxKind {
+    loop {
+        let _ = l.s.eat_until_pred { c => is_text_stop(c) }
+        let tmp = l.s.clone()
+        let eaten = tmp.eat()
+        let cont = false
+        match eaten {
+            .Some(c) => {
+                if c == ' ' {
+                    cont = tmp.at_pred { x => unicode.is_alphanumeric(x) }
+                } else if c == '/' {
+                    cont = !(tmp.at_char('/') || tmp.at_char('*'))
+                } else if c == '-' {
+                    cont = !(tmp.at_char('-') || tmp.at_char('?'))
+                } else if c == '.' {
+                    cont = !tmp.at_str("..")
+                } else if c == 'h' {
+                    cont = !tmp.at_str("ttp://") && !tmp.at_str("ttps://")
+                } else if c == '@' {
+                    cont = !tmp.at_pred { x => is_valid_in_label_literal(x) }
+                }
+            }
+            .None => {}
+        }
+        if cont {
+            l.s = tmp
+        } else {
+            break
+        }
+    }
+    .Text
+}
+
+priv fn is_wordy(c: Option<u32>) -> bool {
+    match c {
+        .Some(ch) => unicode.is_alphanumeric(ch) && !unicode.is_cjk_script(ch),
+        .None => false,
+    }
+}
+
+priv fn Lexer.in_word(l: Lexer) -> bool {
+    let prev = l.s.scout(-2)
+    let next = l.s.peek()
+    is_wordy(prev) && is_wordy(next)
+}
+
+priv fn space_or_end(s: Scanner) -> bool {
+    s.done()
+        || (s.at_pred { c => unicode.is_whitespace(c) })
+        || s.at_str("//")
+        || s.at_str("/*")
+}
+
+/// Math.
+priv fn Lexer.math(mut l: Lexer, start: u64, c: u32) -> (SyntaxKind, Option<SyntaxNode>) {
+    if c == '\\' {
+        return (l.backslash(), .None)
+    }
+    if c == '"' {
+        return (l.string(), .None)
+    }
+    if c == '-' {
+        if l.s.eat_if_str(">>") {
+            return (.MathShorthand, .None)
+        }
+        if l.s.eat_if_char('>') {
+            return (.MathShorthand, .None)
+        }
+        if l.s.eat_if_str("->") {
+            return (.MathShorthand, .None)
+        }
+        return (.MathShorthand, .None)
+    }
+    if c == ':' {
+        if l.s.eat_if_char('=') {
+            return (.MathShorthand, .None)
+        }
+        if l.s.eat_if_str(":=") {
+            return (.MathShorthand, .None)
+        }
+    }
+    if c == '!' {
+        if l.s.eat_if_char('=') {
+            return (.MathShorthand, .None)
+        }
+        return (.Bang, .None)
+    }
+    if c == '.' {
+        if l.s.eat_if_str("..") {
+            return (.MathShorthand, .None)
+        }
+        return (.Dot, .None)
+    }
+    if c == '<' {
+        if l.s.eat_if_str("==>") {
+            return (.MathShorthand, .None)
+        }
+        if l.s.eat_if_str("-->") {
+            return (.MathShorthand, .None)
+        }
+        if l.s.eat_if_str("--") {
+            return (.MathShorthand, .None)
+        }
+        if l.s.eat_if_str("-<") {
+            return (.MathShorthand, .None)
+        }
+        if l.s.eat_if_str("->") {
+            return (.MathShorthand, .None)
+        }
+        if l.s.eat_if_str("<-") {
+            return (.MathShorthand, .None)
+        }
+        if l.s.eat_if_str("<<") {
+            return (.MathShorthand, .None)
+        }
+        if l.s.eat_if_str("=>") {
+            return (.MathShorthand, .None)
+        }
+        if l.s.eat_if_str("==") {
+            return (.MathShorthand, .None)
+        }
+        if l.s.eat_if_str("~~") {
+            return (.MathShorthand, .None)
+        }
+        if l.s.eat_if_char('=') {
+            return (.MathShorthand, .None)
+        }
+        if l.s.eat_if_char('<') {
+            return (.MathShorthand, .None)
+        }
+        if l.s.eat_if_char('-') {
+            return (.MathShorthand, .None)
+        }
+        if l.s.eat_if_char('~') {
+            return (.MathShorthand, .None)
+        }
+    }
+    if c == '>' {
+        if l.s.eat_if_str("->") {
+            return (.MathShorthand, .None)
+        }
+        if l.s.eat_if_str(">>") {
+            return (.MathShorthand, .None)
+        }
+        if l.s.eat_if_char('=') {
+            return (.MathShorthand, .None)
+        }
+        if l.s.eat_if_char('>') {
+            return (.MathShorthand, .None)
+        }
+    }
+    if c == '=' {
+        if l.s.eat_if_str("=>") {
+            return (.MathShorthand, .None)
+        }
+        if l.s.eat_if_char('>') {
+            return (.MathShorthand, .None)
+        }
+        if l.s.eat_if_char(':') {
+            return (.MathShorthand, .None)
+        }
+    }
+    if c == '|' {
+        if l.s.eat_if_str("->") {
+            return (.MathShorthand, .None)
+        }
+        if l.s.eat_if_str("=>") {
+            return (.MathShorthand, .None)
+        }
+        if l.s.eat_if_char('|') {
+            return (.MathShorthand, .None)
+        }
+    }
+    if c == '~' {
+        if l.s.eat_if_str("~>") {
+            return (.MathShorthand, .None)
+        }
+        if l.s.eat_if_char('>') {
+            return (.MathShorthand, .None)
+        }
+        return (.MathShorthand, .None)
+    }
+    if c == '*' {
+        return (.MathShorthand, .None)
+    }
+    if c == ',' {
+        return (.Comma, .None)
+    }
+    if c == ';' {
+        return (.Semicolon, .None)
+    }
+    if c == '#' {
+        return (.Hash, .None)
+    }
+    if c == '_' {
+        return (.Underscore, .None)
+    }
+    if c == '$' {
+        return (.Dollar, .None)
+    }
+    if c == '/' {
+        return (.Slash, .None)
+    }
+    if c == '^' {
+        return (.Hat, .None)
+    }
+    if c == '&' {
+        return (.MathAlignPoint, .None)
+    }
+    if c == 0x221A || c == 0x221B || c == 0x221C {
+        return (.Root, .None)
+    }
+    if c == '\'' {
+        let _ = l.s.eat_while_char('\'')
+        return (.MathPrimes, .None)
+    }
+    if c == '(' {
+        return (.LeftParen, .None)
+    }
+    if c == ')' {
+        return (.RightParen, .None)
+    }
+    if c == '[' && l.s.eat_if_char('|') {
+        return (.LeftBrace, .None)
+    }
+    if c == '|' && l.s.eat_if_char(']') {
+        return (.RightBrace, .None)
+    }
+    let mclass = unicode.default_math_class(c)
+    match mclass {
+        .Some(.Opening) => return (.LeftBrace, .None),
+        .Some(.Closing) => return (.RightBrace, .None),
+        _ => {}
+    }
+
+    // Identifiers.
+    if is_math_id_start(c) && (l.s.at_pred { x => is_math_id_continue(x) }) {
+        let _ = l.s.eat_while_pred { x => is_math_id_continue(x) }
+        let from_start = l.s.from_str(start)
+        let last_index: u64 = 0
+        let idx: u64 = 0
+        while idx < from_start.len() {
+            last_index = idx
+            let glen = unicode.next_grapheme_len(from_start, idx)
+            if glen == 0 {
+                break
+            }
+            idx += glen
+        }
+        if last_index == 0 {
+            return (.MathText, .None)
+        }
+        let res = l.math_ident_or_field(start)
+        return (res.0, .Some(res.1))
+    }
+
+    // Other math atoms.
+    (l.math_text(start, c), .None)
+}
+
+/// Parse a single `MathIdent` or an entire `MathFieldAccess`.
+priv fn Lexer.math_ident_or_field(mut l: Lexer, start: u64) -> (SyntaxKind, SyntaxNode) {
+    let kind = SyntaxKind.MathIdent
+    let node = SyntaxNode.leaf(.MathIdent, l.s.from_str(start))
+    loop {
+        let ident_opt = l.maybe_dot_ident()
+        match move ident_opt {
+            .Some(ident) => {
+                kind = .MathFieldAccess
+                let children: Vec<SyntaxNode> = [
+                    move node,
+                    SyntaxNode.leaf(.Dot, "."),
+                    SyntaxNode.leaf(.MathIdent, move ident),
+                ]
+                node = SyntaxNode.inner(.MathFieldAccess, move children)
+            }
+            .None => break
+        }
+    }
+    (kind, node)
+}
+
+/// If at a dot and a math identifier, eat and return the identifier.
+priv fn Lexer.maybe_dot_ident(mut l: Lexer) -> Option<str> {
+    let next = l.s.scout(1)
+    let next_is_id = match next {
+        .Some(ch) => is_math_id_start(ch),
+        .None => false,
+    }
+    if next_is_id && l.s.eat_if_char('.') {
+        let ident_start = l.s.cursor()
+        let _ = l.s.eat()
+        let _ = l.s.eat_while_pred { x => is_math_id_continue(x) }
+        .Some(l.s.from_str(ident_start))
+    } else {
+        .None
+    }
+}
+
+priv fn Lexer.math_text(mut l: Lexer, start: u64, c: u32) -> SyntaxKind {
+    // Keep numbers and grapheme clusters together.
+    if unicode.is_numeric(c) {
+        let _ = l.s.eat_while_pred { x => unicode.is_numeric(x) }
+        let tmp = l.s.clone()
+        if tmp.eat_if_char('.') {
+            let p = tmp.cursor()
+            let _ = tmp.eat_while_pred { x => unicode.is_numeric(x) }
+            if tmp.cursor() > p {
+                l.s = tmp
+            }
+        }
+    } else {
+        let len = unicode.next_grapheme_len(l.s.text, start)
+        l.s.jump(start + len)
+    }
+    .MathText
+}
+
+/// Handle named arguments in math function call.
 pub fn Lexer.maybe_math_named_arg(mut l: Lexer, start: u64) -> Option<SyntaxNode> {
-    let _ = start
-    let _ = l.cursor()
+    let cursor = l.s.cursor()
+    l.s.jump(start)
+    if (l.s.eat_if_pred { c => is_id_start(c) }) {
+        let _ = l.s.eat_while_pred { c => is_id_continue(c) }
+        // Check that a colon directly follows the identifier, and not the
+        // `:=` or `::=` math shorthands.
+        if l.s.at_char(':') && !l.s.at_str(":=") && !l.s.at_str("::=") {
+            let ident = l.s.from_str(start)
+            let node = if ident != "_" {
+                SyntaxNode.leaf(.Ident, move ident)
+            } else {
+                SyntaxNode.error("expected identifier, found underscore", move ident)
+            }
+            return .Some(move node)
+        }
+    }
+    l.s.jump(cursor)
     .None
 }
 
+/// Handle spread arguments in math function call.
 pub fn Lexer.maybe_math_spread_arg(mut l: Lexer, start: u64) -> Option<SyntaxNode> {
-    let _ = start
-    let _ = l.cursor()
+    let cursor = l.s.cursor()
+    l.s.jump(start)
+    if l.s.eat_if_str("..") {
+        let blocked = space_or_end(l.s)
+            || l.s.at_char('.')
+            || l.s.at_char(',')
+            || l.s.at_char(';')
+            || l.s.at_char(')')
+            || l.s.at_char('$')
+        if !blocked {
+            let node = SyntaxNode.leaf(.Dots, l.s.from_str(start))
+            return .Some(move node)
+        }
+    }
+    l.s.jump(cursor)
     .None
+}
+
+/// Code.
+priv fn Lexer.code(mut l: Lexer, start: u64, c: u32) -> SyntaxKind {
+    if c == '<' && (l.s.at_pred { x => is_id_continue(x) }) {
+        return l.label()
+    }
+    if is_ascii_digit(c) {
+        return l.number(start, c)
+    }
+    if c == '.' && (l.s.at_pred { x => is_ascii_digit(x) }) {
+        return l.number(start, c)
+    }
+    if c == '"' {
+        return l.string()
+    }
+
+    if c == '=' && l.s.eat_if_char('=') {
+        return .EqEq
+    }
+    if c == '!' && l.s.eat_if_char('=') {
+        return .ExclEq
+    }
+    if c == '<' && l.s.eat_if_char('=') {
+        return .LtEq
+    }
+    if c == '>' && l.s.eat_if_char('=') {
+        return .GtEq
+    }
+    if c == '+' && l.s.eat_if_char('=') {
+        return .PlusEq
+    }
+    if (c == '-' || c == 0x2212) && l.s.eat_if_char('=') {
+        return .HyphEq
+    }
+    if c == '*' && l.s.eat_if_char('=') {
+        return .StarEq
+    }
+    if c == '/' && l.s.eat_if_char('=') {
+        return .SlashEq
+    }
+    if c == '.' && l.s.eat_if_char('.') {
+        return .Dots
+    }
+    if c == '=' && l.s.eat_if_char('>') {
+        return .Arrow
+    }
+
+    if c == '{' {
+        return .LeftBrace
+    }
+    if c == '}' {
+        return .RightBrace
+    }
+    if c == '[' {
+        return .LeftBracket
+    }
+    if c == ']' {
+        return .RightBracket
+    }
+    if c == '(' {
+        return .LeftParen
+    }
+    if c == ')' {
+        return .RightParen
+    }
+    if c == '$' {
+        return .Dollar
+    }
+    if c == ',' {
+        return .Comma
+    }
+    if c == ';' {
+        return .Semicolon
+    }
+    if c == ':' {
+        return .Colon
+    }
+    if c == '.' {
+        return .Dot
+    }
+    if c == '+' {
+        return .Plus
+    }
+    if c == '-' || c == 0x2212 {
+        return .Minus
+    }
+    if c == '*' {
+        return .Star
+    }
+    if c == '/' {
+        return .Slash
+    }
+    if c == '=' {
+        return .Eq
+    }
+    if c == '<' {
+        return .Lt
+    }
+    if c == '>' {
+        return .Gt
+    }
+    if is_id_start(c) {
+        return l.ident(start)
+    }
+    l.invalid_char_in_code(c)
+}
+
+/// Error for an invalid character in code, but try to give good hints for
+/// commonly confusing operators.
+priv fn Lexer.invalid_char_in_code(mut l: Lexer, c: u32) -> SyntaxKind {
+    let cstr = std.text.from_scalar(c)
+    let before = l.s.scout(-2)
+    let preceded_by_hash = match before {
+        .Some(ch) => ch == '#',
+        .None => false,
+    }
+    if preceded_by_hash {
+        let _ = l.error("the character `$cstr` is not valid in code")
+        l.hint("the preceding hash is causing this to parse in code mode")
+        l.hint("try escaping the preceding hash: `\\#`")
+        return .Error
+    }
+    if c == '#' {
+        let _ = l.error("the character `$cstr` is not valid in code")
+        l.hint("you are already in code mode")
+        l.hint("try removing the `#`")
+        return .Error
+    }
+    if c == '&' && l.s.eat_if_char('&') {
+        let _ = l.error("`&&` is not valid in code")
+        l.hint("in Typst, `and` is used for logical AND")
+        return .Error
+    }
+    if c == '|' && l.s.eat_if_char('|') {
+        let _ = l.error("`||` is not valid in code")
+        l.hint("in Typst, `or` is used for logical OR")
+        return .Error
+    }
+    if c == '!' {
+        let _ = l.error("the character `$cstr` is not valid in code")
+        l.hint("in Typst, `not` is used for negation")
+        l.hint("or did you mean to write `!=` for not-equal?")
+        return .Error
+    }
+    if c == '~' && l.s.eat_if_char('=') {
+        let _ = l.error("`~=` is not valid in code")
+        l.hint("in Typst, `!=` is used for not-equal")
+        return .Error
+    }
+    l.error("the character `$cstr` is not valid in code")
+}
+
+priv fn Lexer.ident(mut l: Lexer, start: u64) -> SyntaxKind {
+    let _ = l.s.eat_while_pred { c => is_id_continue(c) }
+    let ident = l.s.from_str(start)
+
+    let prev = l.s.slice_str(0, start)
+    let prev_ends_dot_at = prev.ends_with(".") || prev.ends_with("@")
+    if !prev_ends_dot_at || prev.ends_with("..") {
+        let kw = keyword(ident)
+        match kw {
+            .Some(k) => return k,
+            .None => {}
+        }
+    }
+
+    if ident == "_" {
+        .Underscore
+    } else {
+        .Ident
+    }
+}
+
+/// Whether a decimal floating point literal is syntactically valid.
+priv fn is_valid_f64_literal(s: str) -> bool {
+    let n = s.len()
+    if n == 0 {
+        return false
+    }
+    let i: u64 = 0
+    let digits_before = false
+    while i < n && is_ascii_digit(s.byte(i).to_u32()) {
+        digits_before = true
+        i += 1
+    }
+    let digits_after = false
+    if i < n && s.byte(i) == '.' {
+        i += 1
+        while i < n && is_ascii_digit(s.byte(i).to_u32()) {
+            digits_after = true
+            i += 1
+        }
+    }
+    if !digits_before && !digits_after {
+        return false
+    }
+    if i < n && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i += 1
+        if i < n && (s.byte(i) == '+' || s.byte(i) == '-') {
+            i += 1
+        }
+        let exp_digits = false
+        while i < n && is_ascii_digit(s.byte(i).to_u32()) {
+            exp_digits = true
+            i += 1
+        }
+        if !exp_digits {
+            return false
+        }
+    }
+    i == n
+}
+
+/// Lex a single number, either an integer or a float, possibly with a
+/// numeric suffix (`pt`, `deg`, `%`, etc.).
+priv fn Lexer.number(mut l: Lexer, start: u64, first_c: u32) -> SyntaxKind {
+    // Handle alternative integer bases.
+    let base: Option<NonDecimalBase> = .None
+    if first_c == '0' {
+        if l.s.eat_if_char('x') {
+            base = .Some(.Hex)
+        } else if l.s.eat_if_char('o') {
+            base = .Some(.Octal)
+        } else if l.s.eat_if_char('b') {
+            base = .Some(.Binary)
+        }
+    }
+
+    // Read the initial digits.
+    if base is .Some(.Hex) {
+        let _ = l.s.eat_while_pred { c => is_ascii_alphanumeric(c) }
+    } else {
+        let _ = l.s.eat_while_pred { c => is_ascii_digit(c) }
+    }
+
+    // Read floating point digits and exponents.
+    let is_float = false
+    if base is .None {
+        if first_c == '.' {
+            is_float = true
+        } else {
+            let at_dots = l.s.at_str("..")
+            let scout1 = l.s.scout(1)
+            let second_is_id = match scout1 {
+                .Some(ch) => is_id_start(ch),
+                .None => false,
+            }
+            if !at_dots && !second_is_id && l.s.eat_if_char('.') {
+                is_float = true
+                let _ = l.s.eat_while_pred { c => is_ascii_digit(c) }
+            }
+        }
+
+        // Read the exponent.
+        if !l.s.at_str("em") {
+            if l.s.at_char('e') || l.s.at_char('E') {
+                let _ = l.s.eat()
+                is_float = true
+                if l.s.at_char('+') || l.s.at_char('-') {
+                    let _ = l.s.eat()
+                }
+                let _ = l.s.eat_while_pred { c => is_ascii_digit(c) }
+            }
+        }
+    }
+
+    let number = l.s.from_str(start)
+    let suffix_start = l.s.cursor()
+    let _ = l.s.eat_while_pred { c => is_ascii_alphanumeric(c) || c == '%' }
+    let suffix = l.s.from_str(suffix_start)
+
+    let suffix_empty = suffix.is_empty()
+    let suffix_unit = suffix == "pt"
+        || suffix == "mm"
+        || suffix == "cm"
+        || suffix == "in"
+        || suffix == "deg"
+        || suffix == "rad"
+        || suffix == "em"
+        || suffix == "fr"
+        || suffix == "%"
+    let suffix_is_unit = !suffix_empty && suffix_unit
+    let suffix_has_err = !suffix_empty && !suffix_unit
+    let suffix_err_msg = if suffix_has_err {
+        "invalid number suffix: `$suffix`"
+    } else {
+        ""
+    }
+
+    let number_has_err = false
+    let number_err_msg = ""
+
+    if is_float {
+        if !is_valid_f64_literal(number) {
+            number_has_err = true
+            number_err_msg = "invalid floating point number: `$number`"
+        }
+    } else if base is .Some(non_decimal) {
+        let name = non_decimal.name()
+        let rest_view: view str = number[2..number.len()]
+        let rest = rest_view.to_owned()
+        let parsed = parse_i64_radix(rest, non_decimal.radix())
+        match parsed {
+            .Ok(value) => {
+                if !suffix_empty {
+                    if !suffix_has_err {
+                        suffix_err_msg = "try using a decimal number: `${value}${suffix}`"
+                        suffix_has_err = true
+                    }
+                    number_has_err = true
+                    number_err_msg = "${name} numbers cannot have a suffix"
+                }
+            }
+            .Empty => {
+                let art = if non_decimal == .Octal { "an" } else { "a" }
+                number_has_err = true
+                number_err_msg = "expected $art ${name} number"
+            }
+            .InvalidDigit | .Overflow => {
+                if suffix_has_err {
+                    number_has_err = true
+                    number_err_msg = "invalid ${name} number: `$number`"
+                }
+            }
+        }
+    }
+
+    if number_has_err && suffix_has_err {
+        let error = l.error(move number_err_msg)
+        l.hint(move suffix_err_msg)
+        error
+    } else if number_has_err {
+        l.error(move number_err_msg)
+    } else if suffix_has_err {
+        l.error(move suffix_err_msg)
+    } else if suffix_is_unit {
+        .Numeric
+    } else if is_float {
+        .Float
+    } else {
+        .Int
+    }
+}
+
+priv fn Lexer.string(mut l: Lexer) -> SyntaxKind {
+    let escaped = false
+    while l.s.peek() is .Some(c) {
+        let stop = c == '"' && !escaped
+        if stop {
+            break
+        }
+        escaped = c == '\\' && !escaped
+        let _ = l.s.eat()
+    }
+    if !l.s.eat_if_char('"') {
+        return l.error("unclosed string")
+    }
+    .Str
+}
+
+/// Try to parse an identifier into a keyword.
+priv fn keyword(ident: str) -> Option<SyntaxKind> {
+    if ident == "none" {
+        .Some(.None)
+    } else if ident == "auto" {
+        .Some(.Auto)
+    } else if ident == "true" || ident == "false" {
+        .Some(.Bool)
+    } else if ident == "not" {
+        .Some(.Not)
+    } else if ident == "and" {
+        .Some(.And)
+    } else if ident == "or" {
+        .Some(.Or)
+    } else if ident == "let" {
+        .Some(.Let)
+    } else if ident == "set" {
+        .Some(.Set)
+    } else if ident == "show" {
+        .Some(.Show)
+    } else if ident == "context" {
+        .Some(.Context)
+    } else if ident == "if" {
+        .Some(.If)
+    } else if ident == "else" {
+        .Some(.Else)
+    } else if ident == "for" {
+        .Some(.For)
+    } else if ident == "in" {
+        .Some(.In)
+    } else if ident == "while" {
+        .Some(.While)
+    } else if ident == "break" {
+        .Some(.Break)
+    } else if ident == "continue" {
+        .Some(.Continue)
+    } else if ident == "return" {
+        .Some(.Return)
+    } else if ident == "import" {
+        .Some(.Import)
+    } else if ident == "include" {
+        .Some(.Include)
+    } else if ident == "as" {
+        .Some(.As)
+    } else {
+        .None
+    }
+}
+
+/// Whether a character will become a space token.
+priv fn is_space(character: u32, mode: SyntaxMode) -> bool {
+    match mode {
+        .Markup => character == ' ' || character == '\t' || is_newline(character),
+        _ => unicode.is_whitespace(character),
+    }
+}
+
+/// Extracts a prefix of the text that is a link and also returns whether the
+/// parentheses and brackets in the link were balanced.
+pub fn link_prefix(text: str) -> (str, bool) {
+    let s = Scanner.new(text)
+    let brackets: Vec<u8> = []
+    let scanning = true
+    while scanning {
+        if s.peek() is .Some(c) {
+            if is_link_allowed(c) {
+                let _ = s.eat()
+            } else if c == '[' {
+                brackets.push('[')
+                let _ = s.eat()
+            } else if c == '(' {
+                brackets.push('(')
+                let _ = s.eat()
+            } else if c == ']' {
+                let matched = false
+                let blen = brackets.len()
+                if blen > 0 {
+                    let top = brackets[blen - 1]
+                    brackets.truncate(blen - 1)
+                    if top == '[' {
+                        matched = true
+                    }
+                }
+                if matched {
+                    let _ = s.eat()
+                } else {
+                    scanning = false
+                }
+            } else if c == ')' {
+                let matched = false
+                let blen = brackets.len()
+                if blen > 0 {
+                    let top = brackets[blen - 1]
+                    brackets.truncate(blen - 1)
+                    if top == '(' {
+                        matched = true
+                    }
+                }
+                if matched {
+                    let _ = s.eat()
+                } else {
+                    scanning = false
+                }
+            } else {
+                scanning = false
+            }
+        } else {
+            scanning = false
+        }
+    }
+
+    // Don't include the trailing characters likely to be part of text.
+    let trimming = true
+    while trimming {
+        if s.scout(-1) is .Some(c) {
+            if c == '!' || c == ',' || c == '.' || c == ':' || c == ';' || c == '?' || c == '\'' {
+                let _ = s.uneat()
+            } else {
+                trimming = false
+            }
+        } else {
+            trimming = false
+        }
+    }
+
+    let prefix: view str = s.before_view()
+    (prefix.to_owned(), brackets.is_empty())
+}
+
+priv fn is_link_allowed(c: u32) -> bool {
+    (c >= '0' && c <= '9')
+        || (c >= 'a' && c <= 'z')
+        || (c >= 'A' && c <= 'Z')
+        || c == '!'
+        || c == '#'
+        || c == '$'
+        || c == '%'
+        || c == '&'
+        || c == '*'
+        || c == '+'
+        || c == ','
+        || c == '-'
+        || c == '.'
+        || c == '/'
+        || c == ':'
+        || c == ';'
+        || c == '='
+        || c == '?'
+        || c == '@'
+        || c == '_'
+        || c == '~'
+        || c == '\''
+}
+
+priv fn parse_u64_ok(s: str) -> bool {
+    try {
+        let _ = std.num.parse_u64(s)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+priv fn count_newlines(text: str) -> u64 {
+    let newlines: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        i += d.len
+        if is_newline(d.c) {
+            if d.c == 0x0D && i < text.len() && text.byte(i) == '\n' {
+                i += 1
+            }
+            newlines += 1
+        }
+    }
+    newlines
+}
+
+priv fn is_ascii_digit(c: u32) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn is_ascii_alphanumeric(c: u32) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
 pub fn is_id_start(c: u32) -> bool {
@@ -89,6 +1601,18 @@ pub fn is_ident(s: str) -> bool {
         i += dc.len
     }
     true
+}
+
+priv fn is_math_id_start(c: u32) -> bool {
+    unicode.is_xid_start(c)
+}
+
+priv fn is_math_id_continue(c: u32) -> bool {
+    unicode.is_xid_continue(c) && c != '_'
+}
+
+priv fn is_valid_in_label_literal(c: u32) -> bool {
+    is_id_continue(c) || c == ':' || c == '.'
 }
 
 pub fn is_valid_label_literal_id(s: str) -> bool {
@@ -123,4 +1647,394 @@ pub fn split_newlines(text: str) -> Vec<str> {
     }
     out.push(s.slice_str(start, text.len()))
     out
+}
+
+test "lexer markup basic" {
+    let l = Lexer.new("hello *world* \\# -- <lab> @ref.x", .Markup)
+    let (k0, n0) = l.next()
+    assert k0 == .Text
+    assert n0.leaf_text() == "hello"
+    let (k0s, _) = l.next()
+    assert k0s == .SpaceNoNewline
+    let (k1, n1) = l.next()
+    assert k1 == .Star
+    assert n1.leaf_text() == "*"
+    let (k2, n2) = l.next()
+    assert k2 == .Text
+    assert n2.leaf_text() == "world"
+    let (k3, _) = l.next()
+    assert k3 == .Star
+    let (k4, _) = l.next()
+    assert k4 == .SpaceNoNewline
+    let (k5, n5) = l.next()
+    assert k5 == .Escape
+    assert n5.leaf_text() == "\\#"
+    let (k6, _) = l.next()
+    assert k6 == .SpaceNoNewline
+    let (k7, n7) = l.next()
+    assert k7 == .Shorthand
+    assert n7.leaf_text() == "--"
+    let (k8, _) = l.next()
+    assert k8 == .SpaceNoNewline
+    let (k9, n9) = l.next()
+    assert k9 == .Label
+    assert n9.leaf_text() == "<lab>"
+    let (k10, _) = l.next()
+    assert k10 == .SpaceNoNewline
+    let (k11, n11) = l.next()
+    assert k11 == .RefMarker
+    assert n11.leaf_text() == "@ref.x"
+}
+
+test "lexer markup heading listing and escapes" {
+    let l = Lexer.new("= Heading\n- item\n+ one\n/ term\n\\u{41} \\", .Markup)
+    assert l.next().0 == .HeadingMarker
+    assert l.next().0 == .SpaceNoNewline
+    assert l.next().0 == .Text
+    assert l.next().0 == .SpaceWithNewline
+    assert l.next().0 == .ListMarker
+    assert l.next().0 == .SpaceNoNewline
+    assert l.next().0 == .Text
+    assert l.next().0 == .SpaceWithNewline
+    assert l.next().0 == .EnumMarker
+    assert l.next().0 == .SpaceNoNewline
+    assert l.next().0 == .Text
+    assert l.next().0 == .SpaceWithNewline
+    assert l.next().0 == .TermMarker
+    assert l.next().0 == .SpaceNoNewline
+    assert l.next().0 == .Text
+    assert l.next().0 == .SpaceWithNewline
+    let (ke, ne) = l.next()
+    assert ke == .Escape
+    assert ne.leaf_text() == "\\u{41}"
+    assert l.next().0 == .SpaceNoNewline
+    let (kl, nl) = l.next()
+    assert kl == .Linebreak
+    assert nl.leaf_text() == "\\"
+    let (kerr, nerr) = l.next()
+    assert kerr == .End
+    assert nerr.kind == .End
+}
+
+test "lexer markup errors and links" {
+    let l = Lexer.new("\\u{12 <abc", .Markup)
+    let (k0, n0) = l.next()
+    assert k0 == .Error
+    assert n0.full_text() == "\\u{12"
+    let (ksp, _) = l.next()
+    assert ksp == .SpaceNoNewline
+    let (k2, n2) = l.next()
+    assert k2 == .Error
+    assert n2.full_text() == "<abc"
+
+    let l2 = Lexer.new("http://example.com/a(b).", .Markup)
+    let (k, n) = l2.next()
+    assert k == .Link
+    assert n.leaf_text() == "http://example.com/a(b)"
+
+    let l3 = Lexer.new("http://example.com/(", .Markup)
+    let (ke, ne) = l3.next()
+    assert ke == .Error
+    let (errs, _warns) = ne.errors_and_warnings()
+    assert errs.len() == 1
+    assert errs[0].message.contains("unbalanced brackets")
+}
+
+test "lexer raw inline and block" {
+    let l = Lexer.new("`a\nb` ```rust\n  code\n  more\n```", .Markup)
+    let (k0, n0) = l.next()
+    assert k0 == .Raw
+    assert n0.full_text() == "`a\nb`"
+    assert n0.debug_fmt().contains("RawTrimmed: \"\\n\"")
+
+    let (k1, _) = l.next()
+    assert k1 == .SpaceNoNewline
+    let (k2, n2) = l.next()
+    assert k2 == .Raw
+    assert n2.full_text() == "```rust\n  code\n  more\n```"
+    assert n2.debug_fmt().contains("RawLang: \"rust\"")
+
+    let l3 = Lexer.new("``", .Markup)
+    let (k3, n3) = l3.next()
+    assert k3 == .Raw
+    assert n3.full_text() == "``"
+
+    let l4 = Lexer.new("`unclosed", .Markup)
+    let (k4, n4) = l4.next()
+    assert k4 == .Error
+    assert n4.full_text() == "`unclosed"
+}
+
+test "lexer raw warnings" {
+    let l = Lexer.new("```rust++```", .Markup)
+    let (k, n) = l.next()
+    assert k == .Raw
+    let (_errs, warns) = n.errors_and_warnings()
+    assert warns.len() == 1
+    assert warns[0].message == "no whitespace between language tag and raw text"
+    assert warns[0].hints.len() == 4
+
+    let l2 = Lexer.new("```rust```", .Markup)
+    let (k2, n2) = l2.next()
+    assert k2 == .Raw
+    let (_e2, w2) = n2.errors_and_warnings()
+    assert w2.len() == 1
+    assert w2[0].message == "empty raw text"
+}
+
+test "lexer math basics and shorthands" {
+    let l = Lexer.new("->> a^2 alpha.beta 3.14 \"hi\"", .Math)
+    let (k0, n0) = l.next()
+    assert k0 == .MathShorthand
+    assert n0.leaf_text() == "->>"
+    let (k1, _) = l.next()
+    assert k1 == .SpaceNoNewline
+    let (k2, n2) = l.next()
+    assert k2 == .MathText
+    assert n2.leaf_text() == "a"
+    let (k3, _) = l.next()
+    assert k3 == .Hat
+    let (k4, n4) = l.next()
+    assert k4 == .MathText
+    assert n4.leaf_text() == "2"
+    let (k5, _) = l.next()
+    assert k5 == .SpaceNoNewline
+    let (k6, n6) = l.next()
+    assert k6 == .MathFieldAccess
+    assert n6.full_text() == "alpha.beta"
+    let (k7, _) = l.next()
+    assert k7 == .SpaceNoNewline
+    let (k8, n8) = l.next()
+    assert k8 == .MathText
+    assert n8.leaf_text() == "3.14"
+    let (k9, _) = l.next()
+    assert k9 == .SpaceNoNewline
+    let (k10, n10) = l.next()
+    assert k10 == .Str
+    assert n10.leaf_text() == "\"hi\""
+}
+
+test "lexer math named and spread args" {
+    let l = Lexer.new("foo(x:", .Math)
+    let _ = l.next()
+    let _ = l.next()
+    let start = l.cursor()
+    let named = l.maybe_math_named_arg(start)
+    assert named is .Some(_)
+    let .Some(node) = named else { assert false }
+    assert node.full_text() == "x"
+
+    let l2 = Lexer.new("..args", .Math)
+    let spread = l2.maybe_math_spread_arg(0)
+    assert spread is .Some(_)
+    let .Some(node2) = spread else { assert false }
+    assert node2.full_text() == ".."
+
+    let l3 = Lexer.new(".. ", .Math)
+    assert l3.maybe_math_spread_arg(0) is .None
+}
+
+test "lexer code tokens numbers strings labels" {
+    let l = Lexer.new("let x = 0x10 + 1.5e-3pt // c", .Code)
+    assert l.next().0 == .Let
+    assert l.next().0 == .SpaceNoNewline
+    assert l.next().0 == .Ident
+    assert l.next().0 == .SpaceNoNewline
+    assert l.next().0 == .Eq
+    assert l.next().0 == .SpaceNoNewline
+    let (ki, ni) = l.next()
+    assert ki == .Int
+    assert ni.leaf_text() == "0x10"
+    assert l.next().0 == .SpaceNoNewline
+    assert l.next().0 == .Plus
+    assert l.next().0 == .SpaceNoNewline
+    let (kn, nn) = l.next()
+    assert kn == .Numeric
+    assert nn.leaf_text() == "1.5e-3pt"
+    assert l.next().0 == .SpaceNoNewline
+    let (kc, _) = l.next()
+    assert kc == .LineComment
+
+    let l2 = Lexer.new("Hello \"wor\\\"ld\" <a:b.c> 123.", .Code)
+    assert l2.next().0 == .Ident
+    let _ = l2.next()
+    let (ks, ns) = l2.next()
+    assert ks == .Str
+    assert ns.leaf_text() == "\"wor\\\"ld\""
+    let _ = l2.next()
+    let (kl, nl) = l2.next()
+    assert kl == .Label
+    assert nl.leaf_text() == "<a:b.c>"
+    let _ = l2.next()
+    let (ki2, ni2) = l2.next()
+    assert ki2 == .Float
+    assert ni2.leaf_text() == "123."
+    let (kd, _) = l2.next()
+    assert kd == .End
+}
+
+test "lexer code number errors and invalid chars" {
+    let l = Lexer.new("1.2e", .Code)
+    let (k, n) = l.next()
+    assert k == .Error
+    let (errs, _) = n.errors_and_warnings()
+    assert errs.len() == 1
+    assert errs[0].message == "invalid floating point number: `1.2e`"
+
+    let l2 = Lexer.new("0x", .Code)
+    let (k2, n2) = l2.next()
+    assert k2 == .Error
+    let (errs2, _) = n2.errors_and_warnings()
+    assert errs2[0].message == "expected a hexadecimal number"
+
+    let l3 = Lexer.new("1pt%", .Code)
+    let (k3, n3) = l3.next()
+    assert k3 == .Error
+    let (e3, _) = n3.errors_and_warnings()
+    assert e3[0].message == "invalid number suffix: `pt%`"
+
+    let l4 = Lexer.new("&&", .Code)
+    let (k4, n4) = l4.next()
+    assert k4 == .Error
+    let (e4, _) = n4.errors_and_warnings()
+    assert e4[0].message == "`&&` is not valid in code"
+
+    let l5 = Lexer.new("!= <= .. => +=", .Code)
+    assert l5.next().0 == .ExclEq
+    let _ = l5.next()
+    assert l5.next().0 == .LtEq
+    let _ = l5.next()
+    assert l5.next().0 == .Dots
+    let _ = l5.next()
+    assert l5.next().0 == .Arrow
+    let _ = l5.next()
+    assert l5.next().0 == .PlusEq
+}
+
+test "lexer raw blocky dedent and trimming" {
+    let l = Lexer.new("```rust\n  code\n  more\n  ```", .Markup)
+    let (k, n) = l.next()
+    assert k == .Raw
+    let dbg = n.debug_fmt()
+    assert dbg.contains("RawTrimmed: \"\\n  \"")
+    assert dbg.contains("Text: \"code\"")
+    assert dbg.contains("Text: \"more\"")
+
+    let l2 = Lexer.new("```\nfoo `\n```", .Markup)
+    let (k2, n2) = l2.next()
+    assert k2 == .Raw
+    assert n2.full_text() == "```\nfoo `\n```"
+
+    let l3 = Lexer.new("```\nfoo` ```", .Markup)
+    let (k3, n3) = l3.next()
+    assert k3 == .Raw
+    assert n3.full_text() == "```\nfoo` ```"
+    let dbg3 = n3.debug_fmt()
+    assert dbg3.contains("Text: \"foo`\"")
+    assert dbg3.contains("RawTrimmed: \" \"")
+}
+
+test "lexer unicode escapes and comments" {
+    let l = Lexer.new("\\u{110000}", .Markup)
+    let (k, n) = l.next()
+    assert k == .Error
+    let (errs, _) = n.errors_and_warnings()
+    assert errs[0].message == "invalid Unicode codepoint: 110000"
+
+    let l2 = Lexer.new("/* a /* nested */ still */", .Markup)
+    let (k2, n2) = l2.next()
+    assert k2 == .BlockComment
+    assert n2.leaf_text() == "/* a /* nested */ still */"
+
+    let l3 = Lexer.new("#!/usr/bin/env typst\nx", .Markup)
+    let (k3, n3) = l3.next()
+    assert k3 == .Shebang
+    assert n3.leaf_text() == "#!/usr/bin/env typst"
+
+    let l4 = Lexer.new("*/", .Markup)
+    let (k4, n4) = l4.next()
+    assert k4 == .Error
+    let (e4, _) = n4.errors_and_warnings()
+    assert e4[0].message == "unexpected end of block comment"
+    assert e4[0].hints.len() == 1
+}
+
+test "lexer number error hints" {
+    let l = Lexer.new("0x10%", .Code)
+    let (k, n) = l.next()
+    assert k == .Error
+    let (errs, _) = n.errors_and_warnings()
+    assert errs[0].message == "hexadecimal numbers cannot have a suffix"
+    assert errs[0].hints[0].message == "try using a decimal number: `16%`"
+
+    let lhex = Lexer.new("0o10pt", .Code)
+    let (khex, nhex) = lhex.next()
+    assert khex == .Error
+    let (ehex, _) = nhex.errors_and_warnings()
+    assert ehex[0].message == "octal numbers cannot have a suffix"
+    assert ehex[0].hints[0].message == "try using a decimal number: `8pt`"
+
+    let l2 = Lexer.new("0o", .Code)
+    let (k2, n2) = l2.next()
+    assert k2 == .Error
+    let (e2, _) = n2.errors_and_warnings()
+    assert e2[0].message == "expected an octal number"
+
+    let l3 = Lexer.new("0b", .Code)
+    let (k3, n3) = l3.next()
+    assert k3 == .Error
+    let (e3, _) = n3.errors_and_warnings()
+    assert e3[0].message == "expected a binary number"
+
+    let l4 = Lexer.new("1e+", .Code)
+    let (k4, n4) = l4.next()
+    assert k4 == .Error
+    let (e4, _) = n4.errors_and_warnings()
+    assert e4[0].message == "invalid floating point number: `1e+`"
+
+    let l5 = Lexer.new("1em", .Code)
+    let (k5, n5) = l5.next()
+    assert k5 == .Numeric
+    assert n5.leaf_text() == "1em"
+}
+
+test "lexer math shorthand table" {
+    let l = Lexer.new("--> <--> <-- <-< <-> <<- << <=> <== <~~ <= <- <~ >-> >>> >= |-> |=> || ~~> ~> =: :=", .Math)
+    let expected = [
+        "-->", "<-->", "<--", "<-<", "<->", "<<-", "<<", "<=>", "<==",
+        "<~~", "<=", "<-", "<~", ">->", ">>>", ">=", "|->", "|=>", "||",
+        "~~>", "~>", "=:", ":=",
+    ]
+    for e in expected {
+        let (k, n) = l.next()
+        assert k == .MathShorthand
+        assert n.leaf_text() == e
+        let (ks, _) = l.next()
+        if ks != .SpaceNoNewline {
+            break
+        }
+    }
+}
+
+test "lexer helpers" {
+    assert is_ident("foo-bar")
+    assert is_ident("_x1")
+    assert !is_ident("1x")
+    assert !is_ident("")
+    assert is_valid_label_literal_id("a:b.c")
+    assert !is_valid_label_literal_id("")
+
+    let lp = link_prefix("example.com/x).")
+    assert lp.0 == "example.com/x"
+    assert lp.1
+
+    let lp2 = link_prefix("a(b")
+    assert lp2.0 == "a(b"
+    assert !lp2.1
+
+    let lines = split_newlines("a\r\nb\n")
+    assert lines.len() == 3
+    assert lines[0] == "a"
+    assert lines[1] == "b"
+    assert lines[2] == ""
 }
