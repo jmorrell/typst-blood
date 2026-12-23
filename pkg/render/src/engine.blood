@@ -1,0 +1,1301 @@
+namespace render
+
+// ---------------------------------------------------------------------------
+// Exact tiny-skia compatible rendering core (solid colors, pixglyph text,
+// non-AA rect fills) plus a coarse fallback for shapes not yet ported.
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct RTransform {
+    pub sx: f32
+    pub ky: f32
+    pub kx: f32
+    pub sy: f32
+    pub tx: f32
+    pub ty: f32
+}
+
+priv fn rr_from_row(sx: f32, ky: f32, kx: f32, sy: f32, tx: f32, ty: f32) -> RTransform {
+    RTransform { sx, ky, kx, sy, tx, ty }
+}
+
+priv fn rr_identity() -> RTransform {
+    RTransform { sx: 1.0f32, ky: 0.0f32, kx: 0.0f32, sy: 1.0f32, tx: 0.0f32, ty: 0.0f32 }
+}
+
+priv fn rr_tx_is_identity(t: RTransform) -> bool {
+    t.sx == 1.0f32 && t.ky == 0.0f32 && t.kx == 0.0f32
+        && t.sy == 1.0f32 && t.tx == 0.0f32 && t.ty == 0.0f32
+}
+
+priv fn rr_has_skew(t: RTransform) -> bool {
+    t.kx != 0.0f32 || t.ky != 0.0f32
+}
+
+priv fn rr_mul_add_mul(a: f32, b: f32, c: f32, d: f32) -> f32 {
+    (a.to_f64() * b.to_f64() + c.to_f64() * d.to_f64()).to_f32()
+}
+
+priv fn rr_concat(a: RTransform, b: RTransform) -> RTransform {
+    if rr_tx_is_identity(a) {
+        b
+    } else if rr_tx_is_identity(b) {
+        a
+    } else if !rr_has_skew(a) && !rr_has_skew(b) {
+        RTransform {
+            sx: a.sx * b.sx
+            ky: 0.0f32
+            kx: 0.0f32
+            sy: a.sy * b.sy
+            tx: a.sx * b.tx + a.tx
+            ty: a.sy * b.ty + a.ty
+        }
+    } else {
+        RTransform {
+            sx: rr_mul_add_mul(a.sx, b.sx, a.kx, b.ky)
+            ky: rr_mul_add_mul(a.ky, b.sx, a.sy, b.ky)
+            kx: rr_mul_add_mul(a.sx, b.kx, a.kx, b.sy)
+            sy: rr_mul_add_mul(a.ky, b.kx, a.sy, b.sy)
+            tx: rr_mul_add_mul(a.sx, b.tx, a.kx, b.ty) + a.tx
+            ty: rr_mul_add_mul(a.ky, b.tx, a.sy, b.ty) + a.ty
+        }
+    }
+}
+
+priv fn rr_pre_translate(t: RTransform, tx: f32, ty: f32) -> RTransform {
+    rr_concat(t, rr_from_row(1.0f32, 0.0f32, 0.0f32, 1.0f32, tx, ty))
+}
+
+priv fn rr_pre_scale(t: RTransform, sx: f32, sy: f32) -> RTransform {
+    rr_concat(t, rr_from_row(sx, 0.0f32, 0.0f32, sy, 0.0f32, 0.0f32))
+}
+
+priv fn rr_pre_concat(t: RTransform, other: RTransform) -> RTransform {
+    rr_concat(t, other)
+}
+
+priv fn rr_post_concat(t: RTransform, other: RTransform) -> RTransform {
+    rr_concat(other, t)
+}
+
+priv fn rr_invert(t: RTransform) -> Option<RTransform> {
+    if rr_tx_is_identity(t) {
+        return .Some(t)
+    }
+    if !rr_has_skew(t) {
+        if t.sx != 0.0f32 || t.sy != 0.0f32 {
+            let inv_x = 1.0f32 / t.sx
+            let inv_y = 1.0f32 / t.sy
+            return .Some(RTransform {
+                sx: inv_x
+                ky: 0.0f32
+                kx: 0.0f32
+                sy: inv_y
+                tx: 0.0f32 - t.tx * inv_x
+                ty: 0.0f32 - t.ty * inv_y
+            })
+        }
+        return .Some(rr_from_row(1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32 - t.tx, 0.0f32 - t.ty))
+    }
+    let det = t.sx.to_f64() * t.sy.to_f64() - t.kx.to_f64() * t.ky.to_f64()
+    if std.f64.abs(det) <= 1.0 / 4096.0 / 4096.0 / 4096.0 {
+        return .None
+    }
+    let inv_det = 1.0 / det
+    let out = RTransform {
+        sx: (t.sy.to_f64() * inv_det).to_f32()
+        ky: ((0.0 - t.ky.to_f64()) * inv_det).to_f32()
+        kx: ((0.0 - t.kx.to_f64()) * inv_det).to_f32()
+        sy: (t.sx.to_f64() * inv_det).to_f32()
+        tx: ((t.kx.to_f64() * t.ty.to_f64() - t.sy.to_f64() * t.tx.to_f64()) * inv_det).to_f32()
+        ty: ((t.ky.to_f64() * t.tx.to_f64() - t.sx.to_f64() * t.ty.to_f64()) * inv_det).to_f32()
+    }
+    if std.f32.is_finite(out.sx) && std.f32.is_finite(out.ky)
+        && std.f32.is_finite(out.kx) && std.f32.is_finite(out.sy)
+        && std.f32.is_finite(out.tx) && std.f32.is_finite(out.ty)
+    {
+        .Some(out)
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Packed premultiplied RGBA canvas (little-endian r | g << 8 | b << 16 | a << 24)
+// ---------------------------------------------------------------------------
+
+priv struct RCanvas {
+    pub w: u32
+    pub h: u32
+    pub px: Vec<u32>
+}
+
+priv fn rr_canvas_new(w: u32, h: u32) -> RCanvas {
+    let n = w.to_u64() * h.to_u64()
+    let px: Vec<u32> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        px.push(0u32)
+        i += 1u64
+    }
+    RCanvas { w, h, px }
+}
+
+priv fn rr_canvas_fill(mut c: RCanvas, color: u32) {
+    let i: u64 = 0u64
+    while i < c.px.len() {
+        c.px[i] = color
+        i += 1u64
+    }
+}
+
+priv fn rr_pack(r: u32, g: u32, b: u32, a: u32) -> u32 {
+    (r & 0xFFu32) | ((g & 0xFFu32) << 8u32) | ((b & 0xFFu32) << 16u32) | ((a & 0xFFu32) << 24u32)
+}
+
+priv fn rr_red(c: u32) -> u32 { c & 0xFFu32 }
+priv fn rr_green(c: u32) -> u32 { (c >> 8u32) & 0xFFu32 }
+priv fn rr_blue(c: u32) -> u32 { (c >> 16u32) & 0xFFu32 }
+priv fn rr_alpha(c: u32) -> u32 { (c >> 24u32) & 0xFFu32 }
+
+// Skia's packed alpha_mul / blend_src_over (used for glyph bitmaps).
+priv fn rr_alpha_mul(color: u32, scale: u32) -> u32 {
+    let mask: u32 = 0x00FF00FFu32
+    let rb = ((((color & mask).to_u64() * scale.to_u64()) >> 8u64).to_u32()) & mask
+    let ag = (((((color >> 8u32) & mask).to_u64()) * scale.to_u64()).to_u32())
+    (rb & mask) | (ag & (mask ^ 0xFFFFFFFFu32))
+}
+
+priv fn rr_blend_src_over(src: u32, dst: u32) -> u32 {
+    let inv = 256u32 - rr_alpha(src)
+    let add = rr_alpha_mul(dst, inv)
+    src + add
+}
+
+// tiny-skia lowp SourceOverRgba (used for non-AA shape fills).
+priv fn rr_lowp_div255(v: u32) -> u32 {
+    (v + 255u32) >> 8u32
+}
+
+priv fn rr_lowp_ch(s: u32, d: u32, inv_a: u32) -> u32 {
+    s + rr_lowp_div255(d * inv_a)
+}
+
+priv fn rr_lowp_source_over(src: u32, dst: u32) -> u32 {
+    let sa = rr_alpha(src)
+    if sa == 255u32 {
+        return src
+    }
+    let inv = 255u32 - sa
+    rr_pack(
+        rr_lowp_ch(rr_red(src), rr_red(dst), inv),
+        rr_lowp_ch(rr_green(src), rr_green(dst), inv),
+        rr_lowp_ch(rr_blue(src), rr_blue(dst), inv),
+        rr_lowp_ch(sa, rr_alpha(dst), inv),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Colors
+// ---------------------------------------------------------------------------
+
+// Palette's f32 stimulus conversion (`into_format`): round half to even.
+priv fn rr_stim(x: f64) -> u8 {
+    let xf = x.to_f32()
+    let v = xf * 255.0f32
+    if std.f32.is_nan(v) {
+        v = 0.0f32
+    }
+    if v <= 0.0f32 {
+        return 0u8
+    }
+    if v >= 255.0f32 {
+        return 255u8
+    }
+    let r = std.f32.round_ties_even(v)
+    if r <= 0.0f32 { 0u8 } else if r >= 255.0f32 { 255u8 } else { std.f32.to_i32_sat(r).to_u8() }
+}
+
+priv fn rr_premul_u8(c: u8, a: u8) -> u8 {
+    let ci = c.to_u32()
+    let ai = a.to_u32()
+    let prod = ci * ai + 128u32
+    (((prod + (prod >> 8u32)) >> 8u32) & 0xFFu32).to_u8()
+}
+
+// `to_sk_color_u8(color.to_process()).premultiply()` (text bitmap color).
+priv fn rr_color_sk_u8(color: library.Color) -> u32 {
+    let (r, g, b, a) = color.to_rgba()
+    let r8 = rr_stim(r)
+    let g8 = rr_stim(g)
+    let b8 = rr_stim(b)
+    let a8 = rr_stim(a)
+    rr_pack(
+        rr_premul_u8(r8, a8).to_u32(),
+        rr_premul_u8(g8, a8).to_u32(),
+        rr_premul_u8(b8, a8).to_u32(),
+        a8.to_u32(),
+    )
+}
+
+priv fn rr_f32_clamp01(x: f32) -> f32 {
+    if std.f32.is_nan(x) {
+        0.0f32
+    } else if x < 0.0f32 {
+        0.0f32
+    } else if x > 1.0f32 {
+        1.0f32
+    } else {
+        x
+    }
+}
+
+priv fn rr_f32_channel_u8(x: f32) -> u32 {
+    let v = x * 255.0f32 + 0.5f32
+    if std.f32.is_nan(v) || v <= 0.0f32 {
+        0u32
+    } else if v >= 255.0f32 {
+        255u32
+    } else {
+        std.f32.to_i32_sat(v).to_u32()
+    }
+}
+
+// `to_sk_color(color.to_process()).premultiply().to_color_u8()` for solid fills.
+priv fn rr_color_premul_u8(color: library.Color) -> u32 {
+    let (r, g, b, a) = color.to_rgba()
+    let rf = r.to_f32()
+    let gf = g.to_f32()
+    let bf = b.to_f32()
+    let af = a.to_f32()
+    let pr = if af == 1.0f32 { rf } else { rr_f32_clamp01(rf * af) }
+    let pg = if af == 1.0f32 { gf } else { rr_f32_clamp01(gf * af) }
+    let pb = if af == 1.0f32 { bf } else { rr_f32_clamp01(bf * af) }
+    rr_pack(
+        rr_f32_channel_u8(pr),
+        rr_f32_channel_u8(pg),
+        rr_f32_channel_u8(pb),
+        rr_f32_channel_u8(rr_f32_clamp01(af)),
+    )
+}
+
+priv fn rr_color_premul_u8_opacity(color: library.Color, opacity: f32) -> u32 {
+    let (r, g, b, a) = color.to_rgba()
+    let rf = r.to_f32()
+    let gf = g.to_f32()
+    let bf = b.to_f32()
+    let af0 = a.to_f32()
+    let op = rr_f32_clamp01(opacity)
+    let af = rr_f32_clamp01(af0 * op)
+    let pr = if af == 1.0f32 { rf } else { rr_f32_clamp01(rf * af) }
+    let pg = if af == 1.0f32 { gf } else { rr_f32_clamp01(gf * af) }
+    let pb = if af == 1.0f32 { bf } else { rr_f32_clamp01(bf * af) }
+    rr_pack(
+        rr_f32_channel_u8(pr),
+        rr_f32_channel_u8(pg),
+        rr_f32_channel_u8(pb),
+        rr_f32_channel_u8(af),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// State and frames
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct RState {
+    pub transform: RTransform
+    pub container_transform: RTransform
+    pub pixel_per_pt: f32
+    pub size_x: f64
+    pub size_y: f64
+}
+
+priv fn rr_state_new(size_x: f64, size_y: f64, t: RTransform, ppt: f32) -> RState {
+    RState {
+        transform: t
+        container_transform: t
+        pixel_per_pt: ppt
+        size_x
+        size_y
+    }
+}
+
+priv fn rr_state_pre_translate(s: RState, x: f64, y: f64) -> RState {
+    let tx = x.to_f32()
+    let ty = y.to_f32()
+    RState {
+        transform: rr_pre_translate(s.transform, tx, ty)
+        container_transform: s.container_transform
+        pixel_per_pt: s.pixel_per_pt
+        size_x: s.size_x
+        size_y: s.size_y
+    }
+}
+
+priv fn rr_state_pre_concat(s: RState, t: RTransform) -> RState {
+    RState {
+        transform: rr_pre_concat(s.transform, t)
+        container_transform: s.container_transform
+        pixel_per_pt: s.pixel_per_pt
+        size_x: s.size_x
+        size_y: s.size_y
+    }
+}
+
+priv fn rr_state_pre_concat_container(s: RState, t: RTransform) -> RState {
+    RState {
+        transform: s.transform
+        container_transform: rr_pre_concat(s.container_transform, t)
+        pixel_per_pt: s.pixel_per_pt
+        size_x: s.size_x
+        size_y: s.size_y
+    }
+}
+
+priv fn rr_state_with_size(s: RState, sx: f64, sy: f64) -> RState {
+    RState {
+        transform: s.transform
+        container_transform: s.container_transform
+        pixel_per_pt: s.pixel_per_pt
+        size_x: sx
+        size_y: sy
+    }
+}
+
+priv fn rr_to_sk_transform(t: frame.Transform) -> RTransform {
+    RTransform {
+        sx: t.sx.to_f32()
+        ky: t.ky.to_f32()
+        kx: t.kx.to_f32()
+        sy: t.sy.to_f32()
+        tx: t.tx.to_pt().to_f32()
+        ty: t.ty.to_pt().to_f32()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Glyph bitmap blending
+// ---------------------------------------------------------------------------
+
+priv fn rr_should_outline(face: otf.Face, gid: u16) -> bool {
+    let has_outline = face.has_table(otf.TAG_GLYF) || face.has_table(otf.TAG_CFF)
+        || face.has_table(otf.TAG_CFF2)
+    if !has_outline {
+        return false
+    }
+    if face.raster_image(gid, 65535u16) is .Some(_) {
+        // Only PNG bitmap glyphs skip outlining in upstream.
+        return false
+    }
+    if face.is_color_glyph(gid) {
+        return false
+    }
+    if face.svg_document(gid) is .Some(_) {
+        return false
+    }
+    true
+}
+
+priv fn rr_write_bitmap(
+    mut rc: RCanvas,
+    bmp: PgBitmap,
+    color: u32,
+) {
+    let cw = rc.w.to_i64()
+    let ch = rc.h.to_i64()
+    let mw = bmp.width.to_i64()
+    let left = bmp.left.to_i64()
+    let top = bmp.top.to_i64()
+    let right = left + mw
+    let bottom = top + bmp.height.to_i64()
+    let x0 = if left < 0i64 { 0i64 } else { left }
+    let x1 = if right > cw { cw } else { right }
+    let y0 = if top < 0i64 { 0i64 } else { top }
+    let y1 = if bottom > ch { ch } else { bottom }
+    let x = x0
+    while x < x1 {
+        let y = y0
+        while y < y1 {
+            let ai = ((y - top) * mw + (x - left)).to_u64()
+            let cov = bmp.coverage[ai].to_u32()
+            if cov != 0u32 {
+                let pi = y.to_u64() * cw.to_u64() + x.to_u64()
+                if cov == 255u32 && (color & 0xFFu32) == 255u32 {
+                    rc.px[pi] = color
+                } else {
+                    let applied = rr_alpha_mul(color, cov)
+                    let dst = rc.px[pi]
+                    rc.px[pi] = rr_blend_src_over(applied, dst)
+                }
+            }
+            y += 1i64
+        }
+        x += 1i64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Approximate fallback for shapes/text outlines not yet exactly ported.
+// ---------------------------------------------------------------------------
+
+priv fn rr_tp(state: RTransform, x: f64, y: f64) -> (f64, f64) {
+    let nx = state.sx.to_f64() * x + state.kx.to_f64() * y + state.tx.to_f64()
+    let ny = state.ky.to_f64() * x + state.sy.to_f64() * y + state.ty.to_f64()
+    (nx, ny)
+}
+
+priv fn rr_point_inside(contours: Vec<Vec<(f64, f64)>>, x: f64, y: f64, rule: frame.FillRule) -> bool {
+    let winding: i64 = 0i64
+    let crossings: i64 = 0i64
+    for c in contours {
+        let n = c.len()
+        if n < 2u64 {
+            continue
+        }
+        let i: u64 = 0u64
+        while i < n {
+            let a = c[i]
+            let b = if i + 1u64 < n { c[i + 1u64] } else { c[0] }
+            let ay = a.1
+            let by = b.1
+            let crosses = (ay <= y && by > y) || (by <= y && ay > y)
+            if crosses {
+                let dy = by - ay
+                if dy != 0.0 {
+                    let x_int = a.0 + (y - ay) * (b.0 - a.0) / dy
+                    if x_int > x {
+                        if by > ay {
+                            winding += 1i64
+                        } else {
+                            winding -= 1i64
+                        }
+                        crossings += 1i64
+                    }
+                }
+            }
+            i += 1u64
+        }
+    }
+    match rule {
+        .NonZero => winding != 0i64
+        .EvenOdd => (crossings & 1i64) != 0i64
+    }
+}
+
+priv fn rr_geometry_contours(geometry: frame.Geometry, st: RTransform) -> Vec<Vec<(f64, f64)>> {
+    let out: Vec<Vec<(f64, f64)>> = []
+    match geometry {
+        .Rect(size) => {
+            let w = size.x.to_pt()
+            let h = size.y.to_pt()
+            let c: Vec<(f64, f64)> = []
+            c.push(rr_tp(st, 0.0, 0.0))
+            c.push(rr_tp(st, w, 0.0))
+            c.push(rr_tp(st, w, h))
+            c.push(rr_tp(st, 0.0, h))
+            c.push(rr_tp(st, 0.0, 0.0))
+            out.push(c)
+        }
+        .Line(end) => {
+            let c: Vec<(f64, f64)> = []
+            c.push(rr_tp(st, 0.0, 0.0))
+            c.push(rr_tp(st, end.x.to_pt(), end.y.to_pt()))
+            out.push(c)
+        }
+        .Curve(curve) => {
+            let cur: Vec<(f64, f64)> = []
+            let cx: f64 = 0.0
+            let cy: f64 = 0.0
+            for item in curve.items {
+                match item {
+                    .Move(p) => {
+                        if cur.len() > 0u64 {
+                            out.push(move cur.clone())
+                            cur.clear()
+                        }
+                        cx = p.x.to_pt()
+                        cy = p.y.to_pt()
+                        cur.push(rr_tp(st, cx, cy))
+                    }
+                    .Line(p) => {
+                        cx = p.x.to_pt()
+                        cy = p.y.to_pt()
+                        cur.push(rr_tp(st, cx, cy))
+                    }
+                    .Cubic(a, b, c) => {
+                        let ax = a.x.to_pt()
+                        let ay = a.y.to_pt()
+                        let bx = b.x.to_pt()
+                        let by = b.y.to_pt()
+                        let ex = c.x.to_pt()
+                        let ey = c.y.to_pt()
+                        let i: u64 = 1u64
+                        while i <= 16u64 {
+                            let t = i.to_f64() / 16.0
+                            let mt = 1.0 - t
+                            let x = mt * mt * mt * cx + 3.0 * mt * mt * t * ax
+                                + 3.0 * mt * t * t * bx + t * t * t * ex
+                            let y = mt * mt * mt * cy + 3.0 * mt * mt * t * ay
+                                + 3.0 * mt * t * t * by + t * t * t * ey
+                            cur.push(rr_tp(st, x, y))
+                            i += 1u64
+                        }
+                        cx = ex
+                        cy = ey
+                    }
+                    .Close => {
+                        if cur.len() > 0u64 {
+                            let first = cur[0]
+                            cur.push(first)
+                            out.push(move cur.clone())
+                            cur.clear()
+                        }
+                    }
+                }
+            }
+            if cur.len() > 0u64 {
+                out.push(move cur)
+            }
+        }
+    }
+    out
+}
+
+priv fn rr_blend_pixel(mut rc: RCanvas, x: i32, y: i32, color: u32) {
+    if x < 0i32 || y < 0i32 || x >= rc.w.to_i32() || y >= rc.h.to_i32() {
+        return
+    }
+    let idx = y.to_u64() * rc.w.to_u64() + x.to_u64()
+    let dst = rc.px[idx]
+    rc.px[idx] = rr_lowp_source_over(color, dst)
+}
+
+priv fn rr_fill_contours_approx(
+    mut rc: RCanvas,
+    ppt: f32,
+    contours: Vec<Vec<(f64, f64)>>,
+    rule: frame.FillRule,
+    color: u32,
+) {
+    let min_x: f64 = 1.0e30
+    let min_y: f64 = 1.0e30
+    let max_x: f64 = 0.0 - 1.0e30
+    let max_y: f64 = 0.0 - 1.0e30
+    let any = false
+    for c in contours {
+        for p in c {
+            min_x = std.f64.min(min_x, p.0)
+            min_y = std.f64.min(min_y, p.1)
+            max_x = std.f64.max(max_x, p.0)
+            max_y = std.f64.max(max_y, p.1)
+            any = true
+        }
+    }
+    if !any {
+        return
+    }
+    let ps = ppt.to_f64()
+    let ix0 = std.f64.floor(min_x * ps).to_i32() - 1i32
+    let ix1 = std.f64.ceil(max_x * ps).to_i32() + 1i32
+    let iy0 = std.f64.floor(min_y * ps).to_i32() - 1i32
+    let iy1 = std.f64.ceil(max_y * ps).to_i32() + 1i32
+    let wmax = rc.w.to_i32() - 1i32
+    let hmax = rc.h.to_i32() - 1i32
+    let py = if iy0 < 0i32 { 0i32 } else { iy0 }
+    let yend = if iy1 > hmax { hmax } else { iy1 }
+    while py <= yend {
+        let fy = (py.to_f64() + 0.5) / ps
+        let px = if ix0 < 0i32 { 0i32 } else { ix0 }
+        let xend = if ix1 > wmax { wmax } else { ix1 }
+        while px <= xend {
+            let fx = (px.to_f64() + 0.5) / ps
+            if rr_point_inside(contours, fx, fy, rule) {
+                rr_blend_pixel(mut rc, px, py, color)
+            }
+            px += 1i32
+        }
+        py += 1i32
+    }
+}
+
+priv fn rr_dist_seg(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let dx = bx - ax
+    let dy = by - ay
+    let len2 = dx * dx + dy * dy
+    let t: f64 = if len2 == 0.0 {
+        0.0
+    } else {
+        let raw = ((px - ax) * dx + (py - ay) * dy) / len2
+        if raw < 0.0 {
+            0.0
+        } else if raw > 1.0 {
+            1.0
+        } else {
+            raw
+        }
+    }
+    let qx = ax + t * dx
+    let qy = ay + t * dy
+    let ex = px - qx
+    let ey = py - qy
+    std.f64.sqrt(ex * ex + ey * ey)
+}
+
+priv fn rr_stroke_contours_approx2(
+    mut rc: RCanvas,
+    ppt: f32,
+    contours: Vec<Vec<(f64, f64)>>,
+    thickness: f64,
+    color: u32,
+) {
+    if thickness <= 0.0 {
+        return
+    }
+    let radius = thickness * 0.5
+    let ps = ppt.to_f64()
+    let total = rc.w.to_u64() * rc.h.to_u64()
+    let mask: Vec<u8> = Vec.with_capacity(total)
+    let i: u64 = 0u64
+    while i < total {
+        mask.push(0u8)
+        i += 1u64
+    }
+    let wmax = rc.w.to_i32() - 1i32
+    let hmax = rc.h.to_i32() - 1i32
+    for c in contours {
+        let n = c.len()
+        if n < 2u64 {
+            continue
+        }
+        let si: u64 = 0u64
+        while si + 1u64 < n {
+            let a = c[si]
+            let b = c[si + 1u64]
+            let minx = std.f64.min(a.0, b.0) - radius
+            let maxx = std.f64.max(a.0, b.0) + radius
+            let miny = std.f64.min(a.1, b.1) - radius
+            let maxy = std.f64.max(a.1, b.1) + radius
+            let ix0 = std.f64.floor(minx * ps - 1.0).to_i32()
+            let ix1 = std.f64.ceil(maxx * ps + 1.0).to_i32()
+            let iy0 = std.f64.floor(miny * ps - 1.0).to_i32()
+            let iy1 = std.f64.ceil(maxy * ps + 1.0).to_i32()
+            let py = if iy0 < 0i32 { 0i32 } else { iy0 }
+            let yend = if iy1 > hmax { hmax } else { iy1 }
+            while py <= yend {
+                let fy = (py.to_f64() + 0.5) / ps
+                let px = if ix0 < 0i32 { 0i32 } else { ix0 }
+                let xend = if ix1 > wmax { wmax } else { ix1 }
+                while px <= xend {
+                    let fx = (px.to_f64() + 0.5) / ps
+                    if rr_dist_seg(fx, fy, a.0, a.1, b.0, b.1) <= radius {
+                        let idx = py.to_u64() * rc.w.to_u64() + px.to_u64()
+                        mask[idx] = 1u8
+                    }
+                    px += 1i32
+                }
+                py += 1i32
+            }
+            si += 1u64
+        }
+    }
+    let py: u32 = 0u32
+    while py < rc.h {
+        let px: u32 = 0u32
+        while px < rc.w {
+            let idx = py.to_u64() * rc.w.to_u64() + px.to_u64()
+            if mask[idx] != 0u8 {
+                rr_blend_pixel(mut rc, px.to_i32(), py.to_i32(), color)
+            }
+            px += 1u32
+        }
+        py += 1u32
+    }
+}
+
+priv fn rr_paint_solid_color(paint: library.Paint) -> Option<u32> {
+    match paint {
+        .Color(c) => .Some(rr_color_premul_u8(c))
+        .Gradient(_) => .None
+        .Tiling(_) => .None
+    }
+}
+
+priv fn rr_stroke_color(stroke: library.Stroke) -> Option<u32> {
+    match stroke.paint {
+        .Some(p) => rr_paint_solid_color(p)
+        .None => .Some(rr_color_premul_u8(library.Color.black()))
+    }
+}
+
+priv fn rr_resolve_len(l: library.Length, font_size: library.Abs) -> f64 {
+    l.at(font_size).to_pt()
+}
+
+priv fn rr_fdot6_round(n: i32) -> i32 {
+    (n + 32i32) >> 6i32
+}
+
+priv fn rr_edge_i32(x: f32) -> i32 {
+    let fixed = std.f32.to_i32_sat(x * 64.0f32)
+    rr_fdot6_round(fixed)
+}
+
+priv fn rr_render_shape_exact_rect(
+    mut rc: RCanvas,
+    st: RTransform,
+    shape: frame.Shape,
+    color: u32,
+) -> bool {
+    // Axis-aligned rectangle with solid fill: tiny-skia non-AA rect scan.
+    if st.kx != 0.0f32 || st.ky != 0.0f32 {
+        return false
+    }
+    match shape.geometry {
+        .Rect(size) => {
+            let w = size.x.to_pt().to_f32()
+            let h = size.y.to_pt().to_f32()
+            let xa = st.tx
+            let xb = st.sx * w + st.tx
+            let ya = st.ty
+            let yb = st.sy * h + st.ty
+            let xl = if xa < xb { xa } else { xb }
+            let xr = if xa < xb { xb } else { xa }
+            let yt = if ya < yb { ya } else { yb }
+            let yb2 = if ya < yb { yb } else { ya }
+            let left = rr_edge_i32(xl)
+            let right = rr_edge_i32(xr)
+            let top = rr_edge_i32(yt)
+            let bottom = rr_edge_i32(yb2)
+            if right <= left || bottom <= top {
+                return true
+            }
+            let cw = rc.w.to_i32()
+            let ch = rc.h.to_i32()
+            let x0 = if left < 0i32 { 0i32 } else { left }
+            let x1 = if right > cw { cw } else { right }
+            let y0 = if top < 0i32 { 0i32 } else { top }
+            let y1 = if bottom > ch { ch } else { bottom }
+            let y = y0
+            while y < y1 {
+                let x = x0
+                while x < x1 {
+                    let pi = y.to_u64() * cw.to_u64() + x.to_u64()
+                    let dst = rc.px[pi]
+                    rc.px[pi] = rr_lowp_source_over(color, dst)
+                    x += 1i32
+                }
+                y += 1i32
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn rr_fast_len(px: f32, py: f32) -> f32 {
+    let ax = std.f32.abs(px)
+    let ay = std.f32.abs(py)
+    if ax < ay {
+        ay + 0.5f32 * ax
+    } else {
+        ax + 0.5f32 * ay
+    }
+}
+
+priv fn rr_treat_hairline(ts: RTransform, width: f32) -> Option<f32> {
+    if width == 0.0f32 {
+        return .Some(1.0f32)
+    }
+    let p0x = ts.sx * width
+    let p0y = ts.ky * width
+    let p1x = ts.kx * width
+    let p1y = ts.sy * width
+    let len0 = rr_fast_len(p0x, p0y)
+    let len1 = rr_fast_len(p1x, p1y)
+    if len0 <= 1.0f32 && len1 <= 1.0f32 {
+        .Some((len0 + len1) * 0.5f32)
+    } else {
+        .None
+    }
+}
+
+priv fn rr_render_shape(mut rc: RCanvas, st: RState, shape: frame.Shape) {
+    let handled_fill = false
+    match shape.fill {
+        .Some(fill) => {
+            match fill {
+                .Color(c) => {
+                    let color = rr_color_premul_u8(c)
+                    let anti_alias = match shape.geometry { .Rect(_) => false, _ => true }
+                    match rs_builder_from_geometry(shape.geometry.clone()) {
+                        .Some(raw_path) => {
+                            match rs_path_transform(raw_path, st.transform) {
+                                .Some(path) => {
+                                    rs_fill_path_solid(mut rc, path, shape.fill_rule, color, anti_alias, .None)
+                                }
+                                .None => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                    handled_fill = true
+                }
+                _ => {
+                    let contours = rr_geometry_contours(shape.geometry.clone(), st.transform)
+                    rr_fill_contours_approx(
+                        mut rc,
+                        st.pixel_per_pt,
+                        contours,
+                        shape.fill_rule,
+                        rr_color_premul_u8(library.Color.black()),
+                    )
+                    handled_fill = true
+                }
+            }
+        }
+        .None => {}
+    }
+    let _ = handled_fill
+    match shape.stroke {
+        .Some(stroke) => {
+            let width = match stroke.thickness {
+                .Some(l) => rr_resolve_len(l, library.Abs.zero())
+                .None => 1.0
+            }
+            if width > 0.0 {
+                let paint = match stroke.paint {
+                    .Some(p) => p.clone()
+                    .None => library.Paint.Color(library.Color.black())
+                }
+                match paint {
+                    .Color(c0) => {
+                        let cap_code: i8 = match stroke.cap {
+                            .Some(.Round) => 1i8
+                            .Some(.Square) => 2i8
+                            _ => 0i8
+                        }
+                        let join_code: i8 = match stroke.join {
+                            .Some(.Round) => 1i8
+                            .Some(.Bevel) => 2i8
+                            _ => 0i8
+                        }
+                        let miter_limit: f32 = match stroke.miter_limit {
+                            .Some(v) => v.to_f32()
+                            .None => 4.0f32
+                        }
+                        let res_scale = st_compute_resolution_scale(st.transform)
+                        let hairline = rr_treat_hairline(st.transform, width.to_f32())
+                        match rs_builder_from_geometry(shape.geometry.clone()) {
+                            .Some(raw_path) => {
+                                let dashed: Option<RPath> = match stroke.dash {
+                                    .Some(.Some(dp)) => {
+                                        if dp.array.is_empty() {
+                                            .Some(raw_path.clone())
+                                        } else {
+                                            let n0 = dp.array.len()
+                                            let pat: Vec<f32> = Vec.with_capacity(n0 * 2u64)
+                                            for l in dp.array {
+                                                if l.abs.is_zero() && l.em.is_zero() {
+                                                    pat.push(width.to_f32())
+                                                } else {
+                                                    pat.push(l.at(library.Abs.zero()).to_pt().to_f32())
+                                                }
+                                            }
+                                            if (n0 % 2u64) == 1u64 {
+                                                let j: u64 = 0u64
+                                                while j < n0 {
+                                                    let v = pat[j]
+                                                    pat.push(v)
+                                                    j += 1u64
+                                                }
+                                            }
+                                            dsh_dash_path(raw_path.clone(), pat, dp.phase.at(library.Abs.zero()).to_pt().to_f32(), res_scale)
+                                        }
+                                    }
+                                    _ => .Some(raw_path.clone())
+                                }
+                                if dashed is .Some(dp_path) {
+                                    if hairline is .Some(cov) {
+                                        let color = rr_color_premul_u8(c0)
+                                        if cov != 1.0f32 {
+                                            let scale = std.f32.to_i32_sat(cov * 256.0f32)
+                                            let new_alpha = (255i32 * scale) >> 8i32
+                                            let opacity = new_alpha.to_f32() / 255.0f32
+                                            color = rr_color_premul_u8_opacity(c0, opacity)
+                                        }
+                                        if rs_path_transform(dp_path, st.transform) is .Some(tp) {
+                                            rc = hl_stroke_path(mut rc, tp, color, cap_code)
+                                        }
+                                    } else if st_stroke_path(dp_path, width.to_f32(), cap_code, join_code, miter_limit, res_scale) is .Some(stroked) {
+                                        if rs_path_transform(stroked, st.transform) is .Some(tp) {
+                                            let color = rr_color_premul_u8(c0)
+                                            rs_fill_path_solid(mut rc, tp, .NonZero, color, true, .None)
+                                        }
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    _ => {
+                        // Gradient/tiling stroke fallback: black approximate.
+                        let contours = rr_geometry_contours(shape.geometry.clone(), st.transform)
+                        let det_scale = std.f64.sqrt(std.f64.abs(
+                            st.transform.sx.to_f64() * st.transform.sy.to_f64()
+                                - st.transform.kx.to_f64() * st.transform.ky.to_f64(),
+                        ))
+                        rr_stroke_contours_approx2(
+                            mut rc,
+                            st.pixel_per_pt,
+                            contours,
+                            width * det_scale,
+                            rr_color_premul_u8(library.Color.black()),
+                        )
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Text
+// ---------------------------------------------------------------------------
+
+priv fn rr_glyph_outline_path(face: otf.Face, gid: u16) -> Option<RPath> {
+    let outline = face.outline_glyph(gid)?
+    let b = rs_builder_new()
+    for cmd in outline.path {
+        match cmd {
+            .MoveTo { x, y } => rs_b_move_to(mut b, x, y)
+            .LineTo { x, y } => rs_b_line_to(mut b, x, y)
+            .QuadTo { x1, y1, x, y } => rs_b_quad_to(mut b, x1, y1, x, y)
+            .CurveTo { x1, y1, x2, y2, x, y } => rs_b_cubic_to(mut b, x1, y1, x2, y2, x, y)
+            .Close => rs_b_close(mut b)
+        }
+    }
+    rs_b_finish(b)
+}
+
+priv fn rr_map_glyph_pt(st: RTransform, scale: f64, px: f64, py: f64) -> (f64, f64) {
+    let qx = px * scale
+    let qy = 0.0 - py * scale
+    (
+        st.sx.to_f64() * qx + st.kx.to_f64() * qy + st.tx.to_f64(),
+        st.ky.to_f64() * qx + st.sy.to_f64() * qy + st.ty.to_f64(),
+    )
+}
+
+priv fn rr_render_text(
+    mut rc: RCanvas,
+    st: RState,
+    text: frame.TextItem,
+    fonts: [otf.Face],
+) {
+    let fi = text.font_index.to_u64()
+    if fi >= fonts.len() {
+        return
+    }
+    let face = fonts[fi]
+    let x = library.Abs.zero()
+    let y = library.Abs.zero()
+    let size = text.size
+    let fill = text.fill.clone()
+    let has_stroke = text.stroke is .Some(_)
+    let fill_color: u32 = match fill.clone() {
+        .Color(c) => rr_color_sk_u8(c)
+        _ => 0u32
+    }
+    let is_solid = match fill.clone() { .Color(_) => true, _ => false }
+    let glyphs = text.glyphs.clone()
+    for glyph in move glyphs {
+        let x_off = x.add(glyph.x_offset.at(size))
+        let y_off = y.add(glyph.y_offset.at(size))
+        let st2 = rr_state_pre_translate(st, x_off.to_pt(), 0.0 - y_off.to_pt())
+        if rr_should_outline(face.clone(), glyph.id) {
+            let ts = st2.transform
+            let ppem = size.to_pt().to_f32() * ts.sy
+            if ppem > 100.0f32 || ppem < 0.0f32 || ts.kx != 0.0f32 || ts.ky != 0.0f32
+                || ts.sx != ts.sy || has_stroke
+                || !is_solid
+            {
+                // Outline glyph path (exact tiny-skia fill).
+                if is_solid {
+                    if rr_glyph_outline_path(face.clone(), glyph.id) is .Some(raw_glyph) {
+                        let upem = face.units_per_em().to_f32()
+                        if upem > 0.0f32 {
+                            let scale = size.to_pt().to_f32() / upem
+                            let ts_font = rr_pre_scale(ts, scale, 0.0f32 - scale)
+                            if rs_path_transform(raw_glyph, ts_font) is .Some(gp) {
+                                rs_fill_path_solid(mut rc, gp, .NonZero, fill_color, true, .None)
+                            }
+                        }
+                    }
+                }
+            } else if is_solid {
+                if pg_rasterize(face.clone(), glyph.id, ts.tx, ts.ty, ppem) is .Some(bmp) {
+                    rr_write_bitmap(mut rc, bmp, fill_color)
+                }
+            } else {
+                // Gradient/tiling glyph fallback: approximate with black.
+                if pg_rasterize(face.clone(), glyph.id, ts.tx, ts.ty, ppem) is .Some(bmp) {
+                    rr_write_bitmap(mut rc, bmp, rr_color_sk_u8(library.Color.black()))
+                }
+            }
+        }
+        x = x.add(glyph.x_advance.at(size))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frames and pages
+// ---------------------------------------------------------------------------
+
+priv fn rr_render_frame(
+    mut rc: RCanvas,
+    st: RState,
+    f: frame.Frame,
+    fonts: [otf.Face],
+) {
+    let items = f.items.clone()
+    for entry in move items {
+        let pos = entry.0
+        match entry.1 {
+            .Shape(shape) => {
+                let st2 = rr_state_pre_translate(st, pos.x.to_pt(), pos.y.to_pt())
+                rr_render_shape(mut rc, st2, shape)
+            }
+            .Text(text) => {
+                let st2 = rr_state_pre_translate(st, pos.x.to_pt(), pos.y.to_pt())
+                rr_render_text(mut rc, st2, text, fonts)
+            }
+            .Group(group) => {
+                let skt = rr_to_sk_transform(group.transform)
+                let is_hard = match group.clip {
+                    .Some(curve) => curve.items.is_empty()
+                    .None => false
+                }
+                let st2 = if is_hard {
+                    let base = rr_state_pre_translate(st, pos.x.to_pt(), pos.y.to_pt())
+                    let base = rr_state_pre_concat(base, skt)
+                    let inv_ct = match rr_invert(st.container_transform) {
+                        .Some(v) => v
+                        .None => rr_identity()
+                    }
+                    let diff = rr_post_concat(st.transform, inv_ct)
+                    let base2 = rr_state_pre_concat_container(base, diff)
+                    let base3 = rr_state_pre_concat_container(
+                        base2,
+                        rr_from_row(1.0f32, 0.0f32, 0.0f32, 1.0f32, pos.x.to_pt().to_f32(), pos.y.to_pt().to_f32()),
+                    )
+                    let base4 = rr_state_pre_concat_container(base3, skt)
+                    rr_state_with_size(base4, group.frame.size.x.to_pt(), group.frame.size.y.to_pt())
+                } else {
+                    let base = rr_state_pre_translate(st, pos.x.to_pt(), pos.y.to_pt())
+                    rr_state_pre_concat(base, skt)
+                }
+                rr_render_frame(mut rc, st2, group.frame, fonts)
+            }
+            .Link(_size, _dest) => {}
+        }
+    }
+}
+
+pub fn rr_render_page_px(page: frame.Page, ppi: f64, fonts: [otf.Face]) -> RCanvas {
+    let ppt = (ppi / 72.0).to_f32()
+    let sx = page.frame.size.x.to_pt()
+    let sy = page.frame.size.y.to_pt()
+    let wf = std.f32.round(ppt * sx.to_f32())
+    let hf = std.f32.round(ppt * sy.to_f32())
+    let w = if wf < 1.0f32 { 1u32 } else { std.f32.to_i32_sat(wf).to_u32() }
+    let h = if hf < 1.0f32 { 1u32 } else { std.f32.to_i32_sat(hf).to_u32() }
+    let rc = rr_canvas_new(w, h)
+    let has_fill: Option<library.Paint> = match page.fill {
+        .Some(p) => .Some(p.clone())
+        .None => if page.fill_none { .None } else { .Some(.Color(library.Color.white())) }
+    }
+    if has_fill is .Some(fill) {
+        match fill {
+            .Color(c) => {
+                rr_canvas_fill(mut rc, rr_color_premul_u8(c))
+            }
+            other => {
+                // Page gradient/tiling fallback: first stop color.
+                let (br, bgc, bb, ba) = paint_rgba(other)
+                rr_canvas_fill(mut rc, rr_pack(
+                    (br * 255.0).to_i32().to_u32(),
+                    (bgc * 255.0).to_i32().to_u32(),
+                    (bb * 255.0).to_i32().to_u32(),
+                    (ba * 255.0).to_i32().to_u32(),
+                ))
+            }
+        }
+    }
+    let ts = rr_from_row(ppt, 0.0f32, 0.0f32, ppt, 0.0f32, 0.0f32)
+    let st = rr_state_new(sx, sy, ts, ppt)
+    rr_render_frame(mut rc, st, page.frame, fonts)
+    rc
+}
+
+pub fn rr_canvas_to_pixmap(rc: RCanvas) -> Pixmap {
+    let n = rc.px.len() * 4u64
+    let data: Vec<u8> = Vec.with_capacity(n)
+    for c in rc.px {
+        data.push((c & 0xFFu32).to_u8())
+        data.push(((c >> 8u32) & 0xFFu32).to_u8())
+        data.push(((c >> 16u32) & 0xFFu32).to_u8())
+        data.push(((c >> 24u32) & 0xFFu32).to_u8())
+    }
+    Pixmap { width: rc.w, height: rc.h, data }
+}
+
+// Draw a page pixmap over the merged canvas using highp SourceOver (f32).
+// For opaque source pixels this reduces to an exact copy.
+priv fn rr_draw_pixmap_over(mut canvas: RCanvas, x: i32, y: i32, src: RCanvas) {
+    let sw = src.w.to_i64()
+    let sh = src.h.to_i64()
+    let cw = canvas.w.to_i64()
+    let ch = canvas.h.to_i64()
+    let sy: i64 = 0i64
+    while sy < sh {
+        let dy = y.to_i64() + sy
+        if dy >= 0i64 && dy < ch {
+            let sx: i64 = 0i64
+            while sx < sw {
+                let dx = x.to_i64() + sx
+                if dx >= 0i64 && dx < cw {
+                    let sp = src.px[(sy * sw + sx).to_u64()]
+                    let di = (dy * cw + dx).to_u64()
+                    if rr_alpha(sp) == 255u32 {
+                        canvas.px[di] = sp
+                    } else if rr_alpha(sp) == 0u32 {
+                        // keep destination
+                    } else {
+                        // Highp SourceOver: mad(d, 1-sa, s) with f32 channels 0..1
+                        let sa = rr_alpha(sp).to_f32() / 255.0f32
+                        let inv = 1.0f32 - sa
+                        let d = canvas.px[di]
+                        let dr = rr_red(d).to_f32() / 255.0f32
+                        let dg = rr_green(d).to_f32() / 255.0f32
+                        let db = rr_blue(d).to_f32() / 255.0f32
+                        let da = rr_alpha(d).to_f32() / 255.0f32
+                        let sr = rr_red(sp).to_f32() / 255.0f32
+                        let sg = rr_green(sp).to_f32() / 255.0f32
+                        let sb = rr_blue(sp).to_f32() / 255.0f32
+                        let rr = rr_f32_channel_u8(rr_f32_clamp01(sr + dr * inv))
+                        let gg = rr_f32_channel_u8(rr_f32_clamp01(sg + dg * inv))
+                        let bb = rr_f32_channel_u8(rr_f32_clamp01(sb + db * inv))
+                        let aa = rr_f32_channel_u8(rr_f32_clamp01(sa + da * inv))
+                        canvas.px[di] = rr_pack(rr, gg, bb, aa)
+                    }
+                }
+                sx += 1i64
+            }
+        }
+        sy += 1i64
+    }
+}
+
+// Overlay link boxes (approximate AA edge; exact for axis-aligned integer rects).
+priv fn rr_render_links(mut canvas: RCanvas, ts_all: RTransform, f: frame.Frame) {
+    let items = f.items.clone()
+    for entry in move items {
+        let pos = entry.0
+        let ts = rr_pre_translate(ts_all, pos.x.to_pt().to_f32(), pos.y.to_pt().to_f32())
+        match entry.1 {
+            .Group(group) => {
+                let ts2 = rr_pre_concat(ts, rr_to_sk_transform(group.transform))
+                rr_render_links(mut canvas, ts2, group.frame)
+            }
+            .Link(size, _dest) => {
+                let w = size.x.to_pt().to_f32()
+                let h = size.y.to_pt().to_f32()
+                // Color::from_rgba8(40, 54, 99, 40) -> premultiplied u8.
+                let cr = 40.0f32 / 255.0f32
+                let cg = 54.0f32 / 255.0f32
+                let cb = 99.0f32 / 255.0f32
+                let ca = 40.0f32 / 255.0f32
+                let color = rr_pack(
+                    rr_f32_channel_u8(rr_f32_clamp01(cr * ca)),
+                    rr_f32_channel_u8(rr_f32_clamp01(cg * ca)),
+                    rr_f32_channel_u8(rr_f32_clamp01(cb * ca)),
+                    rr_f32_channel_u8(ca),
+                )
+                let b = rs_builder_new()
+                rs_b_move_to(mut b, 0.0f32, 0.0f32)
+                rs_b_line_to(mut b, w, 0.0f32)
+                rs_b_line_to(mut b, w, h)
+                rs_b_line_to(mut b, 0.0f32, h)
+                rs_b_close(mut b)
+                match rs_b_finish(b) {
+                    .Some(raw) => match rs_path_transform(raw, ts) {
+                        .Some(path) => {
+                            rs_fill_path_solid(mut canvas, path, .NonZero, color, true, .None)
+                        }
+                        .None => {}
+                    }
+                    .None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn rr_render_document_px(doc: frame.PagedDocument, ppi: f64, fonts: [otf.Face]) -> RCanvas {
+    let n = doc.pages.len()
+    let ppt = (ppi / 72.0).to_f32()
+    let gapf = std.f32.round(ppt)
+    let gap: u64 = if gapf < 0.0f32 { 0u64 } else { std.f32.to_i32_sat(gapf).to_u64() }
+    let pages: Vec<RCanvas> = Vec.with_capacity(n)
+    let max_w: u32 = 0u32
+    let total_h: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let pc = rr_render_page_px(doc.pages[i].clone(), ppi, fonts)
+        if pc.w > max_w {
+            max_w = pc.w
+        }
+        total_h += pc.h.to_u64()
+        pages.push(move pc)
+        i += 1u64
+    }
+    if n > 1u64 {
+        total_h += gap * (n - 1u64)
+    }
+    let canvas = rr_canvas_new(max_w, total_h.to_u32())
+    // Merge canvas background fill = black.
+    rr_canvas_fill(mut canvas, rr_pack(0u32, 0u32, 0u32, 255u32))
+    let y_off: u64 = 0u64
+    let p: u64 = 0u64
+    while p < n {
+        let pc = pages[p]
+        rr_draw_pixmap_over(mut canvas, 0i32, y_off.to_i32(), pc)
+        y_off += pc.h.to_u64() + gap
+        p += 1u64
+    }
+    // Overlay link boxes.
+    let base_ts = rr_from_row(ppt, 0.0f32, 0.0f32, ppt, 0.0f32, 0.0f32)
+    let ly: f32 = 0.0f32
+    let k: u64 = 0u64
+    while k < n {
+        let page = doc.pages[k]
+        let ts = RTransform {
+            sx: base_ts.sx
+            ky: 0.0f32
+            kx: 0.0f32
+            sy: base_ts.sy
+            tx: 0.0f32
+            ty: ly
+        }
+        rr_render_links(mut canvas, ts, page.frame)
+        let ph = page.frame.size.y.to_pt().to_f32()
+        let rh = std.f32.round(ppt * ph)
+        let rh2 = if rh < 1.0f32 { 1.0f32 } else { rh }
+        ly = ly + rh2 + gap.to_f32()
+        k += 1u64
+    }
+    canvas
+}
