@@ -1,0 +1,820 @@
+namespace realize
+
+/// Trim trailing separator characters (`.` / `:` / whitespace) from a formatted
+/// numbering string when used in references, matching upstream Typst's `trim_at`.
+priv fn mdl_trim_numbering_suffix(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 {
+        let b = s.byte(end - 1u64)
+        if b == '.' || b == ':' || b == ' ' || b == '\t' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    if end == s.len() {
+        s.clone()
+    } else {
+        let v: view str = s[0..end]
+        v.to_owned()
+    }
+}
+
+priv fn mdl_content_is_empty(c: library.Content) -> bool {
+    if c.is_empty() {
+        return true
+    }
+    if c.elem == .TextElem {
+        match c.field("text") {
+            .Some(.Str(t)) => return t.is_empty()
+            _ => {}
+        }
+    }
+    if c.elem == .SequenceElem {
+        match c.to_sequence_children() {
+            .Some(items) => {
+                for it in items {
+                    match it {
+                        .Content(ch) => {
+                            if !mdl_content_is_empty(ch) {
+                                return false
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                return true
+            }
+            .None => return true
+        }
+    }
+    false
+}
+
+priv fn mdl_value_to_opt_content(v: library.Value) -> Option<library.Content> {
+    match v.clone() {
+        .None => .None
+        .Content(c) => if mdl_content_is_empty(c.clone()) { .None } else { .Some(c) }
+        .Str(s) => if s.is_empty() { .None } else { .Some(library.Content.text(s)) }
+        other => {
+            let d = other.display()
+            if mdl_content_is_empty(d.clone()) { .None } else { .Some(d) }
+        }
+    }
+}
+
+priv fn mdl_eval_counter_display_value(
+    mut s: State,
+    key: library.CounterKey,
+    loc: u64,
+    numbering: library.Value,
+    both: bool,
+    styles: StyleChain,
+    span: syntax.Span,
+) -> Result<library.Value, library.SourceError> {
+    let .Some(world) = s.world.clone() else {
+        return .Ok(.None)
+    }
+    world.introspector = .Some(Box.new(s.introspector.clone()))
+    world.measure_cache = s.measure_cache.clone()
+    let std_scope = library.std_library_scope_with_inputs(world.inputs.clone())
+    let math_scope = library.math_library_scope()
+    let scopes = library.Scopes.new_with_math(.Some(std_scope), .Some(math_scope))
+    let ctx = library.Context {
+        location: .Some(loc)
+        styles: .Some(context_styles_map(styles))
+        introspector: .None
+    }
+    let vm = eval.Vm.new(world, scopes, ctx, library.Sink.new(), [], 0)
+    let res = eval.eval_counter_display(mut vm, key, loc, numbering, both, true, span)
+    if vm.sink.introspected {
+        s.introspected = true
+    }
+    for m in move vm.measure_misses {
+        s.measure_misses.push(move m)
+    }
+    for w in move vm.sink.warnings {
+        s.warnings.push(move w)
+    }
+    res
+}
+
+priv fn mdl_join_contents(parts: Vec<library.Content>, span: syntax.Span) -> library.Content {
+    if parts.is_empty() {
+        return library.Content.empty()
+    }
+    if parts.len() == 1u64 {
+        return parts[0u64].clone()
+    }
+    let items: Vec<library.Value> = Vec.with_capacity(parts.len())
+    for p in parts {
+        items.push(.Content(p.clone()))
+    }
+    library.Content.elem(.SequenceElem, [("children", .Array(items))], span)
+}
+
+priv fn mdl_nobreak_space(span: syntax.Span) -> library.Content {
+    let nbsp = std.text.from_scalar(0x00A0u32)
+    library.Content.elem(.TextElem, [("text", .Str(nbsp))], span)
+}
+
+priv fn mdl_plain_text_opt(c: library.Content) -> Option<str> {
+    if c.elem == .TextElem || c.elem == .SymbolElem {
+        return match c.field("text") {
+            .Some(.Str(t)) => .Some(t)
+            _ => .None
+        }
+    }
+    .None
+}
+
+priv fn mdl_with_supplement(
+    supp_opt: Option<library.Content>,
+    num_content: library.Content,
+    span: syntax.Span,
+) -> library.Content {
+    match supp_opt {
+        .Some(supp) => {
+            let nbsp = std.text.from_scalar(0x00A0u32)
+            match (mdl_plain_text_opt(supp.clone()), mdl_plain_text_opt(num_content.clone())) {
+                (.Some(st), .Some(nt)) => {
+                    let b = std.text.Builder.new()
+                    b.push_str(st)
+                    b.push_str(nbsp)
+                    b.push_str(nt)
+                    library.Content.elem(.TextElem, [("text", .Str(b.finish()))], span)
+                }
+                _ => mdl_join_contents([supp.clone(), mdl_nobreak_space(span), num_content.clone()], span)
+            }
+        }
+        .None => num_content.clone()
+    }
+}
+
+priv fn mdl_strip_num_value(v: library.Value, trim_suffix: bool, span: syntax.Span) -> library.Content {
+    match v.clone() {
+        .Str(st) => {
+            let text = if trim_suffix { mdl_trim_numbering_suffix(st) } else { st }
+            library.Content.text(text).spanned(span)
+        }
+        other => other.display().spanned(span)
+    }
+}
+
+priv fn mdl_format_target_ref(
+    mut s: State,
+    target_elem: library.Content,
+    ref_supp: Option<library.Value>,
+    form: str,
+    styles: StyleChain,
+    span: syntax.Span,
+) -> Result<Option<library.Content>, library.SourceError> {
+    let .Some(tloc) = target_elem.location else {
+        return .Ok(.None)
+    }
+    let supp_override: Option<Option<library.Content>> = match ref_supp {
+        .Some(.None) => .Some(.None)
+        .Some(.Auto) | .None => .None
+        .Some(v) => .Some(mdl_value_to_opt_content(v))
+    }
+    if form == "page" {
+        let pat_str = s.introspector.page_numbering(tloc) ?? "1"
+        let num_val = mdl_eval_counter_display_value(mut s, .Page, tloc, .Str(pat_str), false, styles, span)?
+        let num_c = mdl_strip_num_value(num_val, false, span)
+        let supp_opt: Option<library.Content> = match supp_override {
+            .Some(ov) => ov
+            .None => match s.introspector.page_supplement(tloc) {
+                .Some(ps) => if mdl_content_is_empty(ps.clone()) { .None } else { .Some(ps) }
+                .None => .Some(library.Content.text("page"))
+            }
+        }
+        return .Ok(.Some(mdl_with_supplement(supp_opt, num_c, span)))
+    }
+    match target_elem.elem {
+        .HeadingElem => {
+            let num_opt = target_elem.field("numbering")
+            match num_opt {
+                .Some(.None) | .None => {
+                    s.delayed.push(library.err_at(span, "cannot reference heading without numbering"))
+                    return .Ok(.None)
+                }
+                .Some(nv) => {
+                    let key = library.CounterKey.Selector(Box.new(.Elem { elem: .HeadingElem, fields: [] }))
+                    let num_val = mdl_eval_counter_display_value(mut s, key, tloc, nv, false, styles, span)?
+                    let num_c = mdl_strip_num_value(num_val, true, span)
+                    let supp_opt: Option<library.Content> = match supp_override {
+                        .Some(ov) => ov
+                        .None => match target_elem.field("supplement") {
+                            .Some(sv) => mdl_value_to_opt_content(sv)
+                            .None => .Some(library.Content.text("Section"))
+                        }
+                    }
+                    .Ok(.Some(mdl_with_supplement(supp_opt, num_c, span)))
+                }
+            }
+        }
+        .FigureElem => {
+            let kind_val = target_elem.field("kind") ?? library.Value.Func(.Element(.ImageElem))
+            let num_val_spec = target_elem.field("numbering") ?? library.Value.Str("1")
+            if num_val_spec is .None {
+                s.delayed.push(library.err_at(span, "cannot reference figure without numbering"))
+                return .Ok(.None)
+            }
+            let key = library.CounterKey.Selector(Box.new(.Elem {
+                elem: .FigureElem
+                fields: [("kind", kind_val)]
+            }))
+            let num_val = mdl_eval_counter_display_value(mut s, key, tloc, num_val_spec, false, styles, span)?
+            let num_c = mdl_strip_num_value(num_val, true, span)
+            let supp_opt: Option<library.Content> = match supp_override {
+                .Some(ov) => ov
+                .None => match target_elem.field("supplement") {
+                    .Some(sv) => mdl_value_to_opt_content(sv)
+                    .None => .None
+                }
+            }
+            .Ok(.Some(mdl_with_supplement(supp_opt, num_c, span)))
+        }
+        .EquationElem => {
+            let num_opt = target_elem.field("numbering")
+            match num_opt {
+                .Some(.None) | .None => {
+                    s.delayed.push(library.err_at(span, "cannot reference equation without numbering"))
+                    return .Ok(.None)
+                }
+                .Some(nv) => {
+                    let key = library.CounterKey.Selector(Box.new(.Elem { elem: .EquationElem, fields: [] }))
+                    let num_val = mdl_eval_counter_display_value(mut s, key, tloc, nv, false, styles, span)?
+                    let num_c = mdl_strip_num_value(num_val, false, span)
+                    let supp_opt: Option<library.Content> = match supp_override {
+                        .Some(ov) => ov
+                        .None => match target_elem.field("supplement") {
+                            .Some(sv) => mdl_value_to_opt_content(sv)
+                            .None => .Some(library.Content.text("Equation"))
+                        }
+                    }
+                    .Ok(.Some(mdl_with_supplement(supp_opt, num_c, span)))
+                }
+            }
+        }
+        .FootnoteElem => {
+            let nv = target_elem.field("numbering") ?? library.Value.Str("1")
+            let key = library.CounterKey.Selector(Box.new(.Elem { elem: .FootnoteElem, fields: [] }))
+            let num_val = mdl_eval_counter_display_value(mut s, key, tloc, nv, false, styles, span)?
+            let num_c = mdl_strip_num_value(num_val, false, span)
+            .Ok(.Some(library.Content.elem(.SuperElem, [("body", .Content(num_c))], span)))
+        }
+        _ => .Ok(.None)
+    }
+}
+
+/// Realize a `RefElem` against `s.introspector` into a `LinkElem` wrapping the
+/// formatted reference body (or empty if target is missing / unreferencable).
+priv fn mdl_eval_ref(
+    mut s: State,
+    content: library.Content,
+    styles: StyleChain,
+) -> Result<library.Content, library.SourceError> {
+    let target_label = match content.field("target") {
+        .Some(.Label(l)) => l.name.clone()
+        _ => return .Ok(library.Content.empty())
+    }
+    let form = match content.field("form") {
+        .Some(.Str(f)) => f
+        _ => "normal"
+    }
+    let target_elem = match content.field("element") {
+        .Some(.Content(te)) => te
+        _ => {
+            // `prepare` already queried the label and pushed a delayed error on miss.
+            return .Ok(library.Content.empty())
+        }
+    }
+    let body_opt = mdl_format_target_ref(mut s, target_elem, content.field("supplement"), form, styles.clone(), content.span)?
+    match body_opt {
+        .Some(body) => {
+            // Realize the reference body under active styles so text/regex show
+            // rules (e.g. `#show "Section\u{00a0}1": rect()`) transform it before
+            // it is wrapped inside `LinkElem`.
+            let realized_body = body.clone()
+            match s.world.clone() {
+                .Some(w) => {
+                    let (rres, rwarn, rdel) = realize_with_world_introspector(
+                        .LayoutFragment,
+                        body,
+                        styles.clone(),
+                        w,
+                        s.introspector.clone(),
+                        s.measure_cache.clone(),
+                    )
+                    for rw in move rwarn { s.warnings.push(move rw) }
+                    for rd in move rdel { s.delayed.push(move rd) }
+                    match rres {
+                        .Ok(rout) => {
+                            if rout.introspected { s.introspected = true }
+                            let rparts: Vec<library.Content> = Vec.with_capacity(rout.pairs.len())
+                            for rp in rout.pairs {
+                                if rp.content.elem != .TagElem {
+                                    rparts.push(rp.content.clone())
+                                }
+                            }
+                            if !rparts.is_empty() {
+                                realized_body = mdl_join_contents(rparts, content.span)
+                            }
+                        }
+                        .Err(e) => return .Err(e)
+                    }
+                }
+                .None => {}
+            }
+            let dest = library.Value.Str("#$target_label")
+            .Ok(library.Content.elem(.LinkElem, [("dest", dest), ("body", .Content(realized_body))], content.span))
+        }
+        .None => .Ok(library.Content.empty())
+    }
+}
+
+/// Realize a `HeadingElem`'s visual numbering prefix when `numbering` is set.
+priv fn mdl_eval_heading_with_numbering(
+    mut s: State,
+    content: library.Content,
+    styles: StyleChain,
+) -> Result<library.Content, library.SourceError> {
+    let .Some(loc) = content.location else {
+        return .Ok(content.clone())
+    }
+    let num_spec = match content.field("numbering") {
+        .Some(.None) | .None => return .Ok(content.clone())
+        .Some(nv) => nv
+    }
+    let num_c = if s.introspector.is_empty {
+        let lvl = match content.field("level") {
+            .Some(.Int(l)) if l > 0 => l.to_u64()
+            _ => 1u64
+        }
+        library.counter_state_step(mut s.heading_nums, lvl, 1u64)
+        let txt = match num_spec {
+            .Str(pat) => library.apply_numbering_pattern(pat, s.heading_nums.view_of())
+            .Func(f) => {
+                let args = library.Args { span: content.span, items: [] }
+                for n in s.heading_nums.clone() {
+                    args.items.push(library.Arg { span: content.span, name: .None, value: .Int(n.to_i64()) })
+                }
+                let val = eval_func_in_realize(mut s, move f, move args, .Some(loc), styles.clone(), content.span)?
+                return {
+                    let orig_body = match content.field("body") {
+                        .Some(.Content(b)) => b
+                        _ => library.Content.empty()
+                    }
+                    let gap = library.Content.elem(
+                        .HElem
+                        [("amount", .Length(library.Length.from_em(library.Em.new(0.3)))), ("weak", .Bool(true))]
+                        content.span
+                    )
+                    let new_body = mdl_join_contents([val.display().spanned(content.span), gap, orig_body], content.span)
+                    let out = content.clone()
+                    out.set_field("body", .Content(new_body))
+                    out.set_field("__numbered", .Bool(true))
+                    .Ok(out)
+                }
+            }
+            _ => ""
+        }
+        library.Content.text(txt).spanned(content.span)
+    } else {
+        let key = library.CounterKey.Selector(Box.new(.Elem { elem: .HeadingElem, fields: [] }))
+        let num_val = mdl_eval_counter_display_value(mut s, key, loc, num_spec, false, styles, content.span)?
+        mdl_strip_num_value(num_val, false, content.span)
+    }
+    let orig_body = match content.field("body") {
+        .Some(.Content(b)) => b
+        _ => library.Content.empty()
+    }
+    let gap = library.Content.elem(
+        .HElem
+        [("amount", .Length(library.Length.from_em(library.Em.new(0.3)))), ("weak", .Bool(true))]
+        content.span
+    )
+    let new_body = mdl_join_contents([num_c, gap, orig_body], content.span)
+    let out = content.clone()
+    out.set_field("body", .Content(new_body))
+    out.set_field("__numbered", .Bool(true))
+    .Ok(out)
+}
+
+/// Realize a `FigureElem`'s caption numbering prefix (`Supplement N: body`).
+priv fn mdl_eval_figure_with_numbering(
+    mut s: State,
+    content: library.Content,
+    styles: StyleChain,
+) -> Result<library.Content, library.SourceError> {
+    let .Some(loc) = content.location else {
+        return .Ok(content.clone())
+    }
+    let cap = match content.field("caption") {
+        .Some(.Content(c)) if c.elem == .FigureCaption => c
+        _ => return .Ok(content.clone())
+    }
+    let num_spec = match cap.field("numbering") {
+        .Some(.None) | .None => match content.field("numbering") {
+            .Some(.None) | .None => return .Ok(content.clone())
+            .Some(nv) => nv
+        }
+        .Some(nv) => nv
+    }
+    let kind_val = cap.field("kind") ?? content.field("kind") ?? library.Value.Func(.Element(.ImageElem))
+    let num_c = if s.introspector.is_empty {
+        let kkey = kind_val.repr()
+        let next = (s.figure_nums.lookup(kkey.clone()) ?? 0u64) + 1u64
+        s.figure_nums.insert(kkey, next)
+        let txt = match num_spec {
+            .Str(pat) => library.apply_numbering_pattern(pat, [next])
+            _ => "$next"
+        }
+        library.Content.text(txt).spanned(content.span)
+    } else {
+        let key = library.CounterKey.Selector(Box.new(.Elem {
+            elem: .FigureElem
+            fields: [("kind", kind_val)]
+        }))
+        let num_val = mdl_eval_counter_display_value(mut s, key, loc, num_spec, false, styles, content.span)?
+        mdl_strip_num_value(num_val, false, content.span)
+    }
+    let supp_opt: Option<library.Content> = match cap.field("supplement") {
+        .Some(sv) => mdl_value_to_opt_content(sv)
+        .None => match content.field("supplement") {
+            .Some(sv) => mdl_value_to_opt_content(sv)
+            .None => .None
+        }
+    }
+    let sep_c = match cap.field("separator") {
+        .Some(.Content(sc)) => sc
+        .Some(.Str(st)) => library.Content.text(st)
+        _ => library.Content.text(": ")
+    }
+    let cap_body = match cap.field("body") {
+        .Some(.Content(b)) => b
+        _ => library.Content.empty()
+    }
+    let prefix = mdl_with_supplement(supp_opt, num_c, content.span)
+    let new_cap_body = mdl_join_contents([prefix, sep_c, cap_body], content.span)
+    let new_cap = cap.clone()
+    new_cap.set_field("body", .Content(new_cap_body))
+    let out = content.clone()
+    out.set_field("caption", .Content(new_cap))
+    out.set_field("__numbered", .Bool(true))
+    .Ok(out)
+}
+
+priv fn mdl_default_outline_title(styles: StyleChain) -> library.Content {
+    let lang = resolve_lang(styles)
+    let text = match lang {
+        "de" => "Inhaltsverzeichnis"
+        "fr" => "Table des matières"
+        "es" => "Índice"
+        "it" => "Indice"
+        "pt" => "Sumário"
+        "ja" => "目次"
+        "zh" => "目录"
+        "ru" => "Содержание"
+        _ => "Contents"
+    }
+    library.Content.text(text)
+}
+
+priv fn mdl_outline_entry_prefix(
+    mut s: State,
+    target_elem: library.Content,
+    styles: StyleChain,
+    span: syntax.Span,
+) -> Result<Option<library.Content>, library.SourceError> {
+    let .Some(tloc) = target_elem.location else {
+        return .Ok(.None)
+    }
+    match target_elem.elem {
+        .HeadingElem => {
+            match target_elem.field("numbering") {
+                .Some(.None) | .None => .Ok(.None)
+                .Some(nv) => {
+                    let key = library.CounterKey.Selector(Box.new(.Elem { elem: .HeadingElem, fields: [] }))
+                    let num_val = mdl_eval_counter_display_value(mut s, key, tloc, nv, false, styles, span)?
+                    .Ok(.Some(mdl_strip_num_value(num_val, false, span)))
+                }
+            }
+        }
+        .FigureElem => {
+            match target_elem.field("numbering") {
+                .Some(.None) | .None => .Ok(.None)
+                .Some(nv) => {
+                    let kind_val = target_elem.field("kind") ?? library.Value.Func(.Element(.ImageElem))
+                    let key = library.CounterKey.Selector(Box.new(.Elem {
+                        elem: .FigureElem
+                        fields: [("kind", kind_val)]
+                    }))
+                    let num_val = mdl_eval_counter_display_value(mut s, key, tloc, nv, false, styles, span)?
+                    let num_c = mdl_strip_num_value(num_val, false, span)
+                    let supp_opt: Option<library.Content> = match target_elem.field("supplement") {
+                        .Some(sv) => mdl_value_to_opt_content(sv)
+                        .None => .None
+                    }
+                    .Ok(.Some(mdl_with_supplement(supp_opt, num_c, span)))
+                }
+            }
+        }
+        _ => .Ok(.None)
+    }
+}
+
+priv fn mdl_outline_entry_body(target_elem: library.Content) -> library.Content {
+    match target_elem.elem {
+        .HeadingElem => match target_elem.field("body") {
+            .Some(.Content(b)) => b
+            _ => library.Content.empty()
+        }
+        .FigureElem => match target_elem.field("caption") {
+            .Some(.Content(cap)) => match cap.field("body") {
+                .Some(.Content(b)) => b
+                _ => library.Content.empty()
+            }
+            _ => library.Content.empty()
+        }
+        _ => library.Content.empty()
+    }
+}
+
+priv fn mdl_outline_entry_page(
+    mut s: State,
+    target_elem: library.Content,
+    styles: StyleChain,
+    span: syntax.Span,
+) -> Result<library.Content, library.SourceError> {
+    let .Some(tloc) = target_elem.location else {
+        return .Ok(library.Content.text("1").spanned(span))
+    }
+    let pat = s.introspector.page_numbering(tloc) ?? "1"
+    let num_val = mdl_eval_counter_display_value(mut s, .Page, tloc, .Str(pat), false, styles, span)?
+    .Ok(mdl_strip_num_value(num_val, false, span))
+}
+
+/// Realize an `OutlineElem` by querying matching elements in `s.introspector`
+/// and building its title heading + `OutlineEntry` sequence.
+priv fn mdl_eval_outline(
+    mut s: State,
+    content: library.Content,
+    styles: StyleChain,
+) -> Result<library.Content, library.SourceError> {
+    s.introspected = true
+    let target_val = content.field("target") ?? library.Value.Dyn(.Selector(Box.new(.Elem {
+        elem: .HeadingElem
+        fields: []
+    })))
+    let target_sel = match library.selector_from_value(target_val) {
+        .Ok(sel) => sel
+        .Err(_) => library.Selector.Elem { elem: .HeadingElem, fields: [] }
+    }
+    let query_sel = match target_sel {
+        .Elem { elem: .HeadingElem, fields } => {
+            let has_outlined = false
+            for p in fields {
+                if p.0 == "outlined" { has_outlined = true }
+            }
+            if has_outlined {
+                library.Selector.Elem { elem: .HeadingElem, fields }
+            } else {
+                let nf = fields.clone()
+                nf.push(("outlined", .Bool(true)))
+                library.Selector.Elem { elem: .HeadingElem, fields: nf }
+            }
+        }
+        other => other
+    }
+    let max_depth: Option<i64> = match content.field("depth") {
+        .Some(.Int(d)) => .Some(d)
+        _ => .None
+    }
+    let indent_val = content.field("indent") ?? .Auto
+    let indent_fixed_em: Option<f64> = match indent_val.clone() {
+        .Length(l) => .Some(l.at(library.Abs.pt(10.0)).to_pt() / 10.0)
+        .Auto => .None
+        _ => .None
+    }
+    let matched = s.introspector.query(query_sel)
+    let parts: Vec<library.Content> = []
+    let title_c: Option<library.Content> = match content.field("title") {
+        .Some(.None) => .None
+        .Some(.Auto) | .None => .Some(mdl_default_outline_title(styles.clone()))
+        .Some(.Content(c)) => .Some(c)
+        .Some(.Str(st)) => .Some(library.Content.text(st))
+        _ => .Some(mdl_default_outline_title(styles.clone()))
+    }
+    match title_c {
+        .Some(tc) => {
+            let h = library.Content.elem(
+                .HeadingElem
+                [
+                    ("level", .Int(1))
+                    ("outlined", .Bool(false))
+                    ("bookmarked", .Bool(false))
+                    ("numbering", .None)
+                    ("body", .Content(tc))
+                    ("__numbered", .Bool(true))
+                ]
+                content.span
+            )
+            parts.push(h)
+        }
+        .None => {}
+    }
+    for te in matched {
+        if te.elem != .HeadingElem && te.elem != .FigureElem && te.elem != .EquationElem {
+            let msg = "cannot outline ${te.elem.name()}"
+            return .Err(library.SourceError.single(library.err_at(content.span, move msg)))
+        }
+        let lvl: i64 = match te.field("level") {
+            .Some(.Int(l)) if l > 0 => l
+            _ => 1
+        }
+        match max_depth {
+            .Some(d) if lvl > d => continue
+            _ => {}
+        }
+        let entry_indent_em: f64 = match indent_val.clone() {
+            .Func(f) => {
+                let args = library.Args {
+                    span: content.span
+                    items: [library.Arg { span: content.span, name: .None, value: .Int(lvl - 1) }]
+                }
+                let rv = eval_func_in_realize(mut s, move f, move args, content.location, styles.clone(), content.span)?
+                match rv {
+                    .Length(l) => l.at(library.Abs.pt(10.0)).to_pt() / 10.0
+                    .Relative(r) => r.abs.at(library.Abs.pt(10.0)).to_pt() / 10.0
+                    other => {
+                        let got = library.type_long_name(other.ty())
+                        let msg = "expected relative length, found $got"
+                        return .Err(library.SourceError.single(library.err_at(content.span, move msg)))
+                    }
+                }
+            }
+            _ => match indent_fixed_em {
+                .Some(em) => em * (lvl - 1).to_f64()
+                .None => 1.185 * (lvl - 1).to_f64()
+            }
+        }
+        let prefix_opt = mdl_outline_entry_prefix(mut s, te.clone(), styles.clone(), content.span)?
+        let body = mdl_outline_entry_body(te.clone())
+        let page = mdl_outline_entry_page(mut s, te.clone(), styles.clone(), content.span)?
+        let entry_fields: Vec<(str, library.Value)> = [
+            ("level", .Int(lvl))
+            ("element", .Content(te.clone()))
+            ("body", .Content(body))
+            ("page", .Content(page))
+            ("__indent_em", .Float(entry_indent_em))
+        ]
+        match prefix_opt {
+            .Some(pref) => entry_fields.push(("prefix", .Content(pref)))
+            .None => {}
+        }
+        parts.push(library.Content.elem(.OutlineEntry, entry_fields, content.span))
+    }
+    .Ok(mdl_join_contents(parts, content.span))
+}
+
+/// Realize an `OutlineEntry` into a styled block row containing indent,
+/// numbering prefix, body, fill, and right-aligned page number.
+priv fn mdl_eval_outline_entry(
+    mut s: State,
+    content: library.Content,
+    styles: StyleChain,
+) -> Result<library.Content, library.SourceError> {
+    let _ = s
+    let span = content.span
+    match content.field("element") {
+        .Some(.Content(te)) => {
+            if te.elem != .HeadingElem && te.elem != .FigureElem && te.elem != .EquationElem {
+                let msg = "cannot outline ${te.elem.name()}"
+                return .Err(library.SourceError.single(library.err_at(span, move msg)))
+            }
+            if te.location is .None {
+                let msg = "${te.elem.name()} must have a location"
+                return .Err(library.SourceError.single(
+                    library.err_at(span, move msg)
+                        .with_hint("try using a show rule to customize the outline.entry instead")
+                ))
+            }
+        }
+        _ => {}
+    }
+    let indent_pt: f64 = match content.field("__indent_em") {
+        .Some(.Float(em)) => em * 10.0
+        _ => {
+            let lvl = match content.field("level") {
+                .Some(.Int(l)) if l > 0 => l
+                _ => 1
+            }
+            (lvl - 1).to_f64() * 11.85
+        }
+    }
+    let row_parts: Vec<library.Content> = []
+    if indent_pt > 0.0 {
+        row_parts.push(library.Content.elem(
+            .HElem
+            [("amount", .Length(library.Length.pt(indent_pt)))]
+            span
+        ))
+    }
+    match content.field("prefix") {
+        .Some(.Content(pref)) => {
+            row_parts.push(pref)
+            row_parts.push(library.Content.elem(
+                .HElem
+                [("amount", .Length(library.Length.from_em(library.Em.new(0.5)))), ("weak", .Bool(true))]
+                span
+            ))
+        }
+        _ => {}
+    }
+    match content.field("body") {
+        .Some(.Content(b)) => row_parts.push(b)
+        _ => {}
+    }
+    let fill_val = match content.field("fill") {
+        .Some(.Auto) | .None => styles.resolve_prop(.OutlineEntry, "fill") ?? .Auto
+        .Some(v) => v
+    }
+    match fill_val {
+        .None => {
+            row_parts.push(library.Content.elem(
+                .HElem
+                [("amount", .Fraction(library.Fr.new(1.0)))]
+                span
+            ))
+        }
+        .Auto => {
+            row_parts.push(library.Content.elem(
+                .HElem
+                [("amount", .Length(library.Length.from_em(library.Em.new(0.25)))), ("weak", .Bool(true))]
+                span
+            ))
+            let rep = library.Content.elem(.RepeatElem, [("body", .Content(library.Content.text(".")))], span)
+            row_parts.push(library.Content.elem(
+                .BoxElem
+                [("width", .Fraction(library.Fr.new(1.0))), ("body", .Content(rep))]
+                span
+            ))
+            row_parts.push(library.Content.elem(
+                .HElem
+                [("amount", .Length(library.Length.from_em(library.Em.new(0.25)))), ("weak", .Bool(true))]
+                span
+            ))
+        }
+        .Content(fc) => {
+            row_parts.push(library.Content.elem(
+                .HElem
+                [("amount", .Length(library.Length.from_em(library.Em.new(0.25)))), ("weak", .Bool(true))]
+                span
+            ))
+            row_parts.push(library.Content.elem(
+                .BoxElem
+                [("width", .Fraction(library.Fr.new(1.0))), ("body", .Content(fc))]
+                span
+            ))
+            row_parts.push(library.Content.elem(
+                .HElem
+                [("amount", .Length(library.Length.from_em(library.Em.new(0.25)))), ("weak", .Bool(true))]
+                span
+            ))
+        }
+        _ => {
+            row_parts.push(library.Content.elem(.HElem, [("amount", .Fraction(library.Fr.new(1.0)))], span))
+        }
+    }
+    match content.field("page") {
+        .Some(.Content(pg)) => row_parts.push(pg)
+        _ => {}
+    }
+    let row = mdl_join_contents(row_parts, span)
+    let linked = match content.field("element") {
+        .Some(.Content(te)) => match te.label {
+            .Some(lbl) => library.Content.elem(.LinkElem, [("dest", .Str("#$lbl")), ("body", .Content(row))], span)
+            .None => row
+        }
+        _ => row
+    }
+    let out = library.Content.elem(.BlockElem, [("body", .Content(linked))], span)
+    match styles.resolve_prop(.BlockElem, "above") {
+        .Some(av) => out.set_field("above", av)
+        .None => match styles.resolve_prop(.ParElem, "leading") {
+            .Some(lv) => out.set_field("above", lv)
+            .None => out.set_field("above", .Length(library.Length.from_em(library.Em.new(0.65))))
+        }
+    }
+    match styles.resolve_prop(.BlockElem, "below") {
+        .Some(bv) => out.set_field("below", bv)
+        .None => match styles.resolve_prop(.ParElem, "leading") {
+            .Some(lv) => out.set_field("below", lv)
+            .None => out.set_field("below", .Length(library.Length.from_em(library.Em.new(0.65))))
+        }
+    }
+    out.set_field("__outline_row", .Bool(true))
+    .Ok(out)
+}
