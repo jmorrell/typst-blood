@@ -134,6 +134,7 @@ pub fn layout_list_like_elem(
                         tags_start: []
                         tags_end: []
                         is_colbreak: false
+                        fr_box: .None
                     })
                 }
             }
@@ -257,6 +258,7 @@ pub fn layout_list_like_elem(
                     tags_start: []
                     tags_end: []
                     is_colbreak: false
+                    fr_box: .None
                 })
             }
         }
@@ -360,12 +362,55 @@ priv fn resolve_gutter(
     library.Abs.zero()
 }
 
+priv fn resolve_gutter_fr(
+    content: library.Content,
+    styles: realize.StyleChain,
+    primary: str,
+    alias: str,
+) -> f64 {
+    match cv(content.clone(), styles.clone(), primary) {
+        .Some(.Fraction(fr)) => return fr.get()
+        .Some(.Array(items)) => if !items.is_empty() {
+            if items[0] is .Fraction(fr) { return fr.get() }
+        }
+        .Some(_) => return 0.0
+        .None => {}
+    }
+    match cv(content.clone(), styles.clone(), alias) {
+        .Some(.Fraction(fr)) => return fr.get()
+        .Some(.Array(items)) => if !items.is_empty() {
+            if items[0] is .Fraction(fr) { return fr.get() }
+        }
+        _ => {}
+    }
+    0.0
+}
+
 priv fn measure_natural_width(
     content: library.Content,
     styles: realize.StyleChain,
     available: library.Abs,
     book: FontBook,
 ) -> library.Abs {
+    if content.elem == .StyledElem {
+        let child = match content.field("child") {
+            .Some(.Content(ch)) => ch
+            _ => library.Content.empty()
+        }
+        let local = match content.field("styles") {
+            .Some(.Styles(st)) => st
+            _ => library.Styles.new()
+        }
+        return measure_natural_width(child, styles.chain(local), available, book)
+    }
+    if content.elem == .AlignElem {
+        let body = resolve_opt_content(content.clone(), styles.clone(), "body") ?? library.Content.empty()
+        return measure_natural_width(body, styles, available, book)
+    }
+    if content.elem == .ParElem {
+        let body = resolve_opt_content(content.clone(), styles.clone(), "body") ?? library.Content.empty()
+        return measure_natural_width(body, styles, available, book)
+    }
     if content.elem == .BlockElem {
         let wv = cv(content.clone(), styles.clone(), "width")
         let forced: Option<library.Abs> = match wv {
@@ -663,6 +708,14 @@ pub fn layout_grid_elem_h(
     }
     let col_gutter = resolve_gutter(content.clone(), styles.clone(), "column-gutter", "gutter", width, fs)
     let row_gutter = resolve_gutter(content.clone(), styles.clone(), "row-gutter", "gutter", width, fs)
+    let col_gutter_fr = resolve_gutter_fr(content.clone(), styles.clone(), "column-gutter", "gutter")
+    let row_gutter_fr = resolve_gutter_fr(content.clone(), styles.clone(), "row-gutter", "gutter")
+    if std.f64.is_infinite(col_gutter.to_pt()) || col_gutter.to_pt() > 1.0e100 || (cols > 1u64 && col_gutter_fr > 0.0 && width.to_pt() >= 1.0e8) {
+        return .Err(grid_err(content.span, "cannot create grid with infinite width"))
+    }
+    if std.f64.is_infinite(row_gutter.to_pt()) || row_gutter.to_pt() > 1.0e100 {
+        return .Err(grid_err(content.span, "cannot create grid with infinite height"))
+    }
 
     let row_specs: Vec<library.Value> = match cv(content.clone(), styles.clone(), "rows") {
         .Some(.Array(items)) => items.clone(),
@@ -831,7 +884,7 @@ pub fn layout_grid_elem_h(
         match table_stroke_val.clone() {
             .Some(.None) => .None
             .Some(.Auto) => if is_table { .Some(default_stroke(.Color(library.Color.black()), library.Abs.pt(1.0))) } else { .None }
-            .Some(v) => if has_any_stroke(Option.Some(v.clone())) { resolve_first_stroke(Option.Some(v), fs) } else { .Some(default_stroke(.Color(library.Color.black()), library.Abs.pt(1.0))) }
+            .Some(v) => if has_any_stroke(Option.Some(v.clone())) { resolve_first_stroke(Option.Some(v), fs) } else { .None }
             .None => .None
         }
     } else if is_table {
@@ -887,17 +940,61 @@ pub fn layout_grid_elem_h(
         auto_total = auto_total.add(maxw)
     }
     let remaining_pt = available.to_pt() - auto_total.to_pt()
-    if total_fr > 0.0 && remaining_pt > 0.0 {
+    // When auto columns overflow available width, wrap the widest auto column(s).
+    if remaining_pt < -0.001 && !auto_indices.is_empty() {
+        let non_widest_pt = 0.0
+        let widest_idx = auto_indices[0]
+        let widest_pt = col_widths[widest_idx].to_pt()
+        for xi in auto_indices.clone() {
+            let cw = col_widths[xi].to_pt()
+            if cw > widest_pt {
+                widest_idx = xi
+                widest_pt = cw
+            }
+        }
+        non_widest_pt = auto_total.to_pt() - widest_pt
+        let cap_pt = available.to_pt() - non_widest_pt
+        if cap_pt > 0.0 && cap_pt < widest_pt {
+            let wrapped_w = library.Abs.zero()
+            for cell in cells.clone() {
+                if cell.col != widest_idx || cell.colspan != 1u64 {
+                    continue
+                }
+                let cell_elem = cell.content.clone()
+                let body = resolve_opt_content(cell_elem.clone(), styles.clone(), "body") ?? cell_elem.clone()
+                let cell_inset_w = resolve_table_inset(styles.clone(), content.clone(), Option.Some(cell_elem.clone()), library.Abs.pt(cap_pt), fs, if is_table { library.Abs.pt(5.0) } else { library.Abs.zero() })
+                let inner_cap = abs_sub_clamp(library.Abs.pt(cap_pt), cell_inset_w.horizontal())
+                let cf_try = layout_content_frame_natural_h(body, styles.clone(), inner_cap, library.Abs.pt(1.0e9), book)
+                let cw_try = match cf_try {
+                    .Ok(fr) => fr.size.x.add(cell_inset_w.horizontal())
+                    .Err(_) => library.Abs.pt(cap_pt)
+                }
+                if cw_try.to_pt() > wrapped_w.to_pt() {
+                    wrapped_w = cw_try
+                }
+            }
+            if wrapped_w.to_pt() > 0.0 && wrapped_w.to_pt() < widest_pt {
+                col_widths[widest_idx] = wrapped_w
+                auto_total = library.Abs.pt(non_widest_pt + wrapped_w.to_pt())
+                remaining_pt = available.to_pt() - auto_total.to_pt()
+            }
+        }
+    }
+    let total_col_fr = total_fr + (if cols > 1u64 { col_gutter_fr * (cols - 1u64).to_f64() } else { 0.0 })
+    if total_col_fr > 0.0 && remaining_pt > 0.0 {
         for i in 0..cols {
             match col_specs[i].clone() {
                 .Fraction(fr) => {
                     let f = fr.get()
                     if f > 0.0 {
-                        col_widths[i] = library.Abs.pt(remaining_pt * f / total_fr)
+                        col_widths[i] = library.Abs.pt(remaining_pt * f / total_col_fr)
                     }
                 }
                 _ => {}
             }
+        }
+        if cols > 1u64 && col_gutter_fr > 0.0 {
+            col_gutter = library.Abs.pt(remaining_pt * col_gutter_fr / total_col_fr)
         }
     } else if total_fr == 0.0 && auto_indices.is_empty() == false && remaining_pt > 0.0 {
         // Auto-only grid with extra width does not expand.
@@ -999,7 +1096,8 @@ pub fn layout_grid_elem_h(
             }
         }
     }
-    if total_row_fr > 0.0 && height.to_pt() < 1.0e8 {
+    let total_row_fr_all = total_row_fr + (if row_count > 1u64 { row_gutter_fr * (row_count - 1u64).to_f64() } else { 0.0 })
+    if total_row_fr_all > 0.0 && height.to_pt() < 1.0e8 {
         let used_non = library.Abs.zero()
         for r in 0..row_count {
             if !row_is_fr[r] {
@@ -1012,8 +1110,11 @@ pub fn layout_grid_elem_h(
         for r in 0..row_count {
             if row_is_fr[r] {
                 let frv = match rspecs[r].clone() { .Fraction(f) => f.get(), _ => 0.0 }
-                row_heights[r] = library.Abs.pt(remaining_rows * frv / total_row_fr)
+                row_heights[r] = library.Abs.pt(remaining_rows * frv / total_row_fr_all)
             }
+        }
+        if row_count > 1u64 && row_gutter_fr > 0.0 {
+            row_gutter = library.Abs.pt(remaining_rows * row_gutter_fr / total_row_fr_all)
         }
     }
     // Re-layout cells in explicitly sized rows with the resolved row height.
@@ -1046,6 +1147,143 @@ pub fn layout_grid_elem_h(
     }
 
     let frame_w = if width.to_pt() > total_w.to_pt() { width } else { total_w }
+    // Multi-page pagination when a finite region height is exceeded.
+    if height.to_pt() < 1.0e8 && total_h.to_pt() > height.to_pt() + 0.001 && row_count > 1u64 {
+        let chunks: Vec<(u64, u64)> = []
+        let r_start = 0u64
+        while r_start < row_count {
+            let chunk_used = row_heights[r_start]
+            let r_end = r_start + 1u64
+            while r_end < row_count {
+                let next_h = chunk_used.add(row_gutter).add(row_heights[r_end])
+                if next_h.to_pt() > height.to_pt() + 0.001 {
+                    break
+                }
+                chunk_used = next_h
+                r_end += 1u64
+            }
+            chunks.push((r_start, r_end))
+            r_start = r_end
+        }
+        if chunks.len() > 1u64 {
+            let out_pieces: Vec<FlowPiece> = []
+            for ci in 0..chunks.len() {
+                let (rs, re) = chunks[ci]
+                let c_row_ys: Vec<library.Abs> = []
+                let c_total_h = library.Abs.zero()
+                for r in rs..re {
+                    c_row_ys.push(c_total_h)
+                    c_total_h = c_total_h.add(row_heights[r])
+                    if r + 1u64 < re {
+                        c_total_h = c_total_h.add(row_gutter)
+                    }
+                }
+                let cf = frame.Frame.new(frame.Size.new(frame_w, c_total_h))
+                // 1. Cell fills in chunk.
+                for cc in 0..cols {
+                    for i in 0..cells.len() {
+                        let cell = cells[i]
+                        if cell.col != cc || cell.row < rs || cell.row >= re {
+                            continue
+                        }
+                        let x = if cell.col < col_xs.len() { col_xs[cell.col] } else { library.Abs.zero() }
+                        let y = c_row_ys[cell.row - rs]
+                        let w = cell_widths[i]
+                        let h = library.Abs.zero()
+                        let r_lim = if cell.row + cell.rowspan < re { cell.row + cell.rowspan } else { re }
+                        for ri in cell.row..r_lim {
+                            h = h.add(row_heights[ri])
+                            if ri + 1u64 < r_lim {
+                                h = h.add(row_gutter)
+                            }
+                        }
+                        let cell_elem = cell.content.clone()
+                        let has_cell_fill = cell_elem.field("fill") is .Some(_)
+                        let fill: Option<library.Paint> = if has_cell_fill {
+                            resolve_paint_opt_field(cell_elem.clone(), styles.clone(), "fill")
+                        } else {
+                            parent_fill.clone()
+                        }
+                        if fill is .Some(_) {
+                            let geom = frame.Geometry.Rect(frame.Size.new(w, h))
+                            let shape = make_shape(geom, fill, .None)
+                            cf.push_shape(frame.Point.new(x, y), move shape)
+                        }
+                    }
+                }
+                // 2. Grid/table lines in chunk.
+                if table_stroke is .Some(_) {
+                    let stv = match table_stroke.clone() { .Some(s) => s, .None => default_stroke(.Color(library.Color.black()), library.Abs.pt(1.0)) }
+                    let t = stroke_thickness(stv.clone(), fs).to_pt()
+                    let xs: Vec<f64> = []
+                    for c in 0..cols {
+                        let x0 = col_xs[c].to_pt()
+                        let x1 = x0 + col_widths[c].to_pt()
+                        let add0 = true
+                        let add1 = true
+                        for v in xs.clone() {
+                            if std.f64.abs(v - x0) < 1e-7 { add0 = false }
+                            if std.f64.abs(v - x1) < 1e-7 { add1 = false }
+                        }
+                        if add0 { xs.push(x0) }
+                        if add1 { xs.push(x1) }
+                    }
+                    xs.sort()
+                    let ys: Vec<f64> = []
+                    for r in rs..re {
+                        let y0 = c_row_ys[r - rs].to_pt()
+                        let y1 = y0 + row_heights[r].to_pt()
+                        let add0 = true
+                        let add1 = true
+                        for v in ys.clone() {
+                            if std.f64.abs(v - y0) < 1e-7 { add0 = false }
+                            if std.f64.abs(v - y1) < 1e-7 { add1 = false }
+                        }
+                        if add0 { ys.push(y0) }
+                        if add1 { ys.push(y1) }
+                    }
+                    ys.sort()
+                    for xv in xs {
+                        let geom = frame.Geometry.Line(frame.Point.new(library.Abs.zero(), library.Abs.pt(c_total_h.to_pt() + t)))
+                        let shape = frame.Shape.stroked(geom, stv.clone())
+                        cf.push_shape(frame.Point.new(library.Abs.pt(xv), library.Abs.pt(-0.5 * t)), move shape)
+                    }
+                    for yv in ys {
+                        let geom = frame.Geometry.Line(frame.Point.new(library.Abs.pt(total_w.to_pt() + t), library.Abs.zero()))
+                        let shape = frame.Shape.stroked(geom, stv.clone())
+                        cf.push_shape(frame.Point.new(library.Abs.pt(-0.5 * t), library.Abs.pt(yv)), move shape)
+                    }
+                }
+                // 3. Cell contents in chunk.
+                for i in 0..cells.len() {
+                    let cell = cells[i]
+                    if cell.row < rs || cell.row >= re {
+                        continue
+                    }
+                    let x = if cell.col < col_xs.len() { col_xs[cell.col] } else { library.Abs.zero() }
+                    let y = c_row_ys[cell.row - rs]
+                    let cf_cell = cell_frames[i].clone()
+                    let inset = cell_insets[i]
+                    let hspan = library.Abs.zero()
+                    let r_lim = if cell.row + cell.rowspan < re { cell.row + cell.rowspan } else { re }
+                    for ri in cell.row..r_lim {
+                        hspan = hspan.add(row_heights[ri])
+                        if ri + 1u64 < r_lim {
+                            hspan = hspan.add(row_gutter)
+                        }
+                    }
+                    let inner_h = abs_sub_clamp(hspan, inset.vertical())
+                    let cy = y.add(inset.top).add(align_offset_y(cell_aligns_y[i], inner_h, cf_cell.size.y))
+                    cf.push_frame(frame.Point.new(x.add(inset.left), cy), move cf_cell)
+                }
+                if ci > 0u64 {
+                    out_pieces.push(FlowPiece.break_piece(false))
+                }
+                out_pieces.push(FlowPiece.new(move cf, library.Abs.zero()))
+            }
+            return .Ok(out_pieces)
+        }
+    }
     let out_frame = frame.Frame.new(frame.Size.new(frame_w, total_h))
     // 1. Cell fills (column-major order, matching upstream).
     for cc in 0..cols {
@@ -1427,6 +1665,7 @@ pub fn layout_quote_elem(
             tags_start: []
             tags_end: []
             is_colbreak: false
+            fr_box: .None
         })
     }
     .Ok(out)
@@ -1487,6 +1726,7 @@ pub fn layout_figure_elem(
                         tags_start: []
                         tags_end: []
                         is_colbreak: false
+                        fr_box: .None
                     })
                 }
             } else {
