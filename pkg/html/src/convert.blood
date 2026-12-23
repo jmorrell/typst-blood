@@ -1,0 +1,1950 @@
+namespace html
+
+/// How to emit whitespace.
+@derive(Copy, Eq, Show)
+pub enum Whitespace {
+    Normal
+    Pre
+}
+
+/// Conversion level for fragments.
+@derive(Copy, Eq, Show)
+pub enum ConversionLevel {
+    Document
+    BlockFragment
+    InlineFragment
+    MathFragment
+}
+
+priv struct ConvItem {
+    pub content: library.Content
+    pub styles: library.Styles
+}
+
+priv struct ConvState {
+    pub doc_title: Option<str>
+    pub has_equations: bool
+    pub warnings: Vec<library.SourceDiagnostic>
+}
+
+pub struct ConvertedDocument {
+    pub doc: HtmlDocument
+    pub warnings: Vec<library.SourceDiagnostic>
+}
+
+priv fn conv_state_new(doc_title: Option<str>) -> ConvState {
+    ConvState { doc_title: doc_title.clone(), has_equations: false, warnings: [] }
+}
+
+priv fn conv_state_warn(mut cs: ConvState, span: syntax.Span, move message: str) {
+    cs.warnings.push(library.warn_at(span, move message))
+}
+
+priv fn conv_state_warn_hints(mut cs: ConvState, span: syntax.Span, move message: str, move hints: Vec<str>) {
+    let d = library.SourceDiagnostic.warning(syntax.DiagSpan.from_span(span, .None), move message)
+        .with_hints(move hints)
+    cs.warnings.push(move d)
+}
+
+/// The warning emitted when exporting HTML.
+pub fn html_export_warning() -> library.SourceDiagnostic {
+    library.SourceDiagnostic.warning(
+        syntax.DiagSpan.detached(),
+        "html export is under active development and incomplete",
+    )
+    .with_hint("its behaviour may change at any time")
+    .with_hint("do not rely on this feature for production use cases")
+    .with_hint("see https://github.com/typst/typst/issues/5512 for more information")
+}
+
+pub fn html_warning() -> library.SourceDiagnostic {
+    html_export_warning()
+}
+
+priv fn conv_err(span: syntax.Span, move message: str) -> library.SourceError {
+    library.SourceError.single(library.err_at(span, move message))
+}
+
+priv fn conv_err_hints(span: syntax.Span, move message: str, move hints: Vec<str>) -> library.SourceError {
+    library.SourceError.single(library.err_with_hints(span, move message, move hints))
+}
+
+// ---------------------------------------------------------------------------
+// Style helpers.
+// ---------------------------------------------------------------------------
+
+priv fn combine_styles(outer: library.Styles, inner: library.Styles) -> library.Styles {
+    let out = library.Styles.new()
+    out.apply_after(outer.clone())
+    out.apply_after(inner.clone())
+    out
+}
+
+priv fn style_get(styles: library.Styles, elem: library.ElemId, field: str) -> Option<library.Value> {
+    let found: Option<library.Value> = .None
+    let n = styles.items.len()
+    for i in 0..n {
+        let idx = n - 1 - i
+        match styles.items[idx] {
+            .Property { elem: e, field: f, value, .. } => {
+                if e == elem && f == field {
+                    found = .Some(value.clone())
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+priv fn style_get_text(styles: library.Styles, elem: library.ElemId, field: str) -> Option<str> {
+    match style_get(styles, elem, field) {
+        .Some(.Str(s)) => .Some(s.clone())
+        .Some(.Symbol(sym)) => .Some(sym.get() ?? "")
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Content / Value helpers.
+// ---------------------------------------------------------------------------
+
+priv fn content_field(content: library.Content, name: str) -> library.Content {
+    match content.field(name) {
+        .Some(.Content(c)) => c
+        _ => library.Content.empty()
+    }
+}
+
+priv fn content_field_opt(content: library.Content, name: str) -> Option<library.Content> {
+    match content.field(name) {
+        .Some(.Content(c)) => .Some(c)
+        _ => .None
+    }
+}
+
+priv fn content_field_str(content: library.Content, name: str) -> Option<str> {
+    match content.field(name) {
+        .Some(.Str(s)) => .Some(s.clone())
+        .Some(.Symbol(sym)) => .Some(sym.get() ?? "")
+        _ => .None
+    }
+}
+
+priv fn content_field_bool(content: library.Content, name: str, default: bool) -> bool {
+    match content.field(name) {
+        .Some(.Bool(b)) => b
+        _ => default
+    }
+}
+
+priv fn content_field_int(content: library.Content, name: str, default: i64) -> i64 {
+    match content.field(name) {
+        .Some(.Int(n)) => n
+        _ => default
+    }
+}
+
+priv fn value_str(v: library.Value) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone())
+        .Symbol(sym) => .Some(sym.get() ?? "")
+        _ => .None
+    }
+}
+
+priv fn content_array_children(content: library.Content, name: str) -> Vec<library.Content> {
+    let out: Vec<library.Content> = []
+    match content.field(name) {
+        .Some(.Array(items)) => {
+            for item in items {
+                match item {
+                    .Content(c) => out.push(c.clone())
+                    other => out.push(other.clone().display())
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn value_attrs(v: library.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    match v {
+        .Dict(d) => {
+            for pair in d.entries {
+                match pair.1 {
+                    .Str(s) => out.push((pair.0.clone(), s.clone()))
+                    .Symbol(sym) => out.push((pair.0.clone(), sym.get() ?? ""))
+                    other => out.push((pair.0.clone(), content_plain_text(other.clone().display())))
+                }
+            }
+        }
+        .Array(items) => {
+            for item in items {
+                match item {
+                    .Array(pair) => {
+                        if pair.len() == 2 {
+                            let k = value_str(pair[0].clone()) ?? ""
+                            let val = value_str(pair[1].clone()) ?? ""
+                            out.push((k, val))
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn content_plain_display(c: library.Content) -> str {
+    content_plain_text(c)
+}
+
+// ---------------------------------------------------------------------------
+// Whitespace-aware node converter.
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct TrailingWhitespace {
+    single: bool
+    from: u64
+}
+
+priv struct NodeConv {
+    whitespace: Whitespace
+    output: Vec<HtmlNode>
+    trailing: Option<TrailingWhitespace>
+}
+
+priv fn node_conv_new(whitespace: Whitespace) -> NodeConv {
+    NodeConv { whitespace, output: [], trailing: .None }
+}
+
+priv fn pre_wrap(move nodes: Vec<HtmlNode>) -> HtmlElement {
+    HtmlElement.new("span")
+        .with_attr("style", "white-space: pre-wrap")
+        .with_children(move nodes)
+        .with_preformatted(true)
+}
+
+priv fn conv_flush_whitespace(mut c: NodeConv) {
+    if c.whitespace != .Normal {
+        return
+    }
+    let tr = c.trailing
+    c.trailing = .None
+    match tr {
+        .Some(t) => {
+            if !t.single {
+                let nodes: Vec<HtmlNode> = []
+                for i in t.from..c.output.len() {
+                    nodes.push(c.output[i].clone())
+                }
+                c.output.truncate(t.from)
+                c.output.push(.Element(pre_wrap(move nodes)))
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn conv_push(mut c: NodeConv, move node: HtmlNode) {
+    let ws_text: Option<str> = match node {
+        .Text(s) => {
+            if s == " " || s == "\t" {
+                .Some(s.clone())
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+    match ws_text {
+        .Some(text) => {
+            match c.trailing {
+                .Some(ws) => {
+                    c.trailing = .Some(TrailingWhitespace { single: false, from: ws.from })
+                }
+                .None => {
+                    c.trailing = .Some(TrailingWhitespace { single: text == " ", from: c.output.len() })
+                }
+            }
+        }
+        .None => {
+            let is_tag = match node {
+                .Tag(_) => true
+                _ => false
+            }
+            if !is_tag {
+                conv_flush_whitespace(mut c)
+            }
+        }
+    }
+    c.output.push(move node)
+}
+
+priv fn conv_push_text(mut c: NodeConv, move text: str) {
+    conv_push(mut c, .Text(move text))
+}
+
+priv fn conv_finish(mut c: NodeConv) -> Vec<HtmlNode> {
+    conv_flush_whitespace(mut c)
+    std.mem.replace(mut c.output, [])
+}
+
+// Returns 0 normal, 1 space, 2 tab, 3 newline, 4 ignorable.
+priv fn char_kind(cp: u32) -> Option<i64> {
+    if cp == 0x20u32 {
+        .Some(1)
+    } else if cp == 0x09u32 {
+        .Some(2)
+    } else if cp == 0x0Au32 || cp == 0x0Du32 {
+        .Some(3)
+    } else if unicode.is_default_ignorable(cp) {
+        .Some(4)
+    } else {
+        .None
+    }
+}
+
+priv fn conv_handle_text(mut c: NodeConv, text: str, whitespace: Whitespace) {
+    if whitespace == .Pre {
+        conv_push(mut c, .Text(text.clone()))
+        return
+    }
+    let emitted: u64 = 0
+    let prev: Option<i64> = .None
+    let idx: u64 = 0
+    while idx < text.len() {
+        let dec = std.text.decode_char(text, idx)
+        let cp: u32 = dec.c
+        let len = dec.len
+        let kind = char_kind(cp)
+        let prev_was = prev
+        prev = .Some(match kind { .Some(k) => k, .None => 0 })
+
+        let .Some(k) = kind else {
+            idx += len
+            continue
+        }
+
+        if k == 1 {
+            let prev_normal = match prev_was { .Some(p) => p == 0, .None => false }
+            let after_normal = false
+            if idx + len < text.len() {
+                let d2 = std.text.decode_char(text, idx + len)
+                let cp2: u32 = d2.c
+                if char_kind(cp2) is .None {
+                    after_normal = true
+                }
+            }
+            if prev_normal && after_normal {
+                idx += len
+                continue
+            }
+        }
+
+        if emitted < idx {
+            let v: view str = text[emitted..idx]
+            conv_push_text(mut c, v.to_owned())
+            emitted = idx
+        }
+
+        if k == 1 {
+            conv_push_text(mut c, " ")
+            emitted = idx + len
+        } else if k == 2 {
+            conv_push_text(mut c, "\t")
+            emitted = idx + len
+        } else if k == 3 {
+            let next_lf = cp == 0x0Du32 && idx + len < text.len() && text.byte(idx + len) == '\n'
+            if next_lf {
+                emitted = idx + len
+                idx += len
+                continue
+            }
+            conv_push(mut c, .Element(HtmlElement.new("br")))
+            emitted = idx + len
+        } else if k == 4 {
+            conv_push_text(mut c, std.text.from_scalar(cp))
+            emitted = idx + len
+        }
+        idx += len
+    }
+    if emitted < text.len() {
+        let v: view str = text[emitted..text.len()]
+        conv_push_text(mut c, v.to_owned())
+    }
+}
+
+priv fn apply_case(text: str, styles: library.Styles) -> str {
+    match style_get(styles, .TextElem, "case") {
+        .Some(.Str(case)) => {
+            if case == "lower" {
+                ascii_case(text, false)
+            } else if case == "upper" {
+                ascii_case(text, true)
+            } else {
+                text
+            }
+        }
+        _ => text
+    }
+}
+
+priv fn ascii_case(text: str, upper: bool) -> str {
+    let b = std.text.Builder.new()
+    for c in text.chars() {
+        let cp: u32 = c
+        if upper && cp >= 0x61u32 && cp <= 0x7Au32 {
+            b.push_scalar(cp - 32u32)
+        } else if !upper && cp >= 0x41u32 && cp <= 0x5Au32 {
+            b.push_scalar(cp + 32u32)
+        } else {
+            b.push_scalar(cp)
+        }
+    }
+    b.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Space protection pass.
+// ---------------------------------------------------------------------------
+
+priv enum EventKind {
+    Space
+    Supportive
+    Collapsing
+}
+
+priv struct ProtEvent {
+    path: Vec<u64>
+    kind: EventKind
+}
+
+priv enum ProtState {
+    Collapsing
+    Supportive
+    Pending
+}
+
+priv fn path_with(prefix: Vec<u64>, idx: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for p in prefix {
+        out.push(p)
+    }
+    out.push(idx)
+    out
+}
+
+priv fn collect_prot_events(nodes: Vec<HtmlNode>, prefix: Vec<u64>, mut out: Vec<ProtEvent>) {
+    for i in 0..nodes.len() {
+        let path = path_with(prefix.clone(), i)
+        match nodes[i].clone() {
+            .Tag(_) => {}
+            .Text(text) => {
+                if text == " " {
+                    out.push(ProtEvent { path, kind: .Space })
+                } else {
+                    let supportive = false
+                    for c in text.chars() {
+                        let cp: u32 = c
+                        if !unicode.is_default_ignorable(cp) {
+                            supportive = true
+                            break
+                        }
+                    }
+                    if supportive {
+                        out.push(ProtEvent { path, kind: .Supportive })
+                    }
+                }
+            }
+            .Element(element) => {
+                if is_whitespace_collapsing(element.tag) {
+                    out.push(ProtEvent { path, kind: .Collapsing })
+                } else if is_replaced(element.tag) {
+                    out.push(ProtEvent { path, kind: .Supportive })
+                } else if !element.preformatted {
+                    collect_prot_events(element.children, path, mut out)
+                }
+            }
+            .Frame(_) => {
+                out.push(ProtEvent { path, kind: .Supportive })
+            }
+        }
+    }
+}
+
+priv fn protect_path(mut nodes: Vec<HtmlNode>, path: Vec<u64>) -> Vec<HtmlNode> {
+    let idx = path[0]
+    if path.len() == 1 {
+        let old = nodes[idx].clone()
+        nodes[idx] = .Element(pre_wrap([old]))
+        return nodes.clone()
+    }
+    let rest: Vec<u64> = []
+    for k in 1..path.len() {
+        rest.push(path[k])
+    }
+    match nodes[idx].clone() {
+        .Element(e) => {
+            let kids = e.children.clone()
+            let new_kids = protect_path(mut kids, rest)
+            let updated = e.clone()
+            updated.children = new_kids
+            nodes[idx] = .Element(move updated)
+        }
+        _ => {}
+    }
+    nodes.clone()
+}
+
+priv fn protect_spaces(move nodes: Vec<HtmlNode>) -> Vec<HtmlNode> {
+    let events: Vec<ProtEvent> = []
+    collect_prot_events(nodes.clone(), [], mut events)
+    let root = nodes
+    let state: ProtState = .Collapsing
+    let pending: Option<Vec<u64>> = .None
+    for ev in events {
+        match ev.kind {
+            .Collapsing => {
+                match pending {
+                    .Some(p) => {
+                        root = protect_path(mut root, p)
+                        pending = .None
+                    }
+                    .None => {}
+                }
+                state = .Collapsing
+            }
+            .Supportive => {
+                pending = .None
+                state = .Supportive
+            }
+            .Space => {
+                match state {
+                    .Collapsing => {
+                        root = protect_path(mut root, ev.path.clone())
+                        state = .Supportive
+                    }
+                    .Supportive => {
+                        pending = .Some(ev.path.clone())
+                        state = .Pending
+                    }
+                    .Pending => {
+                        match pending {
+                            .Some(p) => { root = protect_path(mut root, p) }
+                            .None => {}
+                        }
+                        pending = .Some(ev.path.clone())
+                        state = .Pending
+                    }
+                }
+            }
+        }
+    }
+    root
+}
+
+// ---------------------------------------------------------------------------
+// Flow grouping (port of PAR grouping in typst-realize).
+// ---------------------------------------------------------------------------
+
+priv enum FlowEffect {
+    Trigger
+    Inner
+    Neutral
+    Interrupt
+}
+
+priv fn flow_effect(content: library.Content) -> FlowEffect {
+    match content.elem {
+        .SpaceElem => .Inner,
+        .TextElem | .HElem | .LinebreakElem | .SmartQuoteElem | .BoxElem => .Trigger,
+        .HtmlElem => {
+            let tag = content_field_str(content, "tag") ?? ""
+            if should_group_into_pars(tag) { .Trigger } else { .Neutral }
+        }
+        .ParElem => .Neutral,
+        .StrongElem | .EmphElem | .LinkElem | .DirectLinkElem | .SubElem
+        | .SuperElem | .TextUnderlineElem | .TextOverlineElem | .StrikeElem
+        | .HighlightElem | .SmallcapsElem | .CslLightElem => .Trigger,
+        .RawElem => {
+            if content_field_bool(content, "block", false) { .Interrupt } else { .Trigger }
+        }
+        .QuoteElem => {
+            if content_field_bool(content, "block", false) { .Interrupt } else { .Trigger }
+        }
+        .EquationElem => {
+            if content_field_bool(content, "block", false) { .Interrupt } else { .Trigger }
+        }
+        .FigureCaption => .Interrupt,
+        .DividerElem | .TitleElem | .HeadingElem | .ListElem | .EnumElem
+        | .TermsElem | .FigureElem | .TableElem | .BlockElem | .FrameElem
+        | .CslIndentElem | .OutlineElem | .FootnoteContainer => .Interrupt,
+        .ParbreakElem => .Interrupt,
+        .MetadataElem | .TagElem | .TargetElem => .Inner,
+        .SequenceElem | .StyledElem => .Trigger,
+        _ => .Interrupt,
+    }
+}
+
+priv fn flatten_items(content: library.Content, styles: library.Styles, mut out: Vec<ConvItem>) {
+    if content.elem == .SequenceElem {
+        match content.field("children") {
+            .Some(.Array(items)) => {
+                for item in items {
+                    match item {
+                        .Content(c) => flatten_items(c, styles.clone(), mut out)
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        return
+    }
+    if content.elem == .StyledElem {
+        let local = match content.field("styles") {
+            .Some(.Styles(s)) => s
+            _ => library.Styles.new()
+        }
+        let combined = combine_styles(styles, local)
+        match content.field("child") {
+            .Some(.Content(c)) => flatten_items(c, combined, mut out)
+            _ => {}
+        }
+        return
+    }
+    out.push(ConvItem { content: content.clone(), styles: styles.clone() })
+}
+
+priv fn has_interrupt(items: Vec<ConvItem>) -> bool {
+    for item in items {
+        if item.content.elem == .ParbreakElem {
+            return true
+        }
+        match flow_effect(item.content) {
+            .Interrupt => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn is_group_inner(item: ConvItem) -> bool {
+    match flow_effect(item.content) {
+        .Inner => true
+        _ => false
+    }
+}
+
+priv fn convert_par_group(items: Vec<ConvItem>, mut cs: ConvState) -> Result<HtmlNode, library.SourceError> {
+    let nc = node_conv_new(.Normal)
+    for item in items {
+        emit_item(mut nc, item.content, item.styles, .Normal, mut cs)?
+    }
+    let children = protect_spaces(conv_finish(mut nc))
+    .Ok(.Element(HtmlElement.new("p").with_children(move children)))
+}
+
+priv fn convert_flow(items: Vec<ConvItem>, force_pars: bool, mut cs: ConvState) -> Result<Vec<HtmlNode>, library.SourceError> {
+    let out = node_conv_new(.Normal)
+    let group: Vec<ConvItem> = []
+    let group_has_trigger = false
+
+    for item in items {
+        let effect = flow_effect(item.content)
+        match effect {
+            .Interrupt => {
+                if group_has_trigger {
+                    // Trim trailing inner items.
+                    trim_trailing_inner(mut group)
+                    if !group.is_empty() {
+                        let p = convert_par_group(group, mut cs)?
+                        conv_push(mut out, p)
+                    }
+                    group.clear()
+                    group_has_trigger = false
+                } else {
+                    group.clear()
+                }
+                if item.content.elem != .ParbreakElem {
+                    emit_item(mut out, item.content, item.styles, .Normal, mut cs)?
+                }
+            }
+            .Neutral => {
+                if group_has_trigger {
+                    trim_trailing_inner(mut group)
+                    if !group.is_empty() {
+                        let p = convert_par_group(group, mut cs)?
+                        conv_push(mut out, p)
+                    }
+                    group.clear()
+                    group_has_trigger = false
+                } else {
+                    group.clear()
+                }
+                emit_item(mut out, item.content, item.styles, .Normal, mut cs)?
+            }
+            .Inner => {
+                if group_has_trigger {
+                    // Spaces are kept; metadata/tags are dropped but don't
+                    // interrupt the grouping.
+                    if item.content.elem == .SpaceElem {
+                        group.push(item.clone())
+                    }
+                }
+            }
+            .Trigger => {
+                group.push(item.clone())
+                group_has_trigger = true
+            }
+        }
+    }
+    if group_has_trigger {
+        trim_trailing_inner(mut group)
+        if !group.is_empty() {
+            let p = convert_par_group(group, mut cs)?
+            conv_push(mut out, p)
+        }
+    }
+    .Ok(protect_spaces(conv_finish(mut out)))
+}
+
+priv fn trim_trailing_inner(mut group: Vec<ConvItem>) {
+    while !group.is_empty() && is_group_inner(group[group.len() - 1].clone()) {
+        let _ = try group.pop()
+    }
+}
+
+priv fn convert_sequential(items: Vec<ConvItem>, whitespace: Whitespace, protect: bool, mut cs: ConvState) -> Result<Vec<HtmlNode>, library.SourceError> {
+    let nc = node_conv_new(whitespace)
+    for item in items {
+        emit_item(mut nc, item.content, item.styles, whitespace, mut cs)?
+    }
+    let nodes = conv_finish(mut nc)
+    if protect {
+        .Ok(protect_spaces(nodes))
+    } else {
+        .Ok(nodes)
+    }
+}
+
+priv fn convert_fragment(content: library.Content, styles: library.Styles, level: ConversionLevel, whitespace: Whitespace, mut cs: ConvState) -> Result<Vec<HtmlNode>, library.SourceError> {
+    let items: Vec<ConvItem> = []
+    flatten_items(content, styles, mut items)
+    if level == .Document {
+        .Ok(convert_flow(items, true, mut cs)?)
+    } else if level == .InlineFragment || level == .MathFragment {
+        convert_sequential(items, whitespace, false, mut cs)
+    } else {
+        if whitespace == .Pre {
+            convert_sequential(items, .Pre, false, mut cs)
+        } else if !has_interrupt(items) {
+            convert_sequential(items, .Normal, true, mut cs)
+        } else {
+            convert_flow(items, false, mut cs)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Conversion entry points.
+// ---------------------------------------------------------------------------
+
+pub fn convert_document(content: library.Content) -> Result<HtmlDocument, library.SourceError> {
+    convert_document_with_title(content, .None)
+}
+
+pub fn content_to_document(content: library.Content) -> Result<HtmlDocument, library.SourceError> {
+    convert_document(content)
+}
+
+pub fn html_document(content: library.Content) -> Result<HtmlDocument, library.SourceError> {
+    convert_document(content)
+}
+
+pub fn to_html_document(content: library.Content) -> Result<HtmlDocument, library.SourceError> {
+    convert_document(content)
+}
+
+pub fn convert_document_with_title(content: library.Content, title: Option<str>) -> Result<HtmlDocument, library.SourceError> {
+    match convert_document_full(content, title) {
+        .Ok(result) => .Ok(result.doc)
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn convert_document_full(content: library.Content, title: Option<str>) -> Result<ConvertedDocument, library.SourceError> {
+    let cs = conv_state_new(title)
+    let styles = library.Styles.new()
+    let nodes = convert_document_nodes(content, styles, mut cs)?
+    let doc = finalize_dom(nodes, cs.doc_title, cs.has_equations)?
+    let warnings: Vec<library.SourceDiagnostic> = []
+    warnings.push(html_export_warning())
+    for w in move cs.warnings {
+        warnings.push(move w)
+    }
+    .Ok(ConvertedDocument { doc, warnings })
+}
+
+pub fn convert_document_with_warnings(content: library.Content, title: Option<str>) -> (Result<HtmlDocument, library.SourceError>, Vec<library.SourceDiagnostic>) {
+    match convert_document_full(content, title) {
+        .Ok(r) => (.Ok(r.doc), r.warnings)
+        .Err(e) => (.Err(e), [html_export_warning()])
+    }
+}
+
+priv fn convert_document_nodes(content: library.Content, styles: library.Styles, mut cs: ConvState) -> Result<Vec<HtmlNode>, library.SourceError> {
+    convert_fragment(content, styles, .Document, .Normal, mut cs)
+}
+
+pub fn convert_to_nodes(content: library.Content) -> Result<Vec<HtmlNode>, library.SourceError> {
+    let cs = conv_state_new(.None)
+    let styles = library.Styles.new()
+    convert_fragment(content, styles, .BlockFragment, .Normal, mut cs)
+}
+
+pub fn convert_nodes(content: library.Content, block: bool) -> Result<Vec<HtmlNode>, library.SourceError> {
+    let cs = conv_state_new(.None)
+    let styles = library.Styles.new()
+    if block {
+        convert_fragment(content, styles, .BlockFragment, .Normal, mut cs)
+    } else {
+        convert_fragment(content, styles, .InlineFragment, .Normal, mut cs)
+    }
+}
+
+pub fn convert_content(content: library.Content) -> Result<Vec<HtmlNode>, library.SourceError> {
+    convert_nodes(content, false)
+}
+
+pub fn convert_inline_nodes(content: library.Content) -> Result<Vec<HtmlNode>, library.SourceError> {
+    convert_nodes(content, false)
+}
+
+pub fn convert_block_nodes(content: library.Content) -> Result<Vec<HtmlNode>, library.SourceError> {
+    convert_nodes(content, true)
+}
+
+// ---------------------------------------------------------------------------
+// Finalization (port of document.rs `finalize_dom` / `head_element`).
+// ---------------------------------------------------------------------------
+
+priv fn head_element(title: Option<str>, has_equations: bool) -> HtmlElement {
+    let children: Vec<HtmlNode> = []
+    children.push(.Element(HtmlElement.new("meta").with_attr("charset", "utf-8")))
+    children.push(.Element(
+        HtmlElement.new("meta")
+            .with_attr("name", "viewport")
+            .with_attr("content", "width=device-width, initial-scale=1"),
+    ))
+    match title {
+        .Some(t) => {
+            children.push(.Element(
+                HtmlElement.new("title").with_children([.Text(t.clone())]),
+            ))
+        }
+        .None => {}
+    }
+    if has_equations {
+        children.push(.Element(
+            HtmlElement.new("style").with_children([.Text(equation_css())]),
+        ))
+    }
+    HtmlElement.new("head").with_children(children)
+}
+
+priv fn finalize_dom(nodes: Vec<HtmlNode>, title: Option<str>, has_equations: bool) -> Result<HtmlDocument, library.SourceError> {
+    let count: u64 = 0
+    for node in nodes {
+        match node {
+            .Tag(_) => {}
+            _ => { count += 1 }
+        }
+    }
+
+    let needs_body = true
+    let html_index: Option<u64> = .None
+    let i: u64 = 0
+    for node in nodes {
+        match node {
+            .Element(elem) => {
+                if elem.tag == "html" && count == 1 {
+                    html_index = .Some(i)
+                } else if elem.tag == "body" && count == 1 {
+                    needs_body = false
+                } else if elem.tag == "html" || elem.tag == "body" {
+                    return .Err(conv_err(syntax.Span.detached(), "`<${elem.tag}>` element must be the only element in the document"))
+                }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+
+    match html_index {
+        .Some(idx) => {
+            match nodes[idx].clone() {
+                .Element(root) => .Ok(HtmlDocument { info_title: title.clone(), root })
+                _ => .Err(conv_err(syntax.Span.detached(), "`<html>` element must be the only element in the document"))
+            }
+        }
+        .None => {
+            let body_nodes: Vec<HtmlNode> = if needs_body {
+                let body = HtmlElement.new("body").with_children(nodes.clone())
+                [.Element(body)]
+            } else {
+                nodes.clone()
+            }
+            let html = HtmlElement.new("html")
+                .with_attr("lang", "en")
+            html.children.push(.Element(head_element(title.clone(), has_equations)))
+            for bn in move body_nodes {
+                html.children.push(move bn)
+            }
+            .Ok(HtmlDocument { info_title: title.clone(), root: html })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Element conversion.
+// ---------------------------------------------------------------------------
+
+priv fn convert_item_nodes(content: library.Content, styles: library.Styles, whitespace: Whitespace, mut cs: ConvState) -> Result<Vec<HtmlNode>, library.SourceError> {
+    let nc = node_conv_new(whitespace)
+    emit_item(mut nc, content, styles, whitespace, mut cs)?
+    .Ok(conv_finish(mut nc))
+}
+
+priv fn emit_item(mut c: NodeConv, content: library.Content, styles: library.Styles, whitespace: Whitespace, mut cs: ConvState) -> Result<(), library.SourceError> {
+    match content.elem {
+        .HtmlElem => {
+            let nodes = convert_html_elem(content, styles, whitespace, mut cs)?
+            for n in move nodes {
+                conv_push(mut c, move n)
+            }
+        }
+        .TextElem | .SymbolElem => {
+            let raw = content_field_str(content, "text") ?? ""
+            let text = apply_case(raw, styles)
+            conv_handle_text(mut c, text, whitespace)
+        }
+        .SpaceElem => conv_push_text(mut c, " "),
+        .HElem => {
+            let zero = match content.field("amount") {
+                .Some(.Length(l)) => l.is_zero(),
+                .Some(.Relative(r)) => r.is_zero(),
+                .Some(.Ratio(r)) => r.is_zero(),
+                .Some(.Fraction(f)) => f.is_zero(),
+                _ => false
+            }
+            if !zero {
+                conv_state_warn(mut cs, content.span, "h was ignored during HTML export")
+            }
+        }
+        .LinebreakElem => {
+            if whitespace == .Pre {
+                conv_push(mut c, .Text("\n"))
+            } else {
+                conv_push(mut c, .Element(HtmlElement.new("br")))
+            }
+        }
+        .SmartQuoteElem => {
+            let double = content_field_bool(content, "double", true)
+            let enabled = content_field_bool(content, "enabled", true)
+            let quote = if enabled {
+                let before = last_char_nodes(c.output)
+                smart_quote(before, double, content_field_bool(content, "alternative", false))
+            } else {
+                if double { "\"" } else { "'" }
+            }
+            conv_push_text(mut c, quote)
+        }
+        .BoxElem => {
+            let nodes = convert_box(content, styles, mut cs)?
+            for n in move nodes {
+                conv_push(mut c, move n)
+            }
+        }
+        .BlockElem => {
+            let nodes = convert_block(content, styles, mut cs)?
+            for n in move nodes {
+                conv_push(mut c, move n)
+            }
+        }
+        .FrameElem => {
+            let _ = content
+            conv_push(mut c, .Frame(""))
+        }
+        .ParElem => {
+            let body = content_field(content, "body")
+            let children = convert_element_body(body, styles, "p", whitespace, mut cs)?
+            let el = HtmlElement.new("p").with_children(children)
+            conv_push(mut c, .Element(el))
+        }
+        .StrongElem => emit_simple_tag(mut c, "strong", content, styles, whitespace, mut cs)?,
+        .EmphElem => emit_simple_tag(mut c, "em", content, styles, whitespace, mut cs)?,
+        .SubElem => emit_simple_tag(mut c, "sub", content, styles, whitespace, mut cs)?,
+        .SuperElem => emit_simple_tag(mut c, "sup", content, styles, whitespace, mut cs)?,
+        .StrikeElem => emit_simple_tag(mut c, "s", content, styles, whitespace, mut cs)?,
+        .HighlightElem => emit_simple_tag(mut c, "mark", content, styles, whitespace, mut cs)?,
+        .TextUnderlineElem => emit_style_span(mut c, "text-decoration", "underline", content, styles, whitespace, mut cs)?,
+        .TextOverlineElem => emit_style_span(mut c, "text-decoration", "overline", content, styles, whitespace, mut cs)?,
+        .SmallcapsElem => {
+            let all = content_field_bool(content, "all", false)
+            let variant = if all { "all-small-caps" } else { "small-caps" }
+            emit_style_span(mut c, "font-variant-caps", variant, content, styles, whitespace, mut cs)?
+        }
+        .ListElem => emit_list(mut c, content, styles, mut cs)?,
+        .EnumElem => emit_enum(mut c, content, styles, mut cs)?,
+        .TermsElem => emit_terms(mut c, content, styles, mut cs)?,
+        .LinkElem => emit_link(mut c, content, styles, whitespace, mut cs)?,
+        .DirectLinkElem => emit_direct_link(mut c, content, styles, whitespace, mut cs)?,
+        .DividerElem => conv_push(mut c, .Element(HtmlElement.new("hr"))),
+        .TitleElem => emit_title(mut c, content, styles, mut cs)?,
+        .HeadingElem => emit_heading(mut c, content, styles, mut cs)?,
+        .FigureElem => emit_figure(mut c, content, styles, mut cs)?,
+        .FigureCaption => emit_simple_tag(mut c, "figcaption", content, styles, .Normal, mut cs)?,
+        .QuoteElem => emit_quote(mut c, content, styles, whitespace, mut cs)?,
+        .TableElem => emit_table(mut c, content, styles, mut cs)?,
+        .TableCell => {
+            let body = content_field(content, "body")
+            let nodes = convert_fragment(body, styles, .BlockFragment, .Normal, mut cs)?
+            for n in move nodes {
+                conv_push(mut c, move n)
+            }
+        }
+        .RawElem => emit_raw(mut c, content, styles, whitespace, mut cs)?,
+        .CslLightElem => emit_attrs_simple_tag(mut c, "span", [("class", "light")], content, styles, whitespace, mut cs)?,
+        .CslIndentElem => emit_attrs_simple_tag(mut c, "div", [("class", "indent")], content, styles, whitespace, mut cs)?,
+        .EquationElem => {
+            cs.has_equations = true
+            let block = content_field_bool(content, "block", false)
+            let body = content_field(content, "body")
+            let nodes = math_nodes(body, styles, .None, mut cs)?
+            let el = HtmlElement.new("math").with_children(nodes)
+            if block {
+                conv_push(mut c, .Element(el.with_attr("display", "block")))
+            } else {
+                conv_push(mut c, .Element(el))
+            }
+        }
+        .ParbreakElem | .MetadataElem | .TagElem | .TargetElem => {}
+        _ => {
+            let name = content.elem.name()
+            conv_state_warn(mut cs, content.span, "${name} was ignored during HTML export")
+        }
+    }
+    .Ok(())
+}
+
+priv fn emit_simple_tag(mut c: NodeConv, tag: str, content: library.Content, styles: library.Styles, whitespace: Whitespace, mut cs: ConvState) -> Result<(), library.SourceError> {
+    let body = content_field(content, "body")
+    let children = convert_element_body(body, styles, tag, whitespace, mut cs)?
+    conv_push(mut c, .Element(HtmlElement.new(tag.clone()).with_children(children)))
+    .Ok(())
+}
+
+priv fn emit_style_span(mut c: NodeConv, prop: str, value: str, content: library.Content, styles: library.Styles, whitespace: Whitespace, mut cs: ConvState) -> Result<(), library.SourceError> {
+    let body = content_field(content, "body")
+    let children = convert_element_body(body, styles, "span", whitespace, mut cs)?
+    let el = HtmlElement.new("span")
+        .with_css(prop.clone(), value.clone())
+        .with_children(children)
+    conv_push(mut c, .Element(el))
+    .Ok(())
+}
+
+priv fn emit_attrs_simple_tag(mut c: NodeConv, tag: str, pairs: Vec<(str, str)>, content: library.Content, styles: library.Styles, whitespace: Whitespace, mut cs: ConvState) -> Result<(), library.SourceError> {
+    let body = content_field(content, "body")
+    let children = convert_element_body(body, styles, tag, whitespace, mut cs)?
+    let el = HtmlElement.new(tag.clone())
+    for pair in pairs {
+        el = el.with_attr(pair.0.clone(), pair.1.clone())
+    }
+    conv_push(mut c, .Element(el.with_children(children)))
+    .Ok(())
+}
+
+priv fn convert_element_body(body: library.Content, styles: library.Styles, tag: str, whitespace_in: Whitespace, mut cs: ConvState) -> Result<Vec<HtmlNode>, library.SourceError> {
+    let ws: Whitespace = if whitespace_in == .Pre || tag == "pre" || is_raw(tag) || is_escapable_raw(tag) {
+        .Pre
+    } else {
+        .Normal
+    }
+    if Display.default_for(tag) == .Some(.Block) {
+        convert_fragment(body, styles, .BlockFragment, ws, mut cs)
+    } else if mathml_is_mathml(tag) {
+        convert_fragment(body, styles, .InlineFragment, ws, mut cs)
+    } else {
+        convert_fragment(body, styles, .InlineFragment, ws, mut cs)
+    }
+}
+
+priv fn convert_html_elem(content: library.Content, styles: library.Styles, whitespace_in: Whitespace, mut cs: ConvState) -> Result<Vec<HtmlNode>, library.SourceError> {
+    let tag = match content.field("tag") {
+        .Some(.Str(s)) => s,
+        .Some(.Symbol(sym)) => sym.get() ?? "",
+        _ => {
+            return .Err(conv_err(content.span, "expected string, found none"))
+        }
+    }
+    match validate_tag_name(tag) {
+        .Ok(_) => {}
+        .Err(msg) => return .Err(conv_err(content.span, msg))
+    }
+
+    // Merge attributes: element's own attributes first, then attributes from
+    // style rules in reverse order (later set rules win, missing keys added).
+    let attrs: Vec<(str, str)> = []
+    match content.field("attrs") {
+        .Some(v) => {
+            let own = value_attrs(v)
+            for pair in move own {
+                attrs.push(move pair)
+            }
+        }
+        .None => {}
+    }
+    // Style-provided attrs (fold across all matching properties).
+    let n = styles.items.len()
+    for i in 0..n {
+        let idx = n - 1 - i
+        match styles.items[idx] {
+            .Property { elem: e, field: f, value, .. } => {
+                if e == .HtmlElem && f == "attrs" {
+                    let pairs = value_attrs(value.clone())
+                    for pair in pairs {
+                        let exists = false
+                        for existing in attrs {
+                            if existing.0 == pair.0 {
+                                exists = true
+                                break
+                            }
+                        }
+                        if !exists {
+                            attrs.push(pair.clone())
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // Validate attrs.
+    for pair in attrs {
+        match validate_attr_name(pair.0) {
+            .Ok(_) => {}
+            .Err(msg) => return .Err(conv_err(content.span, msg))
+        }
+    }
+
+    let role_opt: Option<str> = if tag != "p" {
+        match style_get(styles, .HtmlElem, "role") {
+            .Some(.Str(r)) => .Some(r)
+            .Some(.None) => .None
+            _ => .None
+        }
+    } else {
+        .None
+    }
+
+    let body_opt: Option<library.Content> = match content_field_opt(content, "body") {
+        .Some(b) => .Some(b),
+        .None => match style_get(styles, .HtmlElem, "body") {
+            .Some(.Content(b)) => .Some(b),
+            _ => .None
+        }
+    }
+
+    let ws: Whitespace = if whitespace_in == .Pre || tag == "pre" || is_raw(tag) || is_escapable_raw(tag) {
+        .Pre
+    } else {
+        .Normal
+    }
+
+    let children: Vec<HtmlNode> = []
+    match body_opt {
+        .Some(body) => {
+            if Display.default_for(tag) == .Some(.Block) {
+                let kids = convert_fragment(body, styles, .BlockFragment, ws, mut cs)?
+                for k in move kids { children.push(move k) }
+            } else {
+                let kids = convert_fragment(body, styles, .InlineFragment, ws, mut cs)?
+                for k in move kids { children.push(move k) }
+            }
+        }
+        .None => {}
+    }
+
+    let el = HtmlElement.new(tag.clone())
+        .with_children(move children)
+    for pair in attrs {
+        el = el.with_attr(pair.0.clone(), pair.1.clone())
+    }
+    match role_opt {
+        .Some(r) => { el = el.with_attr("role", r) }
+        .None => {}
+    }
+    .Ok([.Element(el)])
+}
+
+// ---------------------------------------------------------------------------
+// Block / box / lists / links / heading / figure / quote / raw / table.
+// ---------------------------------------------------------------------------
+
+priv fn convert_box(content: library.Content, styles: library.Styles, mut cs: ConvState) -> Result<Vec<HtmlNode>, library.SourceError> {
+    let children: Vec<HtmlNode> = []
+    let had_body = false
+    match content_field_opt(content, "body") {
+        .Some(body) => {
+            had_body = true
+            let kids = convert_fragment(body, styles, .InlineFragment, .Normal, mut cs)?
+            for k in move kids { children.push(move k) }
+        }
+        .None => {}
+    }
+    match lone_element_index(children) {
+        .Some(idx) => {
+            let out: Vec<HtmlNode> = []
+            for i in 0..children.len() {
+                if i == idx {
+                    let node = children[i].clone()
+                    make_inline_level(mut node)
+                    out.push(node)
+                } else {
+                    out.push(children[i].clone())
+                }
+            }
+            return .Ok(out)
+        }
+        .None => {}
+    }
+    let _ = had_body
+    let el = HtmlElement.new("span")
+        .with_css("display", "inline-block")
+        .with_children(children)
+    .Ok([.Element(el)])
+}
+
+priv fn convert_block(content: library.Content, styles: library.Styles, mut cs: ConvState) -> Result<Vec<HtmlNode>, library.SourceError> {
+    let children: Vec<HtmlNode> = []
+    match content_field_opt(content, "body") {
+        .Some(body) => {
+            let kids = convert_fragment(body, styles, .BlockFragment, .Normal, mut cs)?
+            for k in move kids { children.push(move k) }
+        }
+        .None => {}
+    }
+    match lone_element_index(children) {
+        .Some(idx) => {
+            let node = children[idx].clone()
+            match make_block_level(mut node) {
+                .Ok(_) => {
+                    let out: Vec<HtmlNode> = []
+                    for i in 0..children.len() {
+                        if i == idx {
+                            out.push(node.clone())
+                        } else {
+                            out.push(children[i].clone())
+                        }
+                    }
+                    return .Ok(out)
+                }
+                .Err(_) => {}
+            }
+        }
+        .None => {}
+    }
+    let el = HtmlElement.new("div").with_children(children)
+    .Ok([.Element(el)])
+}
+
+priv fn emit_list(mut c: NodeConv, content: library.Content, styles: library.Styles, mut cs: ConvState) -> Result<(), library.SourceError> {
+    let tight = content_field_bool(content, "tight", true)
+    let items = content_array_children(content, "children")
+    let li_nodes: Vec<HtmlNode> = []
+    for item in items {
+        let body = content_field(item, "body")
+        if !tight {
+            body = library.Content.add(body, library.Content.parbreak())
+        }
+        let children = convert_fragment(body, styles, .BlockFragment, .Normal, mut cs)?
+        let li = HtmlElement.new("li").with_children(children)
+        // Preserve item span information on errors (not needed in output).
+        li_nodes.push(.Element(li))
+    }
+    conv_push(mut c, .Element(HtmlElement.new("ul").with_children(li_nodes)))
+    .Ok(())
+}
+
+priv fn emit_enum(mut c: NodeConv, content: library.Content, styles: library.Styles, mut cs: ConvState) -> Result<(), library.SourceError> {
+    let tight = content_field_bool(content, "tight", true)
+    let reversed = content_field_bool(content, "reversed", false)
+    let start: Option<i64> = match content.field("start") {
+        .Some(.Int(n)) => .Some(n),
+        _ => .None
+    }
+    let items = content_array_children(content, "children")
+    let li_nodes: Vec<HtmlNode> = []
+    for item in items {
+        let body = content_field(item, "body")
+        if !tight {
+            body = library.Content.add(body, library.Content.parbreak())
+        }
+        let children = convert_fragment(body, styles, .BlockFragment, .Normal, mut cs)?
+        let li = HtmlElement.new("li")
+        match item.field("number") {
+            .Some(.Int(n)) => { li = li.with_attr("value", "$n") }
+            _ => {}
+        }
+        li_nodes.push(.Element(li.with_children(children)))
+    }
+    let ol = HtmlElement.new("ol")
+    if reversed {
+        ol = ol.with_attr("reversed", "reversed")
+    }
+    match start {
+        .Some(n) => { ol = ol.with_attr("start", "$n") }
+        .None => {}
+    }
+    conv_push(mut c, .Element(ol.with_children(li_nodes)))
+    .Ok(())
+}
+
+priv fn emit_terms(mut c: NodeConv, content: library.Content, styles: library.Styles, mut cs: ConvState) -> Result<(), library.SourceError> {
+    let tight = content_field_bool(content, "tight", true)
+    let items = content_array_children(content, "children")
+    let nodes: Vec<HtmlNode> = []
+    for item in items {
+        let term = content_field(item, "term")
+        let desc = content_field(item, "description")
+        if !tight {
+            desc = library.Content.add(desc, library.Content.parbreak())
+        }
+        let term_children = convert_fragment(term, styles, .BlockFragment, .Normal, mut cs)?
+        nodes.push(.Element(HtmlElement.new("dt").with_children(term_children)))
+        let desc_children = convert_fragment(desc, styles, .BlockFragment, .Normal, mut cs)?
+        nodes.push(.Element(HtmlElement.new("dd").with_children(desc_children)))
+    }
+    conv_push(mut c, .Element(HtmlElement.new("dl").with_children(nodes)))
+    .Ok(())
+}
+
+priv fn emit_link(mut c: NodeConv, content: library.Content, styles: library.Styles, whitespace: Whitespace, mut cs: ConvState) -> Result<(), library.SourceError> {
+    let href: Option<str> = match content.field("dest") {
+        .Some(.Str(url)) => .Some(url),
+        .Some(.Label(l)) => .Some("#${l.name}"),
+        .Some(.Dict(_)) => {
+            conv_state_warn(mut cs, content.span, "positional link was ignored during HTML export")
+            .None
+        }
+        _ => .None
+    }
+    let body = content_field(content, "body")
+    let children = convert_fragment(body, styles, .InlineFragment, whitespace, mut cs)?
+    let a = HtmlElement.new("a").with_children(children)
+    match href {
+        .Some(h) => { a = a.with_attr("href", h) }
+        .None => {}
+    }
+    conv_push(mut c, .Element(a))
+    .Ok(())
+}
+
+priv fn emit_direct_link(mut c: NodeConv, content: library.Content, styles: library.Styles, whitespace: Whitespace, mut cs: ConvState) -> Result<(), library.SourceError> {
+    let body = content_field(content, "body")
+    let children = convert_fragment(body, styles, .InlineFragment, whitespace, mut cs)?
+    let href: Option<str> = match content.field("loc") {
+        .Some(.Dyn(.Location(loc))) => Option.Some("#loc-$loc")
+        .Some(.Int(loc)) => Option.Some("#loc-$loc")
+        _ => .None
+    }
+    let a = HtmlElement.new("a").with_children(children)
+    match href {
+        .Some(h) => { a = a.with_attr("href", h) }
+        .None => {}
+    }
+    conv_push(mut c, .Element(a))
+    .Ok(())
+}
+
+priv fn emit_title(mut c: NodeConv, content: library.Content, styles: library.Styles, mut cs: ConvState) -> Result<(), library.SourceError> {
+    let body = match content.field("body") {
+        .Some(.Content(b)) => b,
+        .Some(.Auto) => match cs.doc_title.clone() {
+            .Some(t) => library.Content.text(t.clone()),
+            .None => {
+                return .Err(conv_err_hints(
+                    content.span,
+                    "document title was not set",
+                    [
+                        "set the title with `set document(title: [...])`",
+                        "or provide an explicit body with `title[..]`",
+                    ],
+                ))
+            }
+        },
+        .Some(.None) => match cs.doc_title.clone() {
+            .Some(t) => library.Content.text(t.clone()),
+            .None => {
+                return .Err(conv_err_hints(
+                    content.span,
+                    "document title was not set",
+                    [
+                        "set the title with `set document(title: [...])`",
+                        "or provide an explicit body with `title[..]`",
+                    ],
+                ))
+            }
+        },
+        _ => match cs.doc_title.clone() {
+            .Some(t) => library.Content.text(t.clone()),
+            .None => {
+                return .Err(conv_err_hints(
+                    content.span,
+                    "document title was not set",
+                    [
+                        "set the title with `set document(title: [...])`",
+                        "or provide an explicit body with `title[..]`",
+                    ],
+                ))
+            }
+        }
+    }
+    let children = convert_fragment(body, styles, .BlockFragment, .Normal, mut cs)?
+    conv_push(mut c, .Element(HtmlElement.new("h1").with_children(children)))
+    .Ok(())
+}
+
+priv fn emit_heading(mut c: NodeConv, content: library.Content, styles: library.Styles, mut cs: ConvState) -> Result<(), library.SourceError> {
+    let level = resolve_heading_level(content)
+    let body = content_field(content, "body")
+    let children = convert_fragment(body, styles, .BlockFragment, .Normal, mut cs)?
+    if level >= 6 {
+        let actual = level + 1
+        conv_state_warn_hints(
+            mut cs,
+            content.span,
+            "heading of level $level was transformed to <div role=\"heading\" aria-level=\"$actual\">, which is not supported by all assistive technology",
+            [
+                "HTML only supports <h1> to <h6>, not <h$actual>",
+                "you may want to restructure your document so that it doesn't contain deep headings",
+            ],
+        )
+        let el = HtmlElement.new("div")
+            .with_attr("role", "heading")
+            .with_attr("aria-level", "$actual")
+            .with_children(children)
+        conv_push(mut c, .Element(el))
+    } else {
+        let tag = if level == 1 { "h2" } else if level == 2 { "h3" } else if level == 3 { "h4" } else if level == 4 { "h5" } else { "h6" }
+        conv_push(mut c, .Element(HtmlElement.new(tag.clone()).with_children(children)))
+    }
+    .Ok(())
+}
+
+priv fn resolve_heading_level(content: library.Content) -> i64 {
+    match content.field("level") {
+        .Some(.Int(n)) => {
+            if n > 0 { n } else { 1 }
+        }
+        _ => {
+            let offset = content_field_int(content, "offset", 0)
+            let depth = content_field_int(content, "depth", 1)
+            if depth > 0 { offset + depth } else { 1 }
+        }
+    }
+}
+
+priv fn emit_figure(mut c: NodeConv, content: library.Content, styles: library.Styles, mut cs: ConvState) -> Result<(), library.SourceError> {
+    let body = content_field(content, "body")
+    let caption_opt = content_field_opt(content, "caption")
+    let position_top = match caption_opt {
+        .Some(cap) => match cap.field("position") {
+            .Some(.Dyn(.Alignment(a))) => a.y == .Some(.Top)
+            .Some(.Str(s)) => s == "top"
+            _ => false
+        },
+        .None => false
+    }
+    let seq: Vec<library.Content> = []
+    match caption_opt {
+        .Some(cap) => {
+            if position_top {
+                seq.push(cap.clone())
+                seq.push(body.clone())
+            } else {
+                seq.push(body.clone())
+                seq.push(cap.clone())
+            }
+        }
+        .None => { seq.push(body.clone()) }
+    }
+    seq.push(library.Content.parbreak())
+    let body_seq = library.Content.sequence(seq)
+    let children = convert_fragment(body_seq, styles, .BlockFragment, .Normal, mut cs)?
+    conv_push(mut c, .Element(HtmlElement.new("figure").with_children(children)))
+    .Ok(())
+}
+
+priv fn emit_quote(mut c: NodeConv, content: library.Content, styles: library.Styles, whitespace: Whitespace, mut cs: ConvState) -> Result<(), library.SourceError> {
+    let block = content_field_bool(content, "block", false)
+    let body = content_field(content, "body")
+    let attribution: Option<library.Content> = match content.field("attribution") {
+        .Some(.Content(a)) => Option.Some(a),
+        .Some(.Label(l)) => Option.Some(library.Content.text(l.name.clone())),
+        _ => .None
+    }
+    let quoted_opt: Option<bool> = match content.field("quotes") {
+        .Some(.Bool(b)) => Option.Some(b),
+        _ => .None
+    }
+    if block {
+        let children = convert_fragment(body, styles.clone(), .BlockFragment, .Normal, mut cs)?
+        let bq_el = HtmlElement.new("blockquote").with_children(children)
+        let bq: HtmlElement = match attribution.clone() {
+            .Some(attr) => {
+                let el = bq_el.clone()
+                if attr.elem == .LinkElem {
+                    match attr.field("dest") {
+                        .Some(.Str(url)) => { el = el.with_attr("cite", url.clone()) }
+                        _ => {}
+                    }
+                }
+                el
+            }
+            .None => bq_el
+        }
+        conv_push(mut c, .Element(bq))
+        match attribution {
+            .Some(attr) => {
+                let dash = library.Content.text("\u{2014}")
+                let seq = library.Content.sequence([
+                    dash,
+                    library.Content.space(),
+                    attr,
+                ])
+                let attr_children = convert_fragment(
+                    library.Content.add(seq, library.Content.parbreak()),
+                    styles.clone(),
+                    .BlockFragment,
+                    .Normal,
+                    mut cs,
+                )?
+                for n in move attr_children {
+                    conv_push(mut c, move n)
+                }
+            }
+            .None => {}
+        }
+    } else {
+        let should_quote = match quoted_opt { .Some(b) => b, .None => true }
+        if should_quote {
+            let depth = content_field_int(content, "depth", 0)
+            let double = depth % 2 == 0
+            let open = if double { "\u{201C}" } else { "\u{2018}" }
+            let close = if double { "\u{201D}" } else { "\u{2019}" }
+            conv_push_text(mut c, open)
+            let children = convert_fragment(body, styles.clone(), .InlineFragment, whitespace, mut cs)?
+            for n in move children {
+                conv_push(mut c, move n)
+            }
+            conv_push_text(mut c, close)
+        } else {
+            let children = convert_fragment(body, styles.clone(), .InlineFragment, whitespace, mut cs)?
+            for n in move children {
+                conv_push(mut c, move n)
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn emit_raw(mut c: NodeConv, content: library.Content, styles: library.Styles, whitespace: Whitespace, mut cs: ConvState) -> Result<(), library.SourceError> {
+    let block = content_field_bool(content, "block", false)
+    let lang = content_field_str(content, "lang")
+    let lines_content: Option<Vec<library.Content>> = match content.field("lines") {
+        .Some(.Array(items)) => {
+            let out: Vec<library.Content> = []
+            for item in items {
+                match item {
+                    .Content(cc) => out.push(cc.clone())
+                    other => out.push(other.clone().display())
+                }
+            }
+            .Some(out)
+        }
+        _ => .None
+    }
+    let code_children: Vec<HtmlNode> = []
+    let inner_ws: Whitespace = if block { .Pre } else { whitespace }
+    match lines_content {
+        .Some(lines) => {
+            for i in 0..lines.len() {
+                if i != 0 {
+                    if inner_ws == .Pre {
+                        code_children.push(.Text("\n"))
+                    } else {
+                        code_children.push(.Element(HtmlElement.new("br")))
+                    }
+                }
+                let line_children = convert_fragment(lines[i].clone(), styles, .InlineFragment, inner_ws, mut cs)?
+                for n in move line_children {
+                    code_children.push(move n)
+                }
+            }
+        }
+        .None => {
+            let text = content_field_str(content, "text") ?? ""
+            let text_children = convert_fragment(library.Content.text(text), styles, .InlineFragment, inner_ws, mut cs)?
+            for n in move text_children {
+                code_children.push(move n)
+            }
+        }
+    }
+    let code = HtmlElement.new("code").with_children(code_children)
+    match lang {
+        .Some(l) => {
+            if !l.is_empty() {
+                code = code.with_attr("data-lang", l)
+            }
+        }
+        .None => {}
+    }
+    if block {
+        let pre = HtmlElement.new("pre").with_children([.Element(code)])
+        conv_push(mut c, .Element(pre))
+    } else {
+        conv_push(mut c, .Element(code))
+    }
+    .Ok(())
+}
+
+priv fn emit_table(mut c: NodeConv, content: library.Content, styles: library.Styles, mut cs: ConvState) -> Result<(), library.SourceError> {
+    let columns = content_field_int(content, "columns", 0)
+    let children = content_array_children(content, "children")
+    let thead_nodes: Vec<HtmlNode> = []
+    let tbody_nodes: Vec<HtmlNode> = []
+    let tfoot_nodes: Vec<HtmlNode> = []
+    let row_cells: Vec<library.Content> = []
+    let have_head = false
+    let have_foot = false
+
+    for child in children {
+        if child.elem == .TableHeader || child.elem == .TableFooter {
+            flush_rows(mut row_cells, columns, styles, mut thead_nodes, mut tbody_nodes, mut tfoot_nodes, mut cs)?
+            let is_head = child.elem == .TableHeader
+            let is_foot = child.elem == .TableFooter
+            if is_head { have_head = true }
+            if is_foot { have_foot = true }
+            let inner = content_array_children(child, "children")
+            let cells: Vec<library.Content> = []
+            for item in inner {
+                if item.elem == .TableCell || (item.elem != .TableHLine && item.elem != .TableVLine) {
+                    cells.push(item.clone())
+                }
+            }
+            flush_cells_into_tables(cells, columns, is_head, is_foot, styles, mut thead_nodes, mut tbody_nodes, mut tfoot_nodes, mut cs)?
+        } else if child.elem == .TableHLine || child.elem == .TableVLine {
+            // Lines are not represented in HTML tables.
+        } else {
+            row_cells.push(child.clone())
+            if columns > 0 && row_cells.len() == columns.to_u64() {
+                flush_rows(mut row_cells, columns, styles, mut thead_nodes, mut tbody_nodes, mut tfoot_nodes, mut cs)?
+            }
+        }
+    }
+    flush_rows(mut row_cells, columns, styles, mut thead_nodes, mut tbody_nodes, mut tfoot_nodes, mut cs)?
+
+    let table_children: Vec<HtmlNode> = []
+    if have_head && !thead_nodes.is_empty() {
+        table_children.push(.Element(HtmlElement.new("thead").with_children(thead_nodes.clone())))
+    }
+    if have_head || have_foot {
+        if !tbody_nodes.is_empty() {
+            table_children.push(.Element(HtmlElement.new("tbody").with_children(tbody_nodes.clone())))
+        }
+    } else {
+        for n in tbody_nodes {
+            table_children.push(n.clone())
+        }
+    }
+    if have_foot && !tfoot_nodes.is_empty() {
+        table_children.push(.Element(HtmlElement.new("tfoot").with_children(tfoot_nodes.clone())))
+    }
+    conv_push(mut c, .Element(HtmlElement.new("table").with_children(table_children)))
+    .Ok(())
+}
+
+priv fn flush_rows(mut row_cells: Vec<library.Content>, columns: i64, styles: library.Styles, mut thead: Vec<HtmlNode>, mut tbody: Vec<HtmlNode>, mut tfoot: Vec<HtmlNode>, mut cs: ConvState) -> Result<(), library.SourceError> {
+    if row_cells.is_empty() {
+        return .Ok(())
+    }
+    let cells = row_cells.clone()
+    row_cells.clear()
+    let col_count: u64 = if columns > 0 { columns.to_u64() } else { cells.len() }
+    if col_count == 0 {
+        return .Ok(())
+    }
+    let current: Vec<HtmlNode> = []
+    let i: u64 = 0
+    while i < cells.len() {
+        let cell = cells[i].clone()
+        let body = if cell.elem == .TableCell { content_field(cell.clone(), "body") } else { cell.clone() }
+        let children = convert_fragment(body, styles.clone(), .BlockFragment, .Normal, mut cs)?
+        let cel = HtmlElement.new("td").with_children(move children)
+        if cell.elem == .TableCell {
+            match cell.field("colspan") {
+                .Some(.Int(n)) => { if n > 1 { cel = cel.with_attr("colspan", "$n") } }
+                _ => {}
+            }
+            match cell.field("rowspan") {
+                .Some(.Int(n)) => { if n > 1 { cel = cel.with_attr("rowspan", "$n") } }
+                _ => {}
+            }
+        }
+        current.push(.Element(cel))
+        if (i + 1) % col_count == 0 {
+            let tr_nodes = current.clone()
+            current.clear()
+            tbody.push(.Element(HtmlElement.new("tr").with_children(tr_nodes)))
+        }
+        i += 1
+    }
+    if !current.is_empty() {
+        let tr_nodes = current.clone()
+        current.clear()
+        tbody.push(.Element(HtmlElement.new("tr").with_children(tr_nodes)))
+    }
+    .Ok(())
+}
+
+priv fn flush_cells_into_tables(cells: Vec<library.Content>, columns: i64, head_mode: bool, foot_mode: bool, styles: library.Styles, mut thead: Vec<HtmlNode>, mut tbody: Vec<HtmlNode>, mut tfoot: Vec<HtmlNode>, mut cs: ConvState) -> Result<(), library.SourceError> {
+    if cells.is_empty() {
+        return .Ok(())
+    }
+    let col_count: u64 = if columns > 0 { columns.to_u64() } else { cells.len() }
+    if col_count == 0 {
+        return .Ok(())
+    }
+    let current: Vec<HtmlNode> = []
+    let i: u64 = 0
+    while i < cells.len() {
+        let cell = cells[i].clone()
+        let tag = if head_mode { "th" } else { "td" }
+        let body = if cell.elem == .TableCell { content_field(cell.clone(), "body") } else { cell.clone() }
+        let children = convert_fragment(body, styles.clone(), .BlockFragment, .Normal, mut cs)?
+        let cel = HtmlElement.new(tag).with_children(move children)
+        if cell.elem == .TableCell {
+            match cell.field("colspan") {
+                .Some(.Int(n)) => { if n > 1 { cel = cel.with_attr("colspan", "$n") } }
+                _ => {}
+            }
+            match cell.field("rowspan") {
+                .Some(.Int(n)) => { if n > 1 { cel = cel.with_attr("rowspan", "$n") } }
+                _ => {}
+            }
+        }
+        current.push(.Element(cel))
+        if (i + 1) % col_count == 0 {
+            let tr_nodes = current.clone()
+            current.clear()
+            let tr: HtmlNode = .Element(HtmlElement.new("tr").with_children(tr_nodes.clone()))
+            if head_mode { thead.push(tr) }
+            else if foot_mode { tfoot.push(tr) }
+            else { tbody.push(tr) }
+        }
+        i += 1
+    }
+    if !current.is_empty() {
+        let tr_nodes = current.clone()
+        current.clear()
+        let tr: HtmlNode = .Element(HtmlElement.new("tr").with_children(tr_nodes))
+        if head_mode { thead.push(tr) }
+        else if foot_mode { tfoot.push(tr) }
+        else { tbody.push(tr) }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// DOM level helpers.
+// ---------------------------------------------------------------------------
+
+priv fn lone_element_index(nodes: Vec<HtmlNode>) -> Option<u64> {
+    let found: Option<u64> = .None
+    let count: u64 = 0
+    for i in 0..nodes.len() {
+        match nodes[i] {
+            .Tag(_) => {}
+            .Element(_) | .Frame(_) => {
+                count += 1
+                found = .Some(i)
+            }
+            _ => {
+                return .None
+            }
+        }
+    }
+    if count == 1 { found } else { .None }
+}
+
+priv fn make_inline_level(mut node: HtmlNode) {
+    let mode: Option<Display> = match node {
+        .Element(elem) => {
+            if elem.tag == "math" {
+                match elem.get_attr("display") {
+                    .Some(v) => {
+                        if v == "block" { .Some(.InlineMath) } else { .None }
+                    }
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+    set_display_node(mut node, mode)
+}
+
+priv fn make_block_level(mut node: HtmlNode) -> Result<(), i64> {
+    let default: Display = match node {
+        .Element(elem) => {
+            if elem.tag == "math" {
+                match elem.get_attr("display") {
+                    .Some(v) => {
+                        if v == "block" { .BlockMath } else { Display.default_for(elem.tag) ?? .Inline }
+                    }
+                    .None => Display.default_for(elem.tag) ?? .Inline
+                }
+            } else {
+                match Display.default_for(elem.tag) {
+                    .Some(d) => d
+                    .None => return promote_inline(mut node),
+                }
+            }
+        }
+        .Frame(_) => .Inline,
+        _ => return .Err(1)
+    }
+    if default == .None || default == .Block || default == .Table || default == .ListItem
+        || default == .Contents || default == .BlockMath {
+        set_display_node(mut node, .None)
+        return .Ok(())
+    }
+    if default == .Inline || default == .InlineBlock {
+        set_display_node(mut node, .Some(.Block))
+        return .Ok(())
+    }
+    if default == .InlineMath {
+        set_display_node(mut node, .Some(.BlockMath))
+        return .Ok(())
+    }
+    .Err(1)
+}
+
+priv fn promote_inline(mut node: HtmlNode) -> Result<(), i64> {
+    set_display_node(mut node, .Some(.Block))
+    .Ok(())
+}
+
+priv fn set_display_node(mut node: HtmlNode, display: Option<Display>) {
+    let updated: Option<HtmlNode> = match node {
+        .Element(elem) => {
+            match display {
+                .Some(d) => Option.Some(.Element(elem.clone().with_css("display", d.as_str())))
+                .None => Option.Some(.Element(elem.clone().without_css("display")))
+            }
+        }
+        _ => .None
+    }
+    match updated {
+        .Some(u) => { node = u }
+        .None => {}
+    }
+}
+
+priv fn last_char_nodes(nodes: Vec<HtmlNode>) -> Option<u32> {
+    let n = nodes.len()
+    for i in 0..n {
+        let idx = n - 1 - i
+        match nodes[idx].clone() {
+            .Text(s) => {
+                match last_non_ignorable_char(s) {
+                    .Some(cp) => return .Some(cp)
+                    .None => {}
+                }
+            }
+            .Element(e) => {
+                match last_char_nodes(e.children) {
+                    .Some(cp) => return .Some(cp)
+                    .None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn last_non_ignorable_char(s: str) -> Option<u32> {
+    let found: Option<u32> = .None
+    let idx: u64 = 0
+    while idx < s.len() {
+        let dec = std.text.decode_char(s, idx)
+        let cp: u32 = dec.c
+        if !unicode.is_default_ignorable(cp) {
+            found = .Some(cp)
+        }
+        idx += dec.len
+    }
+    found
+}
+
+priv fn is_opening_context(before: Option<u32>) -> bool {
+    match before {
+        .None => true
+        .Some(cp) => {
+            cp == 0x20u32 || cp == 0x09u32 || cp == 0x0Au32 || cp == 0x0Du32
+                || cp == 0x28u32 || cp == 0x5Bu32 || cp == 0x7Bu32
+                || cp == 0x2014u32 || cp == 0x2013u32 || cp == 0x2212u32
+        }
+    }
+}
+
+priv fn smart_quote(before: Option<u32>, double: bool, alternative: bool) -> str {
+    let open = if double { "\u{201C}" } else { "\u{2018}" }
+    let close = if double { "\u{201D}" } else { "\u{2019}" }
+    let _ = alternative
+    if is_opening_context(before) { open } else { close }
+}
+
+test "convert simple paragraph and escaping" {
+    let sp = syntax.Span.detached()
+    let p = library.Content.elem(.ParElem, [("body", .Content(library.Content.text("Hi & <x>"))),], sp)
+    let doc = convert_document(p).unwrap_or(HtmlDocument.new(.None, HtmlElement.new("html")))
+    let out = encode_html(doc, true).unwrap_or("")
+    assert out.contains("<p>Hi &amp; &lt;x></p>")
+    assert out.contains("<html lang=\"en\">")
+    assert out.contains("<meta charset=\"utf-8\">")
+}
+
+test "convert heading levels" {
+    let sp = syntax.Span.detached()
+    let h1 = library.Content.elem(.HeadingElem, [("level", .Int(1)), ("body", .Content(library.Content.text("One")))], sp)
+    let h6 = library.Content.elem(.HeadingElem, [("level", .Int(6)), ("body", .Content(library.Content.text("Six")))], sp)
+    let seq = library.Content.sequence([h1, h6])
+    let doc = convert_document(seq).unwrap_or(HtmlDocument.new(.None, HtmlElement.new("html")))
+    let out = encode_html(doc, true).unwrap_or("")
+    assert out.contains("<h2>One</h2>")
+    assert out.contains("<div role=\"heading\" aria-level=\"7\">Six</div>")
+}
