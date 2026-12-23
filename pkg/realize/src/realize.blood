@@ -1,0 +1,1387 @@
+namespace realize
+
+/// Defines what kind of realization we are performing.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum RealizationKind {
+    LayoutDocument
+    LayoutFragment
+    LayoutPar
+    HtmlDocument
+    HtmlFragment
+    Math
+}
+
+pub fn RealizationKind.is_document(k: RealizationKind) -> bool {
+    k == .LayoutDocument || k == .HtmlDocument
+}
+
+pub fn RealizationKind.is_fragment(k: RealizationKind) -> bool {
+    k == .LayoutFragment || k == .HtmlFragment
+}
+
+/// Whether a realized fragment is inline or block-level.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum FragmentKind {
+    Inline
+    Block
+}
+
+/// A realized element with its active style chain.
+pub struct Pair {
+    pub content: library.Content
+    pub styles: StyleChain
+}
+
+pub fn Pair.new(move content: library.Content, move styles: StyleChain) -> Pair {
+    Pair { content, styles }
+}
+
+/// Extracted document metadata, mirroring upstream `DocumentInfo`.
+pub struct DocumentInfo {
+    pub title: Option<str>
+    pub author: Vec<str>
+    pub description: Option<str>
+    pub keywords: Vec<str>
+    pub date: library.Value
+    pub locale_lang: Option<str>
+    pub locale_region: Option<str>
+    priv locale_set: bool
+}
+
+pub fn DocumentInfo.new() -> DocumentInfo {
+    DocumentInfo {
+        title: .None
+        author: []
+        description: .None
+        keywords: []
+        date: .Auto
+        locale_lang: .None
+        locale_region: .None
+        locale_set: false
+    }
+}
+
+pub fn DocumentInfo.populate(mut info: DocumentInfo, styles: StyleChain) {
+    if styles.has_prop(.DocumentElem, "title") {
+        match styles.resolve_prop(.DocumentElem, "title") {
+            .Some(.Content(c)) => info.title = .Some(plain_text(c))
+            .Some(.Str(s)) => info.title = .Some(s.clone())
+            .Some(.None) => info.title = .None
+            _ => {}
+        }
+    }
+    if styles.has_prop(.DocumentElem, "author") {
+        match styles.resolve_prop(.DocumentElem, "author") {
+            .Some(v) => info.author = one_or_multiple_strings(v)
+            .None => {}
+        }
+    }
+    if styles.has_prop(.DocumentElem, "description") {
+        match styles.resolve_prop(.DocumentElem, "description") {
+            .Some(.Content(c)) => info.description = .Some(plain_text(c))
+            .Some(.Str(s)) => info.description = .Some(s.clone())
+            .Some(.None) => info.description = .None
+            _ => {}
+        }
+    }
+    if styles.has_prop(.DocumentElem, "keywords") {
+        match styles.resolve_prop(.DocumentElem, "keywords") {
+            .Some(v) => info.keywords = one_or_multiple_strings(v)
+            .None => {}
+        }
+    }
+    if styles.has_prop(.DocumentElem, "date") {
+        match styles.resolve_prop(.DocumentElem, "date") {
+            .Some(v) => info.date = v
+            .None => {}
+        }
+    }
+}
+
+pub fn DocumentInfo.populate_locale(mut info: DocumentInfo, styles: StyleChain) {
+    if info.locale_set {
+        return
+    }
+    let lang: Option<str> = .None
+    let region_val: Option<str> = .None
+    if styles.has_prop(.TextElem, "lang") {
+        match styles.resolve_prop(.TextElem, "lang") {
+            .Some(.Str(s)) => lang = .Some(s.clone())
+            _ => {}
+        }
+    }
+    if styles.has_prop(.TextElem, "region") {
+        match styles.resolve_prop(.TextElem, "region") {
+            .Some(.Str(s)) => region_val = .Some(s.clone())
+            _ => {}
+        }
+    }
+    match lang {
+        .Some(_) => info.locale_set = true
+        .None => match region_val {
+            .Some(_) => info.locale_set = true
+            .None => {}
+        }
+    }
+    info.locale_lang = lang
+    info.locale_region = region_val
+}
+
+priv fn one_or_multiple_strings(v: library.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match v {
+        .Str(s) => out.push(s.clone())
+        .Array(items) => {
+            for item in items {
+                match item {
+                    .Str(s) => out.push(s.clone())
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Complete realization result including metadata and fragment kind.
+pub struct RealizeOutput {
+    pub pairs: Vec<Pair>
+    pub info: DocumentInfo
+    pub fragment_kind: FragmentKind
+    pub warnings: Vec<library.SourceDiagnostic>
+}
+
+/// Realize content into a flat list of well-known, styled items.
+pub fn realize_content(kind: RealizationKind, content: library.Content, styles: StyleChain) -> Result<Vec<Pair>, library.SourceError> {
+    match realize_with_info(kind, content, styles) {
+        .Ok(out) => .Ok(out.pairs)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Realize content and also return extracted document info.
+pub fn realize_with_info(kind: RealizationKind, content: library.Content, styles: StyleChain) -> Result<RealizeOutput, library.SourceError> {
+    let rules = rules_for(kind)
+    let s = State {
+        kind
+        rules
+        sink: []
+        groupings: []
+        outside: kind.is_document()
+        may_attach: false
+        saw_parbreak: false
+        fragment_kind: .Block
+        info: DocumentInfo.new()
+        warnings: []
+        show_depth: 0
+    }
+    visit(mut s, content, styles)?
+    finish(mut s)?
+    let pairs = std.mem.replace(mut s.sink, [])
+    let info = std.mem.replace(mut s.info, DocumentInfo.new())
+    let warnings = std.mem.replace(mut s.warnings, [])
+    .Ok(RealizeOutput { pairs, info, fragment_kind: s.fragment_kind, warnings })
+}
+
+/// Hook for applying a user show-rule closure during realization.
+///
+/// Realization itself does not contain the evaluator, so this default hook
+/// passes the content through unchanged.
+pub fn apply_show_func(func: library.Func, content: library.Content, styles: StyleChain) -> Result<library.Content, library.SourceError> {
+    let _ = func
+    let _ = styles
+    .Ok(content.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Grouping rules.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum RuleId {
+    Textual
+    Par
+    Cites
+    List
+    Enum
+    Terms
+}
+
+@derive(Copy, Eq)
+pub enum GroupingEffect {
+    Trigger
+    Inner
+    Neutral
+    Interrupt
+}
+
+@derive(Copy)
+pub struct Grouping {
+    pub start: u64
+    pub interrupted: bool
+    pub contains_neutral: bool
+    pub rule: RuleId
+}
+
+priv fn rules_for(kind: RealizationKind) -> Vec<RuleId> {
+    match kind {
+        .LayoutPar => [.Textual, .Cites, .List, .Enum, .Terms]
+        .Math => [.Cites, .List, .Enum, .Terms]
+        _ => [.Textual, .Par, .Cites, .List, .Enum, .Terms]
+    }
+}
+
+priv fn rule_priority(rule: RuleId) -> u8 {
+    match rule {
+        .Textual => 3
+        .Cites | .List | .Enum | .Terms => 2
+        .Par => 1
+    }
+}
+
+priv fn rule_tags(rule: RuleId) -> bool {
+    match rule {
+        .Textual | .Par => true
+        _ => false
+    }
+}
+
+priv fn rule_interrupts(rule: RuleId, elem: library.ElemId) -> bool {
+    match rule {
+        .Textual => true
+        .Par => elem == .ParElem || elem == .AlignElem
+        .Cites => elem == .CiteGroup || elem == .ParElem || elem == .AlignElem
+        .List => elem == .ListElem || elem == .AlignElem
+        .Enum => elem == .EnumElem || elem == .AlignElem
+        .Terms => elem == .TermsElem || elem == .AlignElem
+    }
+}
+
+priv fn item_elem_for(rule: RuleId) -> library.ElemId {
+    match rule {
+        .List => .ListItem
+        .Enum => .EnumItem
+        .Terms => .TermItem
+        _ => .ListItem
+    }
+}
+
+priv fn list_elem_for(rule: RuleId) -> library.ElemId {
+    match rule {
+        .List => .ListElem
+        .Enum => .EnumElem
+        .Terms => .TermsElem
+        _ => .ListElem
+    }
+}
+
+priv fn grouping_effect(rule: RuleId, content: library.Content) -> GroupingEffect {
+    match rule {
+        .Textual => {
+            if content.elem == .TextElem || content.elem == .LinebreakElem || content.elem == .SmartQuoteElem {
+                .Trigger
+            } else if content.elem == .SpaceElem {
+                .Inner
+            } else {
+                .Interrupt
+            }
+        }
+        .Par => {
+            if content.elem == .TextElem
+                || content.elem == .HElem
+                || content.elem == .LinebreakElem
+                || content.elem == .SmartQuoteElem
+                || content.elem == .InlineElem
+                || content.elem == .BoxElem
+            {
+                .Trigger
+            } else if content.elem == .SpaceElem {
+                .Inner
+            } else if content.elem == .HtmlElem {
+                if should_group_into_pars(content) { .Trigger } else { .Neutral }
+            } else {
+                .Interrupt
+            }
+        }
+        .Cites => {
+            if content.elem == .CiteElem {
+                .Trigger
+            } else if content.elem == .SpaceElem {
+                .Inner
+            } else {
+                .Interrupt
+            }
+        }
+        .List | .Enum | .Terms => {
+            let item_elem = item_elem_for(rule)
+            if content.elem == item_elem {
+                .Trigger
+            } else if content.elem == .SpaceElem || content.elem == .ParbreakElem {
+                .Inner
+            } else {
+                .Interrupt
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// State.
+// ---------------------------------------------------------------------------
+
+struct State {
+    kind: RealizationKind
+    rules: Vec<RuleId>
+    sink: Vec<Pair>
+    groupings: Vec<Grouping>
+    outside: bool
+    may_attach: bool
+    saw_parbreak: bool
+    fragment_kind: FragmentKind
+    info: DocumentInfo
+    warnings: Vec<library.SourceDiagnostic>
+    show_depth: u64
+}
+
+pub fn is_prepared(c: library.Content) -> bool {
+    c.guarded.contains(0)
+}
+
+pub fn guard_content(move c: library.Content, index: u64) -> library.Content {
+    let out = c
+    if !out.guarded.contains(index) {
+        out.guarded.push(index)
+    }
+    out
+}
+
+priv fn mark_prepared(move c: library.Content) -> library.Content {
+    guard_content(move c, 0)
+}
+
+priv fn max_group_error() -> library.SourceError {
+    library.SourceError.single(library.err_at(syntax.Span.detached(), "maximum grouping depth exceeded"))
+}
+
+// ---------------------------------------------------------------------------
+// Visitation.
+// ---------------------------------------------------------------------------
+
+priv fn visit(mut s: State, content: library.Content, styles: StyleChain) -> Result<(), library.SourceError> {
+    if content.elem == .TagElem {
+        s.sink.push(Pair { content: content.clone(), styles: styles.clone() })
+        return .Ok(())
+    }
+
+    if visit_kind_rules(mut s, content, styles.clone())? {
+        return .Ok(())
+    }
+
+    if visit_show_rules(mut s, content, styles.clone())? {
+        return .Ok(())
+    }
+
+    if content.elem == .SequenceElem {
+        match content.to_sequence_children() {
+            .Some(items) => {
+                for item in items {
+                    match item {
+                        .Content(child) => visit(mut s, child, styles.clone())?,
+                        _ => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+        return .Ok(())
+    }
+
+    if content.elem == .StyledElem {
+        let child = match content.field("child") {
+            .Some(.Content(c)) => c
+            _ => library.Content.empty()
+        }
+        let local = match content.field("styles") {
+            .Some(.Styles(st)) => st
+            _ => library.Styles.new()
+        }
+        return visit_styled(mut s, child, local, styles)
+    }
+
+    if visit_grouping_rules(mut s, content, styles.clone())? {
+        return .Ok(())
+    }
+
+    if visit_filter_rules(mut s, content, styles.clone())? {
+        return .Ok(())
+    }
+
+    s.sink.push(Pair { content: content.clone(), styles: styles.clone() })
+    .Ok(())
+}
+
+priv fn visit_kind_rules(mut s: State, content: library.Content, styles: StyleChain) -> Result<bool, library.SourceError> {
+    if s.kind == .Math {
+        if content.elem == .EquationElem {
+            match content.field("body") {
+                .Some(.Content(body)) => visit(mut s, body, styles)?,
+                _ => {}
+            }
+            return .Ok(true)
+        }
+        return .Ok(false)
+    }
+
+    if is_mathy_elem(content.elem) && content.elem != .EquationElem {
+        let eq = library.Content.elem(.EquationElem, [("body", .Content(content.clone()))], content.span)
+        visit(mut s, eq, styles)?
+        return .Ok(true)
+    }
+
+    if content.elem == .SymbolElem {
+        let txt = match content.field("text") {
+            .Some(.Str(t)) => t
+            _ => ""
+        }
+        let text = library.Content.elem(.TextElem, [("text", .Str(txt))], content.span)
+        match content.label {
+            .Some(label) => text = text.labelled(label.clone()),
+            .None => {}
+        }
+        visit(mut s, text, styles)?
+        return .Ok(true)
+    }
+
+    .Ok(false)
+}
+
+priv fn verdict(s: State, content: library.Content, styles: StyleChain) -> Option<Verdict> {
+    let prepared = is_prepared(content)
+    let map = library.Styles.new()
+    let step: Option<ShowStep> = .None
+
+    let recipes_list = styles.recipes()
+    let depth = recipes_list.len()
+
+    let r: u64 = 0
+    while r < recipes_list.len() {
+        let recipe = recipes_list[r].clone()
+        let matches = false
+        match recipe.selector.clone() {
+            .Some(sel) => matches = selector_matches(sel, content, styles.clone()),
+            .None => {}
+        }
+        if !matches {
+            r += 1
+            continue
+        }
+
+        let is_style = match recipe.transform {
+            .Style(_) => true
+            _ => false
+        }
+        if is_style {
+            if !prepared {
+                match recipe.transform.clone() {
+                    .Style(tf) => map.apply(tf),
+                    _ => {}
+                }
+            }
+            r += 1
+            continue
+        }
+
+        if step is .Some(_) {
+            r += 1
+            continue
+        }
+
+        let index = depth - r
+        if content.guarded.contains(index) {
+            r += 1
+            continue
+        }
+
+        step = .Some(ShowStep.Recipe(recipe.clone(), index))
+        if prepared {
+            break
+        }
+        r += 1
+    }
+
+    if step is .None && map.is_empty() && (prepared || {
+        content.label is .None
+            && content.location is .None
+            && !needs_prepare(content.elem)
+            && !is_synthesize_elem(content.elem)
+    }) {
+        return .None
+    }
+
+    .Some(Verdict { prepared, map, step })
+}
+
+priv struct Verdict {
+    prepared: bool
+    map: library.Styles
+    step: Option<ShowStep>
+}
+
+priv enum ShowStep {
+    Recipe(library.Recipe, u64)
+}
+
+priv fn visit_show_rules(mut s: State, content: library.Content, styles: StyleChain) -> Result<bool, library.SourceError> {
+    let maybe_verdict = verdict(s, content.clone(), styles.clone())
+    let v = match maybe_verdict {
+        .Some(verdict) => verdict,
+        .None => return .Ok(false)
+    }
+
+    let map = v.map
+    let output = content.clone()
+
+    if !v.prepared {
+        output = prepare(output, map.clone(), styles.clone())
+    }
+
+    match v.step {
+        .Some(.Recipe(recipe, guard)) => {
+            let chained = styles.chain(map.clone())
+            let result = apply_recipe(recipe.clone(), output.clone(), chained)?
+            if result.span.is_detached() {
+                result = result.spanned(recipe.span)
+            }
+            result = guard_content(move result, guard)
+            output = result
+        }
+        .None => {}
+    }
+
+    let prev_outside = s.outside
+    let keep_outside = s.outside
+    if content.elem != .ContextElem {
+        keep_outside = false
+    }
+    s.outside = keep_outside
+
+    s.show_depth += 1
+    if s.show_depth > 512 {
+        return .Err(library.SourceError.single(library.err_at(content.span, "maximum show rule depth exceeded")))
+    }
+    let res = visit_styled(mut s, output, map, styles)
+    s.outside = prev_outside
+    s.show_depth -= 1
+    res?
+
+    .Ok(true)
+}
+
+priv fn apply_recipe(
+    recipe: library.Recipe,
+    content: library.Content,
+    chained: StyleChain,
+) -> Result<library.Content, library.SourceError> {
+    match recipe.transform.clone() {
+        .Content(c) => .Ok(c)
+        .Style(styles) => .Ok(styled_with_map(content, styles))
+        .Func(func) => apply_show_func(func, content, chained)
+    }
+}
+
+priv fn prepare(move content: library.Content, map: library.Styles, styles: StyleChain) -> library.Content {
+    let out = content
+    let full = styles.chain(map)
+    let descs = library.elem_fields(out.elem)
+    for fd in descs {
+        if fd.internal || fd.external || fd.ghost {
+            continue
+        }
+        if !out.has(fd.name) {
+            match full.resolve_prop(out.elem, fd.name) {
+                .Some(val) => out.set_field(fd.name.clone(), val),
+                .None => {}
+            }
+        }
+    }
+    mark_prepared(move out)
+}
+
+priv fn styles_has_prop(styles: library.Styles, elem: library.ElemId, field: str) -> bool {
+    for i in 0..styles.items.len() {
+        match styles.items[i] {
+            .Property { elem: e, field: f, .. } => {
+                if e == elem && f == field {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn visit_styled(mut s: State, content: library.Content, local: library.Styles, outer: StyleChain) -> Result<(), library.SourceError> {
+    if local.is_empty() {
+        return visit(mut s, content, outer)
+    }
+
+    let full = outer.chain(local.clone())
+    let pagebreak = false
+    let populated_document_info = false
+    let populated_format_options = false
+
+    for i in 0..local.items.len() {
+        let style = local.items[i].clone()
+        let elem_opt = style_element(style.clone())
+        let .Some(elem) = elem_opt else { continue }
+        let sp = style_span(style.clone())
+        if elem == .DocumentElem {
+            if s.kind.is_document() {
+                if !populated_document_info {
+                    s.info.populate(full.clone())
+                    populated_document_info = true
+                }
+            } else {
+                return .Err(library.SourceError.single(library.err_at(sp, "document set rules are not allowed inside of containers")))
+            }
+            if styles_has_prop(local, .DocumentElem, "format") {
+                return .Err(library.SourceError.single(library.err_at(sp, "setting the document format is only supported in the bundle target")))
+            }
+        } else if elem == .TextElem {
+            if s.kind.is_document() {
+                s.info.populate_locale(full.clone())
+            }
+        } else if elem == .PageElem {
+            if s.kind.is_document() {
+                let is_html = match outer.resolve_prop(.TargetElem, "target") {
+                    .Some(.Str(t)) => t == "html",
+                    _ => false
+                }
+                if is_html {
+                    s.warnings.push(library.warn_at(sp, "page set rule was ignored during HTML export"))
+                } else {
+                    pagebreak = true
+                    s.outside = true
+                }
+            } else {
+                return .Err(library.SourceError.single(library.err_at(sp, "page configuration is not allowed inside of containers")))
+            }
+        } else if is_format_elem(elem) {
+            if s.kind.is_document() {
+                if !populated_format_options {
+                    populated_format_options = true
+                }
+            } else {
+                return .Err(library.SourceError.single(library.err_at(sp, "format set rules are not allowed inside of containers")))
+            }
+        }
+    }
+
+    if pagebreak {
+        let last_idx = s_last_page_style(local)
+        let relevant_items: Vec<library.Style> = []
+        match last_idx {
+            .Some(li) => {
+                for i in 0..=li {
+                    relevant_items.push(local.items[i].clone())
+                }
+            }
+            .None => {}
+        }
+        let relevant = library.Styles { items: relevant_items }
+        let weak = library.Content.elem(.PagebreakElem, [("weak", .Bool(true))], syntax.Span.detached())
+        visit(mut s, weak, outer.chain(relevant))?
+    }
+
+    finish_interrupted(mut s, local.clone())?
+    visit(mut s, content, outer.chain(local.clone()))?
+    finish_interrupted(mut s, local.clone())?
+
+    if pagebreak {
+        let boundary = library.Content.elem(.PagebreakElem, [("weak", .Bool(true))], syntax.Span.detached())
+        visit(mut s, boundary, outer)?
+    }
+
+    .Ok(())
+}
+
+priv fn s_last_page_style(local: library.Styles) -> Option<u64> {
+    let last: Option<u64> = .None
+    for i in 0..local.items.len() {
+        match style_element(local.items[i].clone()) {
+            .Some(e) => {
+                if e == .PageElem {
+                    last = .Some(i)
+                }
+            }
+            .None => {}
+        }
+    }
+    last
+}
+
+priv fn finish_interrupted(mut s: State, local: library.Styles) -> Result<(), library.SourceError> {
+    let last: Option<library.ElemId> = .None
+    for i in 0..local.items.len() {
+        let maybe_elem = style_element(local.items[i].clone())
+        let .Some(elem) = maybe_elem else { continue }
+        let same = false
+        match last {
+            .Some(prev) => if prev == elem { same = true },
+            .None => {}
+        }
+        if same {
+            continue
+        }
+        let work: u64 = 0
+        while true {
+            let any = false
+            for g in s.groupings {
+                if rule_interrupts(g.rule, elem) {
+                    any = true
+                    break
+                }
+            }
+            if !any {
+                break
+            }
+            if is_fully_inline_or_neutral(s) {
+                if s.groupings.len() > 0 {
+                    s.groupings[0].interrupted = true
+                }
+                break
+            }
+            finish_innermost_grouping(mut s)?
+            work += 1
+            if work > 512 {
+                return .Err(max_group_error())
+            }
+        }
+        last = .Some(elem)
+    }
+    .Ok(())
+}
+
+priv fn visit_grouping_rules(mut s: State, content: library.Content, styles: StyleChain) -> Result<bool, library.SourceError> {
+    let matching: Option<RuleId> = .None
+    for rule in s.rules {
+        if grouping_effect(rule, content) == .Trigger {
+            matching = .Some(rule)
+            break
+        }
+    }
+
+    let i: u64 = 0
+    while !s.groupings.is_empty() {
+        let last_idx = s.groupings.len() - 1
+        let active_rule = s.groupings[last_idx].rule
+        let active_interrupted = s.groupings[last_idx].interrupted
+
+        let higher = false
+        match matching {
+            .Some(m) => {
+                if rule_priority(m) > rule_priority(active_rule) {
+                    higher = true
+                }
+            }
+            .None => {}
+        }
+        if higher {
+            break
+        }
+
+        let effect = grouping_effect(active_rule, content)
+        if !active_interrupted && effect != .Interrupt {
+            if effect == .Neutral {
+                s.groupings[last_idx].contains_neutral = true
+            }
+            s.sink.push(Pair { content: content.clone(), styles: styles.clone() })
+            return .Ok(true)
+        }
+
+        finish_innermost_grouping(mut s)?
+        i += 1
+        if i > 512 {
+            return .Err(library.SourceError.single(library.err_at(content.span, "maximum grouping depth exceeded")))
+        }
+    }
+
+    match matching {
+        .Some(rule) => {
+            let start = s.sink.len()
+            s.groupings.push(Grouping { start, rule, interrupted: false, contains_neutral: false })
+            s.sink.push(Pair { content: content.clone(), styles: styles.clone() })
+            .Ok(true)
+        }
+        .None => .Ok(false)
+    }
+}
+
+priv fn visit_filter_rules(mut s: State, content: library.Content, styles: StyleChain) -> Result<bool, library.SourceError> {
+    if s.kind == .LayoutPar || s.kind == .Math {
+        return .Ok(false)
+    }
+
+    if content.elem == .SpaceElem {
+        return .Ok(true)
+    }
+    if content.elem == .ParbreakElem {
+        s.may_attach = false
+        s.saw_parbreak = true
+        return .Ok(true)
+    }
+    if !s.may_attach && content.elem == .VElem {
+        let attach = false
+        match content.field("attach") {
+            .Some(.Bool(true)) => attach = true
+            _ => {}
+        }
+        if !attach {
+            match styles.resolve_prop(.VElem, "attach") {
+                .Some(.Bool(true)) => attach = true
+                _ => {}
+            }
+        }
+        if attach {
+            return .Ok(true)
+        }
+    }
+
+    s.may_attach = content.elem == .ParElem
+    .Ok(false)
+}
+
+priv fn finish(mut s: State) -> Result<(), library.SourceError> {
+    let i: u64 = 0
+    while !s.groupings.is_empty() {
+        if is_fully_inline_or_neutral(s) {
+            if s.kind.is_fragment() {
+                s.fragment_kind = .Inline
+            }
+            let nl = s.groupings.len() - 1
+            s.groupings.truncate(nl)
+            collapse_spaces(mut s.sink, 0)
+            break
+        }
+        finish_innermost_grouping(mut s)?
+        i += 1
+        if i > 512 {
+            return .Err(max_group_error())
+        }
+    }
+
+    if s.kind == .LayoutPar || s.kind == .Math {
+        collapse_spaces(mut s.sink, 0)
+    }
+
+    .Ok(())
+}
+
+priv fn is_fully_inline_or_neutral(s: State) -> bool {
+    if !s.kind.is_fragment() {
+        return false
+    }
+    if s.saw_parbreak {
+        return false
+    }
+    if s.groupings.len() != 1 {
+        return false
+    }
+    if s.groupings[0].rule != .Par {
+        return false
+    }
+    let start = s.groupings[0].start
+    let i = 0
+    while i < start {
+        let c = s.sink[i].content.clone()
+        if c.elem != .TagElem && grouping_effect(.Par, c) != .Neutral {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn in_non_par_grouping(s: State) -> bool {
+    if s.groupings.is_empty() {
+        return false
+    }
+    let g = s.groupings[s.groupings.len() - 1]
+    g.rule != .Par || g.interrupted
+}
+
+priv fn rules_contains(rules: Vec<RuleId>, rule: RuleId) -> bool {
+    for r in rules {
+        if r == rule {
+            return true
+        }
+    }
+    false
+}
+
+priv fn slice_from(sink: Vec<Pair>, start: u64) -> Vec<Pair> {
+    let out: Vec<Pair> = Vec.with_capacity(sink.len() - start)
+    for i in start..sink.len() {
+        out.push(sink[i].clone())
+    }
+    out
+}
+
+priv fn finish_innermost_grouping(mut s: State) -> Result<(), library.SourceError> {
+    let gi = s.groupings.len() - 1
+    let g = s.groupings[gi].clone()
+    s.groupings.truncate(gi)
+
+    if g.contains_neutral {
+        let elems = slice_from(s.sink.clone(), g.start)
+        s.sink.truncate(g.start)
+        let i = 0
+        while i < elems.len() {
+            let is_neutral = grouping_effect(g.rule, elems[i].content.clone()) == .Neutral
+            let j = i + 1
+            while j < elems.len() {
+                let j_neutral = grouping_effect(g.rule, elems[j].content.clone()) == .Neutral
+                if j_neutral != is_neutral {
+                    break
+                }
+                j += 1
+            }
+            if is_neutral {
+                for k in i..j {
+                    visit(mut s, elems[k].content.clone(), elems[k].styles.clone())?
+                }
+            } else {
+                let split = i
+                while split < j {
+                    if grouping_effect(g.rule, elems[split].content.clone()) == .Trigger {
+                        break
+                    }
+                    split += 1
+                }
+                for k in i..split {
+                    visit(mut s, elems[k].content.clone(), elems[k].styles.clone())?
+                }
+                if split < j {
+                    let start2 = s.sink.len()
+                    for k in split..j {
+                        s.sink.push(elems[k].clone())
+                    }
+                    finish_grouping(mut s, g.rule, start2)?
+                }
+            }
+            i = j
+        }
+        .Ok(())
+    } else {
+        finish_grouping(mut s, g.rule, g.start)
+    }
+}
+
+priv fn finish_grouping(mut s: State, rule: RuleId, start: u64) -> Result<(), library.SourceError> {
+    let len = s.sink.len() - start
+    let trimmed_len = len
+    while trimmed_len > 0 {
+        let idx = start + trimmed_len - 1
+        if grouping_effect(rule, s.sink[idx].content.clone()) == .Trigger {
+            break
+        }
+        trimmed_len -= 1
+    }
+    let end = start + trimmed_len
+
+    if rule_tags(rule) {
+        if rule == .Par {
+            let new_sink: Vec<Pair> = []
+            for i in 0..end {
+                new_sink.push(s.sink[i].clone())
+            }
+            for i in end..s.sink.len() {
+                if s.sink[i].content.elem != .SpaceElem {
+                    new_sink.push(s.sink[i].clone())
+                }
+            }
+            let _ = std.mem.replace(mut s.sink, new_sink)
+        }
+    }
+
+    let tail: Vec<Pair> = []
+    for i in end..s.sink.len() {
+        tail.push(s.sink[i].clone())
+    }
+    s.sink.truncate(end)
+
+    let tags: Vec<Pair> = []
+    if !rule_tags(rule) {
+        let new_sink: Vec<Pair> = []
+        for i in 0..start {
+            new_sink.push(s.sink[i].clone())
+        }
+        for i in start..end {
+            let p = s.sink[i].clone()
+            if p.content.elem == .TagElem {
+                tags.push(p)
+            } else {
+                new_sink.push(p)
+            }
+        }
+        let _ = std.mem.replace(mut s.sink, new_sink)
+    }
+
+    finish_grouping_rule(mut s, rule, start)?
+
+    for p in tags {
+        visit(mut s, p.content, p.styles)?
+    }
+    for p in tail {
+        visit(mut s, p.content, p.styles)?
+    }
+    .Ok(())
+}
+
+priv fn finish_grouping_rule(mut s: State, rule: RuleId, start: u64) -> Result<(), library.SourceError> {
+    match rule {
+        .Textual => finish_textual(mut s, start)
+        .Par => finish_par(mut s, start)
+        .Cites => finish_cites(mut s, start)
+        .List => finish_list_like(mut s, start, .List)
+        .Enum => finish_list_like(mut s, start, .Enum)
+        .Terms => finish_list_like(mut s, start, .Terms)
+    }
+}
+
+priv fn finish_textual(mut s: State, start_in: u64) -> Result<(), library.SourceError> {
+    let start = start_in
+    if in_non_par_grouping(s) {
+        let elems = slice_from(s.sink.clone(), start)
+        s.sink.truncate(start)
+        let work: u64 = 0
+        while in_non_par_grouping(s) {
+            finish_innermost_grouping(mut s)?
+            work += 1
+            if work > 512 {
+                return .Err(max_group_error())
+            }
+        }
+        start = s.sink.len()
+        for p in move elems {
+            s.sink.push(move p)
+        }
+    }
+
+    if s.groupings.is_empty() && rules_contains(s.rules.clone(), .Par) {
+        s.groupings.push(Grouping {
+            start
+            rule: .Par
+            interrupted: false
+            contains_neutral: false
+        })
+    }
+    .Ok(())
+}
+
+priv fn select_span(elems: Vec<Pair>) -> syntax.Span {
+    for p in elems {
+        if !p.content.span.is_detached() {
+            return p.content.span
+        }
+    }
+    syntax.Span.detached()
+}
+
+priv fn styled_with_map(content: library.Content, styles: library.Styles) -> library.Content {
+    if styles.is_empty() {
+        return content.clone()
+    }
+    library.Content.styled(content.clone(), styles.clone())
+}
+
+priv fn finish_par(mut s: State, start: u64) -> Result<(), library.SourceError> {
+    collapse_spaces(mut s.sink, start)
+    let elems = slice_from(s.sink.clone(), start)
+    let span = select_span(elems.clone())
+    let packed = repack(elems)
+    let body = packed.0
+    let trunk = packed.1
+    s.sink.truncate(start)
+    let elem = library.Content.elem(.ParElem, [("body", .Content(body))], span)
+    visit(mut s, elem, trunk)
+}
+
+priv fn finish_cites(mut s: State, start: u64) -> Result<(), library.SourceError> {
+    let elems = slice_from(s.sink.clone(), start)
+    let span = select_span(elems.clone())
+    let trunk = elems[0].styles.clone()
+    let children: Vec<library.Value> = []
+    for p in elems {
+        children.push(.Content(p.content.clone()))
+    }
+    s.sink.truncate(start)
+    let elem = library.Content.elem(.CiteGroup, [("children", .Array(children))], span)
+    visit(mut s, elem, trunk)
+}
+
+priv fn finish_list_like(mut s: State, start: u64, rule: RuleId) -> Result<(), library.SourceError> {
+    let elems = slice_from(s.sink.clone(), start)
+    let span = select_span(elems.clone())
+    let item_elem = item_elem_for(rule)
+    let tight = true
+    for p in elems.clone() {
+        if p.content.elem == .ParbreakElem {
+            tight = false
+        }
+    }
+    let chains: Vec<StyleChain> = []
+    for p in elems.clone() {
+        if p.content.elem == item_elem {
+            chains.push(p.styles.clone())
+        }
+    }
+    let trunk = match trunk(chains) {
+        .Some(t) => t,
+        .None => StyleChain.default_chain()
+    }
+    let depth = trunk.links.len()
+    let children: Vec<library.Value> = []
+    for p in elems {
+        if p.content.elem == item_elem {
+            let local = p.styles.suffix(depth)
+            let styled_item = style_list_item(p.content.clone(), rule, local)
+            children.push(.Content(styled_item))
+        }
+    }
+    s.sink.truncate(start)
+    let out_elem = list_elem_for(rule)
+    let elem = library.Content.elem(out_elem, [("tight", .Bool(tight)), ("children", .Array(children))], span)
+    visit(mut s, elem, trunk)
+}
+
+priv fn style_list_item(item: library.Content, rule: RuleId, local: library.Styles) -> library.Content {
+    if local.is_empty() {
+        return item.clone()
+    }
+    let out = item.clone()
+    if rule == .Terms {
+        match out.field("term") {
+            .Some(.Content(term)) => out.set_field("term", .Content(styled_with_map(term, local.clone()))),
+            _ => {}
+        }
+        match out.field("description") {
+            .Some(.Content(desc)) => out.set_field("description", .Content(styled_with_map(desc, local))),
+            _ => {}
+        }
+    } else {
+        match out.field("body") {
+            .Some(.Content(body)) => out.set_field("body", .Content(styled_with_map(body, local))),
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn repack(elems: Vec<Pair>) -> (library.Content, StyleChain) {
+    let trunk_opt = trunk_from_pairs(elems.view_of())
+    let trunk_chain = match trunk_opt {
+        .Some(t) => t,
+        .None => StyleChain.default_chain()
+    }
+    let depth = trunk_chain.links.len()
+    let seq: Vec<library.Content> = []
+    let i = 0
+    while i < elems.len() {
+        let chain = elems[i].styles.clone()
+        let j = i + 1
+        while j < elems.len() && chain_eq(chain.clone(), elems[j].styles) {
+            j += 1
+        }
+        let suffix = chain.suffix(depth)
+        if suffix.is_empty() {
+            for k in i..j {
+                seq.push(elems[k].content.clone())
+            }
+        } else if j == i + 1 {
+            seq.push(styled_with_map(elems[i].content.clone(), suffix))
+        } else {
+            let children: Vec<library.Content> = []
+            for k in i..j {
+                children.push(elems[k].content.clone())
+            }
+            seq.push(styled_with_map(library.Content.sequence(move children), suffix))
+        }
+        i = j
+    }
+    (library.Content.sequence(move seq), trunk_chain)
+}
+
+// ---------------------------------------------------------------------------
+// Selectors and metadata helpers.
+// ---------------------------------------------------------------------------
+
+pub fn selector_matches(sel: library.Selector, content: library.Content, styles: StyleChain) -> bool {
+    match sel {
+        .Elem { elem, fields } => {
+            if content.elem != elem {
+                return false
+            }
+            for pair in fields {
+                let name = pair.0.clone()
+                let expected = pair.1.clone()
+                if name == "label" {
+                    let actual: Option<library.Value> = match content.label {
+                        .Some(l) => .Some(.Label(library.Label.new(l.clone()))),
+                        .None => .None
+                    }
+                    if !opt_val_eq(actual, expected) {
+                        return false
+                    }
+                } else {
+                    let actual: Option<library.Value> = match content.field(name.clone()) {
+                        .Some(v) => .Some(v),
+                        .None => styles.resolve_prop(elem, name.clone())
+                    }
+                    if !opt_val_eq(actual, expected) {
+                        return false
+                    }
+                }
+            }
+            true
+        }
+        .Location(loc) => match content.location {
+            .Some(l) => l == loc,
+            .None => false
+        }
+        .Label(name) => match content.label {
+            .Some(l) => l == name,
+            .None => false
+        }
+        .Regex(_) => false
+        .Can(_) => false
+        .Or(sels) => {
+            for s in sels {
+                if selector_matches(s, content.clone(), styles.clone()) {
+                    return true
+                }
+            }
+            false
+        }
+        .And(sels) => {
+            for s in sels {
+                if !selector_matches(s, content.clone(), styles.clone()) {
+                    return false
+                }
+            }
+            true
+        }
+        .Before { .. } => false
+        .After { .. } => false
+        .Within { .. } => false
+    }
+}
+
+priv fn opt_val_eq(actual: Option<library.Value>, expected: library.Value) -> bool {
+    match actual {
+        .Some(a) => library.Value.eq_val(a, expected),
+        .None => match expected {
+            .None => true
+            _ => false
+        }
+    }
+}
+
+pub fn plain_text(c: library.Content) -> str {
+    let out = std.text.Builder.new()
+    plain_text_into(c, mut out)
+    out.finish()
+}
+
+priv fn plain_text_into(c: library.Content, mut out: std.text.Builder) {
+    match c.elem {
+        .TextElem | .SymbolElem => {
+            match c.field("text") {
+                .Some(.Str(s)) => out.push_str(s),
+                _ => {}
+            }
+        }
+        .SpaceElem => out.push_byte(' ')
+        .LinebreakElem | .ParbreakElem => out.push_byte('\n')
+        .SequenceElem => {
+            match c.to_sequence_children() {
+                .Some(items) => {
+                    for item in items {
+                        match item {
+                            .Content(ch) => plain_text_into(ch, mut out),
+                            _ => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        .StyledElem => {
+            match c.field("child") {
+                .Some(.Content(ch)) => plain_text_into(ch, mut out),
+                _ => {}
+            }
+        }
+        _ => {
+            for pair in c.fields {
+                match pair.1 {
+                    .Content(ch) => plain_text_into(ch, mut out),
+                    .Array(items) => {
+                        for item in items {
+                            match item {
+                                .Content(ch) => plain_text_into(ch, mut out),
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+priv fn is_format_elem(elem: library.ElemId) -> bool {
+    elem == .HtmlFormat || elem == .PdfFormat || elem == .SvgFormat || elem == .PngFormat || elem == .BundleFormat
+}
+
+priv fn is_mathy_elem(elem: library.ElemId) -> bool {
+    match elem {
+        .AccentElem | .MathAttachElem | .PrimesElem | .ScriptsElem | .LimitsElem
+        | .StretchElem | .CancelElem | .EquationElem | .FracElem | .BinomElem
+        | .LrElem | .MidElem | .VecElem | .MatElem | .CasesElem | .AlignPointElem
+        | .ClassElem | .OpElem | .RootElem | .MathUnderlineElem | .MathOverlineElem
+        | .UnderbraceElem | .OverbraceElem | .UnderbracketElem | .OverbracketElem
+        | .UnderparenElem | .OverparenElem | .UndershellElem | .OvershellElem => true,
+        _ => false
+    }
+}
+
+priv fn needs_prepare(elem: library.ElemId) -> bool {
+    match elem {
+        .DocumentElem | .EquationElem | .HeadingElem | .FigureElem | .FigureCaption
+        | .RawElem | .LinkElem | .DirectLinkElem | .RefElem | .TitleElem
+        | .FootnoteElem | .FootnoteEntry | .FootnoteContainer | .FootnoteMarker
+        | .CiteElem | .CiteGroup | .BibliographyElem | .OutlineElem | .OutlineEntry
+        | .ParElem | .BlockElem | .BoxElem | .InlineElem | .AlignElem | .PadElem
+        | .StackElem | .MoveElem | .RotateElem | .ScaleElem | .SkewElem
+        | .TableElem | .TableHeader | .TableFooter | .TableCell | .GridElem
+        | .GridHeader | .GridFooter | .GridCell | .ListElem | .ListItem
+        | .EnumElem | .EnumItem | .TermsElem | .TermItem | .QuoteElem
+        | .DividerElem | .PageElem | .PagebreakElem | .PlaceElem | .HideElem
+        | .LayoutElem | .RepeatElem | .MetadataElem | .TargetElem | .ContextElem
+        | .CounterUpdateElem | .CounterDisplayElem | .StateUpdateElem | .TagElem
+        | .AssetElem => true,
+        _ => false
+    }
+}
+
+priv fn is_synthesize_elem(elem: library.ElemId) -> bool {
+    match elem {
+        .EquationElem | .HeadingElem | .TitleElem | .LinkElem | .FigureElem
+        | .CiteElem | .HtmlElem | .OutlineElem | .RawElem => true,
+        _ => false
+    }
+}
