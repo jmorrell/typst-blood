@@ -1,0 +1,376 @@
+namespace textbreak
+
+// A copy of upstream Typst's `breakpoints` (typst-layout inline/linebreak.rs)
+// operating on the ICU-like line segments of `icu_line_segments`.
+
+@derive(Copy, Eq, Show)
+pub struct TypstBP {
+    pub offset: u64
+    /// 0 = normal, 1 = mandatory, 2 = hyphen
+    pub kind: u8
+    pub l: u8
+    pub r: u8
+}
+
+priv fn lb_is_mandatory_cp(cp: u32) -> bool {
+    match lb_classify(cp) {
+        .BK | .CR | .LF | .NL => true
+        _ => false
+    }
+}
+
+priv fn lb_is_combining_cp(cp: u32) -> bool {
+    lb_classify(cp) == .CM
+}
+
+priv fn lb_is_no_hyphen_cp(cp: u32) -> bool {
+    match lb_classify(cp) {
+        .GL | .WJ | .ZWJ => true
+        _ => false
+    }
+}
+
+priv fn decode_last_before(s: str, end: u64) -> (u32, u64) {
+    let i = end - 1u64
+    while i > 0u64 && (s.byte(i) & 0xC0u8) == 0x80u8 {
+        i -= 1u64
+    }
+    let d = std.text.decode_char(s, i)
+    let cp: u32 = d.c
+    (cp, i)
+}
+
+priv fn is_valid_url_scheme_cp(cp: u32) -> bool {
+    cp == '+' || cp == '-' || cp == '.'
+        || (cp >= '0' && cp <= '9')
+        || (cp >= 'a' && cp <= 'z')
+        || (cp >= 'A' && cp <= 'Z')
+}
+
+// Returns (start, end) of the URL scheme before "://", absolute byte offsets.
+priv fn find_url_scheme(full: str, base: u64) -> Option<(u64, u64)> {
+    let n = full.len()
+    let i = base
+    let found: Option<u64> = .None
+    while i + 2u64 < n {
+        if full.byte(i) == ':' && full.byte(i + 1u64) == '/' && full.byte(i + 2u64) == '/' {
+            found = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let end = found?
+    // Scan backwards from end.
+    let k = end
+    while k > base {
+        let (cp, prev) = decode_last_before(full.clone(), k)
+        if is_valid_url_scheme_cp(cp) {
+            k = prev
+        } else {
+            break
+        }
+    }
+    .Some((k, end))
+}
+
+priv fn bytes_end_with(s: str, start: u64, end: u64, suffix: str) -> bool {
+    let sl = suffix.len()
+    if end < start + sl {
+        return false
+    }
+    let at = end - sl
+    let i: u64 = 0u64
+    while i < sl {
+        if s.byte(at + i) != suffix.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bytes_start_with(s: str, start: u64, end: u64, prefix: str) -> bool {
+    let pl = prefix.len()
+    if end < start + pl {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < pl {
+        if s.byte(start + i) != prefix.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn link_allowed_cp(cp: u32) -> bool {
+    (cp >= '0' && cp <= '9') || (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z')
+        || cp == '!' || cp == '#' || cp == '$' || cp == '%' || cp == '&' || cp == '*'
+        || cp == '+' || cp == ',' || cp == '-' || cp == '.' || cp == '/' || cp == ':'
+        || cp == ';' || cp == '=' || cp == '?' || cp == '@' || cp == '_' || cp == '~'
+        || cp == '\''
+}
+
+priv fn link_prefix_len(text: str) -> u64 {
+    let n = text.len()
+    let brackets: Vec<u8> = []
+    let pos: u64 = 0u64
+    let scanning = true
+    while scanning && pos < n {
+        let d = std.text.decode_char(text.clone(), pos)
+        let cp: u32 = d.c
+        if link_allowed_cp(cp) {
+            pos += d.len
+        } else if cp == '[' {
+            brackets.push('[')
+            pos += d.len
+        } else if cp == '(' {
+            brackets.push('(')
+            pos += d.len
+        } else if cp == ']' {
+            let matched = false
+            if brackets.len() > 0u64 {
+                let top = brackets[brackets.len() - 1u64]
+                brackets.truncate(brackets.len() - 1u64)
+                if top == '[' {
+                    matched = true
+                }
+            }
+            if matched {
+                pos += d.len
+            } else {
+                scanning = false
+            }
+        } else if cp == ')' {
+            let matched = false
+            if brackets.len() > 0u64 {
+                let top = brackets[brackets.len() - 1u64]
+                brackets.truncate(brackets.len() - 1u64)
+                if top == '(' {
+                    matched = true
+                }
+            }
+            if matched {
+                pos += d.len
+            } else {
+                scanning = false
+            }
+        } else {
+            scanning = false
+        }
+    }
+    // Trim trailing punctuation.
+    let trimming = true
+    while trimming && pos > 0u64 {
+        let b = text.byte(pos - 1u64)
+        if b == '!' || b == ',' || b == '.' || b == ':' || b == ';' || b == '?' || b == '\'' {
+            pos -= 1u64
+        } else {
+            trimming = false
+        }
+    }
+    pos
+}
+
+priv fn cp_class_link(cp: u32) -> u8 {
+    if unicode.is_alphabetic(cp) {
+        0u8
+    } else if unicode.is_numeric(cp) {
+        1u8
+    } else if cp == '(' || cp == '[' {
+        2u8
+    } else {
+        3u8
+    }
+}
+
+priv fn push_link_breaks(text: str, start: u64, end: u64, mut out: Vec<TypstBP>) {
+    let offset: u64 = start
+    let prev: u8 = 3u8
+    let pos = start
+    while pos < end {
+        let d = std.text.decode_char(text.clone(), pos)
+        let cp: u32 = d.c
+        let npos = pos + d.len
+        let class = cp_class_link(cp)
+        let rel = pos - start
+        if rel > 0u64 && prev != 2u8 {
+            if class == 3u8 {
+                if prev == 3u8 {
+                    let piece_len = pos - offset
+                    if piece_len < 16u64 {
+                        offset = pos
+                        out.push(TypstBP { offset: pos, kind: 0u8, l: 0u8, r: 0u8 })
+                    } else {
+                        let q = offset
+                        while q < pos {
+                            let dq = std.text.decode_char(text.clone(), q)
+                            q += dq.len
+                            offset = q
+                            out.push(TypstBP { offset: q, kind: 0u8, l: 0u8, r: 0u8 })
+                        }
+                    }
+                }
+            } else if class != prev {
+                let piece_len = pos - offset
+                if piece_len < 16u64 {
+                    offset = pos
+                    out.push(TypstBP { offset: pos, kind: 0u8, l: 0u8, r: 0u8 })
+                } else {
+                    let q = offset
+                    while q < pos {
+                        let dq = std.text.decode_char(text.clone(), q)
+                        q += dq.len
+                        offset = q
+                        out.push(TypstBP { offset: q, kind: 0u8, l: 0u8, r: 0u8 })
+                    }
+                }
+            }
+        }
+        prev = class
+        pos = npos
+    }
+}
+
+priv fn hyphenate_segment(text: str, word: str, offset: u64, hypher: Hypher, hyphenate: bool, mut out: Vec<TypstBP>) {
+    if !hyphenate {
+        return
+    }
+    let count = char_count(word.clone())
+    let end = offset + word.len()
+    let off = offset
+    let chars: u64 = 0u64
+    let syllables = hypher.hyphenate(word)
+    for syl in syllables {
+        let syl_len = syl.len()
+        let syl_chars = char_count(syl.clone())
+        off = off + syl_len
+        chars = chars + syl_chars
+        if off == end {
+            continue
+        }
+        let lastb = if syl_len > 0u64 {
+            let (cp, _) = decode_last_before(syl.clone(), syl_len)
+            cp
+        } else {
+            0u32
+        }
+        if lb_is_no_hyphen_cp(lastb) {
+            continue
+        }
+        let l: u8 = if chars > 255u64 { 255u8 } else { chars.to_u8() }
+        let rv = count - chars
+        let r: u8 = if rv > 255u64 { 255u8 } else { rv.to_u8() }
+        out.push(TypstBP { offset: off, kind: 2u8, l, r })
+    }
+    let _ = text
+}
+
+pub fn typst_breakpoints(
+    text: str,
+    cj: bool,
+    hyphenate: bool,
+    hypher: Hypher,
+) -> Vec<TypstBP> {
+    let out: Vec<TypstBP> = []
+    if text.is_empty() {
+        out.push(TypstBP { offset: 0u64, kind: 1u8, l: 0u8, r: 0u8 })
+        return out
+    }
+    let segs = icu_line_segments(text.clone(), cj)
+    let n = text.len()
+    let last: u64 = 0u64
+    let seg_idx: u64 = 0u64
+    let next_url: Option<(u64, u64)> = find_url_scheme(text.clone(), 0u64)
+    let looping = true
+    while looping {
+        if next_url is .Some(u) && u.1 < last {
+            next_url = find_url_scheme(text.clone(), last)
+        }
+        let cond_head = bytes_end_with(text.clone(), 0u64, last, "://")
+        let cond_tail = bytes_start_with(text.clone(), last, n, "www.")
+        let cond_scheme = match next_url {
+            .Some(u) => last >= u.0 && last < u.1
+            .None => false
+        }
+        if cond_head || cond_tail || cond_scheme {
+            let tail_len = n - last
+            let tail_v: view str = text[last..n]
+            let prefix_len = link_prefix_len(tail_v.to_owned())
+            if prefix_len > tail_len { prefix_len = tail_len }
+            push_link_breaks(text.clone(), last, last + prefix_len, mut out)
+            last = last + prefix_len
+            while seg_idx < segs.len() && segs[seg_idx] < last {
+                seg_idx += 1u64
+            }
+        }
+        if seg_idx >= segs.len() {
+            break
+        }
+        let point = segs[seg_idx]
+        seg_idx += 1u64
+        let _ = seg_idx
+        if point == 0u64 {
+            continue
+        }
+        // char before point
+        let (c, cstart) = decode_last_before(text.clone(), point)
+        if !(point > 0u64) {
+            continue
+        }
+        let kind: u8 = if point == n {
+            1u8
+        } else if lb_is_mandatory_cp(c) {
+            1u8
+        } else if lb_is_combining_cp(c) && point < n && text.byte(point) == 0xEFu8 {
+            // OBJ_REPLACE \u{FFFC} = EF BF BC
+            if point + 2u64 < n && text.byte(point + 1u64) == 0xBFu8 && text.byte(point + 2u64) == 0xBCu8 && last + (point - cstart) == point {
+                continue
+            }
+            0u8
+        } else {
+            0u8
+        }
+        if hyphenate && last < point {
+            let sub_v: view str = text[last..point]
+            let sub_owned = sub_v.to_owned()
+            let bounds = word_bounds(sub_owned.clone())
+            let wi: u64 = 1u64
+            let cur = last
+            while wi < bounds.len() {
+                let a = bounds[wi - 1u64]
+                let b = bounds[wi]
+                let seg: view str = sub_owned[a..b]
+                if b > a && all_alphabetic(seg) {
+                    hyphenate_segment(text.clone(), seg.to_owned(), cur, hypher.clone(), true, mut out)
+                }
+                cur += b - a
+                wi += 1u64
+            }
+            last = point
+        }
+        out.push(TypstBP { offset: point, kind, l: 0u8, r: 0u8 })
+        last = point
+    }
+    out
+}
+
+priv fn all_alphabetic(s: str) -> bool {
+    for c in s.chars() {
+        let cp: u32 = c
+        if !unicode.is_alphabetic(cp) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0u64
+    for c in s.chars() {
+        let _ = c
+        n += 1u64
+    }
+    n
+}
