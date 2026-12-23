@@ -68,7 +68,7 @@ priv fn pg_array(items: [str]) -> str {
 }
 
 priv fn pg_abs(v: library.Abs) -> str {
-    pg_f64_hex(v.to_pt() * 127.0)
+    pg_f64_hex(v.to_raw())
 }
 
 priv fn pg_ratio(v: library.Ratio) -> str {
@@ -148,7 +148,7 @@ priv fn pg_process_color(space: library.ColorSpace, c0: f64, c1: f64, c2: f64, c
     pg_array(vals.view_of())
 }
 
-priv fn pg_color(c: library.Color) -> str {
+priv fn pg_colorant(c: library.Color) -> str {
     match c.spot {
         .Some(sp) => {
             let name_s = if !sp.has_name {
@@ -169,15 +169,44 @@ priv fn pg_color(c: library.Color) -> str {
                 }
             }
             let fb = pg_process_color(sp.fallback_space, sp.fb0, sp.fb1, sp.fb2, sp.fb3)
-            let colorant = pg_array([name_s, fb])
+            pg_array([name_s, fb])
+        }
+        .None => "null".clone()
+    }
+}
+
+priv fn pg_color(c: library.Color) -> str {
+    match c.spot {
+        .Some(sp) => {
             pg_array([
                 pg_json_str("Spot"),
-                colorant,
+                pg_colorant(c),
                 pg_ratio(library.Ratio.new(sp.tint)),
             ])
         }
         .None => pg_process_color(c.space, c.c0, c.c1, c.c2, c.c3)
     }
+}
+
+priv fn pg_gradient_space(space: library.ColorSpace, stops: Vec<library.ColorStop>) -> str {
+    // Upstream stores `ColorSpace::Spot` for spot gradients; the library
+    // stores the fallback interpolation space, so recover it from the stops.
+    if space == .Oklab && !stops.is_empty() {
+        let first = stops[0].color
+        if first.spot is .Some(_) {
+            let same = true
+            for s in stops {
+                if !library.Color.spot_colorant_eq(first.spot, s.color.spot) {
+                    same = false
+                    break
+                }
+            }
+            if same {
+                return pg_array([pg_json_str("Spot"), pg_colorant(first)])
+            }
+        }
+    }
+    pg_space(space)
 }
 
 priv fn pg_space(cs: library.ColorSpace) -> str {
@@ -230,6 +259,19 @@ priv fn pg_tiling_styles() -> realize.StyleChain {
     realize.StyleChain.new(library.Styles.new()).chain(st)
 }
 
+priv fn pg_frame_has_text(f: frame.Frame) -> bool {
+    for entry in f.items {
+        match entry.1 {
+            .Text(_) => return true
+            .Group(g) => {
+                if pg_frame_has_text(g.frame) { return true }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 priv fn pg_layout_tiling(tiling: library.Tiling, book: layout.FontBook, styles: realize.StyleChain) -> frame.Frame {
     let body = match tiling.body {
         .Some(b) => b.get()
@@ -238,23 +280,176 @@ priv fn pg_layout_tiling(tiling: library.Tiling, book: layout.FontBook, styles: 
     let fs = library.Abs.pt(10.0)
     let tw = tiling.size.0.at(fs)
     let th = tiling.size.1.at(fs)
-    let pieces = match layout.collect_pieces_h(body, styles, tw, th, book) {
+    let pieces = match layout.collect_pieces_h(body.clone(), styles.clone(), tw, th, book) {
         .Ok(v) => v
         .Err(_) => return frame.Frame.zero()
     }
+    // Recover realization tags for the tile body (the flow collector drops them).
+    let ev_starts: Vec<Vec<layout.TagItem>> = []
+    let ev_ends: Vec<Vec<layout.TagItem>> = []
+    let pending_starts: Vec<layout.TagItem> = []
+    let last_ev: Option<u64> = .None
+    let loc_map: Vec<(u64, u64, bool, bool)> = []
+    let synth_next: u64 = 1u64 << 40
+    match realize.realize_content(.LayoutFragment, body.clone(), styles.clone()) {
+        .Ok(pairs) => {
+            for pair in pairs {
+                if pair.content.elem == .TagElem {
+                    let kind = match pair.content.field("kind") {
+                        .Some(.Str(k)) => k.clone()
+                        _ => "end".clone()
+                    }
+                    let orig_loc = realize.tag_loc(pair.content.clone()) ?? 0u64
+                    if kind == "start" {
+                        let rc = match realize.tag_content(pair.content.clone()) {
+                            .Some(c) => c
+                            .None => library.Content.empty()
+                        }
+                        let synth = synth_next
+                        synth_next += 1u64
+                        let intro = realize.is_locatable(rc.elem) || rc.label is .Some(_)
+                        let tagged = realize.is_tagged(rc.elem)
+                        let ename = match pair.content.field("elem") {
+                            .Some(.Str(e)) => e.clone()
+                            _ => rc.elem.name().clone()
+                        }
+                        let clean = rc.clone()
+                        clean.location = .Some(synth)
+                        let info = layout.TagItem {
+                            loc: synth
+                            elem_name: ename
+                            introspectable: intro
+                            tagged: tagged
+                            content: clean
+                        }
+                        loc_map.push((orig_loc, synth, intro, tagged))
+                        pending_starts.push(info)
+                    } else {
+                        let synth = 0u64
+                        let intro = false
+                        let tagged = false
+                        for ent in loc_map.clone() {
+                            if ent.0 == orig_loc {
+                                synth = ent.1
+                                intro = ent.2
+                                tagged = ent.3
+                                break
+                            }
+                        }
+                        if synth == 0u64 {
+                            synth = synth_next
+                            synth_next += 1u64
+                        }
+                        let info = layout.TagItem {
+                            loc: synth
+                            elem_name: ""
+                            introspectable: intro
+                            tagged: tagged
+                            content: library.Content.empty()
+                        }
+                        match last_ev {
+                            .Some(idx) => ev_ends[idx].push(info)
+                            .None => {}
+                        }
+                    }
+                } else {
+                    let old = std.mem.replace(mut pending_starts, [])
+                    ev_starts.push(move old)
+                    ev_ends.push([])
+                    last_ev = .Some(ev_starts.len() - 1u64)
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    let use_tags = pending_starts.is_empty() && ev_starts.len() == pieces.len() && ev_ends.len() == pieces.len()
+    if use_tags {
+        for i in 0..pieces.len() {
+            pieces[i].tags_start = ev_starts[i].clone()
+            pieces[i].tags_end = ev_ends[i].clone()
+        }
+    }
     let out = frame.Frame.new(frame.Size.new(tw, th))
-    let y: f64 = 0.0
+    let y = library.Abs.zero()
+    let first_baseline: Option<library.Abs> = .None
+    let pending_ends: Vec<layout.TagItem> = []
     let first = true
     for i in 0..pieces.len() {
         let pc = pieces[i].clone()
-        if pc.break_before { continue }
-        if !first { y += pc.before.to_pt() }
-        if first { out.baseline = pc.frame.baseline }
-        let fh = pc.frame.size.y.to_pt()
-        out.push_frame(frame.Point.new(library.Abs.zero(), library.Abs.pt(y)), pc.frame.clone())
-        y += fh
+        if pc.break_before {
+            continue
+        }
+        if pc.flw_float is .Some(_) {
+            continue
+        }
+        if pc.spacing {
+            if pc.fr > 0.0 {
+                // Fractional spacers have no free space inside a tiling cell.
+            } else if !pc.before.is_zero() || pc.flw_has_before_explicit {
+                y = y.add(pc.before)
+            }
+            continue
+        }
+        if pc.flw_tag_only {
+            if !pending_ends.is_empty() {
+                let old = std.mem.replace(mut pending_ends, [])
+                for te in move old {
+                    out.push_tag_end(frame.Point.new(library.Abs.zero(), y), te.loc, te.introspectable, te.tagged)
+                }
+            }
+            for ts in pc.tags_start.clone() {
+                out.push_tag_start(frame.Point.new(library.Abs.zero(), y), ts.loc, ts.elem_name.clone(), ts.introspectable, ts.tagged, ts.content.clone())
+            }
+            for te in pc.tags_end.clone() {
+                out.push_tag_end(frame.Point.new(library.Abs.zero(), y), te.loc, te.introspectable, te.tagged)
+            }
+            continue
+        }
+        if !first && (!pc.before.is_zero() || pc.flw_has_before_explicit) {
+            y = y.add(pc.before)
+        }
         first = false
+        if !pending_ends.is_empty() {
+            let old = std.mem.replace(mut pending_ends, [])
+            for te in move old {
+                out.push_tag_end(frame.Point.new(library.Abs.zero(), y), te.loc, te.introspectable, te.tagged)
+            }
+        }
+        for ts in pc.tags_start.clone() {
+            out.push_tag_start(frame.Point.new(library.Abs.zero(), y), ts.loc, ts.elem_name.clone(), ts.introspectable, ts.tagged, ts.content.clone())
+        }
+        if pc.fr_box is .Some(_) {
+            // Fractional boxes are not expected inside tiling cells.
+            for te in pc.tags_end.clone() {
+                pending_ends.push(te.clone())
+            }
+            continue
+        }
+        match pc.place.clone() {
+            .Some(pi) => {
+                let pos = layout.place_at(pi.clone(), tw, th, y)
+                out.push_frame(pos, pi.frame.clone())
+            }
+            .None => {
+                let pf = pc.frame.clone()
+                if first_baseline is .None && pg_frame_has_text(pf.clone()) {
+                    first_baseline = pf.baseline
+                }
+                let h = pf.size.y
+                out.push_frame(frame.Point.new(library.Abs.zero(), y), move pf)
+                y = y.add(h)
+            }
+        }
+        for te in pc.tags_end.clone() {
+            pending_ends.push(te.clone())
+        }
     }
+    if !pending_ends.is_empty() {
+        for te in move pending_ends {
+            out.push_tag_end(frame.Point.new(library.Abs.zero(), y), te.loc, te.introspectable, te.tagged)
+        }
+    }
+    out.baseline = first_baseline
     out.size = frame.Size.new(tw, th)
     out
 }
@@ -275,7 +470,7 @@ priv fn pg_paint(
                     pg_json_str("linear"),
                     pg_stops(stops),
                     pg_angle(angle),
-                    pg_space(space),
+                    pg_gradient_space(space, stops),
                     pg_relative(relative),
                     if anti_alias { "true" } else { "false" },
                 ])
@@ -286,7 +481,7 @@ priv fn pg_paint(
                     pg_ratio(radius),
                     pg_ratio_pair(focal_center),
                     pg_ratio(focal_radius),
-                    pg_space(space),
+                    pg_gradient_space(space, stops),
                     pg_relative(relative),
                     if anti_alias { "true" } else { "false" },
                 ])
@@ -295,7 +490,7 @@ priv fn pg_paint(
                     pg_stops(stops),
                     pg_angle(angle),
                     pg_ratio_pair(center),
-                    pg_space(space),
+                    pg_gradient_space(space, stops),
                     pg_relative(relative),
                     if anti_alias { "true" } else { "false" },
                 ])
@@ -451,9 +646,9 @@ priv fn pg_glyph_span(world: eval.EvalWorld, main_rel: str, raw: u64) -> str {
                             b.finish()
                         },
                     ])
-                    .None => "null"
+                    .None => pg_array([pg_json_str(path), "null", "null"])
                 }
-                .None => "null"
+                .None => pg_array([pg_json_str(path), "null", "null"])
             }
         }
     }
@@ -468,7 +663,9 @@ struct PgEncoder {
     next_font: u64,
     world: eval.EvalWorld,
     main_rel: str,
-    loc_ids: Map<str, u64>,
+    tag_keys: Map<str, u64>,
+    tag_intro: Map<str, bool>,
+    tag_tagged: Map<str, bool>,
     next_tag_key: u64,
     tstyles: realize.StyleChain,
 }
@@ -483,10 +680,23 @@ priv fn PgEncoder.new(world: eval.EvalWorld, main_rel: str, move tstyles: realiz
         next_font: 0u64
         world: world.clone()
         main_rel: main_rel.clone()
-        loc_ids: Map.new<str, u64>()
+        tag_keys: Map.new<str, u64>()
+        tag_intro: Map.new<str, bool>()
+        tag_tagged: Map.new<str, bool>()
         next_tag_key: 0u64
         tstyles: tstyles
     }
+}
+
+priv fn pg_dumper_loc_id(mut d: realize.Dumper, loc: u64) -> u64 {
+    for i in 0..d.locations.len() {
+        if d.locations[i] == loc {
+            return i
+        }
+    }
+    let n = d.locations.len()
+    d.locations.push(loc)
+    n
 }
 
 priv fn PgEncoder.emit_frames(mut e: PgEncoder, frames: Vec<(frame.Frame, str)>, fonts_meta: Vec<FontMeta>, book: layout.FontBook) {
@@ -665,35 +875,28 @@ priv fn pg_parse_u64(s: str) -> u64 {
     v
 }
 
-priv fn pg_encoded_loc_id(encoded: str) -> u64 {
-    let end = encoded.len()
-    if end > 0u64 && encoded.byte(end - 1u64) == '!' {
-        end = end - 1u64
+priv fn pg_frame_all_shapes(f: frame.Frame) -> bool {
+    if f.items.is_empty() {
+        return false
     }
-    let j = end
-    while j > 0u64 {
-        let b = encoded.byte(j - 1u64)
-        if b >= '0' && b <= '9' {
-            j = j - 1u64
-        } else {
-            break
+    for i in 0..f.items.len() {
+        match f.items[i].1 {
+            .Shape(_) => {}
+            _ => return false
         }
     }
-    if j > 0u64 && j < end && encoded.byte(j - 1u64) == '#' {
-        let b = std.text.Builder.new()
-        let k = j
-        while k < end {
-            b.push_byte(encoded.byte(k))
-            k = k + 1u64
-        }
-        return pg_parse_u64(b.finish())
-    }
-    0u64
+    true
 }
 
 priv fn PgEncoder.frame(mut e: PgEncoder, f: frame.Frame, r: str, fonts_meta: Vec<FontMeta>, hard: bool, book: layout.FontBook) {
     let baseline = match f.baseline {
-        .Some(b) => pg_abs(b)
+        .Some(b) => {
+            if pg_frame_all_shapes(f.clone()) {
+                "null"
+            } else {
+                pg_abs(b)
+            }
+        }
         .None => "null"
     }
     e.record([
@@ -857,14 +1060,27 @@ priv fn PgEncoder.frame(mut e: PgEncoder, f: frame.Frame, r: str, fonts_meta: Ve
                     }
                     if is_start {
                         let elem_content = library.Content.empty()
+                        let found = false
                         for te in f.tag_entries.clone() {
                             if te.0 == loc_str {
                                 elem_content = te.1.clone()
+                                found = true
                             }
                         }
-                        let encoded = e.dumper.content(elem_content.clone())
-                        let enc_loc = pg_encoded_loc_id(encoded.clone())
-                        e.loc_ids.insert(loc_str.clone(), enc_loc)
+                        let loc_u = pg_parse_u64(loc_str.clone())
+                        let l = pg_dumper_loc_id(mut e.dumper, loc_u)
+                        let iflags = if found {
+                            realize.is_locatable(elem_content.elem) || elem_content.label is .Some(_)
+                        } else {
+                            intro_s == "1"
+                        }
+                        let tflags = if found {
+                            realize.is_tagged(elem_content.elem)
+                        } else {
+                            tagged_s == "1"
+                        }
+                        e.tag_intro.insert(loc_str.clone(), iflags)
+                        e.tag_tagged.insert(loc_str.clone(), tflags)
                         let cid = e.content_id(elem_content.clone())
                         let cid_s = {
                             let b = std.text.Builder.new()
@@ -873,7 +1089,7 @@ priv fn PgEncoder.frame(mut e: PgEncoder, f: frame.Frame, r: str, fonts_meta: Ve
                         }
                         let l_s = {
                             let b = std.text.Builder.new()
-                            b.push_u64(enc_loc)
+                            b.push_u64(l)
                             b.finish()
                         }
                         e.record([
@@ -883,13 +1099,29 @@ priv fn PgEncoder.frame(mut e: PgEncoder, f: frame.Frame, r: str, fonts_meta: Ve
                             pg_point(pos),
                             l_s,
                             cid_s,
-                            intro.clone(),
-                            tagged.clone(),
+                            if iflags { "true" } else { "false" },
+                            if tflags { "true" } else { "false" },
                         ])
                     } else {
-                        let l = e.loc_ids.get_cloned(loc_str.clone()) ?? 0u64
-                        let k = e.next_tag_key
-                        e.next_tag_key += 1u64
+                        let loc_u = pg_parse_u64(loc_str.clone())
+                        let l = pg_dumper_loc_id(mut e.dumper, loc_u)
+                        let k = match e.tag_keys.get_cloned(loc_str.clone()) {
+                            .Some(v) => v
+                            .None => {
+                                let kv = e.next_tag_key
+                                e.next_tag_key += 1u64
+                                e.tag_keys.insert(loc_str.clone(), kv)
+                                kv
+                            }
+                        }
+                        let iflags = match e.tag_intro.get_cloned(loc_str.clone()) {
+                            .Some(v) => v
+                            .None => intro_s == "1"
+                        }
+                        let tflags = match e.tag_tagged.get_cloned(loc_str.clone()) {
+                            .Some(v) => v
+                            .None => tagged_s == "1"
+                        }
                         let l_s = {
                             let b = std.text.Builder.new()
                             b.push_u64(l)
@@ -907,8 +1139,8 @@ priv fn PgEncoder.frame(mut e: PgEncoder, f: frame.Frame, r: str, fonts_meta: Ve
                             pg_point(pos),
                             l_s,
                             k_s,
-                            intro.clone(),
-                            tagged.clone(),
+                            if iflags { "true" } else { "false" },
+                            if tflags { "true" } else { "false" },
                         ])
                     }
                 } else {
@@ -1409,10 +1641,37 @@ pub fn paged_report_with(
                             b.finish()
                         },
                     ])
+                    let supp_lang: Option<str> = match info.locale_lang {
+                        .Some(l) => {
+                            if l == "zh" && info.locale_region is .Some(reg) && reg == "TW" {
+                                .Some("zh-TW")
+                            } else if l == "zh" || l == "ja" || l == "zh-TW" {
+                                .Some(l)
+                            } else {
+                                .None
+                            }
+                        }
+                        .None => .None
+                    }
                     let p: u64 = 0u64
                     while p < doc.pages.len() {
                         let page = doc.pages[p].clone()
-                        let supplement = enc.content_id(page.supplement.clone())
+                        let supp_content = match supp_lang {
+                            .Some(l) => {
+                                let is_default_page = page.supplement.elem == .TextElem && match page.supplement.field("text") {
+                                    .Some(.Str(t)) => t == "page"
+                                    _ => false
+                                }
+                                let loc_supp = layout.localized_page_supplement(l)
+                                if is_default_page && loc_supp != "page" {
+                                    library.Content.text(loc_supp)
+                                } else {
+                                    page.supplement.clone()
+                                }
+                            }
+                            .None => page.supplement.clone()
+                        }
+                        let supplement = enc.content_id(supp_content)
                         let r = "p$p"
                         let page_deferred: Vec<(frame.Frame, str)> = []
                         let fill = if page.fill_none {
