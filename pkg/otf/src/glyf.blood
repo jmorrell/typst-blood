@@ -1,0 +1,551 @@
+namespace otf
+
+/// A path command in font design units (TrueType quadratics / CFF cubics).
+@derive(Copy, Show)
+pub enum PathCmd {
+    MoveTo { x: f32, y: f32 }
+    LineTo { x: f32, y: f32 }
+    QuadTo { x1: f32, y1: f32, x: f32, y: f32 }
+    CurveTo { x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32 }
+    Close
+}
+
+/// An outline and its tight bounding box.
+pub struct GlyphOutline {
+    pub bbox: Rect
+    pub path: Vec<PathCmd>
+}
+
+/// Parsed `loca` table offsets (in bytes, already scaled for short format).
+pub struct Loca {
+    pub offsets: Vec<u32>
+    pub is_long: bool
+}
+
+pub fn parse_loca(data: [u8], num_glyphs: u16, index_to_loc_format: u16) -> Option<Loca> {
+    let is_long = index_to_loc_format == 1u16
+    let size: u64 = if is_long { 4u64 } else { 2u64 }
+    let expected = num_glyphs.to_u64() + 1u64
+    let available = data.len() / size
+    let total = if expected < available { expected } else { available }
+    let offsets = Vec.with_capacity(total)
+    let i: u64 = 0u64
+    while i < total {
+        if is_long {
+            let v = read_u32_at(data, i * 4u64)?
+            offsets.push(v)
+        } else {
+            let v = read_u16_at(data, i * 2u64)?
+            offsets.push(v.to_u32() * 2u32)
+        }
+        i += 1u64
+    }
+    .Some(Loca { offsets, is_long })
+}
+
+pub fn Loca.glyph_range(l: Loca, gid: u16) -> Option<(u32, u32)> {
+    if gid == 0xFFFFu16 {
+        return .None
+    }
+    let idx = gid.to_u64()
+    if idx + 1u64 >= l.offsets.len() {
+        return .None
+    }
+    let start = l.offsets[idx]
+    let end = l.offsets[idx + 1u64]
+    if start >= end {
+        return .None
+    }
+    .Some((start, end))
+}
+
+/// Reads the bounding box stored in the `glyf` glyph header.
+pub fn glyph_bbox(glyf: [u8], loca: Loca, gid: u16) -> Option<Rect> {
+    let (start, end) = loca.glyph_range(gid)?
+    let len = (end - start).to_u64()
+    let data = slice_at(glyf, start.to_u64(), len)?
+    if data.len() < 10u64 {
+        return .None
+    }
+    let x_min = read_i16_at(data, 2u64)?
+    let y_min = read_i16_at(data, 4u64)?
+    let x_max = read_i16_at(data, 6u64)?
+    let y_max = read_i16_at(data, 8u64)?
+    .Some(Rect.new(x_min, y_min, x_max, y_max))
+}
+
+@derive(Copy)
+priv struct Affine {
+    a: f32
+    b: f32
+    c: f32
+    d: f32
+    e: f32
+    f: f32
+}
+
+priv fn affine_identity() -> Affine {
+    Affine { a: 1.0f32, b: 0.0f32, c: 0.0f32, d: 1.0f32, e: 0.0f32, f: 0.0f32 }
+}
+
+priv fn affine_is_default(t: Affine) -> bool {
+    t.a == 1.0f32
+        && t.b == 0.0f32
+        && t.c == 0.0f32
+        && t.d == 1.0f32
+        && t.e == 0.0f32
+        && t.f == 0.0f32
+}
+
+priv fn affine_combine(outer: Affine, inner: Affine) -> Affine {
+    Affine {
+        a: outer.a * inner.a + outer.c * inner.b
+        b: outer.b * inner.a + outer.d * inner.b
+        c: outer.a * inner.c + outer.c * inner.d
+        d: outer.b * inner.c + outer.d * inner.d
+        e: outer.a * inner.e + outer.c * inner.f + outer.e
+        f: outer.b * inner.e + outer.d * inner.f + outer.f
+    }
+}
+
+@derive(Copy)
+priv struct TtPoint {
+    x: f32
+    y: f32
+}
+
+@derive(Copy)
+priv struct ContourState {
+    ts: Affine
+    first_on: Option<TtPoint>
+    first_off: Option<TtPoint>
+    last_off: Option<TtPoint>
+}
+
+priv struct OutlineSink {
+    pub bbox_min_x: f32
+    pub bbox_min_y: f32
+    pub bbox_max_x: f32
+    pub bbox_max_y: f32
+    pub path: Vec<PathCmd>
+}
+
+priv fn sink_new() -> OutlineSink {
+    OutlineSink {
+        bbox_min_x: std.f32.MAX
+        bbox_min_y: std.f32.MAX
+        bbox_max_x: std.f32.MIN
+        bbox_max_y: std.f32.MIN
+        path: Vec.with_capacity(0u64),
+    }
+}
+
+priv fn sink_is_default(s: OutlineSink) -> bool {
+    s.bbox_min_x == std.f32.MAX
+        && s.bbox_min_y == std.f32.MAX
+        && s.bbox_max_x == std.f32.MIN
+        && s.bbox_max_y == std.f32.MIN
+}
+
+priv fn sink_extend(mut s: OutlineSink, x: f32, y: f32) {
+    s.bbox_min_x = std.f32.min(s.bbox_min_x, x)
+    s.bbox_min_y = std.f32.min(s.bbox_min_y, y)
+    s.bbox_max_x = std.f32.max(s.bbox_max_x, x)
+    s.bbox_max_y = std.f32.max(s.bbox_max_y, y)
+}
+
+priv fn apply_affine(t: Affine, x: f32, y: f32) -> TtPoint {
+    if affine_is_default(t) {
+        return TtPoint { x, y }
+    }
+    let nx = t.a * x + t.c * y + t.e
+    let ny = t.b * x + t.d * y + t.f
+    TtPoint { x: nx, y: ny }
+}
+
+priv fn emit_move(mut s: OutlineSink, c: ContourState, x: f32, y: f32) {
+    let p = apply_affine(c.ts, x, y)
+    sink_extend(mut s, p.x, p.y)
+    s.path.push(.MoveTo { x: p.x, y: p.y })
+}
+
+priv fn emit_line(mut s: OutlineSink, c: ContourState, x: f32, y: f32) {
+    let p = apply_affine(c.ts, x, y)
+    sink_extend(mut s, p.x, p.y)
+    s.path.push(.LineTo { x: p.x, y: p.y })
+}
+
+priv fn emit_quad(mut s: OutlineSink, c: ContourState, x1: f32, y1: f32, x: f32, y: f32) {
+    let p1 = apply_affine(c.ts, x1, y1)
+    let p = apply_affine(c.ts, x, y)
+    sink_extend(mut s, p1.x, p1.y)
+    sink_extend(mut s, p.x, p.y)
+    s.path.push(.QuadTo { x1: p1.x, y1: p1.y, x: p.x, y: p.y })
+}
+
+priv fn midpoint(a: TtPoint, b: TtPoint) -> TtPoint {
+    let x = a.x + 0.5f32 * (b.x - a.x)
+    let y = a.y + 0.5f32 * (b.y - a.y)
+    TtPoint { x, y }
+}
+
+priv fn finish_contour(mut s: OutlineSink, mut c: ContourState) {
+    if c.first_off is .Some(a) && c.last_off is .Some(b) {
+        c.last_off = .None
+        let mid = midpoint(b, a)
+        emit_quad(mut s, c, b.x, b.y, mid.x, mid.y)
+    }
+    if c.first_on is .Some(p) && c.first_off is .Some(off) {
+        emit_quad(mut s, c, off.x, off.y, p.x, p.y)
+    } else if c.first_on is .Some(p) && c.last_off is .Some(off) {
+        emit_quad(mut s, c, off.x, off.y, p.x, p.y)
+    } else if c.first_on is .Some(p) {
+        emit_line(mut s, c, p.x, p.y)
+    }
+    c.first_on = .None
+    c.first_off = .None
+    c.last_off = .None
+    s.path.push(.Close)
+}
+
+priv fn push_point(
+    mut s: OutlineSink,
+    mut c: ContourState,
+    x: f32,
+    y: f32,
+    on_curve: bool,
+    last_point: bool,
+) {
+    let p = TtPoint { x, y }
+    if c.first_on is .None {
+        if on_curve {
+            c.first_on = .Some(p)
+            emit_move(mut s, c, p.x, p.y)
+        } else {
+            if c.first_off is .Some(off) {
+                let mid = midpoint(off, p)
+                c.first_on = .Some(mid)
+                c.last_off = .Some(p)
+                emit_move(mut s, c, mid.x, mid.y)
+            } else {
+                c.first_off = .Some(p)
+            }
+        }
+    } else {
+        if c.last_off is .Some(off) {
+            if on_curve {
+                c.last_off = .None
+                emit_quad(mut s, c, off.x, off.y, p.x, p.y)
+            } else {
+                c.last_off = .Some(p)
+                let mid = midpoint(off, p)
+                emit_quad(mut s, c, off.x, off.y, mid.x, mid.y)
+            }
+        } else if on_curve {
+            emit_line(mut s, c, p.x, p.y)
+        } else {
+            c.last_off = .Some(p)
+        }
+    }
+    if last_point {
+        finish_contour(mut s, mut c)
+    }
+}
+
+priv fn wrap_i16_add(a: i16, b: i16) -> i16 {
+    let au = a.to_u16().to_u32()
+    let bu = b.to_u16().to_u32()
+    let sum = (au + bu) & 0xFFFFu32
+    sum.to_u16().to_i16()
+}
+
+priv fn f32_to_i16(v: f32) -> Option<i16> {
+    if !(v >= -2147483648.0f32 && v < 2147483648.0f32) {
+        return .None
+    }
+    let n = v.to_i32()
+    if n < -32768i32 || n > 32767i32 {
+        return .None
+    }
+    .Some(n.to_i16())
+}
+
+priv fn sink_to_rect(s: OutlineSink) -> Option<Rect> {
+    let x0 = f32_to_i16(s.bbox_min_x)?
+    let y0 = f32_to_i16(s.bbox_min_y)?
+    let x1 = f32_to_i16(s.bbox_max_x)?
+    let y1 = f32_to_i16(s.bbox_max_y)?
+    .Some(Rect.new(x0, y0, x1, y1))
+}
+
+priv fn outline_impl(
+    glyf: [u8],
+    loca: Loca,
+    data: [u8],
+    depth: u8,
+    ts: Affine,
+    mut sink: OutlineSink,
+) -> bool {
+    if depth >= 32u8 {
+        return false
+    }
+    if data.len() < 10u64 {
+        return false
+    }
+    let num_contours = read_i16_at(data, 0u64) ?? 0i16
+    if num_contours > 0i16 {
+        let contours = num_contours.to_u16().to_u64()
+        let pos: u64 = 10u64
+        let endpoints_len = contours * 2u64
+        if data.len() < pos + endpoints_len + 2u64 {
+            return false
+        }
+        let endpoints = Vec.with_capacity(contours)
+        let i: u64 = 0u64
+        while i < contours {
+            let ep = read_u16_at(data, pos + i * 2u64) ?? 0u16
+            endpoints.push(ep)
+            i += 1u64
+        }
+        pos += endpoints_len
+        let last_end = endpoints[contours - 1u64]
+        let points_total = last_end.to_u64() + 1u64
+        if points_total > 65535u64 {
+            return false
+        }
+        let instr_len = (read_u16_at(data, pos) ?? 0u16).to_u64()
+        pos += 2u64
+        if instr_len > data.len() - pos {
+            return false
+        }
+        pos += instr_len
+        if points_total == 1u64 {
+            return true
+        }
+        let flags = Vec.with_capacity(points_total)
+        let repeats: u8 = 0u8
+        let cur_flag: u8 = 0u8
+        while flags.len() < points_total {
+            if repeats == 0u8 {
+                if pos >= data.len() {
+                    return false
+                }
+                cur_flag = data[pos]
+                pos += 1u64
+                if (cur_flag & 0x08u8) != 0u8 {
+                    if pos >= data.len() {
+                        return false
+                    }
+                    repeats = data[pos]
+                    pos += 1u64
+                }
+            } else {
+                repeats -= 1u8
+            }
+            flags.push(cur_flag)
+        }
+        if repeats != 0u8 {
+            return false
+        }
+        let xs = Vec.with_capacity(points_total)
+        let prev_x: i16 = 0i16
+        let fi: u64 = 0u64
+        while fi < points_total {
+            let fl = flags[fi]
+            let delta: i16 = if (fl & 0x02u8) != 0u8 {
+                if pos >= data.len() {
+                    return false
+                }
+                let mag = data[pos].to_i16()
+                pos += 1u64
+                if (fl & 0x10u8) != 0u8 {
+                    mag
+                } else {
+                    0i16 - mag
+                }
+            } else if (fl & 0x10u8) == 0u8 {
+                if data.len() - pos < 2u64 {
+                    return false
+                }
+                let d = read_i16_at(data, pos) ?? 0i16
+                pos += 2u64
+                d
+            } else {
+                0i16
+            }
+            let nx = wrap_i16_add(prev_x, delta)
+            xs.push(nx)
+            prev_x = nx
+            fi += 1u64
+        }
+        let ys = Vec.with_capacity(points_total)
+        let prev_y: i16 = 0i16
+        let fj: u64 = 0u64
+        while fj < points_total {
+            let fl = flags[fj]
+            let delta: i16 = if (fl & 0x04u8) != 0u8 {
+                if pos >= data.len() {
+                    return false
+                }
+                let mag = data[pos].to_i16()
+                pos += 1u64
+                if (fl & 0x20u8) != 0u8 {
+                    mag
+                } else {
+                    0i16 - mag
+                }
+            } else if (fl & 0x20u8) == 0u8 {
+                if data.len() - pos < 2u64 {
+                    return false
+                }
+                let d = read_i16_at(data, pos) ?? 0i16
+                pos += 2u64
+                d
+            } else {
+                0i16
+            }
+            let ny = wrap_i16_add(prev_y, delta)
+            ys.push(ny)
+            prev_y = ny
+            fj += 1u64
+        }
+        // Replay all points with endpoints.
+        let point_idx: u64 = 0u64
+        let contour_idx: u64 = 0u64
+        let cs = ContourState {
+            ts,
+            first_on: .None,
+            first_off: .None,
+            last_off: .None,
+        }
+        while contour_idx < contours {
+            let ep = endpoints[contour_idx].to_u64()
+            while point_idx <= ep && point_idx < points_total {
+                let fl = flags[point_idx]
+                let on_curve = (fl & 0x01u8) != 0u8
+                let last = point_idx == ep
+                push_point(
+                    mut sink,
+                    mut cs,
+                    xs[point_idx].to_f32(),
+                    ys[point_idx].to_f32(),
+                    on_curve,
+                    last,
+                )
+                point_idx += 1u64
+            }
+            contour_idx += 1u64
+        }
+        return true
+    }
+    if num_contours < 0i16 {
+        let stream = Reader.at(data, 10u64)
+        let more = true
+        while more {
+            let flags: u16 = match stream.u16() {
+                .Some(v) => v,
+                .None => break,
+            }
+            let gid: u16 = match stream.u16() {
+                .Some(v) => v,
+                .None => break,
+            }
+            let comp = affine_identity()
+            if (flags & 0x0002u16) != 0u16 {
+                if (flags & 0x0001u16) != 0u16 {
+                    let e = match stream.i16() {
+                        .Some(v) => v.to_f32(),
+                        .None => break,
+                    }
+                    let f = match stream.i16() {
+                        .Some(v) => v.to_f32(),
+                        .None => break,
+                    }
+                    comp.e = e
+                    comp.f = f
+                } else {
+                    let e = match stream.i8() {
+                        .Some(v) => v.to_f32(),
+                        .None => break,
+                    }
+                    let f = match stream.i8() {
+                        .Some(v) => v.to_f32(),
+                        .None => break,
+                    }
+                    comp.e = e
+                    comp.f = f
+                }
+            }
+            if (flags & 0x0080u16) != 0u16 {
+                let a = match stream.f2dot14() {
+                    .Some(v) => v,
+                    .None => break,
+                }
+                let b = match stream.f2dot14() {
+                    .Some(v) => v,
+                    .None => break,
+                }
+                let c = match stream.f2dot14() {
+                    .Some(v) => v,
+                    .None => break,
+                }
+                let d = match stream.f2dot14() {
+                    .Some(v) => v,
+                    .None => break,
+                }
+                comp.a = a
+                comp.b = b
+                comp.c = c
+                comp.d = d
+            } else if (flags & 0x0040u16) != 0u16 {
+                let a = match stream.f2dot14() {
+                    .Some(v) => v,
+                    .None => break,
+                }
+                let d = match stream.f2dot14() {
+                    .Some(v) => v,
+                    .None => break,
+                }
+                comp.a = a
+                comp.d = d
+            } else if (flags & 0x0008u16) != 0u16 {
+                let a = match stream.f2dot14() {
+                    .Some(v) => v,
+                    .None => break,
+                }
+                comp.a = a
+                comp.d = a
+            }
+            if (flags & 0x0020u16) == 0u16 {
+                more = false
+            }
+            if loca.glyph_range(gid) is .Some(range) {
+                let start = range.0.to_u64()
+                let len = (range.1 - range.0).to_u64()
+                if slice_at(glyf, start, len) is .Some(glyph_data) {
+                    let combined = affine_combine(ts, comp)
+                    if !outline_impl(glyf, loca, glyph_data, depth + 1u8, combined, mut sink) {
+                        return false
+                    }
+                }
+            }
+        }
+        return true
+    }
+    true
+}
+
+/// Extracts a tight outline and path commands for a TrueType glyph.
+pub fn outline_tt_glyph(glyf: [u8], loca: Loca, gid: u16) -> Option<GlyphOutline> {
+    let (start, end) = loca.glyph_range(gid)?
+    let data = slice_at(glyf, start.to_u64(), (end - start).to_u64())?
+    let sink = sink_new()
+    if !outline_impl(glyf, loca, data, 0u8, affine_identity(), mut sink) {
+        return .None
+    }
+    if sink_is_default(sink) {
+        return .None
+    }
+    let bbox = sink_to_rect(sink)?
+    .Some(GlyphOutline { bbox, path: sink.path })
+}
