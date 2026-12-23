@@ -126,6 +126,7 @@ pub struct Resolver {
     pub items: Vec<RawMathItem>
     pub span: syntax.Span
     pub warnings: Vec<library.SourceDiagnostic>
+    pub guards: Vec<u64>
 }
 
 @derive(Copy)
@@ -184,6 +185,15 @@ priv fn style_for_denominator(ms: MStyle) -> MStyle {
 
 priv fn style_cramped(ms: MStyle) -> MStyle {
     MStyle { size: ms.size, cramped: true }
+}
+
+priv fn math_size_scale(s: MathSize) -> f64 {
+    match s {
+        .Display => 1.0
+        .Text => 1.0
+        .Script => 0.7
+        .ScriptScript => 0.5
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1122,18 +1132,55 @@ priv fn resolve_into_self(mut r: Resolver, content: library.Content, styles: lib
             _ => library.Styles.new()
         }
         let combined = combine_styles(styles.clone(), local)
+        let combined_ms = mstyle_from_styles(combined.clone(), ms)
         match content.field("child") {
-            .Some(.Content(c)) => resolve_into_self(mut r, c, combined, ms)?
+            .Some(.Content(c)) => resolve_into_self(mut r, c, combined, combined_ms)?
             _ => {}
         }
         return .Ok(())
     }
+    let apply_res = show_apply_at(content.clone(), styles.clone(), r.guards.clone())?
+    let opt_new = apply_res.0
+    let guard_id = apply_res.1
+    let eff_styles = apply_res.2
+    match opt_new {
+        .Some(newc) => {
+            r.guards.push(guard_id)
+            let res = resolve_into_self(mut r, newc, eff_styles, ms)
+            let _ = try r.guards.pop()
+            res?
+            return .Ok(())
+        }
+        .None => {}
+    }
+    if content.elem == .ContextElem {
+        match content.field("func") {
+            .Some(.Func(func)) => {
+                match show_call_context(func, eff_styles.clone()) {
+                    .Ok(body) => {
+                        let body2 = body
+                        for g in content.guarded {
+                            if !body2.guarded.contains(g) { body2.guarded.push(g) }
+                        }
+                        resolve_into_self(mut r, body2, eff_styles, ms)?
+                    }
+                    .Err(e) => {
+                        if !show_err_ignorable(e.clone()) {
+                            return .Err(e)
+                        }
+                    }
+                }
+                return .Ok(())
+            }
+            _ => {}
+        }
+    }
     if content.elem == .EquationElem {
         let body = content_field(content, "body")
-        resolve_into_self(mut r, body, styles, ms)?
+        resolve_into_self(mut r, body, eff_styles, ms)?
         return .Ok(())
     }
-    resolve_realized(mut r, content, styles, ms)
+    resolve_realized(mut r, content, eff_styles, ms)
 }
 
 priv fn mstyle_from_styles(styles: library.Styles, base: MStyle) -> MStyle {
@@ -1147,7 +1194,7 @@ priv fn mstyle_from_styles(styles: library.Styles, base: MStyle) -> MStyle {
             if s == "display" { out.size = .Display }
             else if s == "text" { out.size = .Text }
             else if s == "script" { out.size = .Script }
-            else if s == "scriptscript" { out.size = .ScriptScript }
+            else if s == "scriptscript" || s == "script-script" { out.size = .ScriptScript }
         }
         _ => {}
     }
@@ -1155,21 +1202,141 @@ priv fn mstyle_from_styles(styles: library.Styles, base: MStyle) -> MStyle {
 }
 
 // ---------------------------------------------------------------------------
-// Text styling (subset of codex::styling)
+// Text styling (port of codex::styling)
 // ---------------------------------------------------------------------------
 
-priv fn is_styling_latin(cp: u32) -> bool {
-    (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')
+@derive(Copy, Eq, Show)
+pub enum MathVariant {
+    Plain
+    Fraktur
+    SansSerif
+    Monospace
+    DoubleStruck
+    Chancery
+    Roundhand
 }
-priv fn is_styling_upper_greek(cp: u32) -> bool {
-    (cp >= 0x0391u32 && cp <= 0x03A9u32) || cp == 0x2207u32 || cp == 0x03F4u32
+
+@derive(Copy, Eq, Show)
+pub enum CodexStyle {
+    Plain
+    Bold
+    Italic
+    BoldItalic
+    Script
+    BoldScript
+    Fraktur
+    BoldFraktur
+    SansSerif
+    SansSerifBold
+    SansSerifItalic
+    SansSerifBoldItalic
+    Monospace
+    Isolated
+    Initial
+    Tailed
+    Stretched
+    Looped
+    DoubleStruck
+    DoubleStruckItalic
+    Chancery
+    BoldChancery
+    Roundhand
+    BoldRoundhand
+    Hebrew
 }
-priv fn is_styling_lower_greek(cp: u32) -> bool {
-    (cp >= 0x03B1u32 && cp <= 0x03C9u32) || cp == 0x2202u32 || cp == 0x03F5u32
-        || cp == 0x03D1u32 || cp == 0x03F0u32 || cp == 0x03D5u32 || cp == 0x03F1u32 || cp == 0x03D6u32
+
+priv fn math_variant_from_str(v: Option<str>) -> MathVariant {
+    match v {
+        .Some(s) => {
+            if s == "fraktur" { .Fraktur }
+            else if s == "sans-serif" { .SansSerif }
+            else if s == "monospace" { .Monospace }
+            else if s == "double-struck" { .DoubleStruck }
+            else if s == "chancery" { .Chancery }
+            else if s == "roundhand" { .Roundhand }
+            else { .Plain }
+        }
+        .None => .Plain
+    }
 }
-priv fn is_styling_greek(cp: u32) -> bool {
-    is_styling_upper_greek(cp) || is_styling_lower_greek(cp)
+
+priv fn is_styling_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+priv fn is_styling_latin(c: u32) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+priv fn is_styling_upper_greek(c: u32) -> bool {
+    (c >= 0x0391u32 && c <= 0x03A9u32) || c == 0x2207u32 || c == 0x03F4u32
+}
+priv fn is_styling_lower_greek(c: u32) -> bool {
+    (c >= 0x03B1u32 && c <= 0x03C9u32) || c == 0x2202u32 || c == 0x03F5u32
+        || c == 0x03D1u32 || c == 0x03F0u32 || c == 0x03D5u32 || c == 0x03F1u32 || c == 0x03D6u32
+}
+priv fn is_styling_greek(c: u32) -> bool {
+    is_styling_upper_greek(c) || is_styling_lower_greek(c)
+}
+priv fn is_styling_hebrew(c: u32) -> bool {
+    c >= 0x05D0u32 && c <= 0x05D3u32
+}
+
+priv fn codex_select(c: u32, variant: MathVariant, bold: bool, italic: Option<bool>) -> CodexStyle {
+    let latin = is_styling_latin(c)
+    let digit = is_styling_digit(c)
+    let greek = is_styling_greek(c)
+    let lower_greek = is_styling_lower_greek(c)
+    let upper_greek = is_styling_upper_greek(c)
+    let italic_false = match italic { .Some(false) => true, _ => false }
+    let italic_true = match italic { .Some(true) => true, _ => false }
+    let italic_none = match italic { .None => true, _ => false }
+    match variant {
+        .SansSerif => {
+            if !bold && italic_false && latin { return .SansSerif }
+            if !bold && latin { return .SansSerifItalic }
+            if bold && italic_false && latin { return .SansSerifBold }
+            if bold && latin { return .SansSerifBoldItalic }
+            if !bold && digit { return .SansSerif }
+            if bold && digit { return .SansSerifBold }
+            if italic_false && greek { return .SansSerifBold }
+            if italic_true && greek { return .SansSerifBoldItalic }
+            if italic_none && upper_greek { return .SansSerifBold }
+            if italic_none && lower_greek { return .SansSerifBoldItalic }
+        }
+        .Fraktur => {
+            if !bold && latin { return .Fraktur }
+            if bold && latin { return .BoldFraktur }
+        }
+        .Monospace => {
+            if digit || latin { return .Monospace }
+        }
+        .DoubleStruck => {
+            if italic_true && (c == 'D' || c == 'd' || c == 'e' || c == 'i' || c == 'j') {
+                return .DoubleStruckItalic
+            }
+            if digit || latin || c == 0x2211u32 || c == 0x0393u32 || c == 0x03A0u32 || c == 0x03B3u32 || c == 0x03C0u32 {
+                return .DoubleStruck
+            }
+        }
+        .Chancery => {
+            if !bold && latin { return .Chancery }
+            if bold && latin { return .BoldChancery }
+        }
+        .Roundhand => {
+            if !bold && latin { return .Roundhand }
+            if bold && latin { return .BoldRoundhand }
+        }
+        .Plain => {}
+    }
+    if !bold && italic_true && (latin || greek) { return .Italic }
+    if !bold && italic_none && (latin || lower_greek) { return .Italic }
+    if bold && italic_false && (latin || greek) { return .Bold }
+    if bold && italic_true && (latin || greek) { return .BoldItalic }
+    if bold && italic_none && (latin || lower_greek) { return .BoldItalic }
+    if bold && italic_none && upper_greek { return .Bold }
+    if bold && (digit || c == 0x03DCu32 || c == 0x03DDu32) { return .Bold }
+    if (italic_true || italic_none) && (c == 0x0131u32 || c == 0x0237u32 || c == 0x0127u32) {
+        return .Italic
+    }
+    if (italic_true || italic_none) && is_styling_hebrew(c) { return .Hebrew }
+    .Plain
 }
 
 priv fn styling_add_delta(cp: u32, delta: i64) -> u32 {
@@ -1198,14 +1365,6 @@ priv fn styling_to_italic(cp: u32) -> u32 {
     else if cp == 0x03D6u32 { delta = 0x1D345 }
     else { return cp }
     styling_add_delta(cp, delta)
-}
-
-priv fn styling_to_hebrew(cp: u32) -> u32 {
-    if cp >= 0x05D0u32 && cp <= 0x05D3u32 {
-        styling_add_delta(cp, 0x1B65)
-    } else {
-        cp
-    }
 }
 
 priv fn styling_to_bold(cp: u32) -> u32 {
@@ -1250,47 +1409,203 @@ priv fn styling_to_bold_italic(cp: u32) -> u32 {
     styling_add_delta(cp, delta)
 }
 
+priv fn styling_to_script(cp: u32) -> u32 {
+    let delta: i64 = 0
+    if cp == 0x67u32 { delta = 0x20A3 }
+    else if cp == 0x48u32 { delta = 0x20C3 }
+    else if cp == 0x49u32 { delta = 0x20C7 }
+    else if cp == 0x4Cu32 { delta = 0x20C6 }
+    else if cp == 0x52u32 { delta = 0x20C9 }
+    else if cp == 0x42u32 { delta = 0x20EA }
+    else if cp == 0x65u32 { delta = 0x20CA }
+    else if cp == 0x45u32 || cp == 0x46u32 { delta = 0x20EB }
+    else if cp == 0x4Du32 { delta = 0x20E6 }
+    else if cp == 0x6Fu32 { delta = 0x20C5 }
+    else if cp >= 0x41u32 && cp <= 0x5Au32 { delta = 0x1D45B }
+    else if cp >= 0x61u32 && cp <= 0x7Au32 { delta = 0x1D455 }
+    else { return cp }
+    styling_add_delta(cp, delta)
+}
+
+priv fn styling_to_bold_script(cp: u32) -> u32 {
+    let delta: i64 = 0
+    if cp >= 0x41u32 && cp <= 0x5Au32 { delta = 0x1D48F }
+    else if cp >= 0x61u32 && cp <= 0x7Au32 { delta = 0x1D489 }
+    else { return cp }
+    styling_add_delta(cp, delta)
+}
+
+priv fn styling_to_fraktur(cp: u32) -> u32 {
+    let delta: i64 = 0
+    if cp == 0x48u32 { delta = 0x20C4 }
+    else if cp == 0x49u32 { delta = 0x20C8 }
+    else if cp == 0x52u32 { delta = 0x20CA }
+    else if cp == 0x5Au32 { delta = 0x20CE }
+    else if cp == 0x43u32 { delta = 0x20EA }
+    else if cp >= 0x41u32 && cp <= 0x5Au32 { delta = 0x1D4C3 }
+    else if cp >= 0x61u32 && cp <= 0x7Au32 { delta = 0x1D4BD }
+    else { return cp }
+    styling_add_delta(cp, delta)
+}
+
+priv fn styling_to_bold_fraktur(cp: u32) -> u32 {
+    let delta: i64 = 0
+    if cp >= 0x41u32 && cp <= 0x5Au32 { delta = 0x1D52B }
+    else if cp >= 0x61u32 && cp <= 0x7Au32 { delta = 0x1D525 }
+    else { return cp }
+    styling_add_delta(cp, delta)
+}
+
+priv fn styling_to_sans_serif(cp: u32) -> u32 {
+    let delta: i64 = 0
+    if cp >= 0x41u32 && cp <= 0x5Au32 { delta = 0x1D55F }
+    else if cp >= 0x61u32 && cp <= 0x7Au32 { delta = 0x1D559 }
+    else if cp >= 0x30u32 && cp <= 0x39u32 { delta = 0x1D7B2 }
+    else { return cp }
+    styling_add_delta(cp, delta)
+}
+
+priv fn styling_to_sans_serif_bold(cp: u32) -> u32 {
+    let delta: i64 = 0
+    if cp >= 0x41u32 && cp <= 0x5Au32 { delta = 0x1D593 }
+    else if cp >= 0x61u32 && cp <= 0x7Au32 { delta = 0x1D58D }
+    else if cp >= 0x0391u32 && cp <= 0x03A1u32 { delta = 0x1D3C5 }
+    else if cp == 0x03F4u32 { delta = 0x1D373 }
+    else if cp >= 0x03A3u32 && cp <= 0x03A9u32 { delta = 0x1D3C5 }
+    else if cp == 0x2207u32 { delta = 0x1B568 }
+    else if cp >= 0x03B1u32 && cp <= 0x03C9u32 { delta = 0x1D3BF }
+    else if cp == 0x2202u32 { delta = 0x1B587 }
+    else if cp == 0x03F5u32 { delta = 0x1D395 }
+    else if cp == 0x03D1u32 { delta = 0x1D3BA }
+    else if cp == 0x03F0u32 { delta = 0x1D39C }
+    else if cp == 0x03D5u32 { delta = 0x1D3B8 }
+    else if cp == 0x03F1u32 { delta = 0x1D39D }
+    else if cp == 0x03D6u32 { delta = 0x1D3B9 }
+    else if cp >= 0x30u32 && cp <= 0x39u32 { delta = 0x1D7BC }
+    else { return cp }
+    styling_add_delta(cp, delta)
+}
+
+priv fn styling_to_sans_serif_italic(cp: u32) -> u32 {
+    let delta: i64 = 0
+    if cp >= 0x41u32 && cp <= 0x5Au32 { delta = 0x1D5C7 }
+    else if cp >= 0x61u32 && cp <= 0x7Au32 { delta = 0x1D5C1 }
+    else { return cp }
+    styling_add_delta(cp, delta)
+}
+
+priv fn styling_to_sans_serif_bold_italic(cp: u32) -> u32 {
+    let delta: i64 = 0
+    if cp >= 0x41u32 && cp <= 0x5Au32 { delta = 0x1D5FB }
+    else if cp >= 0x61u32 && cp <= 0x7Au32 { delta = 0x1D5F5 }
+    else if cp >= 0x0391u32 && cp <= 0x03A1u32 { delta = 0x1D3FF }
+    else if cp == 0x03F4u32 { delta = 0x1D3AD }
+    else if cp >= 0x03A3u32 && cp <= 0x03A9u32 { delta = 0x1D3FF }
+    else if cp == 0x2207u32 { delta = 0x1B5A2 }
+    else if cp >= 0x03B1u32 && cp <= 0x03C9u32 { delta = 0x1D3F9 }
+    else if cp == 0x2202u32 { delta = 0x1B5C1 }
+    else if cp == 0x03F5u32 { delta = 0x1D3CF }
+    else if cp == 0x03D1u32 { delta = 0x1D3F4 }
+    else if cp == 0x03F0u32 { delta = 0x1D3D6 }
+    else if cp == 0x03D5u32 { delta = 0x1D3F2 }
+    else if cp == 0x03F1u32 { delta = 0x1D3D7 }
+    else if cp == 0x03D6u32 { delta = 0x1D3F3 }
+    else { return cp }
+    styling_add_delta(cp, delta)
+}
+
+priv fn styling_to_monospace(cp: u32) -> u32 {
+    let delta: i64 = 0
+    if cp >= 0x41u32 && cp <= 0x5Au32 { delta = 0x1D62F }
+    else if cp >= 0x61u32 && cp <= 0x7Au32 { delta = 0x1D629 }
+    else if cp >= 0x30u32 && cp <= 0x39u32 { delta = 0x1D7C6 }
+    else { return cp }
+    styling_add_delta(cp, delta)
+}
+
+priv fn styling_to_double_struck(cp: u32) -> u32 {
+    if cp == 0x2211u32 { return 0x2140u32 }
+    let delta: i64 = 0
+    if cp == 0x43u32 { delta = 0x20BF }
+    else if cp == 0x48u32 { delta = 0x20C5 }
+    else if cp == 0x4Eu32 { delta = 0x20C7 }
+    else if cp == 0x50u32 || cp == 0x51u32 { delta = 0x20C9 }
+    else if cp == 0x52u32 { delta = 0x20CB }
+    else if cp == 0x5Au32 { delta = 0x20CA }
+    else if cp == 0x03C0u32 { delta = 0x1D7C }
+    else if cp == 0x03B3u32 { delta = 0x1D8A }
+    else if cp == 0x0393u32 { delta = 0x1DAB }
+    else if cp == 0x03A0u32 { delta = 0x1D9F }
+    else if cp >= 0x41u32 && cp <= 0x5Au32 { delta = 0x1D4F7 }
+    else if cp >= 0x61u32 && cp <= 0x7Au32 { delta = 0x1D4F1 }
+    else if cp >= 0x30u32 && cp <= 0x39u32 { delta = 0x1D7A8 }
+    else { return cp }
+    styling_add_delta(cp, delta)
+}
+
+priv fn styling_to_double_struck_italic(cp: u32) -> u32 {
+    let delta: i64 = 0
+    if cp == 0x44u32 { delta = 0x2101 }
+    else if cp == 0x64u32 || cp == 0x65u32 { delta = 0x20E2 }
+    else if cp == 0x69u32 || cp == 0x6Au32 { delta = 0x20DF }
+    else { return cp }
+    styling_add_delta(cp, delta)
+}
+
+priv fn styling_to_hebrew(cp: u32) -> u32 {
+    if cp >= 0x05D0u32 && cp <= 0x05D3u32 {
+        styling_add_delta(cp, 0x1B65)
+    } else {
+        cp
+    }
+}
+
+priv fn codex_style_cp(cp: u32, st: CodexStyle) -> u32 {
+    match st {
+        .Plain => cp
+        .Bold => styling_to_bold(cp)
+        .Italic => styling_to_italic(cp)
+        .BoldItalic => styling_to_bold_italic(cp)
+        .Script | .Chancery | .Roundhand => styling_to_script(cp)
+        .BoldScript | .BoldChancery | .BoldRoundhand => styling_to_bold_script(cp)
+        .Fraktur => styling_to_fraktur(cp)
+        .BoldFraktur => styling_to_bold_fraktur(cp)
+        .SansSerif => styling_to_sans_serif(cp)
+        .SansSerifBold => styling_to_sans_serif_bold(cp)
+        .SansSerifItalic => styling_to_sans_serif_italic(cp)
+        .SansSerifBoldItalic => styling_to_sans_serif_bold_italic(cp)
+        .Monospace => styling_to_monospace(cp)
+        .DoubleStruck => styling_to_double_struck(cp)
+        .DoubleStruckItalic => styling_to_double_struck_italic(cp)
+        .Hebrew => styling_to_hebrew(cp)
+        _ => cp
+    }
+}
+
+priv fn push_codex_styled(mut b: std.text.Builder, cp: u32, st: CodexStyle) {
+    let out = codex_style_cp(cp, st)
+    b.push_scalar(out)
+    let latin = is_styling_latin(cp)
+    match st {
+        .Chancery | .BoldChancery => {
+            if latin { let _ = b.push_scalar(0xFE00u32) }
+        }
+        .Roundhand | .BoldRoundhand => {
+            if latin { let _ = b.push_scalar(0xFE01u32) }
+        }
+        _ => {}
+    }
+}
+
 priv fn math_styled_text(text: str, variant: Option<str>, bold: bool, italic: Option<bool>) -> str {
     let b = std.text.Builder.new()
+    let mv = math_variant_from_str(variant)
     let idx: u64 = 0
-    let is_plain = match variant {
-        .Some(v) => v == "plain" || v == "serif",
-        .None => true
-    }
     while idx < text.len() {
         let dec = std.text.decode_char(text, idx)
         let cp: u32 = dec.c
-        let mut_cp = cp
-        if is_plain {
-            let do_italic: Option<bool> = italic
-            let italic_latin = is_styling_latin(cp)
-            let italic_greek = is_styling_lower_greek(cp) && (do_italic is .None || do_italic == .Some(true))
-            let explicit_italic = do_italic == .Some(true)
-            if bold {
-                match do_italic {
-                    .Some(false) => { if is_styling_latin(cp) || is_styling_greek(cp) { mut_cp = styling_to_bold(cp) } }
-                    .Some(true) => { if is_styling_latin(cp) || is_styling_greek(cp) { mut_cp = styling_to_bold_italic(cp) } }
-                    .None => {
-                        if is_styling_latin(cp) || is_styling_lower_greek(cp) { mut_cp = styling_to_bold_italic(cp) }
-                        else if is_styling_upper_greek(cp) { mut_cp = styling_to_bold(cp) }
-                        else if (cp >= '0' && cp <= '9') || cp == 0x03DCu32 || cp == 0x03DDu32 { mut_cp = styling_to_bold(cp) }
-                    }
-                }
-            } else {
-                if italic_latin && (explicit_italic || do_italic is .None) {
-                    mut_cp = styling_to_italic(cp)
-                } else if italic_greek {
-                    mut_cp = styling_to_italic(cp)
-                } else if explicit_italic && is_styling_greek(cp) {
-                    mut_cp = styling_to_italic(cp)
-                } else if (do_italic is .None || explicit_italic) && (cp == 0x0131u32 || cp == 0x0237u32 || cp == 0x0127u32) {
-                    mut_cp = styling_to_italic(cp)
-                } else if (do_italic is .None || explicit_italic) && cp >= 0x05D0u32 && cp <= 0x05D9u32 {
-                    mut_cp = styling_to_hebrew(cp)
-                }
-            }
-        }
-        b.push_scalar(mut_cp)
+        let st = codex_select(cp, mv, bold, italic)
+        push_codex_styled(mut b, cp, st)
         idx += dec.len
     }
     b.finish()
@@ -1444,8 +1759,8 @@ priv fn resolve_realized(mut r: Resolver, content: library.Content, styles: libr
                 .Some(b) => .Some(b)
                 .None => .Some(false)
             }
-            let styled = math_styled_text(text, variant, bold, italic)
-            if text_is_number(styled.clone()) {
+            let styled = math_styled_text(text.clone(), variant, bold, italic)
+            if text_is_number(text.clone()) {
                 let props = math_props_new(styles.clone(), .None, span, ms)
                 res_push(mut r, .Comp(mk_comp(.Number(styled), props, styles.clone())))
             } else {
@@ -1490,13 +1805,15 @@ priv fn resolve_realized(mut r: Resolver, content: library.Content, styles: libr
                     .Some(.Relative(rel)) => {
                         let width = rel.abs
                         let css = css_length(width.clone())
-                        let em_key = width.em.get() + width.abs.to_pt() / 11.0
+                        let scale = math_size_scale(ms.size)
+                        let em_key = (width.em.get() + width.abs.to_pt() / 11.0) * scale
                         let weak = content_field_bool(content.clone(), "weak", false)
                         res_push_raw(mut r, .Item(.Spacing(css, em_key, weak)))
                     }
                     .Some(.Length(l)) => {
                         let css = css_length(l.clone())
-                        let em_key = l.em.get() + l.abs.to_pt() / 11.0
+                        let scale = math_size_scale(ms.size)
+                        let em_key = (l.em.get() + l.abs.to_pt() / 11.0) * scale
                         let weak = content_field_bool(content.clone(), "weak", false)
                         res_push_raw(mut r, .Item(.Spacing(css, em_key, weak)))
                     }
@@ -1946,9 +2263,7 @@ priv fn resolve_root(mut r: Resolver, content: library.Content, styles: library.
     let radicand_c = content_field(content.clone(), "radicand")
     let radicand = res_resolve_into_item(mut r, radicand_c, styles.clone(), style_cramped(ms))?
     let index_opt_c: Option<library.Content> = match content.field("index") {
-        .Some(.Content(c)) => {
-            if c.is_empty() { .None } else { .Some(c.clone()) }
-        }
+        .Some(.Content(c)) => .Some(c.clone())
         _ => .None
     }
     let index: Option<MathItem> = match index_opt_c {
@@ -2025,7 +2340,7 @@ priv fn resolve_accent_parts(mut r: Resolver, base_c: library.Content, accent_ra
     }
     let mut_stretch = MathStretch.none()
     mut_stretch.x_explicit = true
-    mut_stretch.x_min = size_rel
+    let _ = size_rel
     let accent_item: MathItem = .Comp(mk_comp(.Glyph {
         text: accent_text.clone(),
         class: .Diacritic,
@@ -2247,16 +2562,13 @@ priv fn no_inner_no(v: Vec<bool>, i: u64) -> bool {
 
 priv fn collect_attach_chain(cur0: library.Content, mut chain: Vec<library.Content>) -> library.Content {
     let cur = cur0.clone()
-    while cur.elem == .MathAttachElem || cur.elem == .EquationElem || cur.elem == .StyledElem {
+    while cur.elem == .MathAttachElem || cur.elem == .EquationElem {
         if cur.elem == .MathAttachElem {
             chain.push(cur.clone())
             let next = content_field(cur.clone(), "base")
             cur = next
-        } else if cur.elem == .EquationElem {
-            let next = content_field(cur.clone(), "body")
-            cur = next
         } else {
-            let next = content_field(cur.clone(), "child")
+            let next = content_field(cur.clone(), "body")
             cur = next
         }
     }
@@ -2944,7 +3256,7 @@ priv fn math_item_field_props(item: MathItem) -> Option<MathProperties> {
 // ---------------------------------------------------------------------------
 
 pub fn resolve_math_equation(body: library.Content, styles: library.Styles, block: bool, mut cs: ConvState) -> Result<MathItem, library.SourceError> {
-    let r = Resolver { items: [], span: body.span, warnings: [] }
+    let r = Resolver { items: [], span: body.span, warnings: [], guards: [] }
     let ms = MStyle { size: if block { .Display } else { .Text }, cramped: false }
     let ms2 = mstyle_from_styles(styles.clone(), ms)
     resolve_into_self(mut r, body, styles.clone(), ms2)?
