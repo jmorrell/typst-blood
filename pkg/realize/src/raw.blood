@@ -458,7 +458,7 @@ priv fn highlight_leaf(mut hs: HighlightState, segment: str, node_offset: u64) {
     hs.range_end += segment.len()
 }
 
-priv fn highlight_typst_lines(text: str, lang: str, count: i64, span: syntax.Span) -> Vec<library.Value> {
+priv fn highlight_typst_lines(text: str, lang: str, count: i64, span: syntax.Span, rules: Vec<ThemeRule>) -> Vec<library.Value> {
     let root = if lang == "typc" {
         syntax.parse_code(text)
     } else if lang == "typm" {
@@ -470,7 +470,7 @@ priv fn highlight_typst_lines(text: str, lang: str, count: i64, span: syntax.Spa
     let hs = HighlightState {
         code: text.clone()
         ctx
-        rules: raw_theme_rules()
+        rules: rules.clone()
         scopes: []
         current_line: []
         range_start: 0
@@ -488,8 +488,40 @@ priv fn highlight_typst_lines(text: str, lang: str, count: i64, span: syntax.Spa
     hs.seq
 }
 
+priv fn rl_bytes_to_str(move bytes: Vec<u8>) -> Option<str> {
+    let b = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        b.push_byte(bytes[i])
+    }
+    match (try b.to_str()) {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}
+
+priv fn rl_load_value_text(v: library.Value, world: Option<eval.EvalWorld>) -> Option<str> {
+    if v is .Bytes(b) {
+        return rl_bytes_to_str(b.data.clone())
+    }
+    let path_opt: Option<str> = match v {
+        .Str(s) => .Some(s.clone())
+        .Dyn(.Path(p)) => .Some(p.clone())
+        _ => .None
+    }
+    let .Some(w) = world else { return .None }
+    let .Some(path) = path_opt else { return .None }
+    match w.get_file(path) {
+        .Some(bytes) => rl_bytes_to_str(bytes)
+        .None => .None
+    }
+}
+
 /// Synthesize `raw.lines` for `RawElem`, mirroring upstream `Packed<RawElem>::highlight`.
 pub fn synthesize_raw_lines(mut out: library.Content, full: StyleChain) {
+    synthesize_raw_lines_with_world(mut out, full, .None)
+}
+
+pub fn synthesize_raw_lines_with_world(mut out: library.Content, full: StyleChain, world: Option<eval.EvalWorld>) {
     let raw_text = match out.field("text") {
         .Some(.Str(s)) => s
         _ => return
@@ -506,20 +538,22 @@ pub fn synthesize_raw_lines(mut out: library.Content, full: StyleChain) {
             _ => 2
         }
     }
-    let theme_is_none = match out.field("theme") {
-        .Some(.None) => true
-        .Some(.Auto) | .Some(_) => false
+    let theme_val: library.Value = match out.field("theme") {
+        .Some(v) => v
         .None => match full.resolve_prop(.RawElem, "theme") {
-            .Some(.None) => true
-            _ => false
+            .Some(v) => v
+            .None => .Auto
         }
     }
-    let theme_is_auto = match out.field("theme") {
-        .Some(.Auto) | .None => match full.resolve_prop(.RawElem, "theme") {
-            .Some(.Auto) | .None => true
-            _ => false
+    let theme_is_none = theme_val is .None
+    let theme_is_auto = theme_val is .Auto
+    let custom_rules: Option<Vec<ThemeRule>> = if theme_is_none || theme_is_auto {
+        .None
+    } else {
+        match rl_load_value_text(theme_val.clone(), world.clone()) {
+            .Some(txt) => .Some(rt_parse_tm_theme(txt))
+            .None => .None
         }
-        _ => false
     }
 
     let aligned = if raw_text.contains("\t") {
@@ -581,22 +615,32 @@ pub fn synthesize_raw_lines(mut out: library.Content, full: StyleChain) {
         return
     }
 
-    // Typst languages with default theme.
-    if is_typst_lang && theme_is_auto {
-        let joined = std.text.Builder.new()
-        for i in 0..lines_parts.len() {
-            if i > 0 {
-                joined.push_byte('\n')
+    // Typst languages with default or custom theme.
+    if is_typst_lang && !theme_is_none {
+        let rules_opt: Option<Vec<ThemeRule>> = if theme_is_auto {
+            .Some(raw_theme_rules())
+        } else {
+            custom_rules.clone()
+        }
+        match rules_opt {
+            .Some(rules) => {
+                let joined = std.text.Builder.new()
+                for i in 0..lines_parts.len() {
+                    if i > 0 {
+                        joined.push_byte('\n')
+                    }
+                    joined.push_str(lines_parts[i].0)
+                }
+                let lang = match lang_opt {
+                    .Some(l) => l
+                    .None => "typ"
+                }
+                let seq = highlight_typst_lines(joined.finish(), lang, count, out.span, rules)
+                out.set_field("lines", .Array(seq))
+                return
             }
-            joined.push_str(lines_parts[i].0)
+            .None => {}
         }
-        let lang = match lang_opt {
-            .Some(l) => l
-            .None => "typ"
-        }
-        let seq = highlight_typst_lines(joined.finish(), lang, count, out.span)
-        out.set_field("lines", .Array(seq))
-        return
     }
 
     // Built-in languages with default theme.
@@ -619,6 +663,22 @@ pub fn synthesize_raw_lines(mut out: library.Content, full: StyleChain) {
             return
         } else if lang_l == "python" || lang_l == "py" {
             let seq = rl_highlight_python(lines_parts.view_of(), count, out.span)
+            out.set_field("lines", .Array(seq))
+            return
+        } else if lang_l == "c" || lang_l == "h" || lang_l == "cpp" || lang_l == "c++" || lang_l == "cc" || lang_l == "cxx" || lang_l == "hpp" {
+            let seq = rl_highlight_c(lines_parts.view_of(), count, out.span)
+            out.set_field("lines", .Array(seq))
+            return
+        } else if lang_l == "html" || lang_l == "htm" || lang_l == "html.j2" || lang_l == "jinja2" || lang_l == "j2" {
+            let seq = rl_highlight_html(lines_parts.view_of(), count, out.span)
+            out.set_field("lines", .Array(seq))
+            return
+        } else if lang_l == "yaml" || lang_l == "yml" {
+            let seq = rl_highlight_yaml(lines_parts.view_of(), count, out.span)
+            out.set_field("lines", .Array(seq))
+            return
+        } else if lang_l == "sexp" {
+            let seq = rl_highlight_sexp(lines_parts.view_of(), count, out.span)
             out.set_field("lines", .Array(seq))
             return
         }
