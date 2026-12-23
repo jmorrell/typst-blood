@@ -2231,6 +2231,65 @@ priv fn inl_apply_ctx(move st: TextStyle, ctx: InlCtx) -> TextStyle {
     out
 }
 
+priv fn inl_can_typographic_script(
+    body: library.Content,
+    styles: realize.StyleChain,
+    book: FontBook,
+    is_super: bool,
+) -> bool {
+    let text_acc = std.text.Builder.new()
+    if body.elem == .TextElem {
+        match body.field("text") {
+            .Some(.Str(s)) => text_acc.push_str(s)
+            _ => return false
+        }
+    } else if body.elem == .SequenceElem {
+        match body.field("children") {
+            .Some(.Array(items)) => {
+                for it in items {
+                    match it {
+                        .Content(ch) if ch.elem == .TextElem => {
+                            match ch.field("text") {
+                                .Some(.Str(s)) => text_acc.push_str(s)
+                                _ => return false
+                            }
+                        }
+                        _ => return false
+                    }
+                }
+            }
+            _ => return false
+        }
+    } else {
+        return false
+    }
+    let raw = text_acc.finish()
+    if raw.is_empty() {
+        return false
+    }
+    let base_style = style_from_chain(styles)
+    let idx_opt = inl_select_family_variant(book.clone(), base_style.families.clone(), base_style.weight, base_style.style_kind, base_style.stretch)
+    let .Some(idx) = idx_opt else { return false }
+    let .Some(face) = book.face_at(idx) else { return false }
+    let plain_opts = shape.ShapeOptions.new()
+    let feat_opts = shape.ShapeOptions.new()
+    let tag = if is_super { INL_TAG_SUPS } else { INL_TAG_SUBS }
+    inl_add_feature(mut feat_opts, tag, 1u32)
+    let g0 = shape.shape_text(face, raw.clone(), plain_opts)
+    let g1 = shape.shape_text(face, raw, feat_opts)
+    if g0.is_empty() || g0.len() != g1.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < g0.len() {
+        if g0[i].glyph_id == g1[i].glyph_id {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
 priv fn inl_script_metrics(styles: realize.StyleChain, book: FontBook, is_super: bool) -> (library.Abs, f64) {
     let base_size = inl_resolve_font_size(styles.clone())
     let base_pt = base_size.to_pt()
@@ -2324,6 +2383,7 @@ priv fn inl_flatten_children_ctx(
                     hide: ctx.hide, smallcaps: ctx.smallcaps, deco_flags: ctx.deco_flags,
                     extra_baseline_pt: ctx.extra_baseline_pt, saw_empty_text: ctx.saw_empty_text,
                     tag: inl_tag_mix(inl_tag_mix(inl_chain_tag(styles.clone()), ctx.tag), qs.style_seq),
+                    link_dest: ctx.link_dest.clone(),
                 }
             }
             inl_flatten_children_ctx(mut out, mut qs, child, styles.chain(local), width, book, use_ctx)?
@@ -2392,54 +2452,82 @@ priv fn inl_flatten_children_ctx(
         .SubElem => {
             let body = resolve_content_field(c.clone(), styles.clone(), "body") ?? library.Content.empty()
             let base_sz = inl_resolve_font_size(styles.clone())
-            let (auto_sz, auto_shift) = inl_script_metrics(styles.clone(), book, false)
-            let use_sz = match cv(c.clone(), styles.clone(), "size") {
-                .Some(v) => val_abs(v, base_sz, base_sz) ?? auto_sz
-                .None => auto_sz
-            }
-            let use_shift = match cv(c, styles.clone(), "baseline") {
-                .Some(v) => match val_abs(v, base_sz, base_sz) {
-                    .Some(a) => a.to_pt()
+            let has_sz = match cv(c.clone(), styles.clone(), "size") { .Some(.Auto) | .Some(.None) | .None => false, _ => true }
+            let has_bl = match cv(c.clone(), styles.clone(), "baseline") { .Some(.Auto) | .Some(.None) | .None => false, _ => true }
+            let typo = resolve_bool_field(c.clone(), styles.clone(), "typographic", true)
+            if typo && !has_sz && !has_bl && inl_can_typographic_script(body.clone(), styles.clone(), book.clone(), false) {
+                let d = match sv(styles.clone(), .TextElem, "features") {
+                    .Some(.Dict(existing)) => existing
+                    _ => library.Dict.new()
+                }
+                d.insert("subs", .Int(1))
+                let local = chain_prop(styles.clone(), .TextElem, "features", .Dict(d))
+                inl_flatten_children_ctx(mut out, mut qs, body, local, width, book, ctx)?
+            } else {
+                let (auto_sz, auto_shift) = inl_script_metrics(styles.clone(), book, false)
+                let use_sz = match cv(c.clone(), styles.clone(), "size") {
+                    .Some(v) => val_abs(v, base_sz, base_sz) ?? auto_sz
+                    .None => auto_sz
+                }
+                let use_shift = match cv(c, styles.clone(), "baseline") {
+                    .Some(v) => match val_abs(v, base_sz, base_sz) {
+                        .Some(a) => a.to_pt()
+                        .None => auto_shift
+                    }
                     .None => auto_shift
                 }
-                .None => auto_shift
+                let local = chain_size(styles.clone(), use_sz)
+                let sub_ctx = InlCtx {
+                    hide: ctx.hide,
+                    smallcaps: ctx.smallcaps,
+                    deco_flags: ctx.deco_flags,
+                    extra_baseline_pt: ctx.extra_baseline_pt + use_shift,
+                    saw_empty_text: ctx.saw_empty_text,
+                    tag: ctx.tag,
+                    link_dest: ctx.link_dest.clone(),
+                }
+                inl_flatten_children_ctx(mut out, mut qs, body, local, width, book, sub_ctx)?
             }
-            let local = chain_size(styles.clone(), use_sz)
-            let sub_ctx = InlCtx {
-                hide: ctx.hide,
-                smallcaps: ctx.smallcaps,
-                deco_flags: ctx.deco_flags,
-                extra_baseline_pt: ctx.extra_baseline_pt + use_shift,
-                saw_empty_text: ctx.saw_empty_text,
-                tag: ctx.tag,
-            }
-            inl_flatten_children_ctx(mut out, mut qs, body, local, width, book, sub_ctx)?
         }
         .SuperElem => {
             let body = resolve_content_field(c.clone(), styles.clone(), "body") ?? library.Content.empty()
             let base_sz = inl_resolve_font_size(styles.clone())
-            let (auto_sz, auto_shift) = inl_script_metrics(styles.clone(), book, true)
-            let use_sz = match cv(c.clone(), styles.clone(), "size") {
-                .Some(v) => val_abs(v, base_sz, base_sz) ?? auto_sz
-                .None => auto_sz
-            }
-            let use_shift = match cv(c, styles.clone(), "baseline") {
-                .Some(v) => match val_abs(v, base_sz, base_sz) {
-                    .Some(a) => a.to_pt()
+            let has_sz = match cv(c.clone(), styles.clone(), "size") { .Some(.Auto) | .Some(.None) | .None => false, _ => true }
+            let has_bl = match cv(c.clone(), styles.clone(), "baseline") { .Some(.Auto) | .Some(.None) | .None => false, _ => true }
+            let typo = resolve_bool_field(c.clone(), styles.clone(), "typographic", true)
+            if typo && !has_sz && !has_bl && inl_can_typographic_script(body.clone(), styles.clone(), book.clone(), true) {
+                let d = match sv(styles.clone(), .TextElem, "features") {
+                    .Some(.Dict(existing)) => existing
+                    _ => library.Dict.new()
+                }
+                d.insert("sups", .Int(1))
+                let local = chain_prop(styles.clone(), .TextElem, "features", .Dict(d))
+                inl_flatten_children_ctx(mut out, mut qs, body, local, width, book, ctx)?
+            } else {
+                let (auto_sz, auto_shift) = inl_script_metrics(styles.clone(), book, true)
+                let use_sz = match cv(c.clone(), styles.clone(), "size") {
+                    .Some(v) => val_abs(v, base_sz, base_sz) ?? auto_sz
+                    .None => auto_sz
+                }
+                let use_shift = match cv(c, styles.clone(), "baseline") {
+                    .Some(v) => match val_abs(v, base_sz, base_sz) {
+                        .Some(a) => a.to_pt()
+                        .None => auto_shift
+                    }
                     .None => auto_shift
                 }
-                .None => auto_shift
+                let local = chain_size(styles.clone(), use_sz)
+                let sup_ctx = InlCtx {
+                    hide: ctx.hide,
+                    smallcaps: ctx.smallcaps,
+                    deco_flags: ctx.deco_flags,
+                    extra_baseline_pt: ctx.extra_baseline_pt + use_shift,
+                    saw_empty_text: ctx.saw_empty_text,
+                    tag: ctx.tag,
+                    link_dest: ctx.link_dest.clone(),
+                }
+                inl_flatten_children_ctx(mut out, mut qs, body, local, width, book, sup_ctx)?
             }
-            let local = chain_size(styles.clone(), use_sz)
-            let sup_ctx = InlCtx {
-                hide: ctx.hide,
-                smallcaps: ctx.smallcaps,
-                deco_flags: ctx.deco_flags,
-                extra_baseline_pt: ctx.extra_baseline_pt + use_shift,
-                saw_empty_text: ctx.saw_empty_text,
-                tag: ctx.tag,
-            }
-            inl_flatten_children_ctx(mut out, mut qs, body, local, width, book, sup_ctx)?
         }
         .HElem => {
             let fs = inl_resolve_font_size(styles.clone())
@@ -2484,6 +2572,17 @@ priv fn inl_flatten_children_ctx(
             }
             out.push(InlineAtom.FrameAtom { frame: use_f, width: fw, height: h, ascent: asc, descent: desc, hide: ctx.hide })
         }
+        .ImageElem => {
+            qs.last = .Some(0xFFFCu32)
+            let rh = default_region_height(styles.clone())
+            let img_rgn = Regions.new(frame.Size.new(width, rh), frame.Size.new(width, rh), false, false)
+            let f = layout_image_elem(c.clone(), styles.clone(), img_rgn)?
+            let h = f.size.y
+            let fw = f.size.x
+            let asc = match f.baseline { .Some(b) => b, .None => h }
+            let desc = abs_sub_clamp(h, asc)
+            out.push(InlineAtom.FrameAtom { frame: f, width: fw, height: h, ascent: asc, descent: desc, hide: ctx.hide })
+        }
         .EquationElem => {
             qs.last = .Some(0xFFFCu32)
             let body = match c.clone().field("body") {
@@ -2508,34 +2607,34 @@ priv fn inl_flatten_children_ctx(
         }
         .HideElem => {
             let body = resolve_content_field(c, styles.clone(), "body") ?? library.Content.empty()
-            let hctx = InlCtx { hide: true, smallcaps: ctx.smallcaps, deco_flags: ctx.deco_flags, extra_baseline_pt: ctx.extra_baseline_pt, saw_empty_text: ctx.saw_empty_text , tag: ctx.tag }
+            let hctx = InlCtx { hide: true, smallcaps: ctx.smallcaps, deco_flags: ctx.deco_flags, extra_baseline_pt: ctx.extra_baseline_pt, saw_empty_text: ctx.saw_empty_text, tag: ctx.tag, link_dest: ctx.link_dest.clone() }
             inl_flatten_children_ctx(mut out, mut qs, body, styles.clone(), width, book, hctx)?
         }
         .SmallcapsElem => {
             let body = resolve_content_field(c.clone(), styles.clone(), "body") ?? library.Content.empty()
             let all = resolve_bool_field(c, styles.clone(), "all", false)
             let sc: u8 = if all { 2u8 } else { 1u8 }
-            let sctx = InlCtx { hide: ctx.hide, smallcaps: sc, deco_flags: ctx.deco_flags, extra_baseline_pt: ctx.extra_baseline_pt, saw_empty_text: ctx.saw_empty_text , tag: ctx.tag }
+            let sctx = InlCtx { hide: ctx.hide, smallcaps: sc, deco_flags: ctx.deco_flags, extra_baseline_pt: ctx.extra_baseline_pt, saw_empty_text: ctx.saw_empty_text, tag: ctx.tag, link_dest: ctx.link_dest.clone() }
             inl_flatten_children_ctx(mut out, mut qs, body, styles.clone(), width, book, sctx)?
         }
         .TextUnderlineElem => {
             let body = resolve_content_field(c, styles.clone(), "body") ?? library.Content.empty()
-            let dctx = InlCtx { hide: ctx.hide, smallcaps: ctx.smallcaps, deco_flags: ctx.deco_flags | INL_DECO_UNDERLINE, extra_baseline_pt: ctx.extra_baseline_pt, saw_empty_text: ctx.saw_empty_text , tag: ctx.tag }
+            let dctx = InlCtx { hide: ctx.hide, smallcaps: ctx.smallcaps, deco_flags: ctx.deco_flags | INL_DECO_UNDERLINE, extra_baseline_pt: ctx.extra_baseline_pt, saw_empty_text: ctx.saw_empty_text, tag: ctx.tag, link_dest: ctx.link_dest.clone() }
             inl_flatten_children_ctx(mut out, mut qs, body, styles.clone(), width, book, dctx)?
         }
         .TextOverlineElem => {
             let body = resolve_content_field(c, styles.clone(), "body") ?? library.Content.empty()
-            let dctx = InlCtx { hide: ctx.hide, smallcaps: ctx.smallcaps, deco_flags: ctx.deco_flags | INL_DECO_OVERLINE, extra_baseline_pt: ctx.extra_baseline_pt, saw_empty_text: ctx.saw_empty_text , tag: ctx.tag }
+            let dctx = InlCtx { hide: ctx.hide, smallcaps: ctx.smallcaps, deco_flags: ctx.deco_flags | INL_DECO_OVERLINE, extra_baseline_pt: ctx.extra_baseline_pt, saw_empty_text: ctx.saw_empty_text, tag: ctx.tag, link_dest: ctx.link_dest.clone() }
             inl_flatten_children_ctx(mut out, mut qs, body, styles.clone(), width, book, dctx)?
         }
         .StrikeElem => {
             let body = resolve_content_field(c, styles.clone(), "body") ?? library.Content.empty()
-            let dctx = InlCtx { hide: ctx.hide, smallcaps: ctx.smallcaps, deco_flags: ctx.deco_flags | INL_DECO_STRIKE, extra_baseline_pt: ctx.extra_baseline_pt, saw_empty_text: ctx.saw_empty_text , tag: ctx.tag }
+            let dctx = InlCtx { hide: ctx.hide, smallcaps: ctx.smallcaps, deco_flags: ctx.deco_flags | INL_DECO_STRIKE, extra_baseline_pt: ctx.extra_baseline_pt, saw_empty_text: ctx.saw_empty_text, tag: ctx.tag, link_dest: ctx.link_dest.clone() }
             inl_flatten_children_ctx(mut out, mut qs, body, styles.clone(), width, book, dctx)?
         }
         .HighlightElem => {
             let body = resolve_content_field(c, styles.clone(), "body") ?? library.Content.empty()
-            let dctx = InlCtx { hide: ctx.hide, smallcaps: ctx.smallcaps, deco_flags: ctx.deco_flags | INL_DECO_HIGHLIGHT, extra_baseline_pt: ctx.extra_baseline_pt, saw_empty_text: ctx.saw_empty_text , tag: ctx.tag }
+            let dctx = InlCtx { hide: ctx.hide, smallcaps: ctx.smallcaps, deco_flags: ctx.deco_flags | INL_DECO_HIGHLIGHT, extra_baseline_pt: ctx.extra_baseline_pt, saw_empty_text: ctx.saw_empty_text, tag: ctx.tag, link_dest: ctx.link_dest.clone() }
             inl_flatten_children_ctx(mut out, mut qs, body, styles.clone(), width, book, dctx)?
         }
         .LinkElem | .DirectLinkElem => {
@@ -2557,6 +2656,43 @@ priv fn inl_flatten_children_ctx(
                 link_dest: dest,
             }
             inl_flatten_children_ctx(mut out, mut qs, body, styles.clone(), width, book, lctx)?
+        }
+        .FootnoteElem => {
+            // Collapse a preceding collapsible space (matching upstream `HElem::hole()` / `footnote-space-collapsing`).
+            if !out.is_empty() {
+                let last_idx = out.len() - 1u64
+                let is_sp = match out[last_idx] {
+                    .Space { .. } => true
+                    .HSpace { weak, .. } => weak
+                    _ => false
+                }
+                if is_sp {
+                    let _ = try out.pop()
+                }
+            }
+            let num: u64 = match c.field("__fn_num") {
+                .Some(.Int(n)) if n > 0 => n.to_u64()
+                _ => 1u64
+            }
+            let num_pat: str = match cv(c.clone(), styles.clone(), "numbering") {
+                .Some(.Str(s)) => s
+                _ => "1".clone()
+            }
+            let marker_str = library.apply_numbering_pattern(num_pat, [num])
+            let sup_c = library.Content.elem(
+                .SuperElem,
+                [("body", .Content(library.Content.text(marker_str)))],
+                c.span,
+            )
+            let link_c = library.Content.elem(
+                .LinkElem,
+                [
+                    ("dest", .Str("@@LOC|fn".clone())),
+                    ("body", .Content(move sup_c)),
+                ],
+                c.span,
+            )
+            inl_flatten_children_ctx(mut out, mut qs, link_c, styles.clone(), width, book, ctx)?
         }
         .RawElem => {
             let raw_styles = if inl_has_font_prop(styles.clone(), "dejavu sans mono") {
@@ -4564,9 +4700,57 @@ priv fn push_text_group(
     )
     item.lang = lang.clone()
     item.region_code = region_code.clone()
-    let inner = frame.Frame.zero()
-    inner.push_text(frame.Point.new(start, ascent), move item)
-    f.items.push((frame.Point.zero(), .Group(frame.GroupItem.new(move inner, frame.Transform.identity(), .None))))
+    f.push_text(frame.Point.new(start, ascent), move item)
+}
+
+priv fn inl_attach_text_tilings(
+    mut f: frame.Frame,
+    item_idx: u64,
+    fill: library.Paint,
+    stroke: Option<library.Stroke>,
+    size: library.Abs,
+    book: FontBook,
+) {
+    let need_fill = fill is .Tiling(_)
+    let need_stroke = match stroke.clone() {
+        .Some(st) => match st.paint {
+            .Some(p) => p is .Tiling(_)
+            .None => false
+        }
+        .None => false
+    }
+    if !need_fill && !need_stroke {
+        return
+    }
+    let st_chain = chain_prop(default_root_chain(), .TextElem, "size", .Length(library.Length.from_abs(size)))
+    let tf_opt: Option<Box<frame.TilingFrame>> = if need_fill {
+        shp_resolve_tiling_frame(fill, st_chain.clone(), book.clone())
+    } else {
+        .None
+    }
+    let ts_opt: Option<Box<frame.TilingFrame>> = if need_stroke {
+        match stroke {
+            .Some(st) => match st.paint {
+                .Some(p) => shp_resolve_tiling_frame(p, st_chain, book)
+                .None => .None
+            }
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    if item_idx < f.items.len() {
+        let entry = f.items[item_idx].clone()
+        match entry.1 {
+            .Text(ti) => {
+                let ti2 = ti.clone()
+                ti2.tiling_fill = tf_opt
+                ti2.tiling_stroke = ts_opt
+                f.items[item_idx] = (entry.0, .Text(move ti2))
+            }
+            _ => {}
+        }
+    }
 }
 
 priv fn inl_glyph_has_ink(face: otf.Face, gid: u16) -> bool {
@@ -4629,7 +4813,9 @@ priv fn inl_flush_group(
         if !all_blank { break }
     }
     if mut_draw || !all_blank {
+        let ti_idx = f.items.len()
         push_text_group(mut f, start, y_base, font_index, size, fill.clone(), stroke.clone(), move words, move glyphs, lang, region_code)
+        inl_attach_text_tilings(mut f, ti_idx, fill, stroke, size, book)
     } else {
         let hard_inner = frame.Frame.zero()
         let wrapper = frame.Frame.zero()
@@ -4934,16 +5120,19 @@ priv fn inl_token_link_dest(tok: InlineToken) -> Option<str> {
     match tok {
         .Word(sw) => .Some(sw.link_dest.clone())
         .Space(sp) => .Some(sp.link_dest.clone())
+        .HSpace { .. } => .Some("".clone())
         .FrameToken { .. } => .None
         _ => .None
     }
 }
 
-priv fn inl_push_link_box(mut f: frame.Frame, start_x: library.Abs, width: library.Abs, height: library.Abs, dest: str) {
+priv fn inl_push_link_box(mut f: frame.Frame, start_x: library.Abs, width: library.Abs, height: library.Abs, leading: library.Abs, dest: str) {
     if dest.is_empty() || width.to_pt() <= 0.0 {
         return
     }
-    f.push(frame.Point.new(start_x, library.Abs.zero()), .Link(frame.Size.new(width, height), dest.clone()))
+    let y = leading.mul(-0.5)
+    let h = height.add(leading)
+    f.push(frame.Point.new(start_x, y), .Link(frame.Size.new(width, h), dest.clone()))
 }
 
 priv fn inl_script_is_rtl(sc: str) -> bool {
@@ -5716,7 +5905,7 @@ priv fn inl_render_line_ext_sp(
                             group_w = library.Abs.zero()
                             has_group = false
                         }
-                        inl_push_link_box(mut f, link_start, x.sub(link_start), height, link_cur.clone())
+                        inl_push_link_box(mut f, link_start, x.sub(link_start), height, base.leading, link_cur.clone())
                     }
                     link_cur = dest_now
                     if !link_cur.is_empty() {
@@ -5992,7 +6181,7 @@ priv fn inl_render_line_ext_sp(
         inl_flush_group(mut f, group_start, group_y, group_w, group_font, group_size, group_fill.clone(), group_stroke.clone(), move flush_w, move flush_g, base.lang.clone(), base.region_code.clone(), group_hide, group_deco, book)
     }
     if !link_cur.is_empty() {
-        inl_push_link_box(mut f, link_start, x.sub(link_start), height, link_cur)
+        inl_push_link_box(mut f, link_start, x.sub(link_start), height, base.leading, link_cur)
     }
     match trailing_space {
         .Some(sp) => inl_push_trailing_space(mut f, sp, x, ascent.add(library.Abs.pt(sp.baseline_pt)), base.clone())

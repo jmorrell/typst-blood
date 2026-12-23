@@ -425,7 +425,7 @@ pub fn layout_line_elem(
     let folded = shp_fold_stroke_field(styles.clone(), .LineElem, "stroke", content_stroke)
     let st = shp_complete_stroke(folded ?? library.Stroke.empty())
     let geom = frame.Geometry.Line(delta)
-    let shape = frame.Shape.stroked(geom, move st).with_span(content.span.raw)
+    let shape = shp_attach_shape_tilings(frame.Shape.stroked(geom, move st).with_span(content.span.raw), styles, book)
     f.push_shape(start, move shape)
     f.baseline = .Some(f.size.y)
     .Ok(f)
@@ -1995,6 +1995,85 @@ priv fn shp_prepend_shapes(mut f: frame.Frame, pos: frame.Point, move shapes: Ve
     }
 }
 
+pub fn shp_resolve_tiling_frame(
+    paint: library.Paint,
+    styles: realize.StyleChain,
+    book: FontBook,
+) -> Option<Box<frame.TilingFrame>> {
+    match paint {
+        .Tiling(tb) => {
+            let t = tb.get()
+            let body = match t.body {
+                .Some(b) => b.get()
+                .None => return .None
+            }
+            let fs = resolve_font_size(styles.clone())
+            let tw_opt: Option<library.Abs> = if t.size.0.is_zero() {
+                .None
+            } else {
+                .Some(t.size.0.at(fs))
+            }
+            let th_opt: Option<library.Abs> = if t.size.1.is_zero() {
+                .None
+            } else {
+                .Some(t.size.1.at(fs))
+            }
+            let measure_w = tw_opt ?? library.Abs.pt(1.0e9)
+            let measure_h = th_opt ?? library.Abs.pt(1.0e9)
+            let inner = match layout_content_frame_hf(body, styles.clone(), measure_w, measure_h, th_opt, book) {
+                .Ok(f) => f
+                .Err(_) => return .None
+            }
+            let sx = tw_opt ?? inner.size.x
+            let sy = th_opt ?? inner.size.y
+            let cell = frame.Size.new(sx, sy)
+            let spx = t.spacing.0.at(fs)
+            let spy = t.spacing.1.at(fs)
+            let spacing = frame.Size.new(spx, spy)
+            let ox = t.offset.0.abs.at(fs).add(cell.x.mul(t.offset.0.rel.get()))
+            let oy = t.offset.1.abs.at(fs).add(cell.y.mul(t.offset.1.rel.get()))
+            let rel: u8 = match t.relative {
+                .Some(.Self_) => 1u8
+                .Some(.Parent) => 2u8
+                .None => 0u8
+            }
+            inner.size = cell
+            .Some(Box.new(frame.TilingFrame.new(move inner, cell, spacing, frame.Point.new(ox, oy), t.angle, rel)))
+        }
+        _ => .None
+    }
+}
+
+priv fn shp_attach_shape_tilings(
+    move s: frame.Shape,
+    styles: realize.StyleChain,
+    book: FontBook,
+) -> frame.Shape {
+    let out = s
+    match out.fill.clone() {
+        .Some(p) => {
+            if p is .Tiling(_) {
+                out.tiling_fill = shp_resolve_tiling_frame(p, styles.clone(), book.clone())
+            }
+        }
+        .None => {}
+    }
+    match out.stroke.clone() {
+        .Some(st) => {
+            match st.paint {
+                .Some(p) => {
+                    if p is .Tiling(_) {
+                        out.tiling_stroke = shp_resolve_tiling_frame(p, styles, book)
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
 priv fn shp_fill_and_stroke(
     mut f: frame.Frame,
     fill: Option<library.Paint>,
@@ -2015,6 +2094,76 @@ priv fn shp_fill_and_stroke(
         out.push(s.with_span(span_raw))
     }
     shp_prepend_shapes(mut f, pos, move out)
+}
+
+priv fn shp_fill_and_stroke_styled(
+    mut f: frame.Frame,
+    fill: Option<library.Paint>,
+    stroke: ShpSidesStroke,
+    outset: ShpSides,
+    radius: ShpCorners,
+    span_raw: u64,
+    styles: realize.StyleChain,
+    book: FontBook,
+) {
+    let outset_abs = shp_sides_resolve_abs(outset, f.size)
+    let size = frame.Size.new(
+        f.size.x.add(shp_sides_sum_h(outset_abs).abs),
+        f.size.y.add(shp_sides_sum_v(outset_abs).abs),
+    )
+    let pos = frame.Point.new(outset_abs.left.abs.neg(), outset_abs.top.abs.neg())
+    let shapes = shp_styled_rect(size, radius, fill, stroke)
+    let out: Vec<frame.Shape> = []
+    for s in move shapes {
+        out.push(shp_attach_shape_tilings(s.with_span(span_raw), styles.clone(), book.clone()))
+    }
+    shp_prepend_shapes(mut f, pos, move out)
+}
+
+priv fn shp_shift_curve(move c: frame.Curve, dx: library.Abs, dy: library.Abs) -> frame.Curve {
+    if dx.is_zero() && dy.is_zero() {
+        return c
+    }
+    let off = frame.Point.new(dx, dy)
+    let items: Vec<frame.CurveItem> = []
+    for it in c.items {
+        match it {
+            .Move(p) => items.push(.Move(p.add(off)))
+            .Line(p) => items.push(.Line(p.add(off)))
+            .Cubic(a, b, d) => items.push(.Cubic(a.add(off), b.add(off), d.add(off)))
+            .Close => items.push(.Close)
+        }
+    }
+    frame.Curve.new(move items)
+}
+
+priv fn shp_build_clip_curve(size: frame.Size, radius: ShpCorners, outset: ShpSides, stroke: ShpSidesStroke) -> frame.Curve {
+    let outset_abs = shp_sides_resolve_abs(outset, size)
+    let csz = frame.Size.new(
+        size.x.add(shp_sides_sum_h(outset_abs).abs),
+        size.y.add(shp_sides_sum_v(outset_abs).abs),
+    )
+    let stroke_widths = shp_widths_from_strokes(stroke.clone())
+    let base_radius = shp_abs_min(csz.x.abs(), csz.y.abs()).div(2.0)
+    let clamped = shp_clamp_radius(radius, stroke_widths, base_radius)
+    let corners = shp_corners_control_points(csz, clamped, stroke, stroke_widths)
+    let curve = frame.Curve.empty()
+    let c0 = corners.top_left
+    if shp_cp_arc_inner(c0) {
+        shp_curve_arc_move(mut curve, shp_cp_start_inner(c0), shp_cp_center_inner(c0), shp_cp_end_inner(c0))
+    } else {
+        curve.push(.Move(shp_cp_center_inner(c0)))
+    }
+    for ci in [1u8, 2u8, 3u8] {
+        let cc = shp_corners_get(corners, ci)
+        if shp_cp_arc_inner(cc) {
+            shp_curve_arc_line(mut curve, shp_cp_start_inner(cc), shp_cp_center_inner(cc), shp_cp_end_inner(cc))
+        } else {
+            curve.push(.Line(shp_cp_center_inner(cc)))
+        }
+    }
+    curve.push(.Close)
+    shp_shift_curve(move curve, outset_abs.left.abs.neg(), outset_abs.top.abs.neg())
 }
 
 /// Layout a rectangle element.
@@ -2314,11 +2463,15 @@ priv fn layout_box_shape(
                 .Some(s) => Option.Some(shp_lib_stroke(s))
                 .None => Option.None
             }
-            let shape = frame.Shape.new(.Curve(shp_ellipse_curve(size)), fill.clone(), .NonZero, st_opt)
-                .with_span(content.span.raw)
+            let shape = shp_attach_shape_tilings(
+                frame.Shape.new(.Curve(shp_ellipse_curve(size)), fill.clone(), .NonZero, st_opt)
+                    .with_span(content.span.raw),
+                styles,
+                book,
+            )
             prepend_shape(mut out, pos, move shape)
         } else {
-            shp_fill_and_stroke(mut out, fill, stroke, outset, radius, content.span.raw)
+            shp_fill_and_stroke_styled(mut out, fill, stroke, outset, radius, content.span.raw, styles, book)
         }
     }
     .Ok(out)
@@ -2366,7 +2519,11 @@ pub fn layout_polygon_elem(
     let fill = shp_paint_opt_field(content.clone(), styles.clone(), "fill")
     let stroke = resolve_shape_stroke(content.clone(), styles.clone(), fill.clone(), fs)
     let rule = resolve_fill_rule(content.clone(), styles.clone())
-    let shape = frame.Shape.new(.Curve(move curve), fill, rule, stroke).with_span(content.span.raw)
+    let shape = shp_attach_shape_tilings(
+        frame.Shape.new(.Curve(move curve), fill, rule, stroke).with_span(content.span.raw),
+        styles,
+        book,
+    )
     f.push_shape(frame.Point.zero(), move shape)
     f.baseline = .Some(max_y)
     .Ok(f)
@@ -2626,7 +2783,11 @@ pub fn layout_curve_elem(
     let fill = shp_paint_opt_field(content.clone(), styles.clone(), "fill")
     let stroke = resolve_shape_stroke(content.clone(), styles.clone(), fill.clone(), fs)
     let rule = resolve_fill_rule(content.clone(), styles.clone())
-    let shape = frame.Shape.new(.Curve(move mut_b.curve), fill.clone(), rule, stroke.clone()).with_span(content.span.raw)
+    let shape = shp_attach_shape_tilings(
+        frame.Shape.new(.Curve(move mut_b.curve), fill.clone(), rule, stroke.clone()).with_span(content.span.raw),
+        styles,
+        book,
+    )
     f.push_shape(frame.Point.zero(), move shape)
     f.baseline = .Some(size.y)
     .Ok(f)
@@ -2721,8 +2882,19 @@ pub fn layout_block_elem(
     let radius = shp_corners_opt_or_zero(shp_resolve_corners_rel_folded(
         styles.clone(), .BlockElem, "radius", content.field("radius"), fs,
     ))
+    let clip = resolve_bool_field(content.clone(), styles.clone(), "clip", false)
+    if clip {
+        let clip_curve = shp_build_clip_curve(out.size, radius, outset, stroke.clone())
+        let res = frame.Frame.new(out.size)
+        res.baseline = out.baseline
+        if fill is .Some(_) || shp_stroke_any(stroke.clone()) {
+            shp_fill_and_stroke_styled(mut res, fill, stroke, outset, radius, content.span.raw, styles, book)
+        }
+        res.push(frame.Point.zero(), .Group(frame.GroupItem.hard_clipped(move out, frame.Transform.identity(), move clip_curve)))
+        return .Ok(res)
+    }
     if fill is .Some(_) || shp_stroke_any(stroke.clone()) {
-        shp_fill_and_stroke(mut out, fill, stroke, outset, radius, content.span.raw)
+        shp_fill_and_stroke_styled(mut out, fill, stroke, outset, radius, content.span.raw, styles, book)
     }
     .Ok(wrap_hard_frame(out))
 }
@@ -2791,10 +2963,21 @@ pub fn layout_box_elem(
     let radius = shp_corners_opt_or_zero(shp_resolve_corners_rel_folded(
         styles.clone(), .BoxElem, "radius", content.field("radius"), fs,
     ))
-    if fill is .Some(_) || shp_stroke_any(stroke.clone()) {
-        shp_fill_and_stroke(mut out, fill, stroke, outset, radius, content.span.raw)
-    }
+    let clip = resolve_bool_field(content.clone(), styles.clone(), "clip", false)
     let _ = regions
+    if clip {
+        let clip_curve = shp_build_clip_curve(out.size, radius, outset, stroke.clone())
+        let res = frame.Frame.new(out.size)
+        res.baseline = out.baseline
+        if fill is .Some(_) || shp_stroke_any(stroke.clone()) {
+            shp_fill_and_stroke_styled(mut res, fill, stroke, outset, radius, content.span.raw, styles, book)
+        }
+        res.push(frame.Point.zero(), .Group(frame.GroupItem.hard_clipped(move out, frame.Transform.identity(), move clip_curve)))
+        return .Ok(res)
+    }
+    if fill is .Some(_) || shp_stroke_any(stroke.clone()) {
+        shp_fill_and_stroke_styled(mut out, fill, stroke, outset, radius, content.span.raw, styles, book)
+    }
     .Ok(wrap_hard_frame(out))
 }
 
@@ -2937,7 +3120,7 @@ pub fn layout_move_elem(
 ) -> Result<frame.Frame, library.SourceError> {
     let fs = resolve_font_size(styles.clone())
     let body = resolve_opt_content(content.clone(), styles.clone(), "body") ?? library.Content.empty()
-    let body_f = layout_content_frame(body, styles.clone(), width, book)?
+    let body_f = layout_content_frame_natural_h(body, styles.clone(), width, height, book)?
     let dx = match cv(content.clone(), styles.clone(), "dx") {
         .Some(v) => val_abs(v, width, fs) ?? library.Abs.zero()
         .None => library.Abs.zero()
@@ -2952,6 +3135,80 @@ pub fn layout_move_elem(
     .Ok(out)
 }
 
+priv fn shp_compute_bbox(size: frame.Size, ts: frame.Transform) -> (frame.Point, frame.Size) {
+    let p0 = ts.transform_point(frame.Point.zero())
+    let p1 = ts.transform_point(frame.Point.new(size.x, library.Abs.zero()))
+    let p2 = ts.transform_point(frame.Point.new(library.Abs.zero(), size.y))
+    let p3 = ts.transform_point(frame.Point.new(size.x, size.y))
+    let min_x = std.f64.min(std.f64.min(p0.x.to_pt(), p1.x.to_pt()), std.f64.min(p2.x.to_pt(), p3.x.to_pt()))
+    let min_y = std.f64.min(std.f64.min(p0.y.to_pt(), p1.y.to_pt()), std.f64.min(p2.y.to_pt(), p3.y.to_pt()))
+    let max_x = std.f64.max(std.f64.max(p0.x.to_pt(), p1.x.to_pt()), std.f64.max(p2.x.to_pt(), p3.x.to_pt()))
+    let max_y = std.f64.max(std.f64.max(p0.y.to_pt(), p1.y.to_pt()), std.f64.max(p2.y.to_pt(), p3.y.to_pt()))
+    (
+        frame.Point.new(library.Abs.pt(-min_x), library.Abs.pt(-min_y)),
+        frame.Size.new(library.Abs.pt(std.f64.abs(max_x - min_x)), library.Abs.pt(std.f64.abs(max_y - min_y))),
+    )
+}
+
+priv fn shp_origin_pos(align: library.Alignment, size: frame.Size, rtl: bool) -> (library.Abs, library.Abs) {
+    let hx: library.HAlign = match align.x {
+        .Some(.Start) => if rtl { .Right } else { .Left }
+        .Some(.End) => if rtl { .Left } else { .Right }
+        .Some(h) => h
+        .None => .Center
+    }
+    let px = match hx {
+        .Center => library.Abs.pt(size.x.to_pt() / 2.0)
+        .Right | .End => size.x
+        _ => library.Abs.zero()
+    }
+    let py = match align.y {
+        .Some(.Horizon) => library.Abs.pt(size.y.to_pt() / 2.0)
+        .Some(.Bottom) => size.y
+        .Some(.Top) => library.Abs.zero()
+        .None => library.Abs.pt(size.y.to_pt() / 2.0)
+    }
+    (px, py)
+}
+
+priv fn shp_apply_transform(
+    move body_f: frame.Frame,
+    base_ts: frame.Transform,
+    align: library.Alignment,
+    reflow: bool,
+    keep_baseline: bool,
+    rtl: bool,
+) -> frame.Frame {
+    let (px, py) = shp_origin_pos(align, body_f.size, rtl)
+    let ts = frame.Transform.translate(px, py)
+        .pre_concat(base_ts)
+        .pre_concat(frame.Transform.translate(px.neg(), py.neg()))
+    if reflow {
+        let new_bl: Option<library.Abs> = if keep_baseline {
+            match body_f.baseline {
+                .Some(b) => .Some(ts.transform_point(frame.Point.new(library.Abs.pt(body_f.size.x.to_pt() / 2.0), b)).y)
+                .None => .None
+            }
+        } else {
+            .None
+        }
+        let (off, sz) = shp_compute_bbox(body_f.size, ts)
+        let out = frame.Frame.new(sz)
+        out.baseline = match new_bl {
+            .Some(b) => .Some(b.add(off.y))
+            .None => .None
+        }
+        let full_ts = frame.Transform.translate(off.x, off.y).pre_concat(ts)
+        out.push(frame.Point.zero(), .Group(frame.GroupItem.new(move body_f, full_ts, .None)))
+        out
+    } else {
+        let out = frame.Frame.new(body_f.size)
+        out.baseline = body_f.baseline
+        out.push(frame.Point.zero(), .Group(frame.GroupItem.new(move body_f, ts, .None)))
+        out
+    }
+}
+
 /// Layout a scale element.
 pub fn layout_scale_elem(
     content: library.Content,
@@ -2959,32 +3216,48 @@ pub fn layout_scale_elem(
     width: library.Abs,
     book: FontBook,
 ) -> Result<frame.Frame, library.SourceError> {
+    layout_scale_elem_h(content, styles, width, default_region_height(styles.clone()), book)
+}
+
+pub fn layout_scale_elem_h(
+    content: library.Content,
+    styles: realize.StyleChain,
+    width: library.Abs,
+    height: library.Abs,
+    book: FontBook,
+) -> Result<frame.Frame, library.SourceError> {
     let fs = resolve_font_size(styles.clone())
     let body = resolve_opt_content(content.clone(), styles.clone(), "body") ?? library.Content.empty()
-    let body_f = layout_content_frame(body, styles.clone(), width, book)?
+    let body_f = layout_content_frame_natural_h(body.clone(), styles.clone(), width, height, book.clone())?
     let factor_v = cv(content.clone(), styles.clone(), "factor")
     let x_v = cv(content.clone(), styles.clone(), "x")
     let y_v = cv(content.clone(), styles.clone(), "y")
     let base_sx: Option<f64> = match factor_v {
+        .Some(.Auto) | .Some(.None) | .None => .None
         .Some(v) => resolve_scale_amount(v, body_f.size.x, fs)
-        .None => .None
     }
-    let sx = match x_v {
-        .Some(v) => match resolve_scale_amount(v, body_f.size.x, fs) {
-            .Some(f) => f
-            .None => base_sx ?? 1.0
+    let x_is_auto = match x_v { .Some(.Auto) => true, _ => false }
+    let y_is_auto = match y_v { .Some(.Auto) => true, _ => false }
+    let sx_opt: Option<f64> = match x_v {
+        .Some(.Auto) => .None
+        .Some(v) => resolve_scale_amount(v, body_f.size.x, fs)
+        .None => base_sx
+    }
+    let sy_opt: Option<f64> = match y_v {
+        .Some(.Auto) => .None
+        .Some(v) => resolve_scale_amount(v, body_f.size.y, fs)
+        .None => base_sx
+    }
+    let (sx, sy): (f64, f64) = match (sx_opt, sy_opt) {
+        (.Some(a), .Some(b)) => (a, b)
+        (.Some(a), .None) => (a, if y_is_auto { a } else { 1.0 })
+        (.None, .Some(b)) => (if x_is_auto { b } else { 1.0 }, b)
+        (.None, .None) => {
+            if x_is_auto && y_is_auto {
+                return .Err(library.SourceError.single(library.err_at(content.span, "x and y cannot both be auto")))
+            }
+            (1.0, 1.0)
         }
-        .None => base_sx ?? 1.0
-    }
-    let sy = match y_v {
-        .Some(v) => match resolve_scale_amount(v, body_f.size.y, fs) {
-            .Some(f) => f
-            .None => base_sx ?? 1.0
-        }
-        .None => base_sx ?? 1.0
-    }
-    if x_v is .Some(_) && y_v is .None && factor_v is .None {
-        sy = sx
     }
     let reflow = resolve_bool_field(content.clone(), styles.clone(), "reflow", false)
     let align_v = cv(content.clone(), styles.clone(), "origin")
@@ -2992,30 +3265,17 @@ pub fn layout_scale_elem(
         .Some(v) => alignment_from_value(v) ?? library.Alignment.both(.Center, .Horizon)
         .None => library.Alignment.both(.Center, .Horizon)
     }
-    let px = match align.x {
-        .Some(.Center) => library.Abs.pt(body_f.size.x.to_pt() / 2.0)
-        .Some(.Right) | .Some(.End) => body_f.size.x
-        _ => library.Abs.zero()
-    }
-    let py = match align.y {
-        .Some(.Horizon) => library.Abs.pt(body_f.size.y.to_pt() / 2.0)
-        .Some(.Bottom) => body_f.size.y
-        _ => library.Abs.zero()
-    }
     let sxf = if sx == 0.0 { 1.0 } else { sx }
     let syf = if sy == 0.0 { 1.0 } else { sy }
-    let transform = frame.Transform.translate(px, py)
-        .pre_concat(frame.Transform.scale(sxf, syf))
-        .pre_concat(frame.Transform.translate(px.neg(), py.neg()))
-    let new_w = if reflow { library.Abs.pt(body_f.size.x.to_pt() * std.f64.abs(sxf)) } else { body_f.size.x }
-    let new_h = if reflow { library.Abs.pt(body_f.size.y.to_pt() * std.f64.abs(syf)) } else { body_f.size.y }
-    let out = frame.Frame.new(frame.Size.new(new_w, new_h))
-    out.baseline = body_f.baseline
-    let group = frame.GroupItem.new(body_f, transform, .None)
-    out.push(frame.Point.zero(), .Group(move group))
-    let _ = sx
-    let _ = sy
-    .Ok(out)
+    let use_body = if reflow && (sxf != 1.0 || syf != 1.0) {
+        let pod_w = if width.to_pt() < 1.0e8 { library.Abs.pt(std.f64.abs(width.to_pt() / sxf)) } else { width }
+        let pod_h = if height.to_pt() < 1.0e8 { library.Abs.pt(std.f64.abs(height.to_pt() / syf)) } else { height }
+        layout_content_frame_natural_h(body, styles.clone(), pod_w, pod_h, book)?
+    } else {
+        body_f
+    }
+    let rtl = is_rtl_styles(styles)
+    .Ok(shp_apply_transform(move use_body, frame.Transform.scale(sxf, syf), align, reflow, syf >= 0.0, rtl))
 }
 
 /// Layout a rotate element.
@@ -3025,8 +3285,17 @@ pub fn layout_rotate_elem(
     width: library.Abs,
     book: FontBook,
 ) -> Result<frame.Frame, library.SourceError> {
+    layout_rotate_elem_h(content, styles, width, default_region_height(styles.clone()), book)
+}
+
+pub fn layout_rotate_elem_h(
+    content: library.Content,
+    styles: realize.StyleChain,
+    width: library.Abs,
+    height: library.Abs,
+    book: FontBook,
+) -> Result<frame.Frame, library.SourceError> {
     let body = resolve_opt_content(content.clone(), styles.clone(), "body") ?? library.Content.empty()
-    let body_f = layout_content_frame(body, styles.clone(), width, book)?
     let angle = match cv(content.clone(), styles.clone(), "angle") {
         .Some(v) => parse_angle(v, library.Angle.zero())
         .None => library.Angle.zero()
@@ -3036,20 +3305,51 @@ pub fn layout_rotate_elem(
         .Some(v) => alignment_from_value(v) ?? library.Alignment.both(.Center, .Horizon)
         .None => library.Alignment.both(.Center, .Horizon)
     }
-    let _ = align
-    let px = library.Abs.pt(body_f.size.x.to_pt() / 2.0)
-    let py = library.Abs.pt(body_f.size.y.to_pt() / 2.0)
-    let transform = frame.Transform.translate(px, py)
-        .pre_concat(frame.Transform.rotate(angle))
-        .pre_concat(frame.Transform.translate(px.neg(), py.neg()))
-    let c = std.f64.abs(angle.cos())
-    let s = std.f64.abs(angle.sin())
-    let bw = if reflow { c * body_f.size.x.to_pt() + s * body_f.size.y.to_pt() } else { body_f.size.x.to_pt() }
-    let bh = if reflow { s * body_f.size.x.to_pt() + c * body_f.size.y.to_pt() } else { body_f.size.y.to_pt() }
-    let out = frame.Frame.new(frame.Size.new(library.Abs.pt(bw), library.Abs.pt(bh)))
-    let group = frame.GroupItem.new(body_f, transform, .None)
-    out.push(frame.Point.zero(), .Group(move group))
-    .Ok(out)
+    let (pod_w, pod_h) = if reflow && width.to_pt() < 1.0e8 && height.to_pt() < 1.0e8 {
+        let bb = shp_compute_bbox(frame.Size.new(width, height), frame.Transform.rotate(angle.neg())).1
+        (bb.x, bb.y)
+    } else {
+        (width, height)
+    }
+    let body_f = layout_content_frame_natural_h(body, styles.clone(), pod_w, pod_h, book)?
+    let rtl = is_rtl_styles(styles)
+    .Ok(shp_apply_transform(move body_f, frame.Transform.rotate(angle), align, reflow, false, rtl))
+}
+
+/// Layout a skew element.
+pub fn layout_skew_elem(
+    content: library.Content,
+    styles: realize.StyleChain,
+    width: library.Abs,
+    book: FontBook,
+) -> Result<frame.Frame, library.SourceError> {
+    layout_skew_elem_h(content, styles, width, default_region_height(styles.clone()), book)
+}
+
+pub fn layout_skew_elem_h(
+    content: library.Content,
+    styles: realize.StyleChain,
+    width: library.Abs,
+    height: library.Abs,
+    book: FontBook,
+) -> Result<frame.Frame, library.SourceError> {
+    let body = resolve_opt_content(content.clone(), styles.clone(), "body") ?? library.Content.empty()
+    let ax = match cv(content.clone(), styles.clone(), "ax") {
+        .Some(v) => parse_angle(v, library.Angle.zero())
+        .None => library.Angle.zero()
+    }
+    let ay = match cv(content.clone(), styles.clone(), "ay") {
+        .Some(v) => parse_angle(v, library.Angle.zero())
+        .None => library.Angle.zero()
+    }
+    let reflow = resolve_bool_field(content.clone(), styles.clone(), "reflow", false)
+    let align = match cv(content.clone(), styles.clone(), "origin") {
+        .Some(v) => alignment_from_value(v) ?? library.Alignment.both(.Center, .Horizon)
+        .None => library.Alignment.both(.Center, .Horizon)
+    }
+    let body_f = layout_content_frame_natural_h(body, styles.clone(), width, height, book)?
+    let rtl = is_rtl_styles(styles)
+    .Ok(shp_apply_transform(move body_f, frame.Transform.skew(ax, ay), align, reflow, true, rtl))
 }
 
 priv enum ShpStackItem {
