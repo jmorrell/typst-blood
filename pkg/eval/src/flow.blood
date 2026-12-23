@@ -1,0 +1,358 @@
+namespace eval
+
+/// Maximum number of loop iterations (matches upstream `MAX_ITERATIONS`).
+priv const MAX_ITERATIONS: u64 = 10_000
+
+/// Mark an active `FlowEvent.Return` as conditional.
+priv fn mark_return_conditional(mut vm: Vm) {
+    if vm.flow is .Some(.Return { span, value, .. }) {
+        vm.flow = .Some(.Return { span, value: value.clone(), conditional: true })
+    }
+}
+
+/// Evaluate a conditional (`if ... else ...`) expression.
+pub fn eval_conditional(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Value, library.SourceError> {
+    let cond_node = ast_child(node, syntax.conditional_condition(node))
+    let cond_val = match eval_expr(mut vm, cond_node) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let cond = match expect_bool(cond_val, cond_node.span()) {
+        .Ok(b) => b
+        .Err(e) => return .Err(e)
+    }
+
+    let output = if cond {
+        let if_node = ast_child(node, syntax.conditional_if_body(node))
+        match eval_expr(mut vm, if_node) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+    } else if syntax.conditional_else_body(node) is .Some(else_loc) {
+        let else_node = ast_child(node, else_loc)
+        match eval_expr(mut vm, else_node) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        library.Value.None
+    }
+
+    mark_return_conditional(mut vm)
+    .Ok(output)
+}
+
+/// Evaluate a `while` loop expression.
+pub fn eval_while_loop(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Value, library.SourceError> {
+    let outer_flow = std.mem.replace(mut vm.flow, .None)
+    let output = library.Value.None
+    let i: u64 = 0
+
+    let cond_node = ast_child(node, syntax.while_loop_condition(node))
+    let body_node = ast_child(node, syntax.while_loop_body(node))
+
+    loop {
+        let cond_val = match eval_expr(mut vm, cond_node) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let cond = match expect_bool(cond_val, cond_node.span()) {
+            .Ok(b) => b
+            .Err(e) => return .Err(e)
+        }
+        if !cond {
+            break
+        }
+        if i == 0 && is_invariant(cond_node) && !can_diverge(body_node) {
+            return .Err(Vm.error_at(cond_node.span(), "condition is always true"))
+        } else if i >= MAX_ITERATIONS {
+            return .Err(Vm.error_at(node.span(), "loop seems to be infinite"))
+        }
+
+        let value = match eval_expr(mut vm, body_node) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        output = match library.op_join(move output, move value) {
+            .Ok(v) => v
+            .Err(e) => return .Err(hinted_err_at(body_node.span(), move e))
+        }
+
+        match vm.flow {
+            .Some(.Break(_)) => {
+                vm.flow = .None
+                break
+            }
+            .Some(.Continue(_)) => {
+                vm.flow = .None
+            }
+            .Some(.Return { .. }) => {
+                break
+            }
+            .None => {}
+        }
+
+        i += 1
+    }
+
+    if outer_flow is .Some(_) {
+        vm.flow = outer_flow
+    }
+    mark_return_conditional(mut vm)
+    .Ok(output)
+}
+
+/// Evaluate one iteration body inside a `for` loop, returning true if the loop should stop.
+priv fn run_for_iter(
+    mut vm: Vm,
+    pat_parent: syntax.SyntaxNode,
+    pat: syntax.Pattern,
+    body_node: syntax.SyntaxNode,
+    move elem_val: library.Value,
+    mut output: library.Value,
+) -> Result<bool, library.SourceError> {
+    match destructure(mut vm, pat_parent, pat, move elem_val) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    let val = match eval_expr(mut vm, body_node) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let prev = std.mem.replace(mut output, .None)
+    output = match library.op_join(move prev, move val) {
+        .Ok(v) => v
+        .Err(e) => return .Err(hinted_err_at(body_node.span(), move e))
+    }
+    match vm.flow {
+        .Some(.Break(_)) => {
+            vm.flow = .None
+            .Ok(true)
+        }
+        .Some(.Continue(_)) => {
+            vm.flow = .None
+            .Ok(false)
+        }
+        .Some(.Return { .. }) => .Ok(true)
+        .None => .Ok(false)
+    }
+}
+
+/// Evaluate a `for` loop expression.
+pub fn eval_for_loop(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Value, library.SourceError> {
+    let outer_flow = std.mem.replace(mut vm.flow, .None)
+    let output = library.Value.None
+
+    let pat = syntax.for_loop_pattern(node)
+    let pat_loc = syntax.pattern_to_untyped_loc(pat)
+    let pat_node = ast_child(node, pat_loc)
+    let iter_node = ast_child(node, syntax.for_loop_iterable(node))
+    let body_node = ast_child(node, syntax.for_loop_body(node))
+
+    let iterable = match eval_expr(mut vm, iter_node) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let iter_ty = library.type_long_name(iterable.ty())
+
+    match move iterable {
+        .Array(items) => {
+            vm.scopes.enter()
+            let err_out: Option<library.SourceError> = .None
+            for item in move items {
+                match run_for_iter(mut vm, node, pat, body_node, move item, mut output) {
+                    .Ok(stop) => if stop { break }
+                    .Err(e) => {
+                        err_out = .Some(e)
+                        break
+                    }
+                }
+            }
+            vm.scopes.exit()
+            if err_out is .Some(e) {
+                return .Err(e)
+            }
+        }
+        .Dict(dict) => {
+            vm.scopes.enter()
+            let err_out: Option<library.SourceError> = .None
+            for pair in move dict.entries {
+                let item = library.Value.Array([.Str(move pair.0), move pair.1])
+                match run_for_iter(mut vm, node, pat, body_node, move item, mut output) {
+                    .Ok(stop) => if stop { break }
+                    .Err(e) => {
+                        err_out = .Some(e)
+                        break
+                    }
+                }
+            }
+            vm.scopes.exit()
+            if err_out is .Some(e) {
+                return .Err(e)
+            }
+        }
+        .Str(s) => {
+            match pat {
+                .Normal(_) | .Placeholder(_) => {
+                    vm.scopes.enter()
+                    let err_out: Option<library.SourceError> = .None
+                    let pos: u64 = 0
+                    while pos < s.len() {
+                        let glen = unicode.next_grapheme_len(s, pos)
+                        let next_pos = if glen == 0 { pos + 1 } else { pos + glen }
+                        let end = if next_pos > s.len() { s.len() } else { next_pos }
+                        let gview: view str = s[pos..end]
+                        let g = gview.to_owned()
+                        pos = end
+                        match run_for_iter(mut vm, node, pat, body_node, .Str(move g), mut output) {
+                            .Ok(stop) => if stop { break }
+                            .Err(e) => {
+                                err_out = .Some(e)
+                                break
+                            }
+                        }
+                    }
+                    vm.scopes.exit()
+                    if err_out is .Some(e) {
+                        return .Err(e)
+                    }
+                }
+                .Destructuring(_) => {
+                    return .Err(Vm.error_at(pat_node.span(), "cannot destructure values of $iter_ty"))
+                }
+                .Parenthesized(_) => {
+                    // Check whether parenthesized pattern wraps a destructuring.
+                    vm.scopes.enter()
+                    let err_out: Option<library.SourceError> = .None
+                    let pos: u64 = 0
+                    while pos < s.len() {
+                        let glen = unicode.next_grapheme_len(s, pos)
+                        let next_pos = if glen == 0 { pos + 1 } else { pos + glen }
+                        let end = if next_pos > s.len() { s.len() } else { next_pos }
+                        let gview: view str = s[pos..end]
+                        let g = gview.to_owned()
+                        pos = end
+                        match run_for_iter(mut vm, node, pat, body_node, .Str(move g), mut output) {
+                            .Ok(stop) => if stop { break }
+                            .Err(e) => {
+                                err_out = .Some(e)
+                                break
+                            }
+                        }
+                    }
+                    vm.scopes.exit()
+                    if err_out is .Some(e) {
+                        return .Err(e)
+                    }
+                }
+            }
+        }
+        .Bytes(bytes) => {
+            match pat {
+                .Normal(_) | .Placeholder(_) | .Parenthesized(_) => {
+                    vm.scopes.enter()
+                    let err_out: Option<library.SourceError> = .None
+                    for b in bytes.data {
+                        match run_for_iter(mut vm, node, pat, body_node, .Int(b.to_i64()), mut output) {
+                            .Ok(stop) => if stop { break }
+                            .Err(e) => {
+                                err_out = .Some(e)
+                                break
+                            }
+                        }
+                    }
+                    vm.scopes.exit()
+                    if err_out is .Some(e) {
+                        return .Err(e)
+                    }
+                }
+                .Destructuring(_) => {
+                    return .Err(Vm.error_at(pat_node.span(), "cannot destructure values of $iter_ty"))
+                }
+            }
+        }
+        _ => {
+            return .Err(Vm.error_at(iter_node.span(), "cannot loop over $iter_ty"))
+        }
+    }
+
+    if outer_flow is .Some(_) {
+        vm.flow = outer_flow
+    }
+    mark_return_conditional(mut vm)
+    .Ok(output)
+}
+
+/// Evaluate a `break` statement.
+pub fn eval_loop_break(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Value, library.SourceError> {
+    if vm.flow is .None {
+        vm.flow = .Some(.Break(node.span()))
+    }
+    .Ok(.None)
+}
+
+/// Evaluate a `continue` statement.
+pub fn eval_loop_continue(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Value, library.SourceError> {
+    if vm.flow is .None {
+        vm.flow = .Some(.Continue(node.span()))
+    }
+    .Ok(.None)
+}
+
+/// Evaluate a `return` statement.
+pub fn eval_func_return(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Value, library.SourceError> {
+    let val: Option<library.Value> = match syntax.func_return_body(node) {
+        .Some(body_loc) => {
+            let body_node = ast_child(node, body_loc)
+            match eval_expr(mut vm, body_node) {
+                .Ok(v) => .Some(v)
+                .Err(e) => return .Err(e)
+            }
+        }
+        .None => .None
+    }
+    if vm.flow is .None {
+        vm.flow = .Some(.Return { span: node.span(), value: move val, conditional: false })
+    }
+    .Ok(.None)
+}
+
+/// Whether the expression always evaluates to the same value (for infinite-loop detection).
+priv fn is_invariant(node: syntax.SyntaxNode) -> bool {
+    let k = node.kind()
+    if k == .Ident || k == .MathIdent {
+        return false
+    }
+    if k == .FieldAccess {
+        return is_invariant(ast_child(node, syntax.field_access_target(node)))
+    }
+    if k == .FuncCall {
+        let callee = ast_child(node, syntax.func_call_callee(node))
+        let args = ast_child(node, syntax.func_call_args(node))
+        return is_invariant(callee) && is_invariant(args)
+    }
+    if node.children_opt() is .Some(children) {
+        for child in children {
+            if !is_invariant(child) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Whether the expression contains a `break` or `return`.
+priv fn can_diverge(node: syntax.SyntaxNode) -> bool {
+    let k = node.kind()
+    if k == .Break || k == .Return || k == .LoopBreak || k == .FuncReturn {
+        return true
+    }
+    if node.children_opt() is .Some(children) {
+        for child in children {
+            if can_diverge(child) {
+                return true
+            }
+        }
+    }
+    false
+}

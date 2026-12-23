@@ -1,0 +1,262 @@
+namespace eval
+
+/// Return the associated scope of a module, type, or function value (if any).
+priv fn value_scope(v: library.Value) -> Option<library.Scope> {
+    match v {
+        .Module(mb) => .Some(mb.view().scope.clone())
+        .Type(ty) => .Some(library.type_scope(ty))
+        .Func(f) => library.func_scope(f)
+        _ => .None
+    }
+}
+
+/// Evaluate a `ModuleImport` AST node (`import ...`).
+pub fn eval_module_import(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Value, library.SourceError> {
+    let source_node = ast_child(node, syntax.module_import_source(node))
+    let source_span = source_node.span()
+
+    let source = match eval_expr(mut vm, source_node) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let replaced_source = false
+
+    match source {
+        .Func(f) => {
+            if library.func_scope(f) is .None {
+                return .Err(Vm.error_at(source_span, "cannot import from user-defined functions"))
+            }
+        }
+        .Type(_) | .Module(_) => {}
+        .Str(path) => {
+            let imported = match import_path(mut vm, path, source_span) {
+                .Ok(m) => m
+                .Err(e) => return .Err(add_tracepoint(move e, .Import(path.clone()), node.span()))
+            }
+            source = .Module(Box.new(move imported))
+            replaced_source = true
+        }
+        .Dyn(.Path(path)) => {
+            let imported = match import_path(mut vm, path, source_span) {
+                .Ok(m) => m
+                .Err(e) => return .Err(add_tracepoint(move e, .Import(path.clone()), node.span()))
+            }
+            source = .Module(Box.new(move imported))
+            replaced_source = true
+        }
+        other => {
+            let got = library.type_long_name(other.ty())
+            return .Err(Vm.error_at(source_span, "expected path, module, function, or type, found $got"))
+        }
+    }
+
+    let new_name_opt = syntax.module_import_new_name(node)
+    if new_name_opt is .Some(nn_loc) {
+        let nn_node = ast_child(node, nn_loc)
+        let nn = syntax.loc_text(node, nn_loc)
+        if source_node.kind() == .Ident && syntax.ident_get(source_node) == nn {
+            vm.sink.warn_at(nn_node.span(), "unnecessary import rename to same name")
+        }
+        vm.define(nn, nn_node.span(), source.clone())
+    }
+
+    let scope = value_scope(source) ?? library.Scope.new()
+
+    match syntax.module_import_imports(node) {
+        .None => {
+            if new_name_opt is .None {
+                match syntax.module_import_bare_name(node) {
+                    .Ok(name) if !replaced_source || source_node.kind() == .Str => {
+                        if source_node.kind() == .Ident {
+                            vm.sink.warn_at(source_span, "this import has no effect")
+                        }
+                        vm.scopes.top.define_binding(name, library.Binding.new(move source, source_span))
+                    }
+                    .Ok(_) | .Err(.Dynamic) => {
+                        let d = library.err_at(source_span, "dynamic import requires an explicit name")
+                            .with_hint("you can name the import with `as`")
+                        return .Err(single_diag_err(move d))
+                    }
+                    .Err(.PathInvalid) => {
+                        let d = library.err_at(source_span, "module name would not be a valid identifier")
+                            .with_hint("you can rename the import with `as`")
+                        return .Err(single_diag_err(move d))
+                    }
+                    .Err(.PackageInvalid) => {
+                        return .Err(Vm.error_at(source_span, "invalid package specification"))
+                    }
+                }
+            }
+        }
+        .Some(.Wildcard) => {
+            for pair in scope.entries {
+                vm.scopes.top.define_binding(pair.0.clone(), pair.1.clone())
+            }
+        }
+        .Some(.Items(items_loc)) => {
+            let items_node = ast_child(node, items_loc)
+            let items = syntax.import_items(items_node)
+            let errors: Vec<library.SourceDiagnostic> = []
+
+            for item in items {
+                let path_loc = syntax.import_item_path_loc(items_node, item)
+                let path_node = ast_child(items_node, path_loc)
+                let parts = syntax.import_item_path_iter(path_node)
+                let cur_scope = scope.clone()
+                let ok = true
+                let last_binding: Option<library.Binding> = .None
+
+                for pi in 0..parts.len() {
+                    let comp_loc = parts[pi]
+                    let comp_node = ast_child(path_node, comp_loc)
+                    let field = syntax.loc_text(path_node, comp_loc)
+                    let .Some(binding) = cur_scope.get_cloned(field) else {
+                        errors.push(library.err_at(comp_node.span(), "unresolved import"))
+                        ok = false
+                        break
+                    }
+                    if pi + 1 < parts.len() {
+                        match value_scope(binding.value) {
+                            .Some(sub_scope) => cur_scope = sub_scope
+                            .None => {
+                                match binding.value {
+                                    .Func(_) => errors.push(library.err_at(comp_node.span(), "cannot import from user-defined functions"))
+                                    other => {
+                                        let got = library.type_long_name(other.ty())
+                                        errors.push(library.err_at(comp_node.span(), "expected module, function, or type, found $got"))
+                                    }
+                                }
+                                ok = false
+                                break
+                            }
+                        }
+                    } else {
+                        last_binding = .Some(move binding)
+                    }
+                }
+
+                if ok {
+                    if last_binding is .Some(b) {
+                        if item is .Renamed(rloc) {
+                            let rnode = ast_child(items_node, rloc)
+                            let orig_loc = syntax.renamed_import_item_original_name(rnode)
+                            let new_loc = syntax.renamed_import_item_new_name(rnode)
+                            let orig_name = syntax.loc_text(rnode, orig_loc)
+                            let new_name = syntax.loc_text(rnode, new_loc)
+                            if orig_name == new_name {
+                                let new_node = ast_child(rnode, new_loc)
+                                vm.sink.warn_at(new_node.span(), "unnecessary import rename to same name")
+                            }
+                        }
+                        let bound_loc = syntax.import_item_bound_name_loc(items_node, item)
+                        let bound_node = ast_child(items_node, bound_loc)
+                        let bound_name = syntax.loc_text(items_node, bound_loc)
+                        vm.bind(bound_name, bound_node.span(), move b)
+                    }
+                }
+            }
+
+            if !errors.is_empty() {
+                return .Err(library.SourceError { diags: errors })
+            }
+        }
+    }
+    .Ok(.None)
+}
+
+/// Evaluate a `ModuleInclude` AST node (`include ...`).
+pub fn eval_module_include(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Content, library.SourceError> {
+    let source_node = ast_child(node, syntax.module_include_source(node))
+    let source_span = source_node.span()
+    let source = match eval_expr(mut vm, source_node) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    match move source {
+        .Str(path) => {
+            let m = match import_path(mut vm, path, source_span) {
+                .Ok(mod_val) => mod_val
+                .Err(e) => return .Err(add_tracepoint(move e, .Include(path.clone()), node.span()))
+            }
+            .Ok(move m.content)
+        }
+        .Dyn(.Path(path)) => {
+            let m = match import_path(mut vm, path, source_span) {
+                .Ok(mod_val) => mod_val
+                .Err(e) => return .Err(add_tracepoint(move e, .Include(path.clone()), node.span()))
+            }
+            .Ok(move m.content)
+        }
+        .Module(mb) => .Ok(mb.view().content.clone())
+        other => {
+            let got = library.type_long_name(other.ty())
+            .Err(Vm.error_at(source_span, "expected path or module, found $got"))
+        }
+    }
+}
+
+/// Import a module by path or `@ns/name:ver` package spec relative to `span`.
+pub fn import_path(mut vm: Vm, from: str, span: syntax.Span) -> Result<library.Module, library.SourceError> {
+    let from_id = span.id() ?? vm.world.main_id
+    let resolved = match vm.world.resolve_import_path(from_id, from) {
+        .Ok(p) => p
+        .Err(msg) => return .Err(Vm.error_at(span, move msg))
+    }
+
+    if from.starts_with("@") {
+        // Check if `resolved` is a bare package root `@ns/name:ver` (no internal path).
+        let slash_count: u64 = 0
+        for i in 0..resolved.len() {
+            if resolved.byte(i) == '/' {
+                slash_count += 1
+            }
+        }
+        if slash_count == 1 {
+            let manifest_path = "$resolved/typst.toml"
+            let .Some(manifest_bytes) = vm.world.get_file(manifest_path) else {
+                return .Err(Vm.error_at(span, "file not found (searched at $manifest_path)"))
+            }
+            let mb = std.bytes.Bytes.new()
+            for byte in manifest_bytes {
+                mb.push_byte(byte)
+            }
+            let toml_text = match (try std.bytes.Bytes.into_str(move mb)) {
+                .Ok(s) => s
+                .Err(_) => return .Err(Vm.error_at(span, "file is not valid UTF-8"))
+            }
+            let (pkg_name, entry) = match parse_package_manifest_toml(toml_text) {
+                .Ok(pair) => pair
+                .Err(msg) => return .Err(Vm.error_at(span, move msg))
+            }
+            let entry_path = if entry.starts_with("/") {
+                "$resolved$entry"
+            } else {
+                "$resolved/$entry"
+            }
+            let m = match import_resolved_file(mut vm, entry_path, span) {
+                .Ok(mod_val) => mod_val
+                .Err(e) => return .Err(e)
+            }
+            let renamed = m
+            renamed.name = .Some(move pkg_name)
+            return .Ok(renamed)
+        }
+    }
+
+    import_resolved_file(mut vm, resolved, span)
+}
+
+priv fn import_resolved_file(
+    mut vm: Vm,
+    resolved_path: str,
+    span: syntax.Span,
+) -> Result<library.Module, library.SourceError> {
+    let source = match vm.world.load_source_by_path(resolved_path) {
+        .Ok(s) => s
+        .Err(msg) => return .Err(Vm.error_at(span, move msg))
+    }
+    if vm.route_contains(source.id) {
+        return .Err(Vm.error_at(span, "cyclic import"))
+    }
+    eval_in_vm(mut vm, source)
+}

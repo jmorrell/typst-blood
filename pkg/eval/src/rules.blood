@@ -1,0 +1,160 @@
+namespace eval
+
+/// Evaluate a `set` rule into `library.Styles`.
+pub fn eval_set_rule(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Styles, library.SourceError> {
+    if syntax.set_rule_condition(node) is .Some(cond_loc) {
+        let cond_node = ast_child(node, cond_loc)
+        let cond_val = match eval_expr(mut vm, cond_node) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let cond = match expect_bool(cond_val, cond_node.span()) {
+            .Ok(b) => b
+            .Err(e) => return .Err(e)
+        }
+        if !cond {
+            return .Ok(library.Styles.new())
+        }
+    }
+
+    let target_node = ast_child(node, syntax.set_rule_target(node))
+    let target_val = match eval_expr(mut vm, target_node) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let elem: library.ElemId = match target_val {
+        .Func(.Element(e)) => e
+        .Func(_) => {
+            return .Err(Vm.error_at(target_node.span(), "only element functions can be used in set rules"))
+        }
+        other => {
+            let err = expected_type_err("function", other)
+            let hinted = hint_if_shadowed_std(vm, target_node, move err)
+            return .Err(hinted_err_at(target_node.span(), move hinted))
+        }
+    }
+
+    let args_node = ast_child(node, syntax.set_rule_args(node))
+    let args = match eval_args(mut vm, args_node) {
+        .Ok(a) => a
+        .Err(e) => return .Err(e)
+    }
+
+    let styles = library.Styles.new()
+    let span = node.span()
+    for arg in move args.items {
+        let field = match arg.name {
+            .Some(n) => n
+            .None => {
+                // Allow positional args mapped by element field descriptors.
+                let descs = library.elem_fields(elem)
+                let matched: Option<str> = .None
+                for fd in descs {
+                    if fd.positional && !fd.internal {
+                        matched = .Some(fd.name.clone())
+                        break
+                    }
+                }
+                match matched {
+                    .Some(n) => n
+                    .None => return .Err(Vm.error_at(arg.span, "unexpected argument"))
+                }
+            }
+        }
+        styles.push(.Property { elem, field, value: move arg.value, span })
+    }
+    .Ok(styles)
+}
+
+/// Convert a Typst value into a show-rule `Selector`.
+pub fn value_to_selector(v: library.Value, span: syntax.Span) -> Result<library.Selector, library.SourceError> {
+    match v {
+        .Func(.Element(e)) => .Ok(.Elem { elem: e, fields: [] })
+        .Dyn(.Selector(sb)) => .Ok(sb.get())
+        .Label(l) => .Ok(.Label(l.name.clone()))
+        .Str(s) => .Ok(.Regex(s.clone()))
+        .Dyn(.Regex(r)) => .Ok(.Regex(r.pattern.clone()))
+        .Symbol(sym) => .Ok(.Regex(sym.get() ?? ""))
+        other => {
+            let got = library.type_long_name(other.ty())
+            .Err(Vm.error_at(span, "expected element function, selector, label, or string, found $got"))
+        }
+    }
+}
+
+/// Evaluate a `show` rule into a `library.Recipe`.
+pub fn eval_show_rule(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Recipe, library.SourceError> {
+    let selector: Option<library.Selector> = match syntax.show_rule_selector(node) {
+        .Some(sel_loc) => {
+            let sel_node = ast_child(node, sel_loc)
+            let sel_val = match eval_expr(mut vm, sel_node) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            match value_to_selector(sel_val, sel_node.span()) {
+                .Ok(s) => .Some(s)
+                .Err(e) => return .Err(e)
+            }
+        }
+        .None => .None
+    }
+
+    let trans_node = ast_child(node, syntax.show_rule_transform(node))
+    let transform: library.Transformation = if trans_node.kind() == .SetRule {
+        let styles = match eval_set_rule(mut vm, trans_node) {
+            .Ok(s) => s
+            .Err(e) => return .Err(e)
+        }
+        .Style(move styles)
+    } else {
+        let val = match eval_expr(mut vm, trans_node) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        match move val {
+            .Func(f) => .Func(move f)
+            other => .Content(other.display())
+        }
+    }
+
+    let recipe = library.Recipe { selector, transform, span: node.span() }
+    check_show_page_rule(mut vm, recipe)
+    check_show_par_set_block(mut vm, recipe)
+    .Ok(recipe)
+}
+
+/// Wrap `content` in a `StyledElem` holding `recipe`.
+pub fn apply_recipe(move content: library.Content, move recipe: library.Recipe) -> library.Content {
+    library.Content.styled_one(move content, .Recipe(move recipe))
+}
+
+priv fn check_show_page_rule(mut vm: Vm, recipe: library.Recipe) {
+    if recipe.selector is .Some(.Elem { elem: .PageElem, .. }) {
+        let w = library.warn_at(recipe.span, "`show page` is not supported and has no effect")
+            .with_hint("customize pages with `set page(..)` instead")
+        vm.sink.warn(move w)
+    }
+}
+
+priv fn check_show_par_set_block(mut vm: Vm, recipe: library.Recipe) {
+    if recipe.selector is .Some(.Elem { elem: .ParElem, .. }) {
+        if recipe.transform is .Style(styles) {
+            let has_spacing = false
+            for st in styles.items {
+                match st {
+                    .Property { elem: .BlockElem, field, .. } if field == "above" || field == "below" => {
+                        has_spacing = true
+                        break
+                    }
+                    _ => {}
+                }
+            }
+            if has_spacing {
+                let w = library.warn_at(recipe.span, "`show par: set block(spacing: ..)` has no effect anymore")
+                    .with_hint("write `set par(spacing: ..)` instead")
+                    .with_hint("this is specific to paragraphs as they are not considered blocks anymore")
+                vm.sink.warn(move w)
+            }
+        }
+    }
+}

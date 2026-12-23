@@ -1,0 +1,269 @@
+namespace eval
+
+/// Evaluate a `let` binding statement.
+pub fn eval_let_binding(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Value, library.SourceError> {
+    let val = match syntax.let_binding_init(node) {
+        .Some(init_loc) => {
+            let init_node = ast_child(node, init_loc)
+            match eval_expr(mut vm, init_node) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+        }
+        .None => library.Value.None
+    }
+    if vm.flow is .Some(_) {
+        return .Ok(.None)
+    }
+
+    match syntax.let_binding_kind(node) {
+        .Normal(pat) => match destructure(mut vm, node, pat, move val) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+        .Closure(name_loc) => {
+            let name_node = ast_child(node, name_loc)
+            let name = syntax.loc_text(node, name_loc)
+            vm.define(name, name_node.span(), move val)
+        }
+    }
+    .Ok(.None)
+}
+
+/// Evaluate a destructuring assignment `(a, b) = expr`.
+pub fn eval_destruct_assignment(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Value, library.SourceError> {
+    let val_node = ast_child(node, syntax.destruct_assignment_value(node))
+    let val = match eval_expr(mut vm, val_node) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let pat = syntax.destruct_assignment_pattern(node)
+    match destructure_assign(mut vm, node, pat, move val) {
+        .Ok(_) => .Ok(.None)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Destructure `val` into `pat`, defining new bindings in `vm.scopes.top`.
+pub fn destructure(
+    mut vm: Vm,
+    parent: syntax.SyntaxNode,
+    pat: syntax.Pattern,
+    move val: library.Value,
+) -> Result<(), library.SourceError> {
+    destructure_mode(mut vm, parent, pat, move val, false)
+}
+
+/// Destructure `val` into `pat`, assigning into existing lvalues.
+pub fn destructure_assign(
+    mut vm: Vm,
+    parent: syntax.SyntaxNode,
+    pat: syntax.Pattern,
+    move val: library.Value,
+) -> Result<(), library.SourceError> {
+    destructure_mode(mut vm, parent, pat, move val, true)
+}
+
+priv fn apply_target(
+    mut vm: Vm,
+    expr_node: syntax.SyntaxNode,
+    move val: library.Value,
+    assign_mode: bool,
+) -> Result<(), library.SourceError> {
+    if assign_mode {
+        let lv = match resolve_lvalue(mut vm, expr_node) {
+            .Ok(l) => l
+            .Err(e) => return .Err(e)
+        }
+        lvalue_compound_assign(mut vm, lv, .Assign, move val, expr_node.span())
+    } else if expr_node.kind() == .Ident {
+        vm.define(syntax.ident_get(expr_node), expr_node.span(), move val)
+        .Ok(())
+    } else {
+        .Err(Vm.error_at(expr_node.span(), "cannot assign to this expression"))
+    }
+}
+
+priv fn destructure_mode(
+    mut vm: Vm,
+    parent: syntax.SyntaxNode,
+    pat: syntax.Pattern,
+    move val: library.Value,
+    assign_mode: bool,
+) -> Result<(), library.SourceError> {
+    match pat {
+        .Normal(loc) => {
+            let expr_node = ast_child(parent, loc)
+            apply_target(mut vm, expr_node, move val, assign_mode)
+        }
+        .Placeholder(_) => .Ok(()),
+        .Parenthesized(loc) => {
+            let pnode = ast_child(parent, loc)
+            let inner = syntax.parenthesized_pattern(pnode)
+            destructure_mode(mut vm, pnode, inner, move val, assign_mode)
+        }
+        .Destructuring(loc) => {
+            let dnode = ast_child(parent, loc)
+            match move val {
+                .Array(arr) => destructure_array(mut vm, dnode, move arr, assign_mode)
+                .Dict(dict) => destructure_dict(mut vm, dnode, move dict, assign_mode)
+                other => {
+                    let ty_name = library.type_long_name(other.ty())
+                    .Err(Vm.error_at(dnode.span(), "cannot destructure $ty_name"))
+                }
+            }
+        }
+    }
+}
+
+priv fn destructure_array(
+    mut vm: Vm,
+    dnode: syntax.SyntaxNode,
+    move arr: Vec<library.Value>,
+    assign_mode: bool,
+) -> Result<(), library.SourceError> {
+    let items = syntax.destructuring_items(dnode)
+    let len = arr.len()
+    let i: u64 = 0
+
+    for item in items {
+        match item {
+            .Pattern(sub_pat) => {
+                if i >= len {
+                    return .Err(single_diag_err(wrong_number_of_elements(dnode, len)))
+                }
+                let elem = arr[i].clone()
+                match destructure_mode(mut vm, dnode, sub_pat, move elem, assign_mode) {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(e)
+                }
+                i += 1
+            }
+            .Spread(sloc) => {
+                let snode = ast_child(dnode, sloc)
+                if 1 + len < items.len() {
+                    return .Err(single_diag_err(wrong_number_of_elements(dnode, len)))
+                }
+                let sink_size = 1 + len - items.len()
+                if i + sink_size > len {
+                    return .Err(single_diag_err(wrong_number_of_elements(dnode, len)))
+                }
+                if syntax.spread_sink_expr(snode) is .Some(sink_loc) {
+                    let sink_node = ast_child(snode, sink_loc)
+                    let sink_vals: Vec<library.Value> = Vec.with_capacity(sink_size)
+                    for k in i..(i + sink_size) {
+                        sink_vals.push(arr[k].clone())
+                    }
+                    match apply_target(mut vm, sink_node, .Array(sink_vals), assign_mode) {
+                        .Ok(_) => {}
+                        .Err(e) => return .Err(e)
+                    }
+                }
+                i += sink_size
+            }
+            .Named(nloc) => {
+                let nnode = ast_child(dnode, nloc)
+                return .Err(Vm.error_at(nnode.span(), "cannot destructure named pattern from an array"))
+            }
+        }
+    }
+
+    if i < len {
+        return .Err(single_diag_err(wrong_number_of_elements(dnode, len)))
+    }
+    .Ok(())
+}
+
+priv fn destructure_dict(
+    mut vm: Vm,
+    dnode: syntax.SyntaxNode,
+    move dict: library.Dict,
+    assign_mode: bool,
+) -> Result<(), library.SourceError> {
+    let items = syntax.destructuring_items(dnode)
+    let sink_node_opt: Option<syntax.SyntaxNode> = .None
+    let used: Vec<str> = []
+
+    for item in items {
+        match item {
+            .Pattern(.Normal(loc)) if loc.kind == .Ident => {
+                let ident_node = ast_child(dnode, loc)
+                let key = syntax.ident_get(ident_node)
+                let .Some(v) = dict.get(key) else {
+                    return .Err(Vm.error_at(ident_node.span(), "dictionary does not contain key ${library.escape_str(key)}"))
+                }
+                match apply_target(mut vm, ident_node, move v, assign_mode) {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(e)
+                }
+                used.push(move key)
+            }
+            .Named(nloc) => {
+                let nnode = ast_child(dnode, nloc)
+                let name_node = ast_child(nnode, syntax.named_name(nnode))
+                let key = syntax.ident_get(name_node)
+                let .Some(v) = dict.get(key) else {
+                    return .Err(Vm.error_at(name_node.span(), "dictionary does not contain key ${library.escape_str(key)}"))
+                }
+                let sub_pat = syntax.named_pattern(nnode)
+                match destructure_mode(mut vm, nnode, sub_pat, move v, assign_mode) {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(e)
+                }
+                used.push(move key)
+            }
+            .Spread(sloc) => {
+                let snode = ast_child(dnode, sloc)
+                if syntax.spread_sink_expr(snode) is .Some(sink_loc) {
+                    sink_node_opt = .Some(ast_child(snode, sink_loc))
+                }
+            }
+            .Pattern(other_pat) => {
+                let ploc = syntax.pattern_to_untyped_loc(other_pat)
+                let pnode = ast_child(dnode, ploc)
+                return .Err(Vm.error_at(pnode.span(), "cannot destructure unnamed pattern from dictionary"))
+            }
+        }
+    }
+
+    if sink_node_opt is .Some(sink_node) {
+        let sink = library.Dict.new()
+        for pair in move dict.entries {
+            let is_used = false
+            for u in used {
+                if u == pair.0 {
+                    is_used = true
+                    break
+                }
+            }
+            if !is_used {
+                sink.insert(move pair.0, move pair.1)
+            }
+        }
+        return apply_target(mut vm, sink_node, .Dict(sink), assign_mode)
+    }
+    .Ok(())
+}
+
+priv fn wrong_number_of_elements(dnode: syntax.SyntaxNode, len: u64) -> library.SourceDiagnostic {
+    let items = syntax.destructuring_items(dnode)
+    let count: u64 = 0
+    let spread = false
+    for item in items {
+        match item {
+            .Pattern(_) => count += 1
+            .Spread(_) => spread = true
+            .Named(_) => {}
+        }
+    }
+    let quantifier = if len > count { "too many" } else { "not enough" }
+    let expected = match (spread, count) {
+        (true, 1) => "at least 1 element"
+        (true, c) => "at least $c elements"
+        (false, 0) => "an empty array"
+        (false, 1) => "a single element"
+        (false, c) => "$c elements"
+    }
+    library.err_at(dnode.span(), "$quantifier elements to destructure")
+        .with_hint("the provided array has a length of $len, but the pattern expects $expected")
+}
