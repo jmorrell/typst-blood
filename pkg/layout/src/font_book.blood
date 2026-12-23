@@ -8,6 +8,10 @@ pub struct FontEntry {
     pub italic: bool
     pub font_index: u32
     pub face: otf.Face
+    /// Borrowed `MATH` table bytes (cheap to clone, parsed on demand at
+    /// subtable granularity instead of re-parsing the whole table per lookup).
+    pub math_data: Option<[u8]>
+    pub math_has_dtls: bool
 }
 
 /// A collection of font faces available to the layout engine.
@@ -49,17 +53,48 @@ priv fn face_family_name(face: otf.Face) -> str {
     }
 }
 
+priv fn fb_face_has_dtls(face: otf.Face) -> bool {
+    match face.table(shape.TAG_GSUB) {
+        .Some(data) => match shape.parse_layout_table(data) {
+            .Some(lt) => lt.feature_list.find_feature_index(0x64746c73u32) is .Some(_)
+            .None => false
+        }
+        .None => false
+    }
+}
+
+priv fn make_font_entry_math_data(face: otf.Face) -> Option<[u8]> from { face } {
+    match face.table(otf.TAG_MATH) {
+        .Some(data) => {
+            if data.len() < 10u64 {
+                return .None
+            }
+            let major = otf.read_u16_at(data, 0u64) ?? 0u16
+            if major != 1u16 {
+                return .None
+            }
+            .Some(data)
+        }
+        .None => .None
+    }
+}
+
 priv fn make_font_entry(faces: [otf.Face], i: u64) -> FontEntry from { faces } {
+    let md = make_font_entry_math_data(faces[i])
     let face = faces[i].clone()
     let fam = face_family_name(face.clone())
     let weight = face.weight_number()
     let italic = face.is_italic() || face.is_oblique()
+    let has_math = md is .Some(_)
+    let dtls = if has_math { fb_face_has_dtls(face) } else { false }
     FontEntry {
         family: fam
         weight
         italic
         font_index: i.to_u32()
         face
+        math_data: md
+        math_has_dtls: dtls
     }
 }
 
@@ -95,7 +130,369 @@ pub fn FontBook.face_at(b: FontBook, index: u32) -> Option<otf.Face> from { b } 
     }
 }
 
+/// Whether the face at `index` has a valid OpenType `MATH` table.
+pub fn FontBook.has_math(b: FontBook, index: u32) -> bool {
+    let i = index.to_u64()
+    if i < b.faces.len() {
+        b.faces[i].math_data is .Some(_)
+    } else {
+        false
+    }
+}
 
+/// Whether the face at `index` exposes the OpenType `dtls` (dotless) feature.
+pub fn FontBook.math_has_dtls_at(b: FontBook, index: u32) -> bool {
+    let i = index.to_u64()
+    if i < b.faces.len() {
+        b.faces[i].math_has_dtls
+    } else {
+        false
+    }
+}
+
+/// Units per em for the face at `index` (1000 fallback for missing faces).
+pub fn FontBook.upem_at(b: FontBook, index: u32) -> f64 {
+    let i = index.to_u64()
+    if i < b.faces.len() {
+        let u = b.faces[i].face.units_per_em().to_f64()
+        if u > 0.0 { u } else { 1000.0 }
+    } else {
+        1000.0
+    }
+}
+
+// --- Targeted MATH subtable readers (no full-table parse per lookup) ---
+
+/// Look up `gid` in an OpenType Coverage table located at absolute offset
+/// `cov_off` inside `md`; returns the coverage index.
+priv fn fb_cov_index(md: [u8], cov_off: u64, gid: u16) -> Option<u16> {
+    let fmt = otf.read_u16_at(md, cov_off)?
+    let count = otf.read_u16_at(md, cov_off + 2u64)?
+    if fmt == 1u16 {
+        if cov_off + 4u64 + count.to_u64() * 2u64 > md.len() {
+            return .None
+        }
+        let lo: u64 = 0u64
+        let hi: u64 = count.to_u64()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            let g = otf.read_u16_at(md, cov_off + 4u64 + mid * 2u64)?
+            if g == gid {
+                return .Some(mid.to_u16())
+            }
+            if g < gid {
+                lo = mid + 1u64
+            } else {
+                hi = mid
+            }
+        }
+        return .None
+    }
+    if fmt == 2u16 {
+        if cov_off + 4u64 + count.to_u64() * 6u64 > md.len() {
+            return .None
+        }
+        let lo: u64 = 0u64
+        let hi: u64 = count.to_u64()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            let at = cov_off + 4u64 + mid * 6u64
+            let start = otf.read_u16_at(md, at)?
+            let end = otf.read_u16_at(md, at + 2u64)?
+            if gid < start {
+                hi = mid
+            } else if gid > end {
+                lo = mid + 1u64
+            } else {
+                let base = otf.read_u16_at(md, at + 4u64)?
+                let idx = base.to_u32() + (gid - start).to_u32()
+                return .Some(idx.to_u16())
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+/// Absolute offset of the `MathConstants` subtable, if present.
+priv fn fb_consts_off(md: [u8]) -> Option<u64> {
+    let co = otf.read_u16_at(md, 4u64)?.to_u64()
+    if co == 0u64 || co > md.len() {
+        return .None
+    }
+    .Some(co)
+}
+
+/// Raw value (font units) of `MATH` constant `idx`.
+pub fn FontBook.math_constant_value_at(b: FontBook, index: u32, idx: u64) -> f64 {
+    let i = index.to_u64()
+    if i >= b.faces.len() {
+        return 0.0
+    }
+    match b.faces[i].math_data {
+        .Some(md) => match fb_consts_off(md) {
+            .Some(co) => {
+                if idx < 51u64 {
+                    otf.read_i16_at(md, co + 8u64 + idx * 4u64) ?? 0i16
+                } else {
+                    0i16
+                }
+            }
+            .None => 0i16
+        }.to_f64(),
+        .None => 0.0
+    }
+}
+
+/// `MATH` `displayOperatorMinHeight` in font units, or `.None` when unavailable.
+pub fn FontBook.math_display_op_min_height_at(b: FontBook, index: u32) -> Option<f64> {
+    let i = index.to_u64()
+    if i >= b.faces.len() {
+        return .None
+    }
+    match b.faces[i].math_data {
+        .Some(md) => match fb_consts_off(md) {
+            .Some(co) => .Some((otf.read_u16_at(md, co + 6u64) ?? 0u16).to_f64())
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+/// `(scriptPercentScaleDown, scriptScriptPercentScaleDown)` from `MATH` constants.
+pub fn FontBook.math_script_scale_downs_at(b: FontBook, index: u32) -> Option<(i64, i64)> {
+    let i = index.to_u64()
+    if i >= b.faces.len() {
+        return .None
+    }
+    match b.faces[i].math_data {
+        .Some(md) => match fb_consts_off(md) {
+            .Some(co) => {
+                let s1 = (otf.read_i16_at(md, co) ?? 0i16).to_i64()
+                let s2 = (otf.read_i16_at(md, co + 2u64) ?? 0i16).to_i64()
+                .Some((s1, s2))
+            }
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+/// `radicalDegreeBottomRaisePercent / 100` from `MATH` constants.
+pub fn FontBook.math_radical_degree_raise_at(b: FontBook, index: u32) -> Option<f64> {
+    let i = index.to_u64()
+    if i >= b.faces.len() {
+        return .None
+    }
+    match b.faces[i].math_data {
+        .Some(md) => match fb_consts_off(md) {
+            .Some(co) => {
+                let v = otf.read_i16_at(md, co + 212u64) ?? 0i16
+                .Some(v.to_f64() / 100.0)
+            }
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn fb_glyph_info_off(md: [u8]) -> Option<u64> {
+    let gi = otf.read_u16_at(md, 6u64)?.to_u64()
+    if gi == 0u64 || gi > md.len() || gi + 8u64 > md.len() {
+        return .None
+    }
+    .Some(gi)
+}
+
+/// Look up a `MathValue` record in a `MathValues` table at absolute offset `vo`.
+priv fn fb_math_value_at(md: [u8], vo: u64, gid: u16) -> Option<i16> {
+    let cov_off = otf.read_u16_at(md, vo)?.to_u64()
+    let count = otf.read_u16_at(md, vo + 2u64)?.to_u64()
+    if vo + 4u64 + count * 4u64 > md.len() {
+        return .None
+    }
+    let idx = fb_cov_index(md, vo + cov_off, gid)?
+    if idx.to_u64() >= count {
+        return .None
+    }
+    .Some(otf.read_i16_at(md, vo + 4u64 + idx.to_u64() * 4u64) ?? 0i16)
+}
+
+priv fn fb_variants_off(md: [u8]) -> Option<u64> {
+    let vo = otf.read_u16_at(md, 8u64)?.to_u64()
+    if vo == 0u64 || vo + 10u64 > md.len() {
+        return .None
+    }
+    let vcount = otf.read_u16_at(md, vo + 6u64)?.to_u64()
+    let hcount = otf.read_u16_at(md, vo + 8u64)?.to_u64()
+    let total = 10u64 + vcount * 2u64 + hcount * 2u64
+    if vo + total > md.len() {
+        return .None
+    }
+    .Some(vo)
+}
+
+/// Offset (absolute) of the construction entry for `gid`, or `.None` if absent.
+priv fn fb_variant_construction_off(md: [u8], vo: u64, gid: u16, vertical: bool) -> Option<u64> {
+    let cov_off = if vertical {
+        otf.read_u16_at(md, vo + 2u64)?.to_u64()
+    } else {
+        otf.read_u16_at(md, vo + 4u64)?.to_u64()
+    }
+    if cov_off == 0u64 {
+        return .None
+    }
+    let vcount = otf.read_u16_at(md, vo + 6u64)?.to_u64()
+    let hcount = otf.read_u16_at(md, vo + 8u64)?.to_u64()
+    let count = if vertical { vcount } else { hcount }
+    let idx = fb_cov_index(md, vo + cov_off, gid)?
+    if idx.to_u64() >= count {
+        return .None
+    }
+    let offsets_at = if vertical {
+        vo + 10u64
+    } else {
+        vo + 10u64 + vcount * 2u64
+    }
+    let off = otf.read_u16_at(md, offsets_at + idx.to_u64() * 2u64)?
+    if off == 0u16 {
+        return .None
+    }
+    .Some(vo + off.to_u64())
+}
+
+/// Per-glyph metrics derived from `MATH` glyph-info and variants:
+/// `(extended_shape, italic_correction_units, accent_attach_units, stretch_x, stretch_y)`.
+pub fn FontBook.math_glyph_info_at(b: FontBook, index: u32, gid: u16) -> (bool, f64, Option<f64>, bool, bool) {
+    let extended = false
+    let italics_units: f64 = 0.0
+    let accent_units: Option<f64> = .None
+    let stretch_x = false
+    let stretch_y = false
+    let i = index.to_u64()
+    if i >= b.faces.len() {
+        return (extended, italics_units, accent_units, stretch_x, stretch_y)
+    }
+    match b.faces[i].math_data {
+        .Some(md) => {
+            match fb_glyph_info_off(md) {
+                .Some(gi) => {
+                    let ext_off = (otf.read_u16_at(md, gi + 4u64) ?? 0u16).to_u64()
+                    if ext_off != 0u64 && fb_cov_index(md, gi + ext_off, gid) is .Some(_) {
+                        extended = true
+                    }
+                    let ital_off = (otf.read_u16_at(md, gi) ?? 0u16).to_u64()
+                    if ital_off != 0u64 {
+                        match fb_math_value_at(md, gi + ital_off, gid) {
+                            .Some(v) => { italics_units = v.to_f64() }
+                            .None => {}
+                        }
+                    }
+                    let acc_off = (otf.read_u16_at(md, gi + 2u64) ?? 0u16).to_u64()
+                    if acc_off != 0u64 {
+                        match fb_math_value_at(md, gi + acc_off, gid) {
+                            .Some(v) => { accent_units = .Some(v.to_f64()) }
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+            match fb_variants_off(md) {
+                .Some(vo) => {
+                    stretch_x = fb_variant_construction_off(md, vo, gid, false) is .Some(_)
+                    stretch_y = fb_variant_construction_off(md, vo, gid, true) is .Some(_)
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    (extended, italics_units, accent_units, stretch_x, stretch_y)
+}
+
+/// Math glyph construction (variants + assembly) for `gid`, vertical or horizontal.
+pub fn FontBook.math_glyph_construction_at(b: FontBook, index: u32, gid: u16, vertical: bool) -> Option<otf.GlyphConstruction> {
+    let i = index.to_u64()
+    if i >= b.faces.len() {
+        return .None
+    }
+    match b.faces[i].math_data {
+        .Some(md) => match fb_variants_off(md) {
+            .Some(vo) => match fb_variant_construction_off(md, vo, gid, vertical) {
+                .Some(abs) => match otf.slice_from(md, abs) {
+                    .Some(sub) => otf.parse_glyph_construction(sub),
+                    .None => .None
+                },
+                .None => .None
+            },
+            .None => .None
+        },
+        .None => .None
+    }
+}
+
+/// `MATH` `minConnectorOverlap` in font units, or `.None` when unavailable.
+pub fn FontBook.math_min_connector_overlap_at(b: FontBook, index: u32) -> Option<u16> {
+    let i = index.to_u64()
+    if i >= b.faces.len() {
+        return .None
+    }
+    match b.faces[i].math_data {
+        .Some(md) => match fb_variants_off(md) {
+            .Some(vo) => otf.read_u16_at(md, vo)
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+/// Math kern record for glyph `gid` at `corner` (0=TopLeft, 1=TopRight,
+/// 2=BottomRight, 3=BottomLeft).
+pub fn FontBook.math_kern_at(b: FontBook, index: u32, gid: u16, corner: u8) -> Option<otf.MathKern> {
+    let i = index.to_u64()
+    if i >= b.faces.len() {
+        return .None
+    }
+    match b.faces[i].math_data {
+        .Some(md) => {
+            let gi = fb_glyph_info_off(md)?
+            let kern_off = (otf.read_u16_at(md, gi + 6u64) ?? 0u16).to_u64()
+            if kern_off == 0u64 {
+                return .None
+            }
+            let kinfo = gi + kern_off
+            if kinfo + 4u64 > md.len() {
+                return .None
+            }
+            let cov_off = (otf.read_u16_at(md, kinfo) ?? 0u16).to_u64()
+            let count = (otf.read_u16_at(md, kinfo + 2u64) ?? 0u16).to_u64()
+            if kinfo + 4u64 + count * 8u64 > md.len() {
+                return .None
+            }
+            let idx = fb_cov_index(md, kinfo + cov_off, gid)?.to_u64()
+            if idx >= count {
+                return .None
+            }
+            // Record order in the OpenType MathKernInfoRecord: topRight,
+            // topLeft, bottomRight, bottomLeft.
+            let slot: u64 = match corner {
+                0u8 => 1u64
+                1u8 => 0u64
+                2u8 => 2u64
+                _ => 3u64
+            }
+            let rec_at = kinfo + 4u64 + idx * 8u64 + slot * 2u64
+            let off = (otf.read_u16_at(md, rec_at) ?? 0u16).to_u64()
+            if off == 0u64 {
+                return .None
+            }
+            let sub = otf.slice_from(md, kinfo + off)?
+            otf.parse_math_kern(sub)
+        }
+        .None => .None
+    }
+}
 
 priv fn fb_lower_byte(b: u8) -> u8 {
     if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
