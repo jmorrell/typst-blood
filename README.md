@@ -6,15 +6,15 @@ A full, byte-identical rewrite of the **[Typst](https://github.com/typst/typst)*
 
 | Phase | Stage | Byte-Identical Pass | Status |
 | :--- | :--- | ---: | :--- |
-| **P0** | Scaffolding, Blood toolchain & Rust oracle | — | In progress |
-| **P1** | `syntax` (lexer, parser, green/red tree, spans, diagnostics) | 0 / — | Pending |
-| **P1** | `ast` (typed AST + `Lines` conversions) | 0 / — | Pending |
-| **P1** | `reparse` (incremental `Source::edit` / `replace`) | 0 / — | Pending |
-| **P2** | `eval` (VM, closures, modules, `typst-library`) | 0 / — | Pending |
-| **P3** | `realize` (show/set rules, grouping, introspection) | 0 / — | Pending |
-| **P3** | `html` (HTML export) | 0 / — | Pending |
+| **P0** | Scaffolding, Blood toolchain & Rust oracle | — | **Done** |
+| **P1** | `syntax` (lexer, parser, green/red tree, spans, diagnostics) | **3,792 / 3,792 (100.00%)** | **Done** |
+| **P1** | `ast` (typed AST + `Lines` conversions) | **3,792 / 3,792 (100.00%)** | **Done** |
+| **P1** | `reparse` (incremental `Source::edit` / `replace`, 8 edits/case) | **3,792 / 3,792 (100.00%)** | **Done** |
+| **P2** | `eval` (VM, closures, modules, `typst-library`) | 0 / 3,792 (0.00%) | In progress |
+| **P3** | `realize` (show/set rules, grouping, introspection) | 0 / 3,792 (0.00%) | Pending |
+| **P3** | `html` (HTML export) | 0 / 508 (0.00%) | Pending |
 | **P4** | `font` / `shape` / `break` (OpenType, shaping, UAX#14/#29) | 0 / — | Pending |
-| **P4** | `paged` / `svg` / `pdf-semantic` / `render` + `wasm32` | 0 / — | Pending |
+| **P4** | `paged` / `svg` / `pdf-semantic` / `render` + `wasm32` | 0 / 2,299 (0.00%) | Pending |
 
 ## Repository Layout
 
