@@ -208,6 +208,84 @@ priv fn prepend_shape(mut f: frame.Frame, pos: frame.Point, move shape: frame.Sh
     }
 }
 
+priv fn shp_paint_from_value(v: library.Value) -> Option<library.Paint> {
+    match v {
+        .Color(c) => Option.Some(.Color(c))
+        .Gradient(g) => Option.Some(.Gradient(g.clone()))
+        .Tiling(t) => Option.Some(.Tiling(t.clone()))
+        .Dyn(.SpotColor(sc)) => {
+            let s = sc.get()
+            let c = library.Color.spot_new(s.colorant.name.clone(), s.colorant.fallback.clone(), s.tint.get())
+            Option.Some(.Color(c))
+        }
+        _ => Option.None
+    }
+}
+
+priv fn shp_paint_opt_field(c: library.Content, styles: realize.StyleChain, field: str) -> Option<library.Paint> {
+    match cv(c, styles, field) {
+        .Some(v) => match v {
+            .Auto | .None => Option.None
+            other => shp_paint_from_value(other)
+        }
+        .None => Option.None
+    }
+}
+
+priv fn shp_merge_strokes(move base: library.Stroke, move exp: library.Stroke) -> library.Stroke {
+    let paint = match exp.paint {
+        .Some(p) => Option.Some(p)
+        .None => base.paint
+    }
+    let thickness = match exp.thickness {
+        .Some(t) => Option.Some(t)
+        .None => base.thickness
+    }
+    let cap = match exp.cap {
+        .Some(c) => Option.Some(c)
+        .None => base.cap
+    }
+    let join = match exp.join {
+        .Some(j) => Option.Some(j)
+        .None => base.join
+    }
+    let dash = match exp.dash {
+        .Some(d) => Option.Some(d)
+        .None => base.dash
+    }
+    let miter_limit = match exp.miter_limit {
+        .Some(m) => Option.Some(m)
+        .None => base.miter_limit
+    }
+    library.Stroke { paint, thickness, cap, join, dash, miter_limit }
+}
+
+priv fn shp_complete_stroke(move st: library.Stroke) -> library.Stroke {
+    library.Stroke {
+        paint: match st.paint {
+            .Some(p) => .Some(p.clone())
+            .None => .Some(.Color(library.Color.black()))
+        }
+        thickness: match st.thickness {
+            .Some(l) => .Some(l)
+            .None => .Some(library.Length.pt(1.0))
+        }
+        cap: match st.cap {
+            .Some(c) => .Some(c)
+            .None => .Some(library.LineCap.Butt)
+        }
+        join: match st.join {
+            .Some(j) => .Some(j)
+            .None => .Some(library.LineJoin.Miter)
+        }
+        dash: st.dash
+        miter_limit: match st.miter_limit {
+            .Some(m) => .Some(m)
+            .None => .Some(4.0)
+        }
+    }
+}
+
 priv fn resolve_shape_stroke(
     c: library.Content,
     styles: realize.StyleChain,
@@ -234,7 +312,10 @@ priv fn resolve_shape_stroke(
             }
             other => {
                 if has_any_stroke(Option.Some(other.clone())) {
-                    resolve_first_stroke(Option.Some(other), font_size)
+                    match resolve_first_stroke(Option.Some(other), font_size) {
+                        .Some(st) => .Some(shp_complete_stroke(move st))
+                        .None => .None
+                    }
                 } else {
                     .None
                 }
@@ -285,14 +366,34 @@ pub fn layout_line_elem(
         delta = frame.Point.new(library.Abs.pt(angle.cos() * length.to_pt()), library.Abs.pt(angle.sin() * length.to_pt()))
     }
     let endp = start.add(delta)
-    let w = std.f64.max(0.0, std.f64.max(start.x.to_pt(), endp.x.to_pt()))
-    let h = std.f64.max(0.0, std.f64.max(start.y.to_pt(), endp.y.to_pt()))
-    let f = frame.Frame.new(frame.Size.new(library.Abs.pt(w), library.Abs.pt(h)))
-    let stroke_val = cv(content.clone(), styles.clone(), "stroke")
-    let st = match stroke_val {
-        .Some(v) => stroke_from_value(v) ?? default_stroke(.Color(library.Color.black()), library.Abs.pt(1.0))
-        .None => default_stroke(.Color(library.Color.black()), library.Abs.pt(1.0))
+    let wf = std.f64.max(start.x.to_pt(), endp.x.to_pt())
+    let hf = std.f64.max(start.y.to_pt(), endp.y.to_pt())
+    if !std.f64.is_finite(wf) || !std.f64.is_finite(hf) {
+        return .Err(library.SourceError.single(library.err_at(content.span, "cannot create line with infinite length")))
     }
+    let w = std.f64.max(0.0, wf)
+    let h = std.f64.max(0.0, hf)
+    let f = frame.Frame.new(frame.Size.new(library.Abs.pt(w), library.Abs.pt(h)))
+    let style_stroke_val = sv(styles.clone(), .LineElem, "stroke")
+    let base_st: Option<library.Stroke> = match style_stroke_val.clone() {
+        .Some(v) => stroke_from_value(v)
+        .None => .None
+    }
+    let content_stroke = content.clone().field("stroke")
+    let exp_st: Option<library.Stroke> = match content_stroke {
+        .Some(v) => match v {
+            .Auto | .None => .None
+            other => stroke_from_value(other)
+        }
+        .None => .None
+    }
+    let merged = match (base_st, exp_st) {
+        (.Some(b), .Some(e)) => shp_merge_strokes(move b, move e)
+        (.Some(b), .None) => b
+        (.None, .Some(e)) => e
+        (.None, .None) => library.Stroke.empty()
+    }
+    let st = shp_complete_stroke(move merged)
     let geom = frame.Geometry.Line(delta)
     let shape = frame.Shape.stroked(geom, move st).with_span(content.span.raw)
     f.push_shape(start, move shape)
@@ -404,7 +505,7 @@ priv fn layout_box_shape(
     let rw = regions.size.x
     let rh = if regions.size.y.to_pt() > 1.0 { regions.size.y } else { default_region_height(styles.clone()) }
     let body = resolve_opt_content(content.clone(), styles.clone(), "body")
-    let fill = resolve_paint_opt_field(content.clone(), styles.clone(), "fill")
+    let fill = shp_paint_opt_field(content.clone(), styles.clone(), "fill")
     let stroke = resolve_shape_stroke(content.clone(), styles.clone(), fill.clone(), fs)
     let width_v = cv(content.clone(), styles.clone(), "width")
     let height_v = cv(content.clone(), styles.clone(), "height")
@@ -561,6 +662,9 @@ pub fn layout_polygon_elem(
         max_x = abs_max(max_x, p.x)
         max_y = abs_max(max_y, p.y)
     }
+    if !std.f64.is_finite(max_x.to_pt()) || !std.f64.is_finite(max_y.to_pt()) {
+        return .Err(library.SourceError.single(library.err_at(content.span, "cannot create polygon with infinite size")))
+    }
     let f = frame.Frame.new(frame.Size.new(max_x, max_y))
     if points.is_empty() {
         return .Ok(f)
@@ -571,7 +675,7 @@ pub fn layout_polygon_elem(
         curve.push(.Line(points[i]))
     }
     curve.push(.Close)
-    let fill = resolve_paint_opt_field(content.clone(), styles.clone(), "fill")
+    let fill = shp_paint_opt_field(content.clone(), styles.clone(), "fill")
     let stroke = resolve_shape_stroke(content.clone(), styles.clone(), fill.clone(), fs)
     let shape = make_shape(.Curve(move curve), fill, stroke).with_span(content.span.raw)
     f.push_shape(frame.Point.zero(), move shape)
@@ -665,8 +769,8 @@ priv fn cb_cubic(mut b: CurveBuild, c1: frame.Point, c2: frame.Point, ep: frame.
     if b.is_empty {
         cb_start_component(mut b)
         b.start_control_into = frame.Point.new(
-            library.Abs.pt(2.0 * b.start_point.x.to_pt() - c1.x.to_pt()),
-            library.Abs.pt(2.0 * b.start_point.y.to_pt() - c1.y.to_pt()),
+            b.start_point.x.mul(2.0).sub(c1.x),
+            b.start_point.y.mul(2.0).sub(c1.y),
         )
     }
     b.curve.push(.Cubic(c1, c2, ep))
@@ -680,19 +784,19 @@ priv fn cb_cubic(mut b: CurveBuild, c1: frame.Point, c2: frame.Point, ep: frame.
     }
     b.last_point = ep
     b.last_control_from = frame.Point.new(
-        library.Abs.pt(2.0 * ep.x.to_pt() - c2.x.to_pt()),
-        library.Abs.pt(2.0 * ep.y.to_pt() - c2.y.to_pt()),
+        ep.x.mul(2.0).sub(c2.x),
+        ep.y.mul(2.0).sub(c2.y),
     )
 }
 
 priv fn cb_quad(mut b: CurveBuild, control: frame.Point, ep: frame.Point) {
     let c1 = frame.Point.new(
-        library.Abs.pt((b.last_point.x.to_pt() + 2.0 * control.x.to_pt()) / 3.0),
-        library.Abs.pt((b.last_point.y.to_pt() + 2.0 * control.y.to_pt()) / 3.0),
+        b.last_point.x.add(control.x.mul(2.0)).div(3.0),
+        b.last_point.y.add(control.y.mul(2.0)).div(3.0),
     )
     let c2 = frame.Point.new(
-        library.Abs.pt((ep.x.to_pt() + 2.0 * control.x.to_pt()) / 3.0),
-        library.Abs.pt((ep.y.to_pt() + 2.0 * control.y.to_pt()) / 3.0),
+        ep.x.add(control.x.mul(2.0)).div(3.0),
+        ep.y.add(control.y.mul(2.0)).div(3.0),
     )
     cb_cubic(mut b, c1, c2, ep)
 }
@@ -764,8 +868,8 @@ pub fn layout_curve_elem(
                 }
                 let ep = if rel { mut_b.last_point.add(endp) } else { endp }
                 let auto_c = frame.Point.new(
-                    library.Abs.pt(1.5 * mut_b.last_control_from.x.to_pt() - 0.5 * mut_b.last_point.x.to_pt()),
-                    library.Abs.pt(1.5 * mut_b.last_control_from.y.to_pt() - 0.5 * mut_b.last_point.y.to_pt()),
+                    mut_b.last_control_from.x.mul(1.5).sub(mut_b.last_point.x.mul(0.5)),
+                    mut_b.last_control_from.y.mul(1.5).sub(mut_b.last_point.y.mul(0.5)),
                 )
                 let control = match comp.field("control") {
                     .Some(.Auto) => auto_c
@@ -822,11 +926,14 @@ pub fn layout_curve_elem(
         }
     }
     let size = frame.Size.new(mut_b.max_x, mut_b.max_y)
+    if !std.f64.is_finite(size.x.to_pt()) || !std.f64.is_finite(size.y.to_pt()) {
+        return .Err(library.SourceError.single(library.err_at(content.span, "cannot create curve with infinite size")))
+    }
     if mut_b.curve.items.is_empty() {
         return .Ok(frame.Frame.new(size))
     }
     let f = frame.Frame.new(size)
-    let fill = resolve_paint_opt_field(content.clone(), styles.clone(), "fill")
+    let fill = shp_paint_opt_field(content.clone(), styles.clone(), "fill")
     let stroke = resolve_shape_stroke(content.clone(), styles.clone(), fill.clone(), fs)
     let rule = resolve_fill_rule(content.clone(), styles.clone())
     let shape = frame.Shape.new(.Curve(move mut_b.curve), fill.clone(), rule, stroke.clone()).with_span(content.span.raw)
@@ -845,7 +952,10 @@ priv fn resolve_explicit_stroke(
             .None | .Auto => .None,
             other => {
                 if has_any_stroke(Option.Some(other.clone())) {
-                    resolve_first_stroke(Option.Some(other), font_size)
+                    match resolve_first_stroke(Option.Some(other), font_size) {
+                        .Some(st) => .Some(shp_complete_stroke(move st))
+                        .None => .None
+                    }
                 } else {
                     .None
                 }
@@ -906,7 +1016,7 @@ pub fn layout_block_elem(
     let total_h = forced_h ?? inner.size.y.add(inset.vertical())
     let out = frame.Frame.new(frame.Size.new(total_w, total_h))
     out.push_frame(frame.Point.new(inset.left, inset.top), move inner)
-    let fill = resolve_paint_opt_field(content.clone(), styles.clone(), "fill")
+    let fill = shp_paint_opt_field(content.clone(), styles.clone(), "fill")
     let stroke = resolve_explicit_stroke(content.clone(), styles.clone(), fs)
     let outset = resolve_sides_val(cv(content.clone(), styles.clone(), "outset"), total_w, total_h, fs, library.Abs.zero())
     let radius = resolve_box_radius(content.clone(), styles.clone(), total_w, total_h, fs)
@@ -962,7 +1072,7 @@ pub fn layout_box_elem(
     let out = frame.Frame.new(frame.Size.new(total_w, total_h))
     out.baseline = inner.baseline
     out.push_frame(frame.Point.new(inset.left, inset.top), move inner)
-    let fill = resolve_paint_opt_field(content.clone(), styles.clone(), "fill")
+    let fill = shp_paint_opt_field(content.clone(), styles.clone(), "fill")
     let stroke = resolve_explicit_stroke(content.clone(), styles.clone(), fs)
     let outset = resolve_sides_val(cv(content.clone(), styles.clone(), "outset"), total_w, total_h, fs, library.Abs.zero())
     let radius = resolve_box_radius(content.clone(), styles.clone(), total_w, total_h, fs)
