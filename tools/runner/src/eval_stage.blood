@@ -1,0 +1,189 @@
+namespace runner
+
+/// Deduplicate diagnostics by `(span, message)`, preserving first-seen order,
+/// matching `oracle/src/eval.rs`'s `deduplicate`.
+pub fn deduplicate(move diags: Vec<library.SourceDiagnostic>) -> Vec<library.SourceDiagnostic> {
+    let out: Vec<library.SourceDiagnostic> = []
+    for d in move diags {
+        let dup = false
+        for existing in out {
+            if existing.span == d.span && existing.message == d.message {
+                dup = true
+                break
+            }
+        }
+        if !dup {
+            out.push(move d)
+        }
+    }
+    out
+}
+
+/// Make the `.upstream/typst/` prefix in internal error messages relative,
+/// matching `canonical_internal_error` in `oracle/src/eval.rs`.
+pub fn canonical_internal_error(msg: str) -> str {
+    let marker = "(occurred at "
+    let repo = ".upstream/typst/"
+    match (try std.text.find(msg, marker)) {
+        .Ok(at) => {
+            let rest_start = at + marker.len()
+            let rest_v: view str = msg[rest_start..msg.len()]
+            let rest = rest_v.to_owned()
+            match (try std.text.find(rest.clone(), repo)) {
+                .Ok(repo_at) => {
+                    let after_start = repo_at + repo.len()
+                    let b = std.text.Builder.new()
+                    let head: view str = msg[0..rest_start]
+                    b.push_str(head)
+                    let tail: view str = rest[after_start..rest.len()]
+                    b.push_str(tail)
+                    b.finish()
+                }
+                .Err(_) => msg.clone()
+            }
+        }
+        .Err(_) => msg.clone()
+    }
+}
+
+/// Render a string in Rust's `{:?}` debug format.
+pub fn debug_str(s: str) -> str {
+    let b = std.text.Builder.new()
+    syntax.push_rust_debug_str(mut b, s)
+    b.finish()
+}
+
+/// The path portion of a `locate` result for a non-main file.
+priv fn locate_path(key: str) -> str {
+    if key.starts_with("@") {
+        match find_slash_from(key, 1u64) {
+            .Some(s1) => {
+                match find_slash_from(key, s1 + 1u64) {
+                    .Some(s2) => {
+                        let ns_v: view str = key[1..s1]
+                        if ns_v == "test" {
+                            let v: view str = key[s2 + 1u64..key.len()]
+                            return v.to_owned()
+                        }
+                        key.clone()
+                    }
+                    .None => key.clone()
+                }
+            }
+            .None => key.clone()
+        }
+    } else if key.starts_with("/") {
+        let v: view str = key[1..key.len()]
+        v.to_owned()
+    } else {
+        key.clone()
+    }
+}
+
+/// Render a diagnostic span as `start..end` (main file), `"path":start..end`
+/// (other files), or `-` (detached), matching `oracle/src/eval.rs`'s `locate`.
+pub fn locate(world: eval.EvalWorld, main: syntax.FileId, kind: syntax.DiagSpanKind) -> str {
+    let id = syntax.FileId.main_default()
+    let range = syntax.Range.new(0u64, 0u64)
+    match kind {
+        .Detached => return "-"
+        .Number { id: sid, num, sub_range } => {
+            let .Some(src) = world.sources.lookup(sid.into_raw()) else {
+                return "?"
+            }
+            match src.range(num, sub_range) {
+                .Some(r) => {
+                    id = sid
+                    range = r
+                }
+                .None => return "?"
+            }
+        }
+        .Range { id: rid, range: rr } => {
+            id = rid
+            range = rr
+        }
+    }
+    if id == main {
+        return format_range(range)
+    }
+    let key = world.id_to_path.lookup(id.into_raw()) ?? ""
+    let path = locate_path(key)
+    let b = std.text.Builder.new()
+    syntax.push_rust_debug_str(mut b, path)
+    b.push_byte(':')
+    b.push_u64(range.start)
+    b.push_str("..")
+    b.push_u64(range.end)
+    b.finish()
+}
+
+/// Append one diagnostic line (and its hint lines) in the oracle's format.
+pub fn write_source_diag(
+    mut out: std.text.Builder,
+    world: eval.EvalWorld,
+    main: syntax.FileId,
+    diag: library.SourceDiagnostic,
+) {
+    let severity = match diag.severity {
+        .Error => "error"
+        .Warning => "warning"
+    }
+    out.push_str(severity)
+    out.push_byte(' ')
+    out.push_str(locate(world, main, diag.span.get()))
+    out.push_byte(' ')
+    syntax.push_rust_debug_str(mut out, canonical_internal_error(diag.message))
+    out.push_byte('\n')
+    for hint in diag.hints {
+        out.push_str("  hint ")
+        out.push_str(locate(world, main, hint.span.get()))
+        out.push_byte(' ')
+        syntax.push_rust_debug_str(mut out, hint.message)
+        out.push_byte('\n')
+    }
+}
+
+/// Evaluate a test case using a pre-built prelude scope.
+pub fn eval_report_with(rel_path: str, tc: TestCase, prelude: library.Scope) -> str needs { std.sys.Fs } {
+    let world = build_test_world(rel_path, tc)
+    let main_id = world.main_id
+    let source = match world.get_source(main_id) {
+        .Some(s) => s
+        .None => syntax.Source.new(main_id, tc.body.clone())
+    }
+    let (result, warnings) = eval_test_source(mut world.clone(), source, prelude)
+    let out = std.text.Builder.new()
+    match result {
+        .Ok(module) => {
+            out.push_str("ok ")
+            out.push_str(library.Content.repr(module.content))
+            out.push_byte('\n')
+        }
+        .Err(err) => {
+            out.push_str("err\n")
+            for diag in deduplicate(err.diags) {
+                write_source_diag(mut out, world, main_id, diag)
+            }
+        }
+    }
+    for diag in warnings {
+        write_source_diag(mut out, world, main_id, diag)
+    }
+    out.finish()
+}
+
+/// The `eval` stage report for one test case, matching `oracle/src/eval.rs`.
+pub fn eval_report(rel_path: str, tc: TestCase) -> str needs { std.sys.Fs } {
+    let prelude = build_test_prelude()
+    eval_report_with(rel_path, tc, prelude)
+}
+
+test "eval_stage canonical_internal_error and dedup" {
+    let msg = "panic (occurred at /x/.upstream/typst/crates/a.rs:1:2)"
+    assert canonical_internal_error(msg) == "panic (occurred at crates/a.rs:1:2)"
+    let sp = syntax.Span.detached()
+    let d = deduplicate([library.err_at(sp, "a"), library.err_at(sp, "a"), library.err_at(sp, "b")])
+    assert d.len() == 2
+    assert debug_str("a\nb") == "\"a\\nb\""
+}
