@@ -1,0 +1,327 @@
+namespace render
+
+// ---------------------------------------------------------------------------
+// Image resizing (port of image::imageops separable filters: Nearest,
+// CatmullRom, Lanczos3) and image rendering onto RCanvas (port of
+// typst-render/src/image.rs).
+// ---------------------------------------------------------------------------
+
+priv const RIMG_F32_PI: f32 = 3.14159274f32
+
+priv fn rimg_sinf(x: f32) -> f32 {
+    std.f64.sin(x.to_f64()).to_f32()
+}
+
+priv fn rimg_sinc(t: f32) -> f32 {
+    let a = t * RIMG_F32_PI
+    if t == 0.0f32 {
+        1.0f32
+    } else {
+        rimg_sinf(a) / a
+    }
+}
+
+priv fn rimg_lanczos3(x: f32) -> f32 {
+    if std.f32.abs(x) < 3.0f32 {
+        rimg_sinc(x) * rimg_sinc(x / 3.0f32)
+    } else {
+        0.0f32
+    }
+}
+
+priv fn rimg_catmullrom(x: f32) -> f32 {
+    let a = std.f32.abs(x)
+    let k: f32 = if a < 1.0f32 {
+        9.0f32 * a * a * a - 15.0f32 * a * a + 6.0f32
+    } else if a < 2.0f32 {
+        -3.0f32 * a * a * a + 15.0f32 * a * a - 24.0f32 * a + 12.0f32
+    } else {
+        0.0f32
+    }
+    k / 6.0f32
+}
+
+priv fn rimg_kernel(kind: u8, x: f32) -> f32 {
+    // 0 = Nearest, 1 = CatmullRom, 2 = Lanczos3
+    if kind == 0u8 {
+        1.0f32
+    } else if kind == 1u8 {
+        rimg_catmullrom(x)
+    } else {
+        rimg_lanczos3(x)
+    }
+}
+
+priv fn rimg_support(kind: u8) -> f32 {
+    if kind == 0u8 {
+        0.0f32
+    } else if kind == 1u8 {
+        2.0f32
+    } else {
+        3.0f32
+    }
+}
+
+priv fn rimg_clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn rimg_clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn rimg_round_half_away(x: f32) -> f32 {
+    let t = std.f32.trunc(x)
+    if std.f32.abs(x - t) >= 0.5f32 {
+        t + (if x < 0.0f32 { -1.0f32 } else { 1.0f32 })
+    } else {
+        t
+    }
+}
+
+priv fn rimg_sample_weights(
+    outx: u32,
+    size: u32,
+    ratio: f32,
+    sratio: f32,
+    src_support: f32,
+    kind: u8,
+    mut ws: Vec<f32>,
+) -> u64 {
+    let inputx = (outx.to_f32() + 0.5f32) * ratio
+    let sz_i = size.to_i64() - 1i64
+    let left_i = rimg_clamp_i64(std.f32.floor(inputx - src_support).to_i64(), 0i64, sz_i)
+    let right_i = rimg_clamp_i64(std.f32.ceil(inputx + src_support).to_i64(), left_i + 1i64, size.to_i64())
+    let center = inputx - 0.5f32
+    ws.clear()
+    let sum: f32 = 0.0f32
+    let i = left_i
+    while i < right_i {
+        let w = rimg_kernel(kind, (i.to_f32() - center) / sratio)
+        ws.push(w)
+        sum = sum + w
+        i += 1i64
+    }
+    if sum != 0.0f32 {
+        let k: u64 = 0u64
+        while k < ws.len() {
+            ws[k] = ws[k] / sum
+            k += 1u64
+        }
+    }
+    left_i.to_u64()
+}
+
+priv fn rimg_resize_rgba(move src: RImage, nw: u32, nh: u32, kind: u8) -> RImage {
+    let w = src.width
+    let h = src.height
+    if w == 0u32 || h == 0u32 || nw == 0u32 || nh == 0u32 {
+        let z: Vec<u8> = Vec.with_capacity(nw.to_u64() * nh.to_u64() * 4u64)
+        let zi: u64 = 0u64
+        while zi < nw.to_u64() * nh.to_u64() * 4u64 {
+            z.push(0u8)
+            zi += 1u64
+        }
+        return RImage { width: nw, height: nh, rgba: z }
+    }
+    if w == nw && h == nh {
+        return src
+    }
+    // Nearest neighbor fast path matching exact box sampling.
+    if kind == 0u8 {
+        let out: Vec<u8> = Vec.with_capacity(nw.to_u64() * nh.to_u64() * 4u64)
+        let y: u32 = 0u32
+        while y < nh {
+            let sy = rimg_clamp_i64(((y.to_f64() + 0.5) * h.to_f64() / nh.to_f64()).to_i64(), 0i64, h.to_i64() - 1i64).to_u64()
+            let x: u32 = 0u32
+            while x < nw {
+                let sx = rimg_clamp_i64(((x.to_f64() + 0.5) * w.to_f64() / nw.to_f64()).to_i64(), 0i64, w.to_i64() - 1i64).to_u64()
+                let si = (sy * w.to_u64() + sx) * 4u64
+                out.push(src.rgba[si])
+                out.push(src.rgba[si + 1u64])
+                out.push(src.rgba[si + 2u64])
+                out.push(src.rgba[si + 3u64])
+                x += 1u32
+            }
+            y += 1u32
+        }
+        return RImage { width: nw, height: nh, rgba: out }
+    }
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let nwu = nw.to_u64()
+    let nhu = nh.to_u64()
+    // Vertical pass: w x h -> w x nh (f32)
+    let vbuf: Vec<f32> = Vec.with_capacity(wu * nhu * 4u64)
+    let vi: u64 = 0u64
+    while vi < wu * nhu * 4u64 {
+        vbuf.push(0.0f32)
+        vi += 1u64
+    }
+    let ws: Vec<f32> = []
+    let vratio = h.to_f32() / nh.to_f32()
+    let vsratio = if vratio < 1.0f32 { 1.0f32 } else { vratio }
+    let vsupp = rimg_support(kind) * vsratio
+    let oy: u32 = 0u32
+    while oy < nh {
+        let top = rimg_sample_weights(oy, h, vratio, vsratio, vsupp, kind, mut ws)
+        let row_out = oy.to_u64() * wu * 4u64
+        let x: u64 = 0u64
+        while x < wu {
+            let s0: f32 = 0.0f32
+            let s1: f32 = 0.0f32
+            let s2: f32 = 0.0f32
+            let s3: f32 = 0.0f32
+            let k: u64 = 0u64
+            while k < ws.len() {
+                let wt = ws[k]
+                let si = ((top + k) * wu + x) * 4u64
+                s0 = s0 + src.rgba[si].to_f32() * wt
+                s1 = s1 + src.rgba[si + 1u64].to_f32() * wt
+                s2 = s2 + src.rgba[si + 2u64].to_f32() * wt
+                s3 = s3 + src.rgba[si + 3u64].to_f32() * wt
+                k += 1u64
+            }
+            let di = row_out + x * 4u64
+            vbuf[di] = s0
+            vbuf[di + 1u64] = s1
+            vbuf[di + 2u64] = s2
+            vbuf[di + 3u64] = s3
+            x += 1u64
+        }
+        oy += 1u32
+    }
+    // Horizontal pass: w x nh -> nw x nh (u8)
+    let out: Vec<u8> = Vec.with_capacity(nwu * nhu * 4u64)
+    let oi: u64 = 0u64
+    while oi < nwu * nhu * 4u64 {
+        out.push(0u8)
+        oi += 1u64
+    }
+    let hratio = w.to_f32() / nw.to_f32()
+    let hsratio = if hratio < 1.0f32 { 1.0f32 } else { hratio }
+    let hsupp = rimg_support(kind) * hsratio
+    let ox: u32 = 0u32
+    while ox < nw {
+        let left = rimg_sample_weights(ox, w, hratio, hsratio, hsupp, kind, mut ws)
+        let y: u64 = 0u64
+        while y < nhu {
+            let s0: f32 = 0.0f32
+            let s1: f32 = 0.0f32
+            let s2: f32 = 0.0f32
+            let s3: f32 = 0.0f32
+            let row_in = y * wu * 4u64
+            let k: u64 = 0u64
+            while k < ws.len() {
+                let wt = ws[k]
+                let si = row_in + (left + k) * 4u64
+                s0 = s0 + vbuf[si] * wt
+                s1 = s1 + vbuf[si + 1u64] * wt
+                s2 = s2 + vbuf[si + 2u64] * wt
+                s3 = s3 + vbuf[si + 3u64] * wt
+                k += 1u64
+            }
+            let di = (y * nwu + ox.to_u64()) * 4u64
+            out[di] = std.f32.to_i32_sat(rimg_round_half_away(rimg_clamp_f32(s0, 0.0f32, 255.0f32))).to_u8()
+            out[di + 1u64] = std.f32.to_i32_sat(rimg_round_half_away(rimg_clamp_f32(s1, 0.0f32, 255.0f32))).to_u8()
+            out[di + 2u64] = std.f32.to_i32_sat(rimg_round_half_away(rimg_clamp_f32(s2, 0.0f32, 255.0f32))).to_u8()
+            out[di + 3u64] = std.f32.to_i32_sat(rimg_round_half_away(rimg_clamp_f32(s3, 0.0f32, 255.0f32))).to_u8()
+            y += 1u64
+        }
+        ox += 1u32
+    }
+    RImage { width: nw, height: nh, rgba: out }
+}
+
+priv fn rimg_decode(img: frame.ImageItem) -> Option<RImage> {
+    let data = img.data.view_of()
+    if img.format == 0u8 {
+        decode_png(data)
+    } else if img.format == 1u8 {
+        decode_jpeg(data)
+    } else if img.format == 2u8 {
+        decode_gif(data)
+    } else {
+        .None
+    }
+}
+
+priv fn rimg_premul_pack(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    if a == 255u8 {
+        rr_pack(r.to_u32(), g.to_u32(), b.to_u32(), 255u32)
+    } else if a == 0u8 {
+        0u32
+    } else {
+        rr_pack(
+            rr_premul_u8(r, a).to_u32(),
+            rr_premul_u8(g, a).to_u32(),
+            rr_premul_u8(b, a).to_u32(),
+            a.to_u32(),
+        )
+    }
+}
+
+priv fn rr_render_image(mut rc: RCanvas, state: RState, img: frame.ImageItem) {
+    let vw = img.size.x.to_pt().to_f32()
+    let vh = img.size.y.to_pt().to_f32()
+    if vw <= 0.0f32 || vh <= 0.0f32 {
+        return
+    }
+    let .Some(decoded) = rimg_decode(img) else {
+        return
+    }
+    if decoded.width == 0u32 || decoded.height == 0u32 {
+        return
+    }
+    let ts = state.transform
+    let theta = std.f64.atan2(0.0 - ts.kx.to_f64(), ts.sx.to_f64()).to_f32()
+    let s_th = rimg_sinf(theta)
+    let c_th = std.f64.cos(theta.to_f64()).to_f32()
+    let frac_sqrt2: f32 = 0.70710677f32
+    let prefer_sin = std.f32.abs(s_th) > frac_sqrt2
+    let scale_x = std.f32.abs(if prefer_sin { ts.kx / s_th } else { ts.sx / c_th })
+    let aspect = decoded.width.to_f32() / decoded.height.to_f32()
+    let max_dim = if vw > aspect * vh { vw } else { aspect * vh }
+    let wf = std.f32.ceil(scale_x * max_dim)
+    let w = if wf < 1.0f32 { 1u32 } else { std.f32.to_i32_sat(wf).to_u32() }
+    let hf = std.f32.ceil(w.to_f32() / aspect)
+    let h = if hf < 1.0f32 { 1u32 } else { std.f32.to_i32_sat(hf).to_u32() }
+    let upscale = w > decoded.width
+    // scaling: 0 = Auto, 1 = Smooth, 2 = Pixelated
+    let filter_kind: u8 = if img.scaling == 2u8 {
+        0u8
+    } else if upscale {
+        1u8
+    } else {
+        2u8
+    }
+    let resized = rimg_resize_rgba(move decoded, w, h, filter_kind)
+    let rw = resized.width
+    let rh = resized.height
+    let pix: Vec<u32> = Vec.with_capacity(rw.to_u64() * rh.to_u64())
+    let i: u64 = 0u64
+    let n = rw.to_u64() * rh.to_u64() * 4u64
+    while i + 3u64 < n {
+        pix.push(rimg_premul_pack(resized.rgba[i], resized.rgba[i + 1u64], resized.rgba[i + 2u64], resized.rgba[i + 3u64]))
+        i += 4u64
+    }
+    let psx = vw / rw.to_f32()
+    let psy = vh / rh.to_f32()
+    let paint_ts = rr_from_row(psx, 0.0f32, 0.0f32, psy, 0.0f32, 0.0f32)
+    let final_ts = rr_post_concat(paint_ts, ts)
+    let sh = rrp_shader_pattern(move pix, rw, rh, false, final_ts)
+    if !sh.valid {
+        return
+    }
+    let b = rs_builder_new()
+    rs_b_move_to(mut b, 0.0f32, 0.0f32)
+    rs_b_line_to(mut b, vw, 0.0f32)
+    rs_b_line_to(mut b, vw, vh)
+    rs_b_line_to(mut b, 0.0f32, vh)
+    rs_b_close(mut b)
+    if rs_b_finish(b) is .Some(raw) {
+        if rs_path_transform(raw, ts) is .Some(path) {
+            rs_fill_path_shader(mut rc, path, .NonZero, sh, true, state.mask.clone())
+        }
+    }
+}

@@ -1,0 +1,1073 @@
+namespace pdf
+
+// ---------------------------------------------------------------------------
+// PDF Image XObject support (/Subtype /Image: JPEG DCTDecode pass-through,
+// PNG/GIF decoded to FlateDecode RGB/Gray + optional /SMask alpha stream).
+// ---------------------------------------------------------------------------
+
+priv struct PdfImageObj {
+    name: str
+    hash: u64
+    raw_len: u64
+    format: u8
+    scaling: u8
+    width: u32
+    height: u32
+    color_space: str
+    bpc: u8
+    is_jpeg: bool
+    decode_invert: bool
+    interpolate: bool
+    exif_orient: u16
+    stream_data: Vec<u8>
+    smask_data: Option<Vec<u8>>
+    obj_ref: u64
+    smask_ref: u64
+}
+
+priv struct PdfPatternObj {
+    name: str
+    kind: str
+    bbox: (f64, f64, f64, f64)
+    xstep: f64
+    ystep: f64
+    matrix: (f64, f64, f64, f64, f64, f64)
+    stream: Vec<u8>
+    state: PdfPageState
+    obj_ref: u64
+}
+
+priv struct PdfResourcePool {
+    images: Vec<PdfImageObj>
+    patterns: Vec<PdfPatternObj>
+}
+
+priv fn pimg_pool_new() -> PdfResourcePool {
+    PdfResourcePool {
+        images: Vec.with_capacity(0u64)
+        patterns: Vec.with_capacity(0u64)
+    }
+}
+
+priv fn pimg_be_u16(data: [u8], off: u64) -> u16 {
+    (data[off].to_u16() << 8u16) | data[off + 1u64].to_u16()
+}
+
+priv fn pimg_le_u16(data: [u8], off: u64) -> u16 {
+    data[off].to_u16() | (data[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn pimg_be_u32(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24u32)
+        | (data[off + 1u64].to_u32() << 16u32)
+        | (data[off + 2u64].to_u32() << 8u32)
+        | data[off + 3u64].to_u32()
+}
+
+priv fn pimg_le_u32(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1u64].to_u32() << 8u32)
+        | (data[off + 2u64].to_u32() << 16u32)
+        | (data[off + 3u64].to_u32() << 24u32)
+}
+
+@overflow(wrap)
+priv fn pimg_hash_bytes(data: [u8], format: u8, scaling: u8) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    h = (h ^ format.to_u64()) * 0x100000001b3u64
+    h = (h ^ scaling.to_u64()) * 0x100000001b3u64
+    h = (h ^ data.len()) * 0x100000001b3u64
+    let step: u64 = if data.len() > 2048u64 { data.len() / 1024u64 } else { 1u64 }
+    let i: u64 = 0u64
+    while i < data.len() {
+        h = (h ^ data[i].to_u64()) * 0x100000001b3u64
+        i += step
+    }
+    h
+}
+
+priv fn pimg_parse_exif_orient_tiff(data: [u8], tiff: u64, end: u64) -> u16 {
+    if tiff + 8u64 > end {
+        return 1u16
+    }
+    let le = if data[tiff] == 'I' && data[tiff + 1u64] == 'I' {
+        true
+    } else if data[tiff] == 'M' && data[tiff + 1u64] == 'M' {
+        false
+    } else {
+        return 1u16
+    }
+    let ifd_off = if le { pimg_le_u32(data, tiff + 4u64).to_u64() } else { pimg_be_u32(data, tiff + 4u64).to_u64() }
+    if ifd_off > end - tiff {
+        return 1u16
+    }
+    let ifd = tiff + ifd_off
+    if ifd + 2u64 > end {
+        return 1u16
+    }
+    let count = if le { pimg_le_u16(data, ifd).to_u64() } else { pimg_be_u16(data, ifd).to_u64() }
+    let i: u64 = 0u64
+    while i < count {
+        let e = ifd + 2u64 + i * 12u64
+        if e + 12u64 > end {
+            break
+        }
+        let tag = if le { pimg_le_u16(data, e) } else { pimg_be_u16(data, e) }
+        if tag == 0x0112u16 {
+            let orient = if le { pimg_le_u16(data, e + 8u64) } else { pimg_be_u16(data, e + 8u64) }
+            if orient >= 1u16 && orient <= 8u16 {
+                return orient
+            }
+            return 1u16
+        }
+        i += 1u64
+    }
+    1u16
+}
+
+priv fn pimg_is_jpeg_sof(m: u8) -> bool {
+    (m >= 0xC0u8 && m <= 0xC3u8)
+        || (m >= 0xC5u8 && m <= 0xC7u8)
+        || (m >= 0xC9u8 && m <= 0xCBu8)
+        || (m >= 0xCDu8 && m <= 0xCFu8)
+}
+
+priv fn pimg_inspect_jpeg(data: [u8]) -> Option<(u32, u32, str, bool, u16)> {
+    let n = data.len()
+    if n < 4u64 || data[0u64] != 0xFFu8 || data[1u64] != 0xD8u8 {
+        return .None
+    }
+    let pos: u64 = 2u64
+    let w: u32 = 0u32
+    let h: u32 = 0u32
+    let nc: u8 = 0u8
+    let orient: u16 = 1u16
+    let adobe_tr: i32 = -1i32
+    while pos + 1u64 < n {
+        if data[pos] != 0xFFu8 {
+            pos += 1u64
+            continue
+        }
+        while pos < n && data[pos] == 0xFFu8 {
+            pos += 1u64
+        }
+        if pos >= n {
+            break
+        }
+        let marker = data[pos]
+        pos += 1u64
+        if marker == 0xD9u8 || marker == 0xDAu8 {
+            break
+        }
+        if marker == 0xD8u8 || marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD7u8) {
+            continue
+        }
+        if pos + 2u64 > n {
+            break
+        }
+        let seg_len = pimg_be_u16(data, pos).to_u64()
+        if seg_len < 2u64 || pos + seg_len > n {
+            break
+        }
+        let body = pos + 2u64
+        let seg_end = pos + seg_len
+        if marker == 0xE1u8 && seg_len >= 14u64 {
+            if data[body] == 'E' && data[body + 1u64] == 'x' && data[body + 2u64] == 'i'
+                && data[body + 3u64] == 'f' && data[body + 4u64] == 0u8 && data[body + 5u64] == 0u8
+            {
+                orient = pimg_parse_exif_orient_tiff(data, body + 6u64, seg_end)
+            }
+        } else if marker == 0xEEu8 && seg_len >= 14u64 {
+            if data[body] == 'A' && data[body + 1u64] == 'd' && data[body + 2u64] == 'o'
+                && data[body + 3u64] == 'b' && data[body + 4u64] == 'e'
+            {
+                adobe_tr = data[body + 11u64].to_i32()
+            }
+        } else if pimg_is_jpeg_sof(marker) && seg_len >= 8u64 {
+            h = pimg_be_u16(data, body + 1u64).to_u32()
+            w = pimg_be_u16(data, body + 3u64).to_u32()
+            nc = data[body + 5u64]
+            if w == 0u32 || h == 0u32 {
+                return .None
+            }
+            let cs = if nc == 1u8 {
+                "/DeviceGray"
+            } else if nc == 4u8 {
+                "/DeviceCMYK"
+            } else {
+                "/DeviceRGB"
+            }
+            let invert = nc == 4u8 && (adobe_tr == 0i32 || adobe_tr == 2i32)
+            return .Some((w, h, cs, invert, orient))
+        }
+        pos = seg_end
+    }
+    .None
+}
+
+// --- Pure-Blood PNG decoder for PDF FlateDecode emission ---
+
+priv fn pimg_paeth(a: i32, b: i32, c: i32) -> u8 {
+    let p = a + b - c
+    let pa = if p >= a { p - a } else { a - p }
+    let pb = if p >= b { p - b } else { b - p }
+    let pc = if p >= c { p - c } else { c - p }
+    if pa <= pb && pa <= pc { a.to_u8() } else if pb <= pc { b.to_u8() } else { c.to_u8() }
+}
+
+@overflow(wrap)
+priv fn pimg_add_u8(a: u8, b: u8) -> u8 {
+    a + b
+}
+
+priv fn pimg_unfilter_row(
+    filter: u8,
+    raw: [u8],
+    raw_off: u64,
+    prev: [u8],
+    has_prev: bool,
+    mut out: Vec<u8>,
+    row_bytes: u64,
+    bpp: u64,
+) {
+    let i: u64 = 0u64
+    while i < row_bytes {
+        let x = raw[raw_off + i]
+        let a: u8 = if i >= bpp { out[i - bpp] } else { 0u8 }
+        let b: u8 = if has_prev { prev[i] } else { 0u8 }
+        let c: u8 = if has_prev && i >= bpp { prev[i - bpp] } else { 0u8 }
+        let v: u8 = match filter {
+            0u8 => x
+            1u8 => pimg_add_u8(x, a)
+            2u8 => pimg_add_u8(x, b)
+            3u8 => pimg_add_u8(x, ((a.to_u32() + b.to_u32()) >> 1u32).to_u8())
+            4u8 => pimg_add_u8(x, pimg_paeth(a.to_i32(), b.to_i32(), c.to_i32()))
+            _ => x
+        }
+        out[i] = v
+        i += 1u64
+    }
+}
+
+priv fn pimg_sample_bits(row: [u8], x: u64, bit_depth: u8) -> u32 {
+    match bit_depth {
+        1u8 => {
+            let byte = row[x >> 3u64].to_u32()
+            (byte >> (7u32 - (x & 7u64).to_u32())) & 1u32
+        }
+        2u8 => {
+            let byte = row[x >> 2u64].to_u32()
+            (byte >> (6u32 - ((x & 3u64).to_u32() * 2u32))) & 3u32
+        }
+        4u8 => {
+            let byte = row[x >> 1u64].to_u32()
+            if (x & 1u64) == 0u64 { (byte >> 4u32) & 0xFu32 } else { byte & 0xFu32 }
+        }
+        8u8 => row[x].to_u32()
+        _ => 0u32
+    }
+}
+
+priv fn pimg_scale_gray(v: u32, bit_depth: u8) -> u8 {
+    match bit_depth {
+        1u8 => if v != 0u32 { 255u8 } else { 0u8 }
+        2u8 => (v * 85u32).to_u8()
+        4u8 => (v * 17u32).to_u8()
+        8u8 => v.to_u8()
+        16u8 => (v >> 8u32).to_u8()
+        _ => v.to_u8()
+    }
+}
+
+priv fn pimg_write_png_px(
+    mut rgba: Vec<u8>,
+    img_w: u64,
+    dx: u64,
+    dy: u64,
+    row: [u8],
+    sx: u64,
+    bit_depth: u8,
+    color_type: u8,
+    plte: [u8],
+    trns: [u8],
+) {
+    let di = (dy * img_w + dx) * 4u64
+    let r: u8 = 0u8
+    let g: u8 = 0u8
+    let b: u8 = 0u8
+    let a: u8 = 255u8
+    if color_type == 0u8 {
+        if bit_depth == 16u8 {
+            let gv = pimg_be_u16(row, sx * 2u64)
+            let g8 = (gv >> 8u16).to_u8()
+            r = g8
+            g = g8
+            b = g8
+            if trns.len() >= 2u64 && pimg_be_u16(trns, 0u64) == gv { a = 0u8 }
+        } else {
+            let raw = pimg_sample_bits(row, sx, bit_depth)
+            let g8 = pimg_scale_gray(raw, bit_depth)
+            r = g8
+            g = g8
+            b = g8
+            if trns.len() >= 2u64 && pimg_be_u16(trns, 0u64).to_u32() == raw { a = 0u8 }
+        }
+    } else if color_type == 2u8 {
+        if bit_depth == 16u8 {
+            let off = sx * 6u64
+            let rv = pimg_be_u16(row, off)
+            let gv = pimg_be_u16(row, off + 2u64)
+            let bv = pimg_be_u16(row, off + 4u64)
+            r = (rv >> 8u16).to_u8()
+            g = (gv >> 8u16).to_u8()
+            b = (bv >> 8u16).to_u8()
+            if trns.len() >= 6u64 && pimg_be_u16(trns, 0u64) == rv && pimg_be_u16(trns, 2u64) == gv && pimg_be_u16(trns, 4u64) == bv {
+                a = 0u8
+            }
+        } else {
+            let off = sx * 3u64
+            r = row[off]
+            g = row[off + 1u64]
+            b = row[off + 2u64]
+            if trns.len() >= 6u64 && trns[1u64] == r && trns[3u64] == g && trns[5u64] == b { a = 0u8 }
+        }
+    } else if color_type == 3u8 {
+        let idx = pimg_sample_bits(row, sx, bit_depth).to_u64()
+        let po = idx * 3u64
+        if po + 2u64 < plte.len() {
+            r = plte[po]
+            g = plte[po + 1u64]
+            b = plte[po + 2u64]
+        }
+        if idx < trns.len() { a = trns[idx] }
+    } else if color_type == 4u8 {
+        if bit_depth == 16u8 {
+            let off = sx * 4u64
+            let g8 = row[off]
+            r = g8
+            g = g8
+            b = g8
+            a = row[off + 2u64]
+        } else {
+            let off = sx * 2u64
+            let g8 = row[off]
+            r = g8
+            g = g8
+            b = g8
+            a = row[off + 1u64]
+        }
+    } else if color_type == 6u8 {
+        if bit_depth == 16u8 {
+            let off = sx * 8u64
+            r = row[off]
+            g = row[off + 2u64]
+            b = row[off + 4u64]
+            a = row[off + 6u64]
+        } else {
+            let off = sx * 4u64
+            r = row[off]
+            g = row[off + 1u64]
+            b = row[off + 2u64]
+            a = row[off + 3u64]
+        }
+    }
+    rgba[di] = r
+    rgba[di + 1u64] = g
+    rgba[di + 2u64] = b
+    rgba[di + 3u64] = a
+}
+
+priv fn pimg_apply_orient(move rgba: Vec<u8>, w: u64, h: u64, orient: u16) -> (u32, u32, Vec<u8>) {
+    if orient <= 1u16 || orient > 8u16 {
+        return (w.to_u32(), h.to_u32(), rgba)
+    }
+    let swap = orient >= 5u16 && orient <= 8u16
+    let dw = if swap { h } else { w }
+    let dh = if swap { w } else { h }
+    let out: Vec<u8> = Vec.with_capacity(dw * dh * 4u64)
+    let k: u64 = 0u64
+    while k < dw * dh * 4u64 {
+        out.push(0u8)
+        k += 1u64
+    }
+    let sy: u64 = 0u64
+    while sy < h {
+        let sx: u64 = 0u64
+        while sx < w {
+            let (dx, dy): (u64, u64) = match orient {
+                2u16 => (w - 1u64 - sx, sy)
+                3u16 => (w - 1u64 - sx, h - 1u64 - sy)
+                4u16 => (sx, h - 1u64 - sy)
+                5u16 => (sy, sx)
+                6u16 => (h - 1u64 - sy, sx)
+                7u16 => (h - 1u64 - sy, w - 1u64 - sx)
+                8u16 => (sy, w - 1u64 - sx)
+                _ => (sx, sy)
+            }
+            let si = (sy * w + sx) * 4u64
+            let di = (dy * dw + dx) * 4u64
+            out[di] = rgba[si]
+            out[di + 1u64] = rgba[si + 1u64]
+            out[di + 2u64] = rgba[si + 2u64]
+            out[di + 3u64] = rgba[si + 3u64]
+            sx += 1u64
+        }
+        sy += 1u64
+    }
+    (dw.to_u32(), dh.to_u32(), out)
+}
+
+priv fn pimg_decode_png_rgba(data: [u8]) -> Option<(u32, u32, Vec<u8>, bool, bool)> {
+    if data.len() < 33u64 {
+        return .None
+    }
+    if data[0u64] != 0x89u8 || data[1u64] != 0x50u8 || data[2u64] != 0x4Eu8 || data[3u64] != 0x47u8
+        || data[4u64] != 0x0Du8 || data[5u64] != 0x0Au8 || data[6u64] != 0x1Au8 || data[7u64] != 0x0Au8
+    {
+        return .None
+    }
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let bit_depth: u8 = 0u8
+    let color_type: u8 = 0u8
+    let interlace: u8 = 0u8
+    let got_ihdr = false
+    let plte: Vec<u8> = []
+    let trns: Vec<u8> = []
+    let idat: Vec<u8> = []
+    let orient: u16 = 1u16
+
+    let pos: u64 = 8u64
+    while pos + 12u64 <= data.len() {
+        let len = pimg_be_u32(data, pos).to_u64()
+        let body = pos + 8u64
+        if len > data.len() - body { break }
+        let body_end = body + len
+        if body_end + 4u64 > data.len() { break }
+        let c0 = data[pos + 4u64]
+        let c1 = data[pos + 5u64]
+        let c2 = data[pos + 6u64]
+        let c3 = data[pos + 7u64]
+        if c0 == 'I' && c1 == 'H' && c2 == 'D' && c3 == 'R' && len >= 13u64 {
+            width = pimg_be_u32(data, body)
+            height = pimg_be_u32(data, body + 4u64)
+            bit_depth = data[body + 8u64]
+            color_type = data[body + 9u64]
+            interlace = data[body + 12u64]
+            if data[body + 10u64] != 0u8 || data[body + 11u64] != 0u8 || interlace > 1u8 || width == 0u32 || height == 0u32 {
+                return .None
+            }
+            got_ihdr = true
+        } else if c0 == 'P' && c1 == 'L' && c2 == 'T' && c3 == 'E' {
+            let j = body
+            while j < body_end { plte.push(data[j]); j += 1u64 }
+        } else if c0 == 't' && c1 == 'R' && c2 == 'N' && c3 == 'S' {
+            let j = body
+            while j < body_end { trns.push(data[j]); j += 1u64 }
+        } else if c0 == 'I' && c1 == 'D' && c2 == 'A' && c3 == 'T' {
+            let j = body
+            while j < body_end { idat.push(data[j]); j += 1u64 }
+        } else if c0 == 'e' && c1 == 'X' && c2 == 'I' && c3 == 'f' {
+            orient = pimg_parse_exif_orient_tiff(data, body, body_end)
+        } else if c0 == 'I' && c1 == 'E' && c2 == 'N' && c3 == 'D' {
+            break
+        }
+        pos = body_end + 4u64
+    }
+    if !got_ihdr || idat.is_empty() { return .None }
+    let ch: u64 = match color_type { 0u8 => 1u64, 2u8 => 3u64, 3u8 => 1u64, 4u8 => 2u64, 6u8 => 4u64, _ => 0u64 }
+    if ch == 0u64 { return .None }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let bits_per_px = ch * bit_depth.to_u64()
+    let bpp = (bits_per_px + 7u64) >> 3u64
+    let max_row = (w * bits_per_px + 7u64) >> 3u64
+    let expected_cap = (max_row + 1u64) * h * 2u64 + 4096u64
+    let cap = if expected_cap > 134217728u64 { 134217728u64 } else { expected_cap }
+    let opts = std.compress.deflate.Options {
+        max_out: cap
+        max_blocks: 1048576u64
+        size_hint: if expected_cap < cap { expected_cap } else { 65536u64 }
+    }
+    let inflated = match (try std.compress.deflate.inflate_zlib(idat.view_of(), opts)) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let rgba: Vec<u8> = Vec.with_capacity(w * h * 4u64)
+    let zi: u64 = 0u64
+    while zi < w * h * 4u64 { rgba.push(0u8); zi += 1u64 }
+    if interlace == 0u8 {
+        let row_bytes = (w * bits_per_px + 7u64) >> 3u64
+        let prev: Vec<u8> = Vec.with_capacity(row_bytes)
+        let cur: Vec<u8> = Vec.with_capacity(row_bytes)
+        let ri: u64 = 0u64
+        while ri < row_bytes { prev.push(0u8); cur.push(0u8); ri += 1u64 }
+        let off: u64 = 0u64
+        let y: u64 = 0u64
+        while y < h {
+            if off + 1u64 + row_bytes > inflated.len() { return .None }
+            pimg_unfilter_row(inflated[off], inflated.view_of(), off + 1u64, prev.view_of(), y > 0u64, mut cur, row_bytes, bpp)
+            off += 1u64 + row_bytes
+            let x: u64 = 0u64
+            while x < w {
+                pimg_write_png_px(mut rgba, w, x, y, cur.view_of(), x, bit_depth, color_type, plte.view_of(), trns.view_of())
+                x += 1u64
+            }
+            let ci: u64 = 0u64
+            while ci < row_bytes { prev[ci] = cur[ci]; ci += 1u64 }
+            y += 1u64
+        }
+    } else {
+        let x0s: [u64; 7] = [0u64, 4u64, 0u64, 2u64, 0u64, 1u64, 0u64]
+        let y0s: [u64; 7] = [0u64, 0u64, 4u64, 0u64, 2u64, 0u64, 1u64]
+        let dxs: [u64; 7] = [8u64, 8u64, 4u64, 4u64, 2u64, 2u64, 1u64]
+        let dys: [u64; 7] = [8u64, 8u64, 8u64, 4u64, 4u64, 2u64, 2u64]
+        let off: u64 = 0u64
+        let pass: u64 = 0u64
+        while pass < 7u64 {
+            let x0 = x0s[pass]; let y0 = y0s[pass]; let dx = dxs[pass]; let dy = dys[pass]
+            if x0 < w && y0 < h {
+                let pw = (w - x0 + dx - 1u64) / dx
+                let ph = (h - y0 + dy - 1u64) / dy
+                let row_bytes = (pw * bits_per_px + 7u64) >> 3u64
+                let prev: Vec<u8> = Vec.with_capacity(row_bytes)
+                let cur: Vec<u8> = Vec.with_capacity(row_bytes)
+                let ri: u64 = 0u64
+                while ri < row_bytes { prev.push(0u8); cur.push(0u8); ri += 1u64 }
+                let py: u64 = 0u64
+                while py < ph {
+                    if off + 1u64 + row_bytes > inflated.len() { return .None }
+                    pimg_unfilter_row(inflated[off], inflated.view_of(), off + 1u64, prev.view_of(), py > 0u64, mut cur, row_bytes, bpp)
+                    off += 1u64 + row_bytes
+                    let iy = y0 + py * dy
+                    let px: u64 = 0u64
+                    while px < pw {
+                        pimg_write_png_px(mut rgba, w, x0 + px * dx, iy, cur.view_of(), px, bit_depth, color_type, plte.view_of(), trns.view_of())
+                        px += 1u64
+                    }
+                    let ci: u64 = 0u64
+                    while ci < row_bytes { prev[ci] = cur[ci]; ci += 1u64 }
+                    py += 1u64
+                }
+            }
+            pass += 1u64
+        }
+    }
+    let has_alpha_type = color_type == 4u8 || color_type == 6u8 || !trns.is_empty()
+    let is_gray_type = color_type == 0u8 || color_type == 4u8
+    let (ow, oh, orgba) = pimg_apply_orient(move rgba, w, h, orient)
+    .Some((ow, oh, orgba, has_alpha_type, is_gray_type))
+}
+
+priv fn pimg_ensure_image(mut pool: PdfResourcePool, img: frame.ImageItem) -> Option<(str, u32, u32, str, bool, bool, u16)> {
+    let data = img.data.view_of()
+    let h = pimg_hash_bytes(data, img.format, img.scaling)
+    for existing in pool.images.clone() {
+        if existing.hash == h && existing.raw_len == data.len() && existing.format == img.format && existing.scaling == img.scaling {
+            let cs_short = if existing.color_space == "/DeviceGray" {
+                "gray"
+            } else if existing.color_space == "/DeviceCMYK" {
+                "cmyk"
+            } else {
+                "rgb"
+            }
+            let has_sm = existing.smask_data is .Some(_)
+            return .Some((existing.name.clone(), existing.width, existing.height, cs_short, has_sm, existing.is_jpeg, existing.exif_orient))
+        }
+    }
+    let idx = pool.images.len()
+    let nb = std.text.Builder.new()
+    nb.push_str("Im")
+    nb.push_u64(idx)
+    let name = nb.finish()
+    let interp = img.scaling == 1u8
+    if img.format == 1u8 {
+        // JPEG pass-through (/Filter /DCTDecode)
+        let (w, ht, cs, inv, orient) = pimg_inspect_jpeg(data)?
+        let stream_data = img.data.clone()
+        let cs_short = if cs == "/DeviceGray" { "gray" } else if cs == "/DeviceCMYK" { "cmyk" } else { "rgb" }
+        pool.images.push(PdfImageObj {
+            name: name.clone()
+            hash: h
+            raw_len: data.len()
+            format: img.format
+            scaling: img.scaling
+            width: w
+            height: ht
+            color_space: cs
+            bpc: 8u8
+            is_jpeg: true
+            decode_invert: inv
+            interpolate: interp
+            exif_orient: orient
+            stream_data
+            smask_data: .None
+            obj_ref: 0u64
+            smask_ref: 0u64
+        })
+        return .Some((name, w, ht, cs_short, false, true, orient))
+    }
+    if img.format == 0u8 {
+        // PNG -> FlateDecode RGB/Gray + optional SMask
+        let (w, ht, rgba, has_alpha_type, is_gray) = pimg_decode_png_rgba(data)?
+        let has_alpha = false
+        let total = w.to_u64() * ht.to_u64()
+        let i: u64 = 0u64
+        while i < total {
+            let off = i * 4u64
+            if has_alpha_type && rgba[off + 3u64] < 255u8 {
+                has_alpha = true
+            }
+            i += 1u64
+        }
+        let raw_color: Vec<u8> = Vec.with_capacity(if is_gray { total } else { total * 3u64 })
+        let raw_alpha: Vec<u8> = if has_alpha || has_alpha_type { Vec.with_capacity(total) } else { Vec.with_capacity(0u64) }
+        let emit_smask = has_alpha || has_alpha_type
+        let p: u64 = 0u64
+        while p < total {
+            let off = p * 4u64
+            raw_color.push(rgba[off])
+            if !is_gray {
+                raw_color.push(rgba[off + 1u64])
+                raw_color.push(rgba[off + 2u64])
+            }
+            if emit_smask {
+                raw_alpha.push(rgba[off + 3u64])
+            }
+            p += 1u64
+        }
+        let compressed = std.compress.deflate.deflate_zlib(raw_color.view_of())
+        let smask: Option<Vec<u8>> = if emit_smask {
+            .Some(std.compress.deflate.deflate_zlib(raw_alpha.view_of()))
+        } else {
+            .None
+        }
+        let cs = if is_gray { "/DeviceGray" } else { "/DeviceRGB" }
+        let cs_short = if is_gray { "gray" } else { "rgb" }
+        pool.images.push(PdfImageObj {
+            name: name.clone()
+            hash: h
+            raw_len: data.len()
+            format: img.format
+            scaling: img.scaling
+            width: w
+            height: ht
+            color_space: cs
+            bpc: 8u8
+            is_jpeg: false
+            decode_invert: false
+            interpolate: interp
+            exif_orient: 1u16
+            stream_data: compressed
+            smask_data: smask
+            obj_ref: 0u64
+            smask_ref: 0u64
+        })
+        return .Some((name, w, ht, cs_short, emit_smask, false, 1u16))
+    }
+    .None
+}
+
+priv fn pimg_exif_matrix(orient: u16, size_x: f64, size_y: f64) -> (SemMat, f64, f64) {
+    let base = fn_noop_sem()
+    let _ = base
+    let flip_h = SemMat { a: -1.0, b: 0.0, c: 0.0, d: 1.0, e: size_x, f: 0.0 }
+    let flip_v = SemMat { a: 1.0, b: 0.0, c: 0.0, d: -1.0, e: 0.0, f: size_y }
+    let rot90_fv = SemMat { a: 0.0, b: 1.0, c: 1.0, d: 0.0, e: 0.0, f: 0.0 }
+    if orient == 2u16 {
+        (flip_h, size_x, size_y)
+    } else if orient == 3u16 {
+        (SemMat { a: -1.0, b: 0.0, c: 0.0, d: -1.0, e: size_x, f: size_y }, size_x, size_y)
+    } else if orient == 4u16 {
+        (flip_v, size_x, size_y)
+    } else if orient == 5u16 {
+        (rot90_fv, size_y, size_x)
+    } else if orient == 6u16 {
+        (sem_mul(SemMat { a: 1.0, b: 0.0, c: 0.0, d: -1.0, e: 0.0, f: size_x }, rot90_fv), size_y, size_x)
+    } else if orient == 7u16 {
+        (sem_mul(SemMat { a: -1.0, b: 0.0, c: 0.0, d: -1.0, e: size_y, f: size_x }, rot90_fv), size_y, size_x)
+    } else if orient == 8u16 {
+        (sem_mul(SemMat { a: -1.0, b: 0.0, c: 0.0, d: 1.0, e: size_y, f: 0.0 }, rot90_fv), size_y, size_x)
+    } else {
+        (sem_identity(), size_x, size_y)
+    }
+}
+
+priv fn fn_noop_sem() -> SemMat { sem_identity() }
+
+priv fn pimg_push_semmat_cm(mut b: std.bytes.Bytes, m: SemMat) {
+    push_num(mut b, q_f32(m.a))
+    push_space(mut b)
+    push_num(mut b, q_f32(m.b))
+    push_space(mut b)
+    push_num(mut b, q_f32(m.c))
+    push_space(mut b)
+    push_num(mut b, q_f32(m.d))
+    push_space(mut b)
+    push_num(mut b, q_f32(m.e))
+    push_space(mut b)
+    push_num(mut b, q_f32(m.f))
+    b.push_str(" cm\n")
+}
+
+priv fn render_image_pdf(
+    mut b: std.bytes.Bytes,
+    mut st: PdfPageState,
+    mut pool: PdfResourcePool,
+    mut tb: TagBuilder,
+    mut sem: SemBuilder,
+    state: frame.Transform,
+    img: frame.ImageItem,
+    eff_ctm: SemMat,
+    bbox_ctm: SemMat,
+) {
+    let sx = q_pt(img.size.x.to_pt())
+    let sy = q_pt(img.size.y.to_pt())
+    if sx <= 0.0 || sy <= 0.0 {
+        return
+    }
+    let .Some((name, iw, ih, cs_short, has_smask, is_jpeg, orient)) = pimg_ensure_image(mut pool, img.clone()) else {
+        return
+    }
+    // Register image name on this page's XObject resource dict.
+    let found = false
+    for nm in st.image_names.clone() {
+        if nm == name { found = true; break }
+    }
+    if !found {
+        st.image_names.push(name.clone())
+    }
+    // Tagging: expand Figure/Div BBox and open BDC with /MCID (+ /Alt on image leaf!).
+    let img_pb = bbox_transform_rect((0.0, 0.0, sx, sy), bbox_ctm)
+    if tb.ua && tag_bbox_active(tb) {
+        tag_expand_bbox(mut tb, img_pb.0, img_pb.1, img_pb.2, img_pb.3)
+    }
+    let leaf_opt: Option<u64> = if tb.enabled && !tag_in_artifact(tb) {
+        let mcid = tb.mcid_next
+        tb.mcid_next += 1u64
+        let parent = if tb.stack.is_empty() { 0u64 } else { tb.stack[tb.stack.len() - 1u64] }
+        let kid: TagKid = match img.alt.clone() {
+            .Some(alt) => {
+                let alt_norm = tag_alt_nbsp_to_space(alt)
+                TagKid.ContentAlt(tb.page_idx, mcid, alt_norm)
+            }
+            .None => TagKid.Content(tb.page_idx, mcid)
+        }
+        if tb.nodes[parent].tag == "Div" {
+            let fattrs: Vec<(str, str)> = []
+            match img.alt.clone() {
+                .Some(alt) if !alt.is_empty() => {
+                    let alt_norm = tag_alt_nbsp_to_space(alt)
+                    fattrs.push(("Alt".clone(), "\"${alt_norm}\"".clone()))
+                }
+                _ => {}
+            }
+            fattrs.push(("Placement".clone(), "Block".clone()))
+            let fidx = tb.nodes.len()
+            let fbbox: Option<(f64, f64, f64, f64)> = if tb.ua { .Some(img_pb) } else { .None }
+            tb.nodes.push(TagNode {
+                tag: "Figure".clone()
+                loc: 0u64
+                lang: .None
+                title: .None
+                list_numbering: .None
+                attrs: fattrs
+                is_text_attr: false
+                bbox: fbbox
+                parent: .Some(parent)
+                kids: [kid]
+            })
+            tb.nodes[parent].kids.push(TagKid.Node(fidx))
+        } else {
+            tb.nodes[parent].kids.push(kid)
+        }
+        .Some(mcid)
+    } else {
+        .None
+    }
+    match leaf_opt {
+        .Some(mcid) => {
+            b.push_str("/Span << /MCID ")
+            b.push_u64(mcid)
+            match img.alt.clone() {
+                .Some(alt) => {
+                    b.push_str(" /Alt ")
+                    push_pdf_string(mut b, tag_alt_nbsp_to_space(alt))
+                }
+                .None => {}
+            }
+            b.push_str(" >> BDC\n")
+        }
+        .None => {}
+    }
+    let (exif_m, nw, nh) = if is_jpeg { pimg_exif_matrix(orient, sx, sy) } else { (sem_identity(), sx, sy) }
+    b.push_str("q\n")
+    if !state.is_identity() {
+        push_cm(mut b, state)
+    }
+    if is_jpeg && orient > 1u16 {
+        pimg_push_semmat_cm(mut b, exif_m)
+    }
+    // Map PDF Image XObject unit square [0,0]..[1,1] (Y-up) into [0,0]..[nw,nh] (Y-down).
+    push_num(mut b, q_f32(nw))
+    b.push_str(" 0 0 ")
+    push_num(mut b, q_f32(0.0 - nh))
+    b.push_str(" 0 ")
+    push_num(mut b, q_f32(nh))
+    b.push_str(" cm\n/")
+    b.push_str(name)
+    b.push_str(" Do\nQ\n")
+    match leaf_opt {
+        .Some(_) => b.push_str("EMC\n")
+        .None => {}
+    }
+    // Semantic extraction line matching `typst-oracle pdf-extract`.
+    // `sem_mul` uses row-vector convention: apply unit_to_box -> exif_m -> eff_ctm.
+    let unit_to_box = SemMat { a: nw, b: 0.0, c: 0.0, d: 0.0 - nh, e: 0.0, f: nh }
+    let img_ctm = sem_mul(sem_mul(unit_to_box, exif_m), eff_ctm)
+    sem.out.push_str("  image ")
+    sem.out.push_u64(iw.to_u64())
+    sem.out.push_byte('x')
+    sem.out.push_u64(ih.to_u64())
+    sem.out.push_byte(' ')
+    sem.out.push_str(cs_short)
+    sem.out.push_str(" bpc=8")
+    if has_smask {
+        sem.out.push_str(" smask")
+    }
+    if is_jpeg {
+        sem.out.push_str(" jpeg")
+    }
+    sem.out.push_str(" [")
+    sem.out.push_str(sem_num2(img_ctm.a))
+    sem.out.push_byte(' ')
+    sem.out.push_str(sem_num2(img_ctm.b))
+    sem.out.push_byte(' ')
+    sem.out.push_str(sem_num2(img_ctm.c))
+    sem.out.push_byte(' ')
+    sem.out.push_str(sem_num2(img_ctm.d))
+    sem.out.push_byte(' ')
+    sem.out.push_str(sem_num2(img_ctm.e))
+    sem.out.push_byte(' ')
+    sem.out.push_str(sem_num2(img_ctm.f))
+    sem.out.push_str("]\n")
+}
+
+priv fn pimg_build_xobjects(mut o: PdfObjects, mut pool: PdfResourcePool) -> Vec<(str, u64)> {
+    let refs: Vec<(str, u64)> = Vec.with_capacity(pool.images.len())
+    let i: u64 = 0u64
+    while i < pool.images.len() {
+        let im = pool.images[i].clone()
+        let smask_ref: u64 = 0u64
+        if im.smask_data is .Some(sm) {
+            let sr = pdf_obj_reserve(mut o)
+            let sb = std.bytes.Bytes.new()
+            sb.push_str("<< /Type /XObject /Subtype /Image /Width ")
+            sb.push_u64(im.width.to_u64())
+            sb.push_str(" /Height ")
+            sb.push_u64(im.height.to_u64())
+            sb.push_str(" /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode /Length ")
+            sb.push_u64(sm.len())
+            sb.push_str(" >>\nstream\n")
+            sb.push_bytes(sm.view_of())
+            sb.push_str("\nendstream")
+            pdf_obj_set(mut o, sr, sb.into_vec())
+            smask_ref = sr
+        }
+        let img_ref = pdf_obj_reserve(mut o)
+        let ib = std.bytes.Bytes.new()
+        ib.push_str("<< /Type /XObject /Subtype /Image /Width ")
+        ib.push_u64(im.width.to_u64())
+        ib.push_str(" /Height ")
+        ib.push_u64(im.height.to_u64())
+        ib.push_str(" /ColorSpace ")
+        ib.push_str(im.color_space.clone())
+        ib.push_str(" /BitsPerComponent ")
+        ib.push_u64(im.bpc.to_u64())
+        if im.decode_invert {
+            ib.push_str(" /Decode [1 0 1 0 1 0 1 0]")
+        }
+        if im.interpolate {
+            ib.push_str(" /Interpolate true")
+        }
+        if smask_ref > 0u64 {
+            ib.push_str(" /SMask ")
+            ib.push_u64(smask_ref)
+            ib.push_str(" 0 R")
+        }
+        if im.is_jpeg {
+            ib.push_str(" /Filter /DCTDecode")
+        } else {
+            ib.push_str(" /Filter /FlateDecode")
+        }
+        ib.push_str(" /Length ")
+        ib.push_u64(im.stream_data.len())
+        ib.push_str(" >>\nstream\n")
+        ib.push_bytes(im.stream_data.view_of())
+        ib.push_str("\nendstream")
+        pdf_obj_set(mut o, img_ref, ib.into_vec())
+        pool.images[i].obj_ref = img_ref
+        pool.images[i].smask_ref = smask_ref
+        refs.push((im.name, img_ref))
+        i += 1u64
+    }
+    refs
+}
+
+priv fn pimg_build_pattern_objects(
+    mut o: PdfObjects,
+    mut pool: PdfResourcePool,
+    font_objs: Vec<u64>,
+    img_refs: Vec<(str, u64)>,
+) -> Vec<(str, u64)> {
+    let refs: Vec<(str, u64)> = Vec.with_capacity(pool.patterns.len())
+    let i: u64 = 0u64
+    while i < pool.patterns.len() {
+        let pat = pool.patterns[i].clone()
+        let pref = pdf_obj_reserve(mut o)
+        let pb = std.bytes.Bytes.new()
+        if pat.kind == "tiling" {
+            pb.push_str("<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [")
+            push_num(mut pb, pat.bbox.0)
+            push_space(mut pb)
+            push_num(mut pb, pat.bbox.1)
+            push_space(mut pb)
+            push_num(mut pb, pat.bbox.2)
+            push_space(mut pb)
+            push_num(mut pb, pat.bbox.3)
+            pb.push_str("] /XStep ")
+            push_num(mut pb, pat.xstep)
+            pb.push_str(" /YStep ")
+            push_num(mut pb, pat.ystep)
+            pb.push_str(" /Matrix [")
+            push_num(mut pb, pat.matrix.0)
+            push_space(mut pb)
+            push_num(mut pb, pat.matrix.1)
+            push_space(mut pb)
+            push_num(mut pb, pat.matrix.2)
+            push_space(mut pb)
+            push_num(mut pb, pat.matrix.3)
+            push_space(mut pb)
+            push_num(mut pb, pat.matrix.4)
+            push_space(mut pb)
+            push_num(mut pb, pat.matrix.5)
+            pb.push_str("] /Resources << /Font <<")
+            let fi: u64 = 0u64
+            while fi < font_objs.len() {
+                pb.push_str(" /F")
+                pb.push_u64(fi)
+                pb.push_byte(' ')
+                pb.push_u64(font_objs[fi])
+                pb.push_str(" 0 R")
+                fi += 1u64
+            }
+            pb.push_str(" >>")
+            if pat.state.entries.len() > 0u64 {
+                pb.push_str(" /ExtGState <<")
+                for e in pat.state.entries {
+                    pb.push_str(" /")
+                    pb.push_str(e.name.clone())
+                    pb.push_str(" << /Type /ExtGState ")
+                    if e.is_stroke { pb.push_str("/CA ") } else { pb.push_str("/ca ") }
+                    push_num(mut pb, e.alpha)
+                    pb.push_str(" >>")
+                }
+                pb.push_str(" >>")
+            }
+            push_sep_resource_dict(mut pb, pat.state.seps.clone())
+            if !pat.state.image_names.is_empty() {
+                pb.push_str(" /XObject <<")
+                for inm in pat.state.image_names.clone() {
+                    for ir in img_refs.clone() {
+                        if ir.0 == inm {
+                            pb.push_str(" /")
+                            pb.push_str(inm.clone())
+                            pb.push_byte(' ')
+                            pb.push_u64(ir.1)
+                            pb.push_str(" 0 R")
+                            break
+                        }
+                    }
+                }
+                pb.push_str(" >>")
+            }
+            pb.push_str(" >> /Length ")
+            pb.push_u64(pat.stream.len())
+            pb.push_str(" >>\nstream\n")
+            pb.push_bytes(pat.stream.view_of())
+            pb.push_str("\nendstream")
+        } else {
+            let st = if pat.kind == "shading1" { "1" } else if pat.kind == "shading3" { "3" } else { "2" }
+            pb.push_str("<< /Type /Pattern /PatternType 2 /Shading << /ShadingType ")
+            pb.push_str(st)
+            pb.push_str(" /ColorSpace /DeviceRGB /Coords [0 0 1 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [0 0 0] /C1 [1 1 1] /N 1 >> >> >>")
+        }
+        pdf_obj_set(mut o, pref, pb.into_vec())
+        pool.patterns[i].obj_ref = pref
+        refs.push((pat.name, pref))
+        i += 1u64
+    }
+    refs
+}
+
+priv fn ptil_register_tiling(
+    mut st: PdfPageState,
+    mut pool: PdfResourcePool,
+    mut fs: FontStore,
+    tf: frame.TilingFrame,
+    fonts: [otf.Face],
+    page_h: f64,
+    root_h: f64,
+    base_ctm: SemMat,
+) -> str {
+    let tw = q_pt(tf.size.x.to_pt())
+    let th = q_pt(tf.size.y.to_pt())
+    let xstep = q_pt(tw + tf.spacing.x.to_pt())
+    let ystep = q_pt(th + tf.spacing.y.to_pt())
+    if tw <= 0.0 || th <= 0.0 || xstep == 0.0 || ystep == 0.0 {
+        return register_pattern(mut st, "tiling")
+    }
+    let idx = pool.patterns.len()
+    let nb = std.text.Builder.new()
+    nb.push_str("TP")
+    nb.push_u64(idx)
+    let name = nb.finish()
+    let tb_sub = pdf_tag_builder_disabled()
+    let sem_sub = pdf_sem_builder_new()
+    let sub_b = std.bytes.Bytes.new()
+    let sub_st = pdf_page_state_new()
+    render_frame_pdf(
+        mut sub_b,
+        mut sub_st,
+        mut pool,
+        mut fs,
+        mut tb_sub,
+        mut sem_sub,
+        frame.Transform.identity(),
+        frame.Transform.identity(),
+        tf.frame,
+        fonts,
+        page_h,
+        root_h,
+    )
+    let ox = q_f32(tf.offset.x.to_pt())
+    let oy = q_f32(tf.offset.y.to_pt())
+    let cos = q_f32(tf.angle.cos())
+    let sin = q_f32(tf.angle.sin())
+    let tr_rot = SemMat { a: cos, b: sin, c: 0.0 - sin, d: cos, e: ox, f: oy }
+    let pm = sem_mul(tr_rot, base_ctm)
+    let mat = (q_f32(pm.a), q_f32(pm.b), q_f32(pm.c), q_f32(pm.d), q_f32(pm.e), q_f32(pm.f))
+    pool.patterns.push(PdfPatternObj {
+        name: name.clone()
+        kind: "tiling"
+        bbox: (0.0, 0.0, tw, th)
+        xstep
+        ystep
+        matrix: mat
+        stream: sub_b.into_vec()
+        state: sub_st
+        obj_ref: 0u64
+    })
+    st.patterns.push(PatternEntry { kind: "tiling".clone(), name: name.clone() })
+    name
+}

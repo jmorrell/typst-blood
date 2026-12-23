@@ -1,0 +1,1272 @@
+namespace render
+
+// ---------------------------------------------------------------------------
+// Pure-Blood JPEG decoder (ITU T.81 baseline SOF0 + progressive SOF2) with
+// zune-jpeg exact integer IDCT, BT.601 YCbCr->RGB, Gray/CMYK, DRI/RST, and
+// EXIF orientation.
+// ---------------------------------------------------------------------------
+
+priv const RJPG_ZIGZAG: [u64; 64] = [
+    0u64,  1u64,  8u64,  16u64, 9u64,  2u64,  3u64,  10u64,
+    17u64, 24u64, 32u64, 25u64, 18u64, 11u64, 4u64,  5u64,
+    12u64, 19u64, 26u64, 33u64, 40u64, 48u64, 41u64, 34u64,
+    27u64, 20u64, 13u64, 6u64,  7u64,  14u64, 21u64, 28u64,
+    35u64, 42u64, 49u64, 56u64, 57u64, 50u64, 43u64, 36u64,
+    29u64, 22u64, 15u64, 23u64, 30u64, 37u64, 44u64, 51u64,
+    58u64, 59u64, 52u64, 45u64, 38u64, 31u64, 39u64, 46u64,
+    53u64, 60u64, 61u64, 54u64, 47u64, 55u64, 62u64, 63u64,
+]
+
+priv struct RJpgHuff {
+    pub valid: bool
+    pub max_code: Vec<i32>
+    pub val_offset: Vec<i32>
+    pub huff_val: Vec<u8>
+    pub look_nbits: Vec<u8>
+    pub look_sym: Vec<u8>
+}
+
+priv fn rjpg_huff_empty() -> RJpgHuff {
+    RJpgHuff {
+        valid: false
+        max_code: []
+        val_offset: []
+        huff_val: []
+        look_nbits: []
+        look_sym: []
+    }
+}
+
+priv fn rjpg_huff_build(bits: [u8], vals: [u8]) -> RJpgHuff {
+    let max_code: Vec<i32> = Vec.with_capacity(17u64)
+    let val_offset: Vec<i32> = Vec.with_capacity(17u64)
+    let look_nbits: Vec<u8> = Vec.with_capacity(256u64)
+    let look_sym: Vec<u8> = Vec.with_capacity(256u64)
+    let k: u64 = 0u64
+    while k < 17u64 {
+        max_code.push(-1i32)
+        val_offset.push(0i32)
+        k += 1u64
+    }
+    let lk: u64 = 0u64
+    while lk < 256u64 {
+        look_nbits.push(0u8)
+        look_sym.push(0u8)
+        lk += 1u64
+    }
+    let huff_val: Vec<u8> = Vec.with_capacity(vals.len())
+    for v in vals {
+        huff_val.push(v)
+    }
+    let code: i32 = 0i32
+    let si: u64 = 0u64
+    let l: u64 = 1u64
+    while l <= 16u64 {
+        let cnt = bits[l - 1u64].to_u64()
+        val_offset[l] = si.to_i32() - code
+        if cnt > 0u64 {
+            let j: u64 = 0u64
+            while j < cnt {
+                if l <= 8u64 && si < huff_val.len() {
+                    let shift = 8u32 - l.to_u32()
+                    let base = (code.to_u32() << shift).to_u64()
+                    let span = 1u64 << shift.to_u64()
+                    let sym = huff_val[si]
+                    let m: u64 = 0u64
+                    while m < span && base + m < 256u64 {
+                        look_nbits[base + m] = l.to_u8()
+                        look_sym[base + m] = sym
+                        m += 1u64
+                    }
+                }
+                code += 1i32
+                si += 1u64
+                j += 1u64
+            }
+            max_code[l] = code - 1i32
+        } else {
+            max_code[l] = -1i32
+        }
+        code = code << 1i32
+        l += 1u64
+    }
+    RJpgHuff { valid: true, max_code, val_offset, huff_val, look_nbits, look_sym }
+}
+
+priv struct RJpgComp {
+    pub id: u8
+    pub h_samp: u64
+    pub v_samp: u64
+    pub qt_id: u64
+    pub dc_id: u64
+    pub ac_id: u64
+    pub dc_pred: i32
+    pub bw: u64
+    pub bh: u64
+}
+
+priv struct RJpgBitReader {
+    pub data: Vec<u8>
+    pub pos: u64
+    pub buf: u64
+    pub bits: u32
+    pub hit_marker: bool
+    pub marker: u8
+}
+
+priv fn rjpg_br_new(data: [u8], pos: u64) -> RJpgBitReader {
+    let dv: Vec<u8> = Vec.with_capacity(data.len() - pos)
+    let i = pos
+    while i < data.len() {
+        dv.push(data[i])
+        i += 1u64
+    }
+    RJpgBitReader {
+        data: dv
+        pos: 0u64
+        buf: 0u64
+        bits: 0u32
+        hit_marker: false
+        marker: 0u8
+    }
+}
+
+priv fn rjpg_br_refill(mut br: RJpgBitReader) {
+    while br.bits <= 48u32 && !br.hit_marker {
+        if br.pos >= br.data.len() {
+            break
+        }
+        let b = br.data[br.pos]
+        br.pos += 1u64
+        if b == 0xFFu8 {
+            if br.pos >= br.data.len() {
+                br.hit_marker = true
+                br.marker = 0xD9u8
+                break
+            }
+            let nb = br.data[br.pos]
+            if nb == 0x00u8 {
+                br.pos += 1u64
+                br.buf = (br.buf << 8u64) | 0xFFu64
+                br.bits += 8u32
+            } else if nb == 0xFFu8 {
+                // Skip fill bytes
+                while br.pos < br.data.len() && br.data[br.pos] == 0xFFu8 {
+                    br.pos += 1u64
+                }
+                if br.pos < br.data.len() {
+                    let mb = br.data[br.pos]
+                    if mb == 0x00u8 {
+                        br.pos += 1u64
+                        br.buf = (br.buf << 8u64) | 0xFFu64
+                        br.bits += 8u32
+                    } else {
+                        br.hit_marker = true
+                        br.marker = mb
+                        br.pos += 1u64
+                        break
+                    }
+                }
+            } else {
+                br.hit_marker = true
+                br.marker = nb
+                br.pos += 1u64
+                break
+            }
+        } else {
+            br.buf = (br.buf << 8u64) | b.to_u64()
+            br.bits += 8u32
+        }
+    }
+}
+
+priv fn rjpg_br_read_bits(mut br: RJpgBitReader, n: u32) -> u32 {
+    if n == 0u32 {
+        return 0u32
+    }
+    if br.bits < n {
+        rjpg_br_refill(mut br)
+    }
+    if br.bits < n {
+        let avail = br.bits
+        let val = if avail == 0u32 { 0u32 } else { (br.buf & ((1u64 << avail.to_u64()) - 1u64)).to_u32() }
+        br.bits = 0u32
+        br.buf = 0u64
+        return val << (n - avail)
+    }
+    br.bits -= n
+    let shift = br.bits.to_u64()
+    ((br.buf >> shift) & ((1u64 << n.to_u64()) - 1u64)).to_u32()
+}
+
+priv fn rjpg_br_peek8(mut br: RJpgBitReader) -> u32 {
+    if br.bits < 8u32 {
+        rjpg_br_refill(mut br)
+    }
+    if br.bits >= 8u32 {
+        let shift = (br.bits - 8u32).to_u64()
+        ((br.buf >> shift) & 0xFFu64).to_u32()
+    } else if br.bits == 0u32 {
+        0u32
+    } else {
+        ((br.buf & ((1u64 << br.bits.to_u64()) - 1u64)) << (8u32 - br.bits).to_u64()).to_u32()
+    }
+}
+
+priv fn rjpg_br_decode_huff(mut br: RJpgBitReader, ht: RJpgHuff) -> Option<u8> {
+    if !ht.valid {
+        return .None
+    }
+    let idx = rjpg_br_peek8(mut br).to_u64()
+    let nb = ht.look_nbits[idx]
+    if nb > 0u8 && nb.to_u32() <= br.bits {
+        br.bits -= nb.to_u32()
+        return .Some(ht.look_sym[idx])
+    }
+    let code: i32 = 0i32
+    let l: u64 = 1u64
+    while l <= 16u64 {
+        let bit = rjpg_br_read_bits(mut br, 1u32).to_i32()
+        code = (code << 1i32) | bit
+        let mc = ht.max_code[l]
+        if mc >= 0i32 && code <= mc {
+            let vi = (code + ht.val_offset[l]).to_i64()
+            if vi >= 0i64 && vi.to_u64() < ht.huff_val.len() {
+                return .Some(ht.huff_val[vi.to_u64()])
+            }
+            return .None
+        }
+        l += 1u64
+    }
+    .None
+}
+
+priv fn rjpg_br_reset_rst(mut br: RJpgBitReader) {
+    // Discard buffered bits and consume through the next RST marker (0xD0..0xD7).
+    br.buf = 0u64
+    br.bits = 0u32
+    if br.hit_marker {
+        if br.marker >= 0xD0u8 && br.marker <= 0xD7u8 {
+            br.hit_marker = false
+            br.marker = 0u8
+        }
+        return
+    }
+    while br.pos + 1u64 < br.data.len() {
+        if br.data[br.pos] == 0xFFu8 {
+            let nb = br.data[br.pos + 1u64]
+            if nb >= 0xD0u8 && nb <= 0xD7u8 {
+                br.pos += 2u64
+                return
+            }
+            if nb == 0xD9u8 {
+                br.hit_marker = true
+                br.marker = 0xD9u8
+                return
+            }
+        }
+        br.pos += 1u64
+    }
+}
+
+priv fn rjpg_extend(v: u32, nbits: u32) -> i32 {
+    if nbits == 0u32 {
+        return 0i32
+    }
+    let half = 1u32 << (nbits - 1u32)
+    if v < half {
+        v.to_i32() - ((1u32 << nbits).to_i32() - 1i32)
+    } else {
+        v.to_i32()
+    }
+}
+
+priv fn rjpg_clamp255(a: i32) -> i32 {
+    if a < 0i32 { 0i32 } else if a > 255i32 { 255i32 } else { a }
+}
+
+@overflow(wrap)
+priv fn rjpg_idct_8x8(coeffs: [i32], mut out: Vec<i32>, out_pos: u64, stride: u64) {
+    let all_zero = true
+    let k: u64 = 1u64
+    while k < 64u64 {
+        if coeffs[k] != 0i32 {
+            all_zero = false
+            break
+        }
+        k += 1u64
+    }
+    if all_zero {
+        let c = rjpg_clamp255((coeffs[0u64] + 4i32 + 1024i32) >> 3i32)
+        let r: u64 = 0u64
+        while r < 8u64 {
+            let base = out_pos + r * stride
+            let col: u64 = 0u64
+            while col < 8u64 {
+                if base + col < out.len() {
+                    out[base + col] = c
+                }
+                col += 1u64
+            }
+            r += 1u64
+        }
+        return
+    }
+    let scale_bits: i32 = 512i32 + 65536i32 + (128i32 << 17i32)
+    let v: [i32; 64] = [0i32; 64]
+    let ptr: u64 = 0u64
+    while ptr < 8u64 {
+        let p2 = coeffs[ptr + 16u64]
+        let p3 = coeffs[ptr + 48u64]
+        let p1 = (p2 + p3) * 2217i32
+        let t2 = p1 + p3 * -7567i32
+        let t3 = p1 + p2 * 3135i32
+        let q2 = coeffs[ptr]
+        let q3 = coeffs[ptr + 32u64]
+        let t0 = (q2 + q3) << 12i32
+        let t1 = (q2 - q3) << 12i32
+        let x0 = t0 + t3 + 512i32
+        let x3 = t0 - t3 + 512i32
+        let x1 = t1 + t2 + 512i32
+        let x2 = t1 - t2 + 512i32
+        let u0 = coeffs[ptr + 56u64]
+        let u1 = coeffs[ptr + 40u64]
+        let u2 = coeffs[ptr + 24u64]
+        let u3 = coeffs[ptr + 8u64]
+        let r3 = u0 + u2
+        let r4 = u1 + u3
+        let r1 = u0 + u3
+        let r2 = u1 + u2
+        let r5 = (r3 + r4) * 4816i32
+        u0 = u0 * 1223i32
+        u1 = u1 * 8410i32
+        u2 = u2 * 12586i32
+        u3 = u3 * 6149i32
+        let s1 = r5 + r1 * -3685i32
+        let s2 = r5 + r2 * -10497i32
+        let s3 = r3 * -8034i32
+        let s4 = r4 * -1597i32
+        u3 = u3 + (s1 + s4)
+        u2 = u2 + (s2 + s3)
+        u1 = u1 + (s2 + s4)
+        u0 = u0 + (s1 + s3)
+        v[ptr] = (x0 + u3) >> 10i32
+        v[ptr + 8u64] = (x1 + u2) >> 10i32
+        v[ptr + 16u64] = (x2 + u1) >> 10i32
+        v[ptr + 24u64] = (x3 + u0) >> 10i32
+        v[ptr + 32u64] = (x3 - u0) >> 10i32
+        v[ptr + 40u64] = (x2 - u1) >> 10i32
+        v[ptr + 48u64] = (x1 - u2) >> 10i32
+        v[ptr + 56u64] = (x0 - u3) >> 10i32
+        ptr += 1u64
+    }
+    let pos = out_pos
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let p2 = v[i + 2u64]
+        let p3 = v[i + 6u64]
+        let p1 = (p2 + p3) * 2217i32
+        let t2 = p1 + p3 * -7567i32
+        let t3 = p1 + p2 * 3135i32
+        let q2 = v[i]
+        let q3 = v[i + 4u64]
+        let t0 = (q2 + q3) << 12i32
+        let t1 = (q2 - q3) << 12i32
+        let x0 = t0 + t3 + scale_bits
+        let x3 = t0 - t3 + scale_bits
+        let x1 = t1 + t2 + scale_bits
+        let x2 = t1 - t2 + scale_bits
+        let u0 = v[i + 7u64]
+        let u1 = v[i + 5u64]
+        let u2 = v[i + 3u64]
+        let u3 = v[i + 1u64]
+        let r3 = u0 + u2
+        let r4 = u1 + u3
+        let r1 = u0 + u3
+        let r2 = u1 + u2
+        let r5 = (r3 + r4) * 4816i32
+        u0 = u0 * 1223i32
+        u1 = u1 * 8410i32
+        u2 = u2 * 12586i32
+        u3 = u3 * 6149i32
+        let s1 = r5 + r1 * -3685i32
+        let s2 = r5 + r2 * -10497i32
+        let s3 = r3 * -8034i32
+        let s4 = r4 * -1597i32
+        u3 = u3 + (s1 + s4)
+        u2 = u2 + (s2 + s3)
+        u1 = u1 + (s2 + s4)
+        u0 = u0 + (s1 + s3)
+        if pos + 7u64 < out.len() {
+            out[pos] = rjpg_clamp255((x0 + u3) >> 17i32)
+            out[pos + 1u64] = rjpg_clamp255((x1 + u2) >> 17i32)
+            out[pos + 2u64] = rjpg_clamp255((x2 + u1) >> 17i32)
+            out[pos + 3u64] = rjpg_clamp255((x3 + u0) >> 17i32)
+            out[pos + 4u64] = rjpg_clamp255((x3 - u0) >> 17i32)
+            out[pos + 5u64] = rjpg_clamp255((x2 - u1) >> 17i32)
+            out[pos + 6u64] = rjpg_clamp255((x1 - u2) >> 17i32)
+            out[pos + 7u64] = rjpg_clamp255((x0 - u3) >> 17i32)
+        }
+        i += 8u64
+        pos += stride
+    }
+}
+
+priv fn rjpg_decode_block_baseline(
+    mut br: RJpgBitReader,
+    dc_ht: RJpgHuff,
+    ac_ht: RJpgHuff,
+    qt: [i32],
+    dc_pred_in: i32,
+    mut block: Vec<i32>,
+) -> Option<i32> {
+    let dc_pred = dc_pred_in
+    let k: u64 = 0u64
+    while k < 64u64 {
+        block[k] = 0i32
+        k += 1u64
+    }
+    let dc_cat = rjpg_br_decode_huff(mut br, dc_ht)?.to_u32()
+    if dc_cat > 15u32 {
+        return .None
+    }
+    let dc_bits = rjpg_br_read_bits(mut br, dc_cat)
+    let diff = rjpg_extend(dc_bits, dc_cat)
+    dc_pred = dc_pred + diff
+    block[0u64] = dc_pred * qt[0u64]
+    let idx: u64 = 1u64
+    while idx < 64u64 {
+        let sym = rjpg_br_decode_huff(mut br, ac_ht)?
+        let run = (sym >> 4u8).to_u64()
+        let cat = (sym & 0xFu8).to_u32()
+        if cat == 0u32 {
+            if run == 15u64 {
+                idx += 16u64
+            } else {
+                break
+            }
+        } else {
+            idx += run
+            if idx >= 64u64 {
+                break
+            }
+            let bits = rjpg_br_read_bits(mut br, cat)
+            let val = rjpg_extend(bits, cat)
+            let zz = RJPG_ZIGZAG[idx]
+            block[zz] = val * qt[zz]
+            idx += 1u64
+        }
+    }
+    .Some(dc_pred)
+}
+
+priv fn rjpg_decode_block_prog_dc_first(
+    mut br: RJpgBitReader,
+    dc_ht: RJpgHuff,
+    dc_pred_in: i32,
+    mut coeffs: Vec<i32>,
+    base: u64,
+    al: u32,
+) -> Option<i32> {
+    let dc_pred = dc_pred_in
+    let dc_cat = rjpg_br_decode_huff(mut br, dc_ht)?.to_u32()
+    if dc_cat > 15u32 {
+        return .None
+    }
+    let bits = rjpg_br_read_bits(mut br, dc_cat)
+    let diff = rjpg_extend(bits, dc_cat)
+    dc_pred = dc_pred + diff
+    coeffs[base] = dc_pred << al.to_i32()
+    .Some(dc_pred)
+}
+
+priv fn rjpg_decode_block_prog_dc_refine(
+    mut br: RJpgBitReader,
+    mut coeffs: Vec<i32>,
+    base: u64,
+    al: u32,
+) {
+    let bit = rjpg_br_read_bits(mut br, 1u32)
+    if bit != 0u32 {
+        coeffs[base] = coeffs[base] | (1i32 << al.to_i32())
+    }
+}
+
+priv fn rjpg_decode_block_prog_ac_first(
+    mut br: RJpgBitReader,
+    ac_ht: RJpgHuff,
+    mut coeffs: Vec<i32>,
+    base: u64,
+    ss: u64,
+    se: u64,
+    al: u32,
+    eob_run_in: u32,
+) -> Option<u32> {
+    let eob_run = eob_run_in
+    if eob_run > 0u32 {
+        return .Some(eob_run - 1u32)
+    }
+    let k = ss
+    while k <= se {
+        let sym = rjpg_br_decode_huff(mut br, ac_ht)?
+        let r = (sym >> 4u8).to_u32()
+        let s = (sym & 0xFu8).to_u32()
+        if s == 0u32 {
+            if r == 15u32 {
+                k += 16u64
+            } else {
+                eob_run = 1u32 << r
+                if r > 0u32 {
+                    eob_run += rjpg_br_read_bits(mut br, r)
+                }
+                eob_run -= 1u32
+                break
+            }
+        } else {
+            k += r.to_u64()
+            if k > se {
+                break
+            }
+            let bits = rjpg_br_read_bits(mut br, s)
+            let val = rjpg_extend(bits, s)
+            coeffs[base + RJPG_ZIGZAG[k]] = val << al.to_i32()
+            k += 1u64
+        }
+    }
+    .Some(eob_run)
+}
+
+priv fn rjpg_decode_block_prog_ac_refine(
+    mut br: RJpgBitReader,
+    ac_ht: RJpgHuff,
+    mut coeffs: Vec<i32>,
+    base: u64,
+    ss: u64,
+    se: u64,
+    al: u32,
+    eob_run_in: u32,
+) -> Option<u32> {
+    let eob_run = eob_run_in
+    let p1: i32 = 1i32 << al.to_i32()
+    let m1: i32 = 0i32 - p1
+    let k = ss
+    if eob_run == 0u32 {
+        while k <= se {
+            let sym = rjpg_br_decode_huff(mut br, ac_ht)?
+            let r = (sym >> 4u8).to_u32()
+            let s = (sym & 0xFu8).to_u32()
+            let new_val: i32 = 0i32
+            if s == 1u32 {
+                let sign = rjpg_br_read_bits(mut br, 1u32)
+                new_val = if sign != 0u32 { p1 } else { m1 }
+            } else if s == 0u32 {
+                if r != 15u32 {
+                    eob_run = 1u32 << r
+                    if r > 0u32 {
+                        eob_run += rjpg_br_read_bits(mut br, r)
+                    }
+                    break
+                }
+            } else {
+                return .None
+            }
+            let rem = r.to_i64()
+            while k <= se {
+                let zz = base + RJPG_ZIGZAG[k]
+                let c = coeffs[zz]
+                if c != 0i32 {
+                    if rjpg_br_read_bits(mut br, 1u32) != 0u32 {
+                        if (c & p1) == 0i32 {
+                            coeffs[zz] = if c > 0i32 { c + p1 } else { c + m1 }
+                        }
+                    }
+                } else {
+                    if rem == 0i64 {
+                        break
+                    }
+                    rem -= 1i64
+                }
+                k += 1u64
+            }
+            if s == 1u32 && k <= se {
+                coeffs[base + RJPG_ZIGZAG[k]] = new_val
+            }
+            k += 1u64
+        }
+    }
+    if eob_run > 0u32 {
+        while k <= se {
+            let zz = base + RJPG_ZIGZAG[k]
+            let c = coeffs[zz]
+            if c != 0i32 {
+                if rjpg_br_read_bits(mut br, 1u32) != 0u32 {
+                    if (c & p1) == 0i32 {
+                        coeffs[zz] = if c > 0i32 { c + p1 } else { c + m1 }
+                    }
+                }
+            }
+            k += 1u64
+        }
+        eob_run -= 1u32
+    }
+    .Some(eob_run)
+}
+
+/// Decode a JPEG image (baseline SOF0 or progressive SOF2) to straight RGBA8.
+pub fn decode_jpeg(data: [u8]) -> Option<RImage> {
+    let n = data.len()
+    if n < 4u64 || data[0u64] != 0xFFu8 || data[1u64] != 0xD8u8 {
+        return .None
+    }
+    let qts: Vec<Vec<i32>> = []
+    let dc_hts: Vec<RJpgHuff> = []
+    let ac_hts: Vec<RJpgHuff> = []
+    let qi: u64 = 0u64
+    while qi < 4u64 {
+        let qt: Vec<i32> = Vec.with_capacity(64u64)
+        let zi: u64 = 0u64
+        while zi < 64u64 {
+            qt.push(1i32)
+            zi += 1u64
+        }
+        qts.push(qt)
+        dc_hts.push(rjpg_huff_empty())
+        ac_hts.push(rjpg_huff_empty())
+        qi += 1u64
+    }
+
+    let width: u64 = 0u64
+    let height: u64 = 0u64
+    let num_comp: u64 = 0u64
+    let progressive = false
+    let comps: Vec<RJpgComp> = []
+    let restart_interval: u64 = 0u64
+    let adobe_transform: i32 = -1i32
+    let orient: u16 = 1u16
+
+    // For progressive mode: store quantized DCT coefficients per component.
+    let prog_coeffs: Vec<Vec<i32>> = []
+    let prog_inited = false
+    // For baseline mode: store decoded spatial planes per component.
+    let planes: Vec<Vec<i32>> = []
+    let max_h: u64 = 1u64
+    let max_v: u64 = 1u64
+    let mcu_cols: u64 = 0u64
+    let mcu_rows: u64 = 0u64
+    let decoded_any = false
+
+    let pos: u64 = 2u64
+    while pos + 1u64 < n {
+        if data[pos] != 0xFFu8 {
+            pos += 1u64
+            continue
+        }
+        while pos < n && data[pos] == 0xFFu8 {
+            pos += 1u64
+        }
+        if pos >= n {
+            break
+        }
+        let marker = data[pos]
+        pos += 1u64
+        if marker == 0xD9u8 {
+            break
+        }
+        if marker == 0xD8u8 || marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD7u8) {
+            continue
+        }
+        if pos + 2u64 > n {
+            break
+        }
+        let seg_len = rimg_be_u16(data, pos).to_u64()
+        if seg_len < 2u64 || pos + seg_len > n {
+            break
+        }
+        let body = pos + 2u64
+        let seg_end = pos + seg_len
+
+        if marker == 0xDBu8 {
+            // DQT
+            let p = body
+            while p < seg_end {
+                let pq_tq = data[p]
+                p += 1u64
+                let prec = (pq_tq >> 4u8) & 0xFu8
+                let tq = (pq_tq & 0xFu8).to_u64()
+                if tq >= 4u64 {
+                    return .None
+                }
+                let i: u64 = 0u64
+                while i < 64u64 {
+                    let zz = RJPG_ZIGZAG[i]
+                    if prec == 0u8 {
+                        if p >= seg_end { return .None }
+                        qts[tq][zz] = data[p].to_i32()
+                        p += 1u64
+                    } else {
+                        if p + 1u64 >= seg_end { return .None }
+                        qts[tq][zz] = rimg_be_u16(data, p).to_i32()
+                        p += 2u64
+                    }
+                    i += 1u64
+                }
+            }
+        } else if marker == 0xC4u8 {
+            // DHT
+            let p = body
+            while p < seg_end {
+                if p + 17u64 > seg_end { return .None }
+                let tc_th = data[p]
+                p += 1u64
+                let tc = (tc_th >> 4u8) & 0xFu8
+                let th = (tc_th & 0xFu8).to_u64()
+                if th >= 4u64 { return .None }
+                let bits: Vec<u8> = []
+                let total: u64 = 0u64
+                let bi: u64 = 0u64
+                while bi < 16u64 {
+                    let cnt = data[p + bi]
+                    bits.push(cnt)
+                    total += cnt.to_u64()
+                    bi += 1u64
+                }
+                p += 16u64
+                if p + total > seg_end { return .None }
+                let vals: Vec<u8> = []
+                let vi: u64 = 0u64
+                while vi < total {
+                    vals.push(data[p + vi])
+                    vi += 1u64
+                }
+                p += total
+                let ht = rjpg_huff_build(bits.view_of(), vals.view_of())
+                if tc == 0u8 {
+                    dc_hts[th] = ht
+                } else {
+                    ac_hts[th] = ht
+                }
+            }
+        } else if marker == 0xDDu8 && seg_len >= 4u64 {
+            restart_interval = rimg_be_u16(data, body).to_u64()
+        } else if marker == 0xE1u8 && seg_len >= 14u64 {
+            if data[body] == 'E' && data[body + 1u64] == 'x' && data[body + 2u64] == 'i'
+                && data[body + 3u64] == 'f' && data[body + 4u64] == 0u8 && data[body + 5u64] == 0u8
+            {
+                orient = rimg_parse_exif_orient_tiff(data, body + 6u64, seg_end)
+            }
+        } else if marker == 0xEEu8 && seg_len >= 14u64 {
+            if data[body] == 'A' && data[body + 1u64] == 'd' && data[body + 2u64] == 'o'
+                && data[body + 3u64] == 'b' && data[body + 4u64] == 'e'
+            {
+                adobe_transform = data[body + 11u64].to_i32()
+            }
+        } else if (marker == 0xC0u8 || marker == 0xC1u8 || marker == 0xC2u8) && seg_len >= 8u64 {
+            progressive = marker == 0xC2u8
+            let prec = data[body]
+            if prec != 8u8 {
+                return .None
+            }
+            height = rimg_be_u16(data, body + 1u64).to_u64()
+            width = rimg_be_u16(data, body + 3u64).to_u64()
+            num_comp = data[body + 5u64].to_u64()
+            if width == 0u64 || height == 0u64 || num_comp == 0u64 || num_comp > 4u64 {
+                return .None
+            }
+            if body + 6u64 + num_comp * 3u64 > seg_end {
+                return .None
+            }
+            comps.clear()
+            max_h = 1u64
+            max_v = 1u64
+            let ci: u64 = 0u64
+            while ci < num_comp {
+                let off = body + 6u64 + ci * 3u64
+                let id = data[off]
+                let hv = data[off + 1u64]
+                let hs = ((hv >> 4u8) & 0xFu8).to_u64()
+                let vs = (hv & 0xFu8).to_u64()
+                let qt_id = data[off + 2u64].to_u64()
+                if hs == 0u64 || vs == 0u64 || qt_id >= 4u64 {
+                    return .None
+                }
+                if hs > max_h { max_h = hs }
+                if vs > max_v { max_v = vs }
+                comps.push(RJpgComp {
+                    id
+                    h_samp: hs
+                    v_samp: vs
+                    qt_id
+                    dc_id: 0u64
+                    ac_id: 0u64
+                    dc_pred: 0i32
+                    bw: 0u64
+                    bh: 0u64
+                })
+                ci += 1u64
+            }
+            let mw = max_h * 8u64
+            let mh = max_v * 8u64
+            mcu_cols = (width + mw - 1u64) / mw
+            mcu_rows = (height + mh - 1u64) / mh
+            let cj: u64 = 0u64
+            while cj < num_comp {
+                comps[cj].bw = mcu_cols * comps[cj].h_samp
+                comps[cj].bh = mcu_rows * comps[cj].v_samp
+                cj += 1u64
+            }
+        } else if marker == 0xDAu8 && num_comp > 0u64 {
+            // SOS
+            let ns = data[body].to_u64()
+            if ns == 0u64 || ns > num_comp || body + 1u64 + ns * 2u64 + 3u64 > seg_end {
+                return .None
+            }
+            let scan_comps: Vec<u64> = []
+            let si: u64 = 0u64
+            while si < ns {
+                let cs = data[body + 1u64 + si * 2u64]
+                let td_ta = data[body + 2u64 + si * 2u64]
+                let td = ((td_ta >> 4u8) & 0xFu8).to_u64()
+                let ta = (td_ta & 0xFu8).to_u64()
+                if td >= 4u64 || ta >= 4u64 {
+                    return .None
+                }
+                let found: i64 = -1i64
+                let ck: u64 = 0u64
+                while ck < num_comp {
+                    if comps[ck].id == cs {
+                        found = ck.to_i64()
+                        comps[ck].dc_id = td
+                        comps[ck].ac_id = ta
+                        comps[ck].dc_pred = 0i32
+                        break
+                    }
+                    ck += 1u64
+                }
+                if found < 0i64 {
+                    return .None
+                }
+                scan_comps.push(found.to_u64())
+                si += 1u64
+            }
+            let ss = data[body + 1u64 + ns * 2u64].to_u64()
+            let se = data[body + 2u64 + ns * 2u64].to_u64()
+            let ah_al = data[body + 3u64 + ns * 2u64]
+            let ah = (ah_al >> 4u8) & 0xFu8
+            let al = (ah_al & 0xFu8).to_u32()
+
+            let br = rjpg_br_new(data, seg_end)
+            if !progressive {
+                planes.clear()
+                let ci: u64 = 0u64
+                while ci < num_comp {
+                    let pw = comps[ci].bw * 8u64
+                    let ph = comps[ci].bh * 8u64
+                    let pl: Vec<i32> = Vec.with_capacity(pw * ph)
+                    let zi: u64 = 0u64
+                    while zi < pw * ph {
+                        pl.push(0i32)
+                        zi += 1u64
+                    }
+                    planes.push(pl)
+                    ci += 1u64
+                }
+                let block: Vec<i32> = Vec.with_capacity(64u64)
+                let bi: u64 = 0u64
+                while bi < 64u64 {
+                    block.push(0i32)
+                    bi += 1u64
+                }
+                let mcu_count: u64 = 0u64
+                let total_mcus = mcu_cols * mcu_rows
+                let mr: u64 = 0u64
+                while mr < mcu_rows {
+                    let mc: u64 = 0u64
+                    while mc < mcu_cols {
+                        if restart_interval > 0u64 && mcu_count > 0u64 && (mcu_count % restart_interval) == 0u64 {
+                            rjpg_br_reset_rst(mut br)
+                            let rc: u64 = 0u64
+                            while rc < num_comp {
+                                comps[rc].dc_pred = 0i32
+                                rc += 1u64
+                            }
+                        }
+                        for cidx in scan_comps {
+                            let hs = comps[cidx].h_samp
+                            let vs = comps[cidx].v_samp
+                            let stride = comps[cidx].bw * 8u64
+                            let qt = qts[comps[cidx].qt_id].view_of()
+                            let dcht = dc_hts[comps[cidx].dc_id].clone()
+                            let acht = ac_hts[comps[cidx].ac_id].clone()
+                            let v: u64 = 0u64
+                            while v < vs {
+                                let h: u64 = 0u64
+                                while h < hs {
+                                    let pred_opt = rjpg_decode_block_baseline(mut br, dcht.clone(), acht.clone(), qt, comps[cidx].dc_pred, mut block)
+                                    match pred_opt {
+                                        .Some(np) => comps[cidx].dc_pred = np
+                                        .None => {}
+                                    }
+                                    let bx = (mc * hs + h) * 8u64
+                                    let by = (mr * vs + v) * 8u64
+                                    rjpg_idct_8x8(block.view_of(), mut planes[cidx], by * stride + bx, stride)
+                                    h += 1u64
+                                }
+                                v += 1u64
+                            }
+                        }
+                        mcu_count += 1u64
+                        let _ = total_mcus
+                        mc += 1u64
+                    }
+                    mr += 1u64
+                }
+                decoded_any = true
+                break
+            } else {
+                // Progressive scan
+                if !prog_inited {
+                    let ci: u64 = 0u64
+                    while ci < num_comp {
+                        let cnt = comps[ci].bw * comps[ci].bh * 64u64
+                        let buf: Vec<i32> = Vec.with_capacity(cnt)
+                        let zi: u64 = 0u64
+                        while zi < cnt {
+                            buf.push(0i32)
+                            zi += 1u64
+                        }
+                        prog_coeffs.push(buf)
+                        ci += 1u64
+                    }
+                    prog_inited = true
+                }
+                let eob_run: u32 = 0u32
+                let mcu_count: u64 = 0u64
+                if ns == 1u64 && ss > 0u64 {
+                    // Non-interleaved AC scan
+                    let cidx = scan_comps[0u64]
+                    let bx_max = (width * comps[cidx].h_samp + max_h - 1u64) / max_h
+                    let by_max = (height * comps[cidx].v_samp + max_v - 1u64) / max_v
+                    let nbx = (bx_max + 7u64) / 8u64
+                    let nby = (by_max + 7u64) / 8u64
+                    let bw = comps[cidx].bw
+                    let acht = ac_hts[comps[cidx].ac_id].clone()
+                    let by: u64 = 0u64
+                    while by < nby {
+                        let bx: u64 = 0u64
+                        while bx < nbx {
+                            if restart_interval > 0u64 && mcu_count > 0u64 && (mcu_count % restart_interval) == 0u64 {
+                                rjpg_br_reset_rst(mut br)
+                                eob_run = 0u32
+                            }
+                            let base = (by * bw + bx) * 64u64
+                            if ah == 0u8 {
+                                match rjpg_decode_block_prog_ac_first(mut br, acht.clone(), mut prog_coeffs[cidx], base, ss, se, al, eob_run) {
+                                    .Some(nr) => eob_run = nr
+                                    .None => break
+                                }
+                            } else {
+                                match rjpg_decode_block_prog_ac_refine(mut br, acht.clone(), mut prog_coeffs[cidx], base, ss, se, al, eob_run) {
+                                    .Some(nr) => eob_run = nr
+                                    .None => break
+                                }
+                            }
+                            mcu_count += 1u64
+                            bx += 1u64
+                        }
+                        by += 1u64
+                    }
+                } else {
+                    // DC scan (interleaved or single)
+                    let mr: u64 = 0u64
+                    while mr < mcu_rows {
+                        let mc: u64 = 0u64
+                        while mc < mcu_cols {
+                            if restart_interval > 0u64 && mcu_count > 0u64 && (mcu_count % restart_interval) == 0u64 {
+                                rjpg_br_reset_rst(mut br)
+                                let rc: u64 = 0u64
+                                while rc < num_comp {
+                                    comps[rc].dc_pred = 0i32
+                                    rc += 1u64
+                                }
+                            }
+                            for cidx in scan_comps {
+                                let hs = if ns == 1u64 { 1u64 } else { comps[cidx].h_samp }
+                                let vs = if ns == 1u64 { 1u64 } else { comps[cidx].v_samp }
+                                let bw = comps[cidx].bw
+                                let dcht = dc_hts[comps[cidx].dc_id].clone()
+                                let v: u64 = 0u64
+                                while v < vs {
+                                    let h: u64 = 0u64
+                                    while h < hs {
+                                        let bx = mc * hs + h
+                                        let by = mr * vs + v
+                                        let base = (by * bw + bx) * 64u64
+                                        if base + 64u64 <= prog_coeffs[cidx].len() {
+                                            if ah == 0u8 {
+                                                match rjpg_decode_block_prog_dc_first(mut br, dcht.clone(), comps[cidx].dc_pred, mut prog_coeffs[cidx], base, al) {
+                                                    .Some(np) => comps[cidx].dc_pred = np
+                                                    .None => {}
+                                                }
+                                            } else {
+                                                rjpg_decode_block_prog_dc_refine(mut br, mut prog_coeffs[cidx], base, al)
+                                            }
+                                        }
+                                        h += 1u64
+                                    }
+                                    v += 1u64
+                                }
+                            }
+                            mcu_count += 1u64
+                            mc += 1u64
+                        }
+                        mr += 1u64
+                    }
+                }
+                decoded_any = true
+                // Advance pos past entropy-coded data to next marker.
+                let scan_pos = seg_end + br.pos
+                if br.hit_marker {
+                    if br.marker == 0xD9u8 {
+                        break
+                    }
+                    if scan_pos >= 2u64 {
+                        pos = scan_pos - 2u64
+                    } else {
+                        pos = scan_pos
+                    }
+                    continue
+                }
+                break
+            }
+        }
+        pos = seg_end
+    }
+
+    if !decoded_any || width == 0u64 || height == 0u64 {
+        return .None
+    }
+
+    if progressive && prog_inited {
+        planes.clear()
+        let block: Vec<i32> = Vec.with_capacity(64u64)
+        let zi: u64 = 0u64
+        while zi < 64u64 {
+            block.push(0i32)
+            zi += 1u64
+        }
+        let ci: u64 = 0u64
+        while ci < num_comp {
+            let bw = comps[ci].bw
+            let bh = comps[ci].bh
+            let stride = bw * 8u64
+            let pl: Vec<i32> = Vec.with_capacity(stride * bh * 8u64)
+            let k: u64 = 0u64
+            while k < stride * bh * 8u64 {
+                pl.push(0i32)
+                k += 1u64
+            }
+            let qt = qts[comps[ci].qt_id].view_of()
+            let by: u64 = 0u64
+            while by < bh {
+                let bx: u64 = 0u64
+                while bx < bw {
+                    let base = (by * bw + bx) * 64u64
+                    let j: u64 = 0u64
+                    while j < 64u64 {
+                        block[j] = prog_coeffs[ci][base + j] * qt[j]
+                        j += 1u64
+                    }
+                    rjpg_idct_8x8(block.view_of(), mut pl, (by * 8u64) * stride + (bx * 8u64), stride)
+                    bx += 1u64
+                }
+                by += 1u64
+            }
+            planes.push(pl)
+            ci += 1u64
+        }
+    }
+
+    // Upsample chroma using zune-jpeg triangle ("fancy") filter matching
+    // `zune-jpeg` v0.5.15 scalar upsampler (`(3*a + b + 2) >> 2`), then BT.601 convert.
+    let upsampled_planes: Vec<Vec<i32>> = []
+    if num_comp > 1u64 {
+        let uci: u64 = 0u64
+        while uci < num_comp {
+            let hs = comps[uci].h_samp
+            let vs = comps[uci].v_samp
+            let src_stride = comps[uci].bw * 8u64
+            let src_h = comps[uci].bh * 8u64
+            if hs == max_h && vs == max_v {
+                upsampled_planes.push(planes[uci].clone())
+            } else if hs * 2u64 == max_h && vs == max_v && src_stride > 2u64 {
+                // Horizontal 2x fancy upsampling (e.g. 4:2:2)
+                let dst_w = src_stride * 2u64
+                let dst: Vec<i32> = Vec.with_capacity(dst_w * src_h)
+                let row: u64 = 0u64
+                while row < src_h {
+                    let rb = row * src_stride
+                    dst.push(planes[uci][rb])
+                    dst.push((planes[uci][rb] * 3i32 + planes[uci][rb + 1u64] + 2i32) >> 2i32)
+                    let sx: u64 = 1u64
+                    while sx + 1u64 < src_stride {
+                        let s = 3i32 * planes[uci][rb + sx] + 2i32
+                        dst.push((s + planes[uci][rb + sx - 1u64]) >> 2i32)
+                        dst.push((s + planes[uci][rb + sx + 1u64]) >> 2i32)
+                        sx += 1u64
+                    }
+                    dst.push((3i32 * planes[uci][rb + src_stride - 1u64] + planes[uci][rb + src_stride - 2u64] + 2i32) >> 2i32)
+                    dst.push(planes[uci][rb + src_stride - 1u64])
+                    row += 1u64
+                }
+                upsampled_planes.push(dst)
+            } else if hs == max_h && vs * 2u64 == max_v && src_h > 0u64 {
+                // Vertical 2x fancy upsampling (e.g. 4:4:0)
+                let dst_h = src_h * 2u64
+                let dst: Vec<i32> = Vec.with_capacity(src_stride * dst_h)
+                let row: u64 = 0u64
+                while row < src_h {
+                    let near = if row > 0u64 { row - 1u64 } else { 0u64 }
+                    let far = if row + 1u64 < src_h { row + 1u64 } else { src_h - 1u64 }
+                    let rb = row * src_stride
+                    let nb = near * src_stride
+                    let x: u64 = 0u64
+                    while x < src_stride {
+                        dst.push((3i32 * planes[uci][rb + x] + planes[uci][nb + x] + 2i32) >> 2i32)
+                        x += 1u64
+                    }
+                    let fb = far * src_stride
+                    let x2: u64 = 0u64
+                    while x2 < src_stride {
+                        dst.push((3i32 * planes[uci][rb + x2] + planes[uci][fb + x2] + 2i32) >> 2i32)
+                        x2 += 1u64
+                    }
+                    row += 1u64
+                }
+                upsampled_planes.push(dst)
+            } else if hs * 2u64 == max_h && vs * 2u64 == max_v && src_stride > 2u64 && src_h > 0u64 {
+                // Horizontal + Vertical 2x2 fancy upsampling (4:2:0)
+                let dst_w = src_stride * 2u64
+                let dst_h = src_h * 2u64
+                let dst: Vec<i32> = Vec.with_capacity(dst_w * dst_h)
+                let row_tmp: Vec<i32> = Vec.with_capacity(src_stride)
+                let ri: u64 = 0u64
+                while ri < src_stride { row_tmp.push(0i32); ri += 1u64 }
+                let row: u64 = 0u64
+                while row < src_h {
+                    let near = if row > 0u64 { row - 1u64 } else { 0u64 }
+                    let far = if row + 1u64 < src_h { row + 1u64 } else { src_h - 1u64 }
+                    let rb = row * src_stride
+                    let half: u64 = 0u64
+                    while half < 2u64 {
+                        let ob = (if half == 0u64 { near } else { far }) * src_stride
+                        let x: u64 = 0u64
+                        while x < src_stride {
+                            row_tmp[x] = (3i32 * planes[uci][rb + x] + planes[uci][ob + x] + 2i32) >> 2i32
+                            x += 1u64
+                        }
+                        dst.push(row_tmp[0u64])
+                        dst.push((row_tmp[0u64] * 3i32 + row_tmp[1u64] + 2i32) >> 2i32)
+                        let sx: u64 = 1u64
+                        while sx + 1u64 < src_stride {
+                            let s = 3i32 * row_tmp[sx] + 2i32
+                            dst.push((s + row_tmp[sx - 1u64]) >> 2i32)
+                            dst.push((s + row_tmp[sx + 1u64]) >> 2i32)
+                            sx += 1u64
+                        }
+                        dst.push((3i32 * row_tmp[src_stride - 1u64] + row_tmp[src_stride - 2u64] + 2i32) >> 2i32)
+                        dst.push(row_tmp[src_stride - 1u64])
+                        half += 1u64
+                    }
+                    row += 1u64
+                }
+                upsampled_planes.push(dst)
+            } else {
+                // Generic nearest fallback
+                let full_w = mcu_cols * max_h * 8u64
+                let full_h = mcu_rows * max_v * 8u64
+                let dst: Vec<i32> = Vec.with_capacity(full_w * full_h)
+                let fy: u64 = 0u64
+                while fy < full_h {
+                    let sy = (fy * vs) / max_v
+                    let fx: u64 = 0u64
+                    while fx < full_w {
+                        let sx = (fx * hs) / max_h
+                        dst.push(planes[uci][sy * src_stride + sx])
+                        fx += 1u64
+                    }
+                    fy += 1u64
+                }
+                upsampled_planes.push(dst)
+            }
+            uci += 1u64
+        }
+    }
+    let full_stride = mcu_cols * max_h * 8u64
+    let rgba: Vec<u8> = Vec.with_capacity(width * height * 4u64)
+    let y: u64 = 0u64
+    while y < height {
+        let x: u64 = 0u64
+        while x < width {
+            if num_comp == 1u64 {
+                let stride = comps[0u64].bw * 8u64
+                let l = rjpg_clamp255(planes[0u64][y * stride + x]).to_u8()
+                rgba.push(l)
+                rgba.push(l)
+                rgba.push(l)
+                rgba.push(255u8)
+            } else if num_comp == 3u64 {
+                let off = y * full_stride + x
+                let y0 = upsampled_planes[0u64][off]
+                let cb = upsampled_planes[1u64][off]
+                let cr = upsampled_planes[2u64][off]
+                if adobe_transform == 0i32 {
+                    rgba.push(rjpg_clamp255(y0).to_u8())
+                    rgba.push(rjpg_clamp255(cb).to_u8())
+                    rgba.push(rjpg_clamp255(cr).to_u8())
+                    rgba.push(255u8)
+                } else {
+                    // Exact zune-jpeg BT.601 14-bit fixed point conversion
+                    let crd = cr - 128i32
+                    let cbd = cb - 128i32
+                    let yq = y0 * 16384i32 + 8191i32
+                    let r = rjpg_clamp255((yq + crd * 22970i32) >> 14i32).to_u8()
+                    let g = rjpg_clamp255((yq + crd * -11700i32 + cbd * -5638i32) >> 14i32).to_u8()
+                    let b = rjpg_clamp255((yq + cbd * 29032i32) >> 14i32).to_u8()
+                    rgba.push(r)
+                    rgba.push(g)
+                    rgba.push(b)
+                    rgba.push(255u8)
+                }
+            } else {
+                // 4-component CMYK / YCCK
+                let off = y * full_stride + x
+                let c0 = upsampled_planes[0u64][off]
+                let c1 = upsampled_planes[1u64][off]
+                let c2 = upsampled_planes[2u64][off]
+                let c3 = upsampled_planes[3u64][off]
+                let c = c0
+                let m = c1
+                let yv = c2
+                if adobe_transform == 2i32 {
+                    let crd = c2 - 128i32
+                    let cbd = c1 - 128i32
+                    let yq = c0 * 16384i32 + 8191i32
+                    c = 255i32 - rjpg_clamp255((yq + crd * 22970i32) >> 14i32)
+                    m = 255i32 - rjpg_clamp255((yq + crd * -11700i32 + cbd * -5638i32) >> 14i32)
+                    yv = 255i32 - rjpg_clamp255((yq + cbd * 29032i32) >> 14i32)
+                }
+                let r = rjpg_clamp255((c * c3) / 255i32).to_u8()
+                let g = rjpg_clamp255((m * c3) / 255i32).to_u8()
+                let b = rjpg_clamp255((yv * c3) / 255i32).to_u8()
+                rgba.push(r)
+                rgba.push(g)
+                rgba.push(b)
+                rgba.push(255u8)
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let img = RImage { width: width.to_u32(), height: height.to_u32(), rgba }
+    .Some(rimg_apply_exif_orient(move img, orient))
+}
