@@ -683,7 +683,7 @@ priv fn eval_func_in_realize(
     let scopes = library.Scopes.new_with_math(.Some(std_scope), .Some(math_scope))
     let ctx = library.Context {
         location: loc
-        styles: .Some(styles.to_map())
+        styles: .Some(context_styles_map(styles))
     }
     let vm = eval.Vm.new(world, scopes, ctx, library.Sink.new(), [], 0)
     let res = eval.call_func(mut vm, move func, move args, span)
@@ -691,6 +691,151 @@ priv fn eval_func_in_realize(
         s.warnings.push(move w)
     }
     res
+}
+
+priv fn is_context_prop(item: library.Style, elem: library.ElemId, field: str) -> bool {
+    match item {
+        .Property { elem: e, field: f, .. } => e == elem && f == field
+        _ => false
+    }
+}
+
+priv fn context_styles_map(styles: StyleChain) -> library.Styles {
+    let base = styles.to_map()
+    let items: Vec<library.Style> = []
+    let sp = syntax.Span.detached()
+    let elems: Vec<library.ElemId> = [
+        .ParElem, .StrongElem, .SuperElem, .SubElem, .EquationElem, .HeadingElem,
+        .FootnoteElem, .OutlineElem, .QuoteElem, .PlaceElem, .ImageElem,
+        .HighlightElem, .TextUnderlineElem, .TextOverlineElem, .StrikeElem,
+        .ListElem, .EnumElem, .TermsElem, .RawElem, .BibliographyElem, .CiteElem,
+        .RefElem, .TitleElem, .FigureElem, .FigureCaption, .RepeatElem,
+        .TableElem, .GridElem, .BlockElem, .BoxElem, .SmallcapsElem, .RootElem,
+        .FootnoteEntry, .ArtifactElem
+    ]
+    for elem in elems {
+        for fd in library.elem_fields(elem) {
+            if fd.internal || fd.external || fd.ghost || fd.synthesized || fd.required {
+                continue
+            }
+            match default_field_value(elem, fd.name) {
+                .Some(v) => items.push(.Property { elem, field: fd.name.clone(), value: v, span: sp }),
+                .None => {}
+            }
+        }
+    }
+    for item in base.items {
+        items.push(item.clone())
+    }
+    // Fold/normalize `text.costs`, `text.variations`, and `text.font` so that
+    // context queries observe upstream element accessor semantics.
+    let costs_seen = false
+    let costs = library.Dict.new()
+    let vars_seen = false
+    let vars = library.Dict.new()
+    let font_seen = false
+    let font_val: library.Value = .None
+    for item in base.items {
+        match item {
+            .Property { elem: .TextElem, field: "costs", value: .Dict(d), .. } => {
+                costs_seen = true
+                for pair in d.entries {
+                    costs.insert(pair.0.clone(), pair.1.clone())
+                }
+            }
+            .Property { elem: .TextElem, field: "variations", value: .Dict(d), .. } => {
+                vars_seen = true
+                for pair in d.entries {
+                    vars.insert(pair.0.clone(), pair.1.clone())
+                }
+            }
+            .Property { elem: .TextElem, field: "font", value: v, .. } => {
+                font_seen = true
+                font_val = normalize_font_value(v.clone())
+            }
+            _ => {}
+        }
+    }
+    if costs_seen {
+        let one = library.Value.Ratio(library.Ratio.new(1.0))
+        if !costs.contains("hyphenation") { costs.insert("hyphenation", one.clone()) }
+        if !costs.contains("runt") { costs.insert("runt", one.clone()) }
+        if !costs.contains("widow") { costs.insert("widow", one.clone()) }
+        if !costs.contains("orphan") { costs.insert("orphan", one.clone()) }
+        items.push(.Property { elem: .TextElem, field: "costs", value: .Dict(costs), span: sp })
+    }
+    if vars_seen {
+        items.push(.Property { elem: .TextElem, field: "variations", value: .Dict(vars), span: sp })
+    }
+    if font_seen {
+        items.push(.Property { elem: .TextElem, field: "font", value: font_val, span: sp })
+    }
+    // Fold `par.first-line-indent` across the chain.
+    let fli_seen = false
+    let fli_amount: library.Value = .Length(library.Length.zero())
+    let fli_all: library.Value = .Bool(false)
+    for item in base.items {
+        match item {
+            .Property { elem: .ParElem, field: "first-line-indent", value, .. } => {
+                fli_seen = true
+                match value {
+                    .Length(l) => fli_amount = .Length(l),
+                    .Dict(d) => {
+                        match d.get("amount") {
+                            .Some(v) => fli_amount = v,
+                            .None => {}
+                        }
+                        match d.get("all") {
+                            .Some(v) => fli_all = v,
+                            .None => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    if fli_seen {
+        let d = library.Dict.new()
+        d.insert("amount", fli_amount)
+        d.insert("all", fli_all)
+        items.push(.Property { elem: .ParElem, field: "first-line-indent", value: .Dict(d), span: sp })
+    }
+    // Fold `rect.stroke` properties across the chain (paint + thickness).
+    let stroke_count: u64 = 0
+    for item in base.items {
+        match item {
+            .Property { elem: .RectElem, field: "stroke", .. } => stroke_count += 1
+            _ => {}
+        }
+    }
+    if stroke_count >= 2 {
+        let stroke = library.Stroke.empty()
+        for item in base.items {
+            match item {
+                .Property { elem: .RectElem, field: "stroke", value, .. } => {
+                    match value {
+                        .Color(c) => stroke.paint = .Some(.Color(c)),
+                        .Length(l) => stroke.thickness = .Some(l),
+                        .Dyn(.Stroke(sb)) => {
+                            let st = sb.get()
+                            if st.paint is .Some(p) { stroke.paint = .Some(p) }
+                            if st.thickness is .Some(t) { stroke.thickness = .Some(t) }
+                            if st.cap is .Some(c) { stroke.cap = .Some(c) }
+                            if st.join is .Some(j) { stroke.join = .Some(j) }
+                            if st.dash is .Some(d) { stroke.dash = .Some(d) }
+                            if st.miter_limit is .Some(m) { stroke.miter_limit = .Some(m) }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        items.push(.Property { elem: .RectElem, field: "stroke", value: .Dyn(.Stroke(Box.new(stroke))), span: sp })
+    }
+    library.Styles { items }
 }
 
 priv fn apply_context_elem(
@@ -701,6 +846,15 @@ priv fn apply_context_elem(
     let func = match content.field("func") {
         .Some(.Func(f)) => f
         _ => return .Ok(library.Content.empty())
+    }
+    match func.clone() {
+        .Closure(cb) => {
+            if cb.view().node.kind() == .Closure {
+                let val = library.Value.Func(.Closure(cb))
+                return .Ok(val.display().spanned(content.span))
+            }
+        }
+        _ => {}
     }
     let args = library.Args { span: content.span, items: [] }
     let val = eval_func_in_realize(mut s, move func, move args, content.location, chained, content.span)?
@@ -861,6 +1015,9 @@ priv fn prepare(
         validate_grid(out.clone(), full.clone())?
     }
     out = materialize_content(move out, full)
+    if out.elem == .HeadingElem {
+        push_heading_numbering_warning(mut s, out.clone())
+    }
 
     let start_tag: Option<library.Content> = .None
     let end_tag: Option<library.Content> = .None
@@ -874,6 +1031,59 @@ priv fn prepare(
 
     out = mark_prepared(move out)
     .Ok((out, out_map, start_tag, end_tag))
+}
+
+priv fn push_heading_numbering_warning(mut s: State, content: library.Content) {
+    match content.field("numbering") {
+        .Some(.Str(pat)) => {
+            let first: u8 = 0u8
+            let found = false
+            for cp in pat.chars() {
+                let c: u32 = cp
+                if c >= 'a' && c <= 'z' {
+                    first = c.to_u8()
+                    found = true
+                    break
+                } else if c >= 'A' && c <= 'Z' {
+                    first = c.to_u8()
+                    found = true
+                    break
+                } else if c >= '1' && c <= '9' {
+                    found = true
+                    break
+                }
+            }
+            if found && (first == 'a' || first == 'A') {
+                let name = if first == 'A' { "Latin" } else { "latin" }
+                let d = library.warn_at(content.span, "the numeral system `$name` cannot represent zero")
+                    .with_hint("this will become a hard error in the future")
+                s.warnings.push(d)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn is_page_call_content(content: library.Content) -> bool {
+    if content.elem != .SequenceElem {
+        return false
+    }
+    match content.to_sequence_children() {
+        .Some(items) => {
+            if items.len() < 4 {
+                return false
+            }
+            match items[0] {
+                .Content(c) if c.elem == .PagebreakElem => {}
+                _ => return false
+            }
+            match items[1] {
+                .Content(c) if c.elem == .FlushElem => true
+                _ => false
+            }
+        }
+        .None => false
+    }
 }
 
 priv fn styles_has_prop(styles: library.Styles, elem: library.ElemId, field: str) -> bool {
@@ -968,7 +1178,8 @@ priv fn visit_styled(mut s: State, content: library.Content, local: library.Styl
                     s.outside = true
                 }
             } else {
-                return .Err(library.SourceError.single(library.err_at(sp, "page configuration is not allowed inside of containers")))
+                let err_sp = if is_page_call_content(content) { syntax.Span.detached() } else { sp }
+                return .Err(library.SourceError.single(library.err_at(err_sp, "page configuration is not allowed inside of containers")))
             }
         } else if is_format_elem(elem) {
             if s.kind.is_document() {
@@ -1537,8 +1748,51 @@ priv fn has_regex_recipe(styles: StyleChain) -> bool {
     false
 }
 
+priv fn regex_inline_case_insensitive(pat: str) -> Option<str> {
+    if !pat.starts_with("(?i)") { return .None }
+    let rest: view str = pat[4..pat.len()]
+    let b = std.text.Builder.new()
+    let in_class = false
+    let escaped = false
+    for cp in rest.chars() {
+        let c: u32 = cp
+        if escaped {
+            b.push_scalar(c)
+            escaped = false
+            continue
+        }
+        if c == '\\' {
+            b.push_scalar(c)
+            escaped = true
+            continue
+        }
+        if c == '[' {
+            in_class = true
+            b.push_scalar(c)
+            continue
+        }
+        if c == ']' {
+            in_class = false
+            b.push_scalar(c)
+            continue
+        }
+        if !in_class && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+            let lo = if c >= 'A' && c <= 'Z' { c + 32u32 } else { c }
+            let up = if c >= 'a' && c <= 'z' { c - 32u32 } else { c }
+            b.push_byte('[')
+            b.push_scalar(lo)
+            b.push_scalar(up)
+            b.push_byte(']')
+            continue
+        }
+        b.push_scalar(c)
+    }
+    .Some(b.finish())
+}
+
 priv fn regex_find_first(pattern: str, text: str) -> Option<(u64, u64)> {
-    let rx_val = library.Value.Dyn(.Regex(library.RegexVal { pattern: pattern.clone() }))
+    let eff = regex_inline_case_insensitive(pattern.clone()) ?? pattern.clone()
+    let rx_val = library.Value.Dyn(.Regex(library.RegexVal { pattern: eff }))
     let args = library.Args {
         span: syntax.Span.detached()
         items: [library.Arg { span: syntax.Span.detached(), name: .None, value: rx_val }]
