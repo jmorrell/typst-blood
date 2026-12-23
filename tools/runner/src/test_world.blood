@@ -1,0 +1,659 @@
+namespace runner
+
+/// Root of the upstream suite files, relative to the repository root.
+pub const SUITE_ROOT: str = ".upstream/typst/tests/suite"
+/// Root of the upstream test files (suite, packages, ...).
+pub const TEST_ROOT: str = ".upstream/typst/tests"
+/// Directory containing the unpacked test packages.
+priv const PACKAGES_ROOT: str = ".upstream/typst/tests/packages"
+/// Directory containing the Typst source checkout.
+priv const TYPST_ROOT: str = ".upstream/typst"
+/// Directory containing the dev assets (`/assets/...` resolves into here).
+priv const ASSETS_ROOT: str = ".upstream/typst-dev-assets/files"
+/// Maximum recursion depth for preloading referenced sources.
+priv const PRELOAD_MAX_DEPTH: u64 = 4
+
+priv const PRELUDE_SOURCE: str = r#"#let test(lhs, rhs) = {
+  if lhs != rhs {
+    assert(false, message: "Assertion failed: " + repr(lhs) + " != " + repr(rhs))
+  }
+}
+#let test-repr(lhs, rhs) = {
+  if repr(lhs) != repr(rhs) {
+    assert(false, message: "Assertion failed: " + repr(lhs) + " != " + repr(rhs))
+  }
+}
+#let print(..args) = none
+#let lines(count, numbering: "A") = range(1, count + 1).map(n => std.numbering(numbering, n)).join("\n")
+#let bounds(content) = block(content)
+"#
+
+/// Parse the `features(...)` test attribute into feature names.
+pub fn parse_features(attrs: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let words = std.text.split_whitespace(attrs)
+    for word in words {
+        if word.starts_with("features(") && word.ends_with(")") {
+            let v: view str = word[9..word.len() - 1]
+            let inner = v.to_owned()
+            for part in std.text.split(inner, ",") {
+                let p = std.text.trim(part)
+                if p == "html" || p == "bundle" || p == "a11y-extras" {
+                    out.push(p)
+                }
+            }
+            return out
+        }
+    }
+    out
+}
+
+/// Build the TestWorld prelude scope (mirrors `oracle/src/world.rs`'s
+/// `library()` additions: `check`, `conifer`, `forest`, `test`, `test-repr`,
+/// `print`, `lines`, and `bounds`).
+pub fn build_test_prelude() -> library.Scope {
+    let scope = library.Scope.new()
+
+    // `check` module.
+    let check = library.Scope.new()
+    check.define_binding(
+        "deprecated",
+        library.Binding.deprecated(
+            .None,
+            syntax.Span.detached(),
+            "this value is useless",
+        ),
+    )
+    check.define("gated", .None)
+    check.define("red", .Color(library.Color.red()))
+    scope.define(
+        "check",
+        .Module(Box.new(library.Module.new(.Some("check"), check))),
+    )
+
+    // Test colors.
+    scope.define(
+        "conifer",
+        .Color(library.Color.from_u8(0x9f, 0xeb, 0x52, 0xff)),
+    )
+    scope.define(
+        "forest",
+        .Color(library.Color.from_u8(0x43, 0xa1, 0x27, 0xff)),
+    )
+
+    // Functions defined in Typst so that they can be native-free closures.
+    let w = eval.EvalWorld.from_main_at("/prelude.typ", PRELUDE_SOURCE.clone())
+    let src = match w.get_source(w.main_id) {
+        .Some(s) => s
+        .None => syntax.Source.detached(PRELUDE_SOURCE.clone())
+    }
+    match eval.eval_source(mut w, src) {
+        .Ok((module, _)) => {
+            for pair in module.scope.entries {
+                scope.define_binding(pair.0.clone(), pair.1.clone())
+            }
+        }
+        .Err(_) => {}
+    }
+    scope
+}
+
+/// Create the main source for a test body (the client world assigns it the
+/// virtual path `/tests/suite/<rel_path>`).
+pub fn main_source(rel_path: str, body: str) -> syntax.Source {
+    let _ = rel_path
+    syntax.Source.new(syntax.FileId.main_default(), body.clone())
+}
+
+priv fn install_prelude(mut std_scope: library.Scope, prelude: library.Scope) {
+    for pair in prelude.entries {
+        std_scope.define_binding(pair.0.clone(), pair.1.clone())
+    }
+}
+
+/// Evaluate the main source of `world` with the TestWorld prelude installed
+/// in the base standard-library scope. Returns the result together with any
+/// warnings collected during evaluation.
+pub fn eval_test_source(
+    mut world: eval.EvalWorld,
+    source: syntax.Source,
+    prelude: library.Scope,
+) -> (Result<library.Module, library.SourceError>, Vec<library.SourceDiagnostic>) {
+    let id = source.id
+    let root = source.root
+    let sink = library.Sink.new()
+
+    let (errors, warnings) = root.errors_and_warnings()
+    for w in move warnings {
+        sink.warn(library.from_syntax_diag(move w))
+    }
+    if !errors.is_empty() {
+        let diags: Vec<library.SourceDiagnostic> = Vec.with_capacity(errors.len())
+        for e in move errors {
+            diags.push(library.from_syntax_diag(move e))
+        }
+        let ws = std.mem.replace(mut sink.warnings, [])
+        return (.Err(library.SourceError { diags }), ws)
+    }
+
+    let std_scope = library.std_library_scope_with_inputs(world.inputs.clone())
+    install_prelude(mut std_scope, prelude)
+    let math_scope = library.math_library_scope()
+    let scopes = library.Scopes.new_with_math(.Some(std_scope), .Some(math_scope))
+    let route: Vec<u16> = [id.into_raw()]
+    let vm = eval.Vm.new(world.clone(), scopes, library.Context.empty(), sink, route, 0)
+
+    match eval.eval_markup(mut vm, root) {
+        .Err(e) => {
+            let ws = std.mem.replace(mut vm.sink.warnings, [])
+            (.Err(e), ws)
+        }
+        .Ok(output) => {
+            if vm.flow is .Some(ev) {
+                let ws = std.mem.replace(mut vm.sink.warnings, [])
+                return (.Err(eval.single_diag_err(ev.forbidden())), ws)
+            }
+            let mod_name: Option<str> = match vm.world.id_to_path.lookup(id.into_raw()) {
+                .Some(p) => eval.path_module_name(p)
+                .None => .None
+            }
+            let top = std.mem.replace(mut vm.scopes.top, library.Scope.new())
+            let module = library.Module.new(mod_name, top)
+                .with_content(move output)
+                .with_file_id(id)
+            let ws = std.mem.replace(mut vm.sink.warnings, [])
+            (.Ok(module), ws)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// World construction and file preloading.
+// ---------------------------------------------------------------------------
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.exists(path)) {
+        .Ok(b) => b
+        .Err(_) => false
+    }
+}
+
+priv fn fs_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let s = std.sys.Fs.read_text(path)?
+        .Some(s)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn fs_read_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    match (try std.sys.Fs.read(path)) {
+        .Ok(b) => .Some(b)
+        .Err(_) => .None
+    }
+}
+
+priv fn find_slash_from(s: str, from: u64) -> Option<u64> {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == '/' {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn find_colon_from(s: str, from: u64) -> Option<u64> {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == ':' {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Parse `@test/<name>:<version>[/subpath]` into canonical prefix and internal
+/// path (starting with `/` or empty).
+priv fn parse_package_ref(ref: str) -> Option<(str, str)> {
+    if !ref.starts_with("@test/") {
+        return .None
+    }
+    let s1 = match find_slash_from(ref, 1u64) {
+        .Some(i) => i
+        .None => return .None
+    }
+    let slash2 = find_slash_from(ref, s1 + 1u64)
+    let prefix: str = match slash2 {
+        .Some(s2) => {
+            let v: view str = ref[0..s2]
+            v.to_owned()
+        }
+        .None => ref.clone()
+    }
+    let internal: str = match slash2 {
+        .Some(s2) => {
+            let v: view str = ref[s2..ref.len()]
+            v.to_owned()
+        }
+        .None => ""
+    }
+    let colon = match find_colon_from(prefix, s1 + 1u64) {
+        .Some(c) => c
+        .None => return .None
+    }
+    let name_start = s1 + 1u64
+    if colon <= name_start || colon + 1u64 >= prefix.len() {
+        return .None
+    }
+    let name_v: view str = prefix[name_start..colon]
+    let ver_v: view str = prefix[colon + 1u64..prefix.len()]
+    if name_v.is_empty() || ver_v.is_empty() {
+        return .None
+    }
+    let first = ver_v.byte(0)
+    if first < '0' || first > '9' {
+        return .None
+    }
+    .Some((prefix, internal))
+}
+
+priv fn package_dir_for_prefix(prefix: str) -> Option<str> {
+    if !prefix.starts_with("@test/") {
+        return .None
+    }
+    let s1 = match find_slash_from(prefix, 1u64) {
+        .Some(i) => i
+        .None => return .None
+    }
+    let colon = match find_colon_from(prefix, s1 + 1u64) {
+        .Some(c) => c
+        .None => return .None
+    }
+    let name_v: view str = prefix[s1 + 1u64..colon]
+    let ver_v: view str = prefix[colon + 1u64..prefix.len()]
+    if name_v.is_empty() || ver_v.is_empty() {
+        return .None
+    }
+    let dir_name = "$name_v-$ver_v"
+    .Some(std.path.join(PACKAGES_ROOT, dir_name))
+}
+
+/// If `key` is a package key (`@ns/name:ver/internal`), split it into prefix
+/// and internal path (starting with `/`).
+priv fn split_package_key(key: str) -> Option<(str, str)> {
+    if !key.starts_with("@") {
+        return .None
+    }
+    let s1 = match find_slash_from(key, 1u64) {
+        .Some(i) => i
+        .None => return .None
+    }
+    let s2 = match find_slash_from(key, s1 + 1u64) {
+        .Some(i) => i
+        .None => return .None
+    }
+    let prefix_v: view str = key[0..s2]
+    let internal_v: view str = key[s2..key.len()]
+    .Some((prefix_v.to_owned(), internal_v.to_owned()))
+}
+
+priv fn has_known_extension(s: str) -> bool {
+    s.ends_with(".typ")
+        || s.ends_with(".json")
+        || s.ends_with(".toml")
+        || s.ends_with(".yaml")
+        || s.ends_with(".yml")
+        || s.ends_with(".csv")
+        || s.ends_with(".xml")
+        || s.ends_with(".cbor")
+        || s.ends_with(".txt")
+        || s.ends_with(".svg")
+        || s.ends_with(".png")
+        || s.ends_with(".jpg")
+        || s.ends_with(".jpeg")
+        || s.ends_with(".gif")
+        || s.ends_with(".webp")
+        || s.ends_with(".bib")
+        || s.ends_with(".pdf")
+        || s.ends_with(".html")
+        || s.ends_with(".wasm")
+}
+
+priv fn is_preload_candidate(s: str) -> bool {
+    if s.is_empty() || s.len() > 512 {
+        return false
+    }
+    if s.starts_with("http://") || s.starts_with("https://") || s.starts_with("data:") {
+        return false
+    }
+    for i in 0..s.len() {
+        if s.byte(i) < 0x20 {
+            return false
+        }
+    }
+    if s.starts_with("@") {
+        return s.starts_with("@test/")
+    }
+    if s.starts_with("/") || s.starts_with("./") || s.starts_with("../") {
+        return true
+    }
+    has_known_extension(s)
+}
+
+/// Scan double-quoted string literals in `text` and collect path-like ones.
+priv fn scan_string_paths(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        if text.byte(i) == '"' {
+            let start = i + 1u64
+            let j = start
+            let closed = false
+            while j < n {
+                let b = text.byte(j)
+                if b == '\\' {
+                    if j + 1u64 < n {
+                        j += 2u64
+                    } else {
+                        j += 1u64
+                    }
+                    continue
+                }
+                if b == '"' {
+                    closed = true
+                    break
+                }
+                j += 1u64
+            }
+            if closed {
+                let v: view str = text[start..j]
+                let s = v.to_owned()
+                if is_preload_candidate(s.clone()) {
+                    out.push(s)
+                }
+                i = j + 1u64
+            } else {
+                break
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn collect_dir_files(dir: str, prefix: str, mut out: Vec<(str, str)>) needs { std.sys.Fs } {
+    match (try std.sys.Fs.list(dir)) {
+        .Ok(entries) => {
+            for entry in entries {
+                let kind = entry.kind
+                let name: str = entry.name.clone()
+                let rel = if prefix.is_empty() {
+                    name.clone()
+                } else {
+                    "$prefix/$name"
+                }
+                let path = std.path.join(dir, name)
+                if kind is std.sys.FileKind.Dir {
+                    collect_dir_files(path, rel, mut out)
+                } else if kind is std.sys.FileKind.File {
+                    out.push((rel, path))
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+}
+
+/// Map a virtual project path (e.g. `/tests/suite/foo.typ` or `/assets/...`)
+/// to a real path on disk, if one exists.
+priv fn real_path_for_virtual(key: str) -> Option<str> needs { std.sys.Fs } {
+    if key.starts_with("/assets/") {
+        let suffix: str = {
+            let v: view str = key[8..key.len()]
+            v.to_owned()
+        }
+        let p1 = std.path.join(ASSETS_ROOT, suffix.clone())
+        if fs_exists(p1.clone()) {
+            return .Some(p1)
+        }
+        let key_tail: str = {
+            let v: view str = key[1..key.len()]
+            v.to_owned()
+        }
+        let p2 = std.path.join(TYPST_ROOT, key_tail)
+        if fs_exists(p2.clone()) {
+            return .Some(p2)
+        }
+        return .None
+    }
+    if key.starts_with("/tests/") {
+        let suffix: str = {
+            let v: view str = key[7..key.len()]
+            v.to_owned()
+        }
+        let p1 = std.path.join(TEST_ROOT, suffix)
+        if fs_exists(p1.clone()) {
+            return .Some(p1)
+        }
+        return .None
+    }
+    let rel: str = if key.starts_with("/") {
+        let v: view str = key[1..key.len()]
+        v.to_owned()
+    } else {
+        key.clone()
+    }
+    let p1 = std.path.join(TYPST_ROOT, rel.clone())
+    if fs_exists(p1.clone()) {
+        return .Some(p1)
+    }
+    let p2 = std.path.join(TEST_ROOT, rel)
+    if fs_exists(p2.clone()) {
+        return .Some(p2)
+    }
+    .None
+}
+
+priv fn load_file_into_world(
+    mut w: eval.EvalWorld,
+    key: str,
+    real: str,
+    depth: u64,
+) needs { std.sys.Fs } {
+    if depth > PRELOAD_MAX_DEPTH {
+        return
+    }
+    if key.ends_with(".typ") {
+        if w.path_to_id.contains(key) {
+            return
+        }
+        match fs_read_text(real) {
+            .Some(text) => {
+                let _ = w.add_source(key.clone(), text.clone())
+                preload_from_text(mut w, text, key, depth + 1u64)
+            }
+            .None => {}
+        }
+    } else {
+        if w.files.contains(key) || w.path_to_id.contains(key) {
+            return
+        }
+        match fs_read_bytes(real) {
+            .Some(bytes) => w.add_file(key, move bytes)
+            .None => {}
+        }
+    }
+}
+
+priv fn preload_package(
+    mut w: eval.EvalWorld,
+    pkg_dir: str,
+    prefix: str,
+    depth: u64,
+) needs { std.sys.Fs } {
+    if depth > PRELOAD_MAX_DEPTH || !fs_exists(pkg_dir.clone()) {
+        return
+    }
+    let files: Vec<(str, str)> = []
+    collect_dir_files(pkg_dir, "", mut files)
+    for entry in files {
+        let rel = entry.0
+        let real = entry.1
+        let key = "$prefix/$rel"
+        load_file_into_world(mut w, key, real, depth)
+    }
+}
+
+priv fn preload_ref(
+    mut w: eval.EvalWorld,
+    ref: str,
+    base_vpath: str,
+    depth: u64,
+) needs { std.sys.Fs } {
+    if depth > PRELOAD_MAX_DEPTH {
+        return
+    }
+    if ref.starts_with("@") {
+        match parse_package_ref(ref.clone()) {
+            .Some(parsed) => {
+                let prefix = parsed.0
+                match package_dir_for_prefix(prefix.clone()) {
+                    .Some(pkg_dir) => preload_package(mut w, pkg_dir, prefix, depth),
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        return
+    }
+    if ref.starts_with("/") {
+        let key = match syntax.VirtualPath.new(ref.clone()) {
+            .Ok(vp) => vp.get_with_slash()
+            .Err(_) => ref.clone()
+        }
+        match real_path_for_virtual(key.clone()) {
+            .Some(real) => load_file_into_world(mut w, key, real, depth),
+            .None => {}
+        }
+        return
+    }
+    // Relative path: resolve against the base file's directory.
+    if base_vpath.starts_with("@") {
+        match split_package_key(base_vpath.clone()) {
+            .Some(parts) => {
+                let prefix = parts.0
+                let internal = parts.1
+                let base_vp = match syntax.VirtualPath.new(internal) {
+                    .Ok(vp) => vp
+                    .Err(_) => return
+                }
+                let dir = base_vp.parent() ?? base_vp
+                let joined = match dir.join(ref) {
+                    .Ok(vp) => vp
+                    .Err(_) => return
+                }
+                let new_internal = joined.get_with_slash()
+                let new_key = "$prefix$new_internal"
+                match package_dir_for_prefix(prefix.clone()) {
+                    .Some(pkg_dir) => {
+                        let suffix: str = if new_internal.starts_with("/") {
+                            let v: view str = new_internal[1..new_internal.len()]
+                            v.to_owned()
+                        } else {
+                            new_internal.clone()
+                        }
+                        let real = std.path.join(pkg_dir, suffix)
+                        load_file_into_world(mut w, new_key, real, depth)
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        return
+    }
+    let base_vp = match syntax.VirtualPath.new(base_vpath) {
+        .Ok(vp) => vp
+        .Err(_) => return
+    }
+    let dir = base_vp.parent() ?? base_vp
+    let joined = match dir.join(ref) {
+        .Ok(vp) => vp
+        .Err(_) => return
+    }
+    let key = joined.get_with_slash()
+    match real_path_for_virtual(key.clone()) {
+        .Some(real) => load_file_into_world(mut w, key, real, depth),
+        .None => {}
+    }
+}
+
+priv fn preload_from_text(
+    mut w: eval.EvalWorld,
+    body: str,
+    base_vpath: str,
+    depth: u64,
+) needs { std.sys.Fs } {
+    if depth > PRELOAD_MAX_DEPTH {
+        return
+    }
+    let refs = scan_string_paths(body)
+    for ref in refs {
+        preload_ref(mut w, ref, base_vpath, depth)
+    }
+}
+
+/// Build the TestWorld `EvalWorld` for one test case, with features parsed
+/// and referenced files/packages preloaded.
+pub fn build_test_world(rel_path: str, tc: TestCase) -> eval.EvalWorld needs { std.sys.Fs } {
+    let vpath = "/tests/suite/$rel_path"
+    let w = eval.EvalWorld.from_main_at(vpath.clone(), tc.body.clone())
+    w.features = parse_features(tc.attrs)
+    preload_from_text(mut w, tc.body, vpath, 0u64)
+    w
+}
+
+test "test_world prelude installs globals and evaluates" {
+    let prelude = build_test_prelude()
+    assert prelude.contains("test")
+    assert prelude.contains("test-repr")
+    assert prelude.contains("print")
+    assert prelude.contains("lines")
+    assert prelude.contains("bounds")
+    assert prelude.contains("check")
+    assert prelude.contains("conifer")
+    assert prelude.contains("forest")
+    let w = eval.EvalWorld.from_main_at("/tests/suite/smoke.typ", "#test(1, 1) #test-repr(\"a\", \"a\")")
+    let src = match w.get_source(w.main_id) {
+        .Some(s) => s
+        .None => syntax.Source.detached("")
+    }
+    let (res, _) = eval_test_source(mut w, src, prelude)
+    assert res is .Ok(_)
+}
+
+test "test_world parse_features" {
+    let f = parse_features("eval features(html) extra")
+    assert f.len() == 1
+    assert f[0] == "html"
+    let empty = parse_features("eval features()")
+    assert empty.is_empty()
+    let multi = parse_features("features(html,bundle,unknown)")
+    assert multi.len() == 2
+    assert multi[0] == "html"
+    assert multi[1] == "bundle"
+}
+
+test "test_world scan_string_paths filters candidates" {
+    let paths = scan_string_paths("import \"module.typ\": x; json(\"/assets/data/a.json\"); #\"hello\"")
+    assert paths.len() == 2
+    assert paths[0] == "module.typ"
+    assert paths[1] == "/assets/data/a.json"
+}
