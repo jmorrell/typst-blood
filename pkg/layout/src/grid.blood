@@ -4675,9 +4675,18 @@ priv fn grd_pager_finish_region(mut p: GrdPager, last: bool) -> Result<(), libra
                         let reg_idx = reg_first + k
                         if reg_idx >= p.regions.len() { continue }
                         let top_extra = if k == 0u64 { span.dy } else { p.regions[reg_idx].repeated_height }
-                        let avail = if k < span.heights.len() { span.heights[k] } else { library.Abs.zero() }
-                        if avail.to_pt() <= 0.001 { continue }
-                        let preview = grd_build_fragment_frame(cur, m.clone(), avail)
+                        let mut_avail = if k < span.heights.len() { span.heights[k] } else { library.Abs.zero() }
+                        if mut_avail.to_pt() <= 0.001 { continue }
+                        let mut_preview = grd_build_fragment_frame(cur.clone(), m.clone(), mut_avail)
+                        if k + 1u64 == nheights && !grd_cursor_done(mut_preview.1.clone()) {
+                            let cap = p.region_h.sub(top_extra).sub(p.footer_height)
+                            if cap.to_pt() > mut_avail.to_pt() {
+                                mut_avail = cap
+                                mut_preview = grd_build_fragment_frame(cur.clone(), m.clone(), mut_avail)
+                            }
+                        }
+                        let avail = mut_avail
+                        let preview = mut_preview
                         let all_done = grd_cursor_done(preview.1)
                         let need = preview.2.add(m.inset.vertical())
                         let slice_h = avail
@@ -5360,6 +5369,45 @@ priv fn grd_row_in_unbreakable(d: GrdData, yu: u64) -> bool {
     false
 }
 
+priv fn grd_content_has_pct_height(c: library.Content, depth: u64) -> bool {
+    if depth > 32u64 { return false }
+    if c.elem == .BlockElem {
+        match c.field("height") {
+            .Some(.Relative(r)) => if library.Rel.is_one(r) { return true }
+            _ => {}
+        }
+    }
+    for pair in c.fields.clone() {
+        match pair.1 {
+            .Content(ch) => if grd_content_has_pct_height(ch, depth + 1u64) { return true }
+            .Array(items) => {
+                for it in items {
+                    match it {
+                        .Content(ch) => if grd_content_has_pct_height(ch, depth + 1u64) { return true }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn grd_row_covered_by_unbreakable_cell(d: GrdData, yu: u64) -> bool {
+    for cell in d.cells.clone() {
+        if grd_cell_breakable(d.clone(), cell.clone()) {
+            continue
+        }
+        let puy = if d.has_gutter { 2u64 * cell.row } else { cell.row }
+        let er = if d.has_gutter { 2u64 * cell.rowspan - 1u64 } else { cell.rowspan }
+        if yu >= puy && yu < puy + er {
+            return true
+        }
+    }
+    false
+}
+
 priv fn grd_val_abs(v: library.Value, whole: library.Abs, fs: library.Abs, infinite: bool) -> Option<library.Abs> {
     match v {
         .Length(l) => Option.Some(l.at(fs))
@@ -5401,7 +5449,11 @@ priv fn grd_layout_grid(
     // ------------------------------------------------------------------
     // Resolve column sizes (unified content + gutter tracks).
     // ------------------------------------------------------------------
-    let unbounded = width.to_pt() <= 0.0 || width.to_pt() >= 1.0e8
+    let page_width_auto = match sv(styles.clone(), .PageElem, "width") {
+        .Some(.Auto) => true
+        _ => false
+    }
+    let unbounded = page_width_auto || width.to_pt() <= 0.0 || width.to_pt() >= 1.0e8
     let rcols: Vec<library.Abs> = []
     for _ in 0..ncu { rcols.push(library.Abs.zero()) }
     let rel = library.Abs.zero()
@@ -5614,6 +5666,8 @@ priv fn grd_layout_grid(
         let puy_m = if d.has_gutter { 2u64 * cell.row } else { cell.row }
         let measure_h = if grd_row_in_unbreakable(d.clone(), puy_m) {
             library.Abs.zero()
+        } else if grd_row_covered_by_unbreakable_cell(d.clone(), puy_m) && grd_content_has_pct_height(body.clone(), 0u64) {
+            library.Abs.zero()
         } else if height.to_pt() < 1.0e8 {
             let hh0 = height.sub(inset.vertical())
             if hh0.to_pt() < 0.0 { library.Abs.zero() } else { hh0 }
@@ -5675,10 +5729,16 @@ priv fn grd_layout_grid(
             let m = metas[ci].clone()
             let mut_req = m.height_natural
             if er > 1u64 {
+                let cell_breakable_h = grd_cell_breakable(d.clone(), cell.clone())
+                if cell_breakable_h && grd_row_covered_by_unbreakable_cell(d.clone(), yu)
+                    && grd_content_has_pct_height(m.body.clone(), 0u64) {
+                    mut_req = library.Abs.zero()
+                    if mut_req.to_pt() > needed.to_pt() { needed = mut_req }
+                    continue
+                }
                 let covered = library.Abs.zero()
                 for rr in puy..yu { covered = covered.add(row_heights[rr]) }
                 let upcoming = library.Abs.zero()
-                let cell_breakable_h = grd_cell_breakable(d.clone(), cell.clone())
                 let upcoming_fixed_count = 0u64
                 for rr in (yu + 1u64)..(puy + er) {
                     if d.has_gutter && rr % 2u64 == 1u64 { continue }
@@ -5742,7 +5802,9 @@ priv fn grd_layout_grid(
         let inner_h = abs_sub_clamp(span_h, m.inset.vertical())
         let parent_spec_auto = d.row_specs[puy] is .Auto
         let unbreakable = grd_row_in_unbreakable(d.clone(), puy)
-        let full_h = if parent_spec_auto && !unbreakable && height.to_pt() < 1.0e8 && er == 1u64 {
+            || grd_row_covered_by_unbreakable_cell(d.clone(), puy)
+        let cell_break_for_h = grd_cell_breakable(d.clone(), cell.clone())
+        let full_h = if parent_spec_auto && !unbreakable && height.to_pt() < 1.0e8 && (er == 1u64 || cell_break_for_h) {
             let hh = height.sub(m.inset.vertical())
             if hh.to_pt() < 0.0 { library.Abs.zero() } else { hh }
         } else {
@@ -7036,6 +7098,181 @@ pub fn layout_quote_elem(
     .Ok(out)
 }
 
+priv fn grd_last_text_item(f: frame.Frame) -> Option<frame.TextItem> {
+    let items = f.items.clone()
+    let res: Option<frame.TextItem> = .None
+    for entry in items {
+        match entry.1 {
+            .Text(t) => { res = .Some(t.clone()) }
+            .Group(g) => {
+                match grd_last_text_item(g.frame.clone()) {
+                    .Some(t) => { res = .Some(t) }
+                    .None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    res
+}
+
+priv fn grd_line_overhang_right(line: frame.Frame) -> library.Abs {
+    let item = match grd_last_text_item(line.clone()) {
+        .Some(t) => t
+        .None => return library.Abs.zero()
+    }
+    if item.glyphs.is_empty() || item.text.is_empty() {
+        return library.Abs.zero()
+    }
+    let cp = inl_last_scalar(item.text.clone())
+    let fac = inl_overhang_factor(cp)
+    if fac <= 0.0 {
+        return library.Abs.zero()
+    }
+    let g = item.glyphs[item.glyphs.len() - 1u64]
+    library.Abs.pt(fac * g.x_advance.get() * item.size.to_pt())
+}
+
+priv fn grd_caption_builtin_recipe(
+    move base: library.Content,
+    cap: library.Content,
+    styles: realize.StyleChain,
+) -> library.Content {
+    let recipes = styles.recipes()
+    for recipe in recipes {
+        match recipe.selector.clone() {
+            .Some(sel) => {
+                if !realize.selector_matches(sel, cap.clone(), styles.clone()) {
+                    continue
+                }
+            }
+            .None => continue
+        }
+        match recipe.transform.clone() {
+            .Func(f) => match f {
+                .Element(eid) => {
+                    return library.Content.elem(
+                        eid,
+                        [("body", .Content(base.clone()))],
+                        base.span,
+                    )
+                }
+                _ => return base
+            }
+            _ => {}
+        }
+    }
+    base
+}
+
+priv fn grd_layout_caption_elem(
+    cap: library.Content,
+    styles: realize.StyleChain,
+    width: library.Abs,
+    book: FontBook,
+) -> Result<frame.Frame, library.SourceError> {
+    let pairs = realize.realize_content(.LayoutFragment, cap.clone(), styles.clone())?
+    if pairs.is_empty() {
+        return .Ok(frame.Frame.zero())
+    }
+    let cstyles = pairs[0].styles.clone()
+    let cbody0 = if pairs.len() == 1u64 {
+        pairs[0].content.clone()
+    } else {
+        let items: Vec<library.Content> = []
+        for p in pairs {
+            items.push(p.content.clone())
+        }
+        library.Content.sequence(items)
+    }
+    let cbody = grd_caption_builtin_recipe(move cbody0, cap, styles)
+    grd_layout_figure_caption(cbody, cstyles, width, book)
+}
+
+priv fn grd_layout_figure_caption(
+    cbody: library.Content,
+    styles: realize.StyleChain,
+    width: library.Abs,
+    book: FontBook,
+) -> Result<frame.Frame, library.SourceError> {
+    let start_styles = chain_prop(
+        styles.clone(),
+        .AlignElem,
+        "alignment",
+        .Dyn(.Alignment(library.Alignment.start())),
+    )
+    let lines = layout_lines(cbody, start_styles, width, book)?
+    if lines.is_empty() {
+        return .Ok(frame.Frame.zero())
+    }
+    let align = resolve_h_align(styles.clone())
+    let leading = resolve_leading(styles.clone())
+    let cap_nat = library.Abs.zero()
+    for l in lines {
+        cap_nat = abs_max(cap_nat, l.size.x)
+    }
+    let cap_w = abs_min(cap_nat, width)
+    let total_h = library.Abs.zero()
+    for i in 0..lines.len() {
+        if i > 0u64 { total_h = total_h.add(leading) }
+        total_h = total_h.add(lines[i].size.y)
+    }
+    let out = frame.Frame.new(frame.Size.new(cap_w, total_h))
+    let y = library.Abs.zero()
+    for i in 0..lines.len() {
+        if i > 0u64 { y = y.add(leading) }
+        let l = lines[i].clone()
+        if i == 0u64 { out.baseline = l.baseline }
+        let lw = l.size.x
+        let oh = grd_line_overhang_right(l.clone())
+        let x = match align {
+            .Start | .Left => library.Abs.zero()
+            .Center => library.Abs.pt((cap_w.to_pt() - lw.to_pt() + oh.to_pt()) / 2.0)
+            .Right | .End => library.Abs.pt(cap_w.to_pt() - lw.to_pt() + oh.to_pt())
+        }
+        let lh = l.size.y
+        out.push_frame(frame.Point.new(x, y), move l)
+        y = y.add(lh)
+    }
+    .Ok(out)
+}
+
+priv fn grd_figure_body_frame(pieces: Vec<FlowPiece>) -> (frame.Frame, bool) {
+    let out = frame.Frame.zero()
+    let y = library.Abs.zero()
+    let w = library.Abs.zero()
+    let placed = false
+    for i in 0..pieces.len() {
+        let p = pieces[i].clone()
+        let ph = p.frame.size.y
+        let pw = p.frame.size.x
+        if p.spacing && ph.to_pt() <= 0.0 && pw.to_pt() <= 0.0 {
+            if placed {
+                y = y.add(p.before)
+                out.size = frame.Size.new(w, y)
+            }
+            continue
+        }
+        if placed {
+            y = y.add(p.before)
+        }
+        w = abs_max(w, pw)
+        out.size = frame.Size.new(w, y.add(ph))
+        if i == 0u64 {
+            out.baseline = p.frame.baseline
+        }
+        out.push_frame(frame.Point.new(library.Abs.zero(), y), p.frame)
+        y = y.add(ph)
+        placed = true
+    }
+    out.size = frame.Size.new(w, y)
+    match out.baseline {
+        .Some(bs) => { out.baseline = .Some(bs) }
+        .None => {}
+    }
+    (out, placed)
+}
+
 /// Layout a figure element with optional caption.
 pub fn layout_figure_elem(
     content: library.Content,
@@ -7045,7 +7282,13 @@ pub fn layout_figure_elem(
 ) -> Result<Vec<FlowPiece>, library.SourceError> {
     let fs = resolve_font_size(styles.clone())
     let body = resolve_opt_content(content.clone(), styles.clone(), "body") ?? library.Content.empty()
-    let body_pieces = collect_pieces(body, styles.clone(), width, book)?
+    let body_styles = chain_prop(
+        styles.clone(),
+        .AlignElem,
+        "alignment",
+        .Dyn(.Alignment(library.Alignment.start())),
+    )
+    let body_pieces = collect_pieces(body, body_styles, width, book)?
     let caption_opt = resolve_opt_content(content.clone(), styles.clone(), "caption")
     let gap = match cv(content.clone(), styles.clone(), "gap") {
         .Some(v) => val_abs(v, width, fs) ?? library.Abs.pt(0.65 * fs.to_pt())
@@ -7053,8 +7296,7 @@ pub fn layout_figure_elem(
     }
     let caption: Option<(frame.Frame, bool)> = match caption_opt {
         .Some(cap) => {
-            let cbody = resolve_opt_content(cap.clone(), styles.clone(), "body") ?? cap.clone()
-            let cf = layout_inline_frame(cbody, styles.clone(), width, book)?
+            let cf = grd_layout_caption_elem(cap.clone(), styles.clone(), width, book)?
             let position_top = match cv(cap.clone(), styles.clone(), "position") {
                 .Some(v) => match alignment_from_value(v) {
                     .Some(al) => match al.y {
@@ -7069,44 +7311,58 @@ pub fn layout_figure_elem(
         }
         .None => .None
     }
-    let out: Vec<FlowPiece> = []
-    match caption {
-        .Some((cf, position_top)) => {
-            if position_top {
-                out.push(FlowPiece.new(cf, library.Abs.zero()))
-                for i in 0..body_pieces.len() {
-                    let bp = body_pieces[i].clone()
-                    let before = if i == 0u64 { gap } else { bp.before }
-                    out.push(FlowPiece {
-                        frame: bp.frame
-                        before
-                        break_before: bp.break_before
-                        weak_break: bp.weak_break
-                        page_cfg: .None
-                        page_cfg_depth: 0u64
-                        place: .None
-                        before_weak: 4u8
-                        fr: 0.0
-                        spacing: false
-                        tags_start: []
-                        tags_end: []
-                        is_colbreak: false
-                        fr_box: .None
-                    })
-                }
-            } else {
-                for bp in move body_pieces {
-                    out.push(move bp)
-                }
-                out.push(FlowPiece.new(cf, gap))
-            }
+    let (body_frame, has_body) = grd_figure_body_frame(body_pieces)
+    let body_w = body_frame.size.x
+    let body_h = body_frame.size.y
+    let cap_ref: Option<(frame.Frame, bool)> = caption
+    let (cap_frame, has_cap, position_top) = match cap_ref {
+        .Some((cf, top)) => {
+            let has = cf.size.x.to_pt() > 0.0 || cf.size.y.to_pt() > 0.0
+            (cf, has, top)
         }
-        .None => {
-            for bp in move body_pieces {
-                out.push(move bp)
-            }
+        .None => (frame.Frame.zero(), false, false)
+    }
+    let cap_w = cap_frame.size.x
+    let cap_h = cap_frame.size.y
+    let align = resolve_h_align(styles.clone())
+    let fig_w = abs_min(width, abs_max(body_w, cap_w))
+    let fig_h = body_h.add(cap_h).add(if has_body && has_cap { gap } else { library.Abs.zero() })
+    let fig = frame.Frame.new(frame.Size.new(fig_w, fig_h))
+    let y = library.Abs.zero()
+    if position_top {
+        if has_cap {
+            let cx = align_offset_x(align, fig_w, cap_w)
+            fig.push_frame(frame.Point.new(cx, y), wrap_hard_frame(cap_frame))
+            y = y.add(cap_h)
+        }
+        if has_body && has_cap {
+            y = y.add(gap)
+        }
+        if has_body {
+            let bx = align_offset_x(align, fig_w, body_w)
+            fig.push_frame(frame.Point.new(bx, y), body_frame)
+            y = y.add(body_h)
+        }
+    } else {
+        if has_body {
+            let bx = align_offset_x(align, fig_w, body_w)
+            fig.push_frame(frame.Point.new(bx, y), body_frame)
+            y = y.add(body_h)
+        }
+        if has_body && has_cap {
+            y = y.add(gap)
+        }
+        if has_cap {
+            let cx = align_offset_x(align, fig_w, cap_w)
+            fig.push_frame(frame.Point.new(cx, y), wrap_hard_frame(cap_frame))
+            y = y.add(cap_h)
         }
     }
+    let wrapped = wrap_hard_frame(fig)
+    let aligned = align_block_frame(wrapped, styles.clone(), width)
+    let out: Vec<FlowPiece> = []
+    let fp = FlowPiece.new(move aligned, resolve_par_spacing(styles))
+    out.push(move fp)
     .Ok(out)
 }
 
