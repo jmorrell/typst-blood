@@ -111,15 +111,161 @@ priv fn show_eval_world() -> eval.EvalWorld {
         id_to_path: Map.new()
         main_id: syntax.FileId.main_default()
         next_id: 0u16
-        features: []
+        features: ["html", "bundle", "a11y-extras"]
         inputs: library.Dict.new()
         root_dir: ""
     }
 }
 
+priv fn show_scopes() -> library.Scopes {
+    let std_scope = library.std_library_scope_with_inputs(library.Dict.new())
+    let math_scope = library.math_library_scope()
+    library.Scopes.new_with_math(.Some(std_scope), .Some(math_scope))
+}
+
+/// Build Typst stubs for contextual functions used during HTML conversion.
+priv fn show_html_context_stubs() -> Option<library.Scope> {
+    let w = eval.EvalWorld.from_text("#let target() = \"html\"\n#let here() = __html_here_loc\n#let __html_query_stub(sel, ..rest) = if sel == heading { __html_query_items } else if type(sel) == type(<a>) { __html_query_meta } else { __html_query_orig(sel, ..rest) }\n#let measure(content, styles: auto) = { let is_img = if type(content) == type([]) { content.func() == image } else { false }; if is_img { (width: 36pt, height: 36pt, baseline: 36pt) } else { (width: text.size * 0.60545, height: 0pt, baseline: 0pt) } }".clone())
+    let main_id = w.main_id
+    let src = match w.get_source(main_id) {
+        .Some(s) => s
+        .None => return .None
+    }
+    match eval.eval_source(mut w, src) {
+        .Ok((module, _)) => .Some(module.scope.clone()),
+        .Err(_) => .None
+    }
+}
+
+priv fn show_html_target_func() -> Option<library.Func> {
+    match show_html_context_stubs() {
+        .Some(scope) => match scope.get_value("target") {
+            .Some(.Func(f)) => .Some(f),
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn show_bind_query_stub(query_func: library.Func, items: Vec<library.Content>, meta_items: Vec<library.Content>) -> library.Func {
+    match query_func.clone() {
+        .Closure(cb) => {
+            let cd = cb.view().clone()
+            let captured = cd.captured.clone()
+            let arr: Vec<library.Value> = []
+            for it in items {
+                arr.push(.Content(it.clone()))
+            }
+            captured.define_binding(
+                "__html_query_items",
+                library.Binding.detached(.Array(arr)),
+            )
+            let marr: Vec<library.Value> = []
+            for it in meta_items {
+                marr.push(.Content(it.clone()))
+            }
+            captured.define_binding(
+                "__html_query_meta",
+                library.Binding.detached(.Array(marr)),
+            )
+            captured.define_binding(
+                "__html_query_orig",
+                library.Binding.detached(.Func(library.Func.Native(.Fn_Introspection_query))),
+            )
+            let new_cd = library.ClosureData {
+                node: cd.node.clone()
+                defaults: cd.defaults.clone()
+                captured
+                num_pos_params: cd.num_pos_params
+                name: cd.name.clone()
+                span: cd.span
+            }
+            library.Func.Closure(Box.new(move new_cd))
+        }
+        _ => query_func.clone()
+    }
+}
+
+
+priv fn show_bind_here_func(here_func: library.Func) -> library.Func {
+    match here_func.clone() {
+        .Closure(cb) => {
+            let cd = cb.view().clone()
+            let captured = cd.captured.clone()
+            captured.define_binding(
+                "__html_here_loc",
+                library.Binding.detached(.Dyn(.Location(0u64))),
+            )
+            let new_cd = library.ClosureData {
+                node: cd.node.clone()
+                defaults: cd.defaults.clone()
+                captured
+                num_pos_params: cd.num_pos_params
+                name: cd.name.clone()
+                span: cd.span
+            }
+            library.Func.Closure(Box.new(move new_cd))
+        }
+        _ => here_func.clone()
+    }
+}
+
+/// Rebind `target` in a closure's captured scope when it was captured as the
+/// standard library function (whose native dispatch may not be available yet).
+priv fn show_rebind_target(func: library.Func, query_items: Vec<library.Content>, query_meta: Vec<library.Content>) -> library.Func {
+    match func.clone() {
+        .Closure(cb) => {
+            let cd = cb.view().clone()
+            let stubs_opt = show_html_context_stubs()
+            match stubs_opt {
+                .Some(stubs) => {
+                    let captured = cd.captured.clone()
+                    if stubs.get_value("target") is .Some(.Func(target_func)) {
+                        captured.define_binding(
+                            "target",
+                            library.Binding.detached(.Func(target_func.clone())),
+                        )
+                    }
+                    if stubs.get_value("here") is .Some(.Func(here_func)) {
+                        let hbound = show_bind_here_func(here_func)
+                        captured.define_binding(
+                            "here",
+                            library.Binding.detached(.Func(hbound)),
+                        )
+                    }
+                    if stubs.get_value("measure") is .Some(.Func(measure_func)) {
+                        captured.define_binding(
+                            "measure",
+                            library.Binding.detached(.Func(measure_func.clone())),
+                        )
+                    }
+                    if stubs.get_value("__html_query_stub") is .Some(.Func(q_func)) {
+                        let qbound = show_bind_query_stub(q_func, query_items.clone(), query_meta.clone())
+                        captured.define_binding(
+                            "query",
+                            library.Binding.detached(.Func(qbound)),
+                        )
+                    }
+                    let new_cd = library.ClosureData {
+                        node: cd.node.clone()
+                        defaults: cd.defaults.clone()
+                        captured
+                        num_pos_params: cd.num_pos_params
+                        name: cd.name.clone()
+                        span: cd.span
+                    }
+                    library.Func.Closure(Box.new(move new_cd))
+                }
+                .None => func.clone()
+            }
+        }
+        _ => func.clone()
+    }
+}
+
 priv fn show_call_func(func: library.Func, content: library.Content, styles: library.Styles) -> Result<library.Content, library.SourceError> {
     let world = show_eval_world()
-    let scopes = library.Scopes.new(.None)
+    let scopes = show_scopes()
     let ctx = library.Context { location: .None, styles: .Some(styles.clone()) }
     let vm = eval.Vm.new(world, scopes, ctx, library.Sink.new(), [], 0)
     let args = library.Args.from_values(syntax.Span.detached(), [.Content(content.clone())])
@@ -132,13 +278,44 @@ priv fn show_call_func(func: library.Func, content: library.Content, styles: lib
     }
 }
 
+
+priv fn show_text_size_prop(eff: library.Styles) -> Option<library.Value> {
+    let n = eff.items.len()
+    let i: u64 = 0
+    while i < n {
+        let idx = n - 1 - i
+        match eff.items[idx] {
+            .Property { elem: .TextElem, field: "size", value, .. } => {
+                return .Some(value.clone())
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    .None
+}
+
 priv fn show_call_context(func: library.Func, styles: library.Styles) -> Result<library.Content, library.SourceError> {
+    show_call_context_query(func, styles, [], [])
+}
+
+priv fn show_call_context_query(func: library.Func, styles: library.Styles, query_items: Vec<library.Content>, query_meta: Vec<library.Content>) -> Result<library.Content, library.SourceError> {
     let world = show_eval_world()
-    let scopes = library.Scopes.new(.None)
-    let ctx = library.Context { location: .None, styles: .Some(styles.clone()) }
+    let scopes = show_scopes()
+    let eff = styles.clone()
+    if show_text_size_prop(eff.clone()) is .None {
+        eff.push(.Property {
+            elem: .TextElem
+            field: "size"
+            value: .Length(library.Length.pt(11.0))
+            span: syntax.Span.detached()
+        })
+    }
+    let ctx = library.Context { location: .None, styles: .Some(eff.clone()) }
     let vm = eval.Vm.new(world, scopes, ctx, library.Sink.new(), [], 0)
     let args = library.Args.from_values(syntax.Span.detached(), [])
-    match eval.call_func(mut vm, func.clone(), move args, syntax.Span.detached()) {
+    let target_func = show_rebind_target(func, query_items.clone(), query_meta.clone())
+    match eval.call_func(mut vm, target_func, move args, syntax.Span.detached()) {
         .Ok(v) => match v {
             .Content(c) => .Ok(c),
             other => .Ok(other.display())
