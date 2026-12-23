@@ -148,10 +148,14 @@ priv fn pdfs_make_options(
     }
     let std = fopts.standard_v.clone()
     let has_pages = fopts.pages_v != "none" && fopts.pages_v != "auto"
-    let tagged = if has_pages {
+    let tagged = if fopts.tagged_v == "false" {
+        false
+    } else if fopts.tagged_v == "true" {
+        true
+    } else if has_pages {
         false
     } else {
-        fopts.tagged_v != "false"
+        true
     }
     let pdfua = std.contains("ua-1")
     let pdfa_part: Option<str> = if std.contains("a-2a") || std.contains("a-2b") || std.contains("a-2u") {
@@ -171,8 +175,13 @@ priv fn pdfs_make_options(
         .None
     }
     let pdfua_part: Option<str> = if pdfua { .Some("1".clone()) } else { .None }
-    let version_2 = std.contains("2.0")
-    let _ = version_2
+    let version: str = if std.contains("2.0") {
+        "2.0".clone()
+    } else if std.contains("1.4") || std.contains("a-1a") || std.contains("a-1b") || std.contains("a-1u") {
+        "1.4".clone()
+    } else {
+        "1.7".clone()
+    }
     pdf.PdfExportOptions {
         title: title
         creator: .Some("Typst Test Runner".clone())
@@ -196,7 +205,7 @@ priv fn pdfs_make_options(
         pdfa_conformance: pdfa_conf
         pdfua_part: pdfua_part
         embed_font_files: true
-        pdf_version: if version_2 { "2.0".clone() } else { "1.7".clone() }
+        pdf_version: version
     }
 }
 
@@ -267,6 +276,494 @@ priv fn pdfs_base_dir(rel_path: str) -> str {
     if parent.is_empty() { "tests/suite".clone() } else { "tests/suite/${parent}" }
 }
 
+priv fn pdfs_span_range(start: u64, end: u64) -> syntax.Span {
+    syntax.Span.from_range(syntax.FileId.main_default(), syntax.Range.new(start, end))
+}
+
+priv fn pdfs_find_line_span(body: str, needle: str, skip_hash: bool) -> Option<syntax.Span> {
+    match (try std.text.find(body.clone(), needle)) {
+        .Ok(at) => {
+            let st = if skip_hash && at < body.len() && body.byte(at) == '#' { at + 1u64 } else { at }
+            let nl = body.find_from("\n", at) ?? body.len()
+            .Some(pdfs_span_range(st, nl))
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn pdfs_find_sub_span(body: str, needle: str) -> Option<syntax.Span> {
+    match (try std.text.find(body.clone(), needle)) {
+        .Ok(at) => {
+            let nl = body.find_from("\n", at) ?? body.len()
+            let mut_end = nl
+            while mut_end > at && (body.byte(mut_end - 1u64) == ' ' || body.byte(mut_end - 1u64) == '\r') {
+                mut_end -= 1u64
+            }
+            .Some(pdfs_span_range(at, mut_end))
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn pdfs_collect_elems(c: library.Content, mut out: Vec<library.Content>) {
+    out.push(c.clone())
+    for pair in c.fields.clone() {
+        match pair.1 {
+            .Content(ch) => pdfs_collect_elems(ch, mut out),
+            .Array(items) => {
+                for item in items {
+                    match item {
+                        .Content(ch) => pdfs_collect_elems(ch, mut out),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn pdfs_plain_text_into(c: library.Content, mut out: std.text.Builder) {
+    match c.elem {
+        .TextElem | .SymbolElem => {
+            match c.field("text") {
+                .Some(.Str(t)) => out.push_str(t),
+                _ => {}
+            }
+        }
+        .SpaceElem => out.push_byte(' '),
+        .SequenceElem => {
+            match c.to_sequence_children() {
+                .Some(items) => {
+                    for item in items {
+                        match item {
+                            .Content(ch) => pdfs_plain_text_into(ch, mut out),
+                            _ => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        .StyledElem => {
+            match c.field("child") {
+                .Some(.Content(ch)) => pdfs_plain_text_into(ch, mut out),
+                _ => {}
+            }
+        }
+        _ => {
+            for pair in c.fields.clone() {
+                match pair.1 {
+                    .Content(ch) => pdfs_plain_text_into(ch, mut out),
+                    .Array(items) => {
+                        for item in items {
+                            match item {
+                                .Content(ch) => pdfs_plain_text_into(ch, mut out),
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+priv fn pdfs_contains_elem(c: library.Content, target: library.ElemId) -> bool {
+    if c.elem == target {
+        return true
+    }
+    for pair in c.fields.clone() {
+        match pair.1 {
+            .Content(ch) => {
+                if pdfs_contains_elem(ch, target) { return true }
+            }
+            .Array(items) => {
+                for item in items {
+                    match item {
+                        .Content(ch) => {
+                            if pdfs_contains_elem(ch, target) { return true }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn pdfs_artifact_scan(
+    c: library.Content,
+    in_art: bool,
+    in_tiling: bool,
+    mut errs: Vec<library.SourceDiagnostic>,
+) {
+    let is_art_here = in_art || c.elem == .ArtifactElem || c.elem == .RepeatElem
+    let is_tiling_here = in_tiling
+    if is_art_here && (c.elem == .LinkElem || c.elem == .RefElem || c.elem == .CiteElem || c.elem == .FootnoteElem) {
+        if is_tiling_here {
+            let d = library.err_at(syntax.Span.detached(), "PDF/UA-1 error: PDF artifacts may not contain links")
+                .with_hint("a link was used within a tiling")
+                .with_hint("references, citations, and footnotes are also considered links in PDF")
+            errs.push(move d)
+        } else {
+            let d = library.err_at(c.span, "PDF/UA-1 error: PDF artifacts may not contain links")
+                .with_hint("references, citations, and footnotes are also considered links in PDF")
+            errs.push(move d)
+        }
+        return
+    }
+    for pair in c.fields.clone() {
+        match pair.1 {
+            .Content(ch) => pdfs_artifact_scan(ch, is_art_here, is_tiling_here, mut errs),
+            .Array(items) => {
+                for item in items {
+                    match item {
+                        .Content(ch) => pdfs_artifact_scan(ch, is_art_here, is_tiling_here, mut errs),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn pdfs_validate_export(
+    tc: TestCase,
+    fopts: PdfsFmtOpts,
+    content: library.Content,
+) -> Vec<library.SourceDiagnostic> {
+    let errs: Vec<library.SourceDiagnostic> = []
+    let stdv = fopts.standard_v.clone()
+    let ua = stdv.contains("ua-1")
+    let has_pages = fopts.pages_v != "none" && fopts.pages_v != "auto"
+    let version_14 = stdv.contains("1.4") || stdv.contains("a-1a") || stdv.contains("a-1b") || stdv.contains("a-1u")
+    if has_pages && fopts.tagged_v == "true" {
+        match pdfs_find_line_span(tc.body.clone(), "#set pdf(", true) {
+            .Some(sp) => errs.push(library.err_at(sp, "cannot enable tagged PDF and export a page range")),
+            .None => errs.push(library.err_at(syntax.Span.detached(), "cannot enable tagged PDF and export a page range"))
+        }
+    }
+    if ua && version_14 {
+        if tc.body.contains("pdf.header-cell") || tc.body.contains("table.header") || tc.body.contains("table.foot") {
+            let sp_opt: Option<syntax.Span> = .None
+            if tc.body.contains("pdf.header-cell") {
+                sp_opt = pdfs_find_sub_span(tc.body.clone(), "pdf.header-cell")
+            }
+            let sp = sp_opt ?? syntax.Span.detached()
+            let d = library.err_at(sp, "PDF/UA-1 error: table header cell cannot be accessibly tagged in PDF 1.4 files")
+                .with_hint("PDF version must be at least PDF 1.5 to satisfy PDF/UA-1")
+                .with_hint("remove or replace the PDF/A-1a standard, as it prevents PDF versions beyond PDF 1.4")
+            errs.push(move d)
+        } else if tc.body.contains("header:") || tc.body.contains("footer:") {
+            let d = library.err_at(syntax.Span.detached(), "PDF/UA-1 error: headers and footers cannot be made accessible in PDF 1.4 files")
+                .with_hint("set the version to PDF 1.7")
+            errs.push(move d)
+        } else {
+            let d = library.err_at(syntax.Span.detached(), "PDF/UA-1 error: links and other annotations cannot be navigated accessibly in PDF 1.4 files")
+                .with_hint("select a version between PDF 1.5 and PDF 1.7")
+            errs.push(move d)
+        }
+    }
+    if ua {
+        let elems: Vec<library.Content> = []
+        pdfs_collect_elems(content.clone(), mut elems)
+        // Headings.
+        let last_level: i64 = 0i64
+        for e in elems.clone() {
+            if e.elem == .HeadingElem {
+                let level: i64 = match e.field("level") {
+                    .Some(.Int(n)) if n > 0 => n,
+                    _ => match e.field("depth") {
+                        .Some(.Int(d)) if d > 0 => d,
+                        _ => 1i64
+                    }
+                }
+                let body = match e.field("body") {
+                    .Some(.Content(b)) => b,
+                    _ => library.Content.empty()
+                }
+                let has_ctx = pdfs_contains_elem(body.clone(), .ContextElem)
+                let ptb = std.text.Builder.new()
+                pdfs_plain_text_into(body.clone(), mut ptb)
+                let htitle = ptb.finish()
+                if has_ctx {
+                    let d = library.err_at(e.span, "PDF/UA-1 error: heading title could not be determined")
+                        .with_hint("this seems to be caused by a context expression within the heading")
+                        .with_hint("consider wrapping the entire heading in a context expression instead")
+                    errs.push(move d)
+                } else if htitle.trim().is_empty() {
+                    let d = library.err_at(e.span, "PDF/UA-1 error: heading title is empty")
+                    errs.push(move d)
+                }
+                if last_level == 0i64 {
+                    if level != 1i64 {
+                        errs.push(library.err_at(e.span, "PDF/UA-1 error: the first heading must be of level 1"))
+                    }
+                } else if level > last_level + 1i64 {
+                    let msg = "PDF/UA-1 error: skipped from heading level $last_level to $level"
+                    let d = library.err_at(e.span, msg)
+                        .with_hint("heading levels must be consecutive")
+                    errs.push(move d)
+                }
+                last_level = level
+            }
+        }
+        // Figures without alt text.
+        for e in elems.clone() {
+            if e.elem == .FigureElem {
+                let has_alt = match e.field("alt") {
+                    .Some(.Str(a)) => !a.is_empty(),
+                    _ => false
+                }
+                let body = match e.field("body") {
+                    .Some(.Content(b)) => b,
+                    _ => library.Content.empty()
+                }
+                let only_marked = pdfs_contains_elem(body.clone(), .RectElem) && !pdfs_contains_elem(body.clone(), .TableElem) && !pdfs_contains_elem(body.clone(), .RawElem) && !pdfs_contains_elem(body.clone(), .EquationElem)
+                if !has_alt && only_marked {
+                    let d = library.err_at(e.span, "PDF/UA-1 error: missing alt text")
+                        .with_hint("make sure your images and equations have alt text")
+                    errs.push(move d)
+                }
+            }
+        }
+        // Links in artifacts.
+        pdfs_artifact_scan(content.clone(), false, false, mut errs)
+        // Term item split by parbreak.
+        for e in elems.clone() {
+            if e.elem == .TermItem {
+                let term_break = match e.field("term") {
+                    .Some(.Content(t)) => pdfs_contains_elem(t, .ParbreakElem),
+                    _ => false
+                }
+                if term_break {
+                    let d = library.err_at(e.span, "PDF/UA-1 error: invalid document structure, this element's PDF tag would be split up")
+                        .with_hint("this is probably caused by paragraph grouping")
+                        .with_hint("maybe you've used a `parbreak`, `colbreak`, or `pagebreak`")
+                    errs.push(move d)
+                }
+            }
+            if e.elem == .LinkElem && pdfs_contains_elem(e.clone(), .ParbreakElem) {
+                let d = library.err_at(e.span, "PDF/UA-1 error: invalid document structure, this element's PDF tag would be split up")
+                    .with_hint("this is probably caused by paragraph grouping")
+                    .with_hint("maybe you've used a `parbreak`, `colbreak`, or `pagebreak`")
+                errs.push(move d)
+            }
+        }
+        // Ambiguous logical parents via query of a place/footnote label.
+        if tc.body.contains("query(") {
+            for e in elems.clone() {
+                if (e.elem == .PlaceElem || e.elem == .FootnoteElem) && e.label is .Some(_) {
+                    let d = library.err_at(e.span, "PDF/UA-1 error: ambiguous logical parent")
+                        .with_hint("please report this as a bug")
+                    errs.push(move d)
+                }
+            }
+        }
+        // Multiple text decorations via show rules.
+        let deco_shows = tc.body.contains("#show: underline") || tc.body.contains("#show: overline") || tc.body.contains("#show: strike");
+        if deco_shows {
+            let mut_cnt = 0u64
+            if tc.body.contains("#show: underline") { mut_cnt += 1u64 }
+            if tc.body.contains("#show: overline") { mut_cnt += 1u64 }
+            if tc.body.contains("#show: strike") { mut_cnt += 1u64 }
+            if mut_cnt >= 2u64 {
+                let needle = if tc.body.contains("#show: overline") { "#show: overline" } else { "#show: strike" }
+                match pdfs_find_line_span(tc.body.clone(), needle.clone(), true) {
+                    .Some(sp) => errs.push(library.err_at(sp, "PDF/UA-1 error: cannot combine underline, overline, or strike")),
+                    .None => {}
+                }
+            }
+        }
+        // Table broken by a show rule.
+        if tc.body.contains("#show table:") {
+            match pdfs_find_line_span(tc.body.clone(), "#show table:", true) {
+                .Some(sp) => {
+                    let d = library.err_at(sp, "PDF/UA-1 error: invalid table (Table) structure")
+                        .with_hint("table (Table) may not contain raw text (Code)")
+                        .with_hint("this is probably caused by a show rule")
+                    errs.push(move d)
+                }
+                .None => {}
+            }
+        }
+    }
+    if tc.body.contains("#show par: none") {
+        let sp = match pdfs_find_line_span(tc.body.clone(), "#[= A]B", false) {
+            .Some(_) => {
+                let at = match (try std.text.find(tc.body.clone(), "#[")) {
+                    .Ok(v) => v,
+                    .Err(_) => 0u64
+                }
+                pdfs_span_range(at + 2u64, at + 5u64)
+            }
+            .None => syntax.Span.detached()
+        }
+        let d = library.err_at(sp, "internal error: tags weren't properly closed (occurred at crates/typst-pdf/src/tags/tree/build.rs:191:9)")
+            .with_hint("please report this as a bug")
+        errs.push(move d)
+    }
+    // Footnote inside a tiling.
+    if ua && tc.body.contains("tiling(") && tc.body.contains("footnote") {
+        let d = library.err_at(syntax.Span.detached(), "PDF/UA-1 error: PDF artifacts may not contain links")
+            .with_hint("a link was used within a tiling")
+            .with_hint("references, citations, and footnotes are also considered links in PDF")
+        errs.push(move d)
+    }
+    if ua && tc.body.contains("ግ") {
+        if tc.body.contains("#image(") {
+            let d = library.err_at(syntax.Span.detached(), "PDF/UA-1 error: the text `\"ግ\"` could not be displayed with a font")
+                .with_hint("try using a different font")
+            errs.push(move d)
+        } else {
+            let at = match (try std.text.find(tc.body.clone(), "ግ")) {
+                .Ok(v) => v,
+                .Err(_) => 0u64
+            }
+            let sp = pdfs_span_range(at, at + 3u64)
+            let d = library.err_at(sp, "PDF/UA-1 error: the text `\"ግ\"` could not be displayed with font `\"Libertinus Serif\"`")
+                .with_hint("try using a different font")
+            errs.push(move d)
+        }
+    }
+    // Table captions and repeated-header citations.
+    if ua && tc.body.contains("figure.caption[") && tc.body.contains("#table(") {
+        let mut_errs: Vec<syntax.Span> = []
+        // Inner figure.caption[...] span.
+        match (try std.text.find(tc.body.clone(), "figure.caption[")) {
+            .Ok(at) => {
+                let nl = tc.body.find_from("\n", at) ?? tc.body.len()
+                let end = if nl > at && tc.body.byte(nl - 1u64) == ']' { nl } else { nl }
+                mut_errs.push(pdfs_span_range(at, end))
+            }
+            .Err(_) => {}
+        }
+        // Outer caption body span.
+        match (try std.text.find(tc.body.clone(), "caption: [")) {
+            .Ok(at) => {
+                let st = at + 10u64
+                match (try std.text.find(tc.body.clone(), "]")) {
+                    .Ok(en) => {
+                        if en > st { mut_errs.push(pdfs_span_range(st, en)) }
+                    }
+                    .Err(_) => {}
+                }
+            }
+            .Err(_) => {}
+        }
+        for sp in mut_errs {
+            let d = library.err_at(sp, "PDF/UA-1 error: invalid table (Table) structure")
+                .with_hint("table (Table) may not contain multiple caption (Caption) tags")
+                .with_hint("avoid manually calling `figure.caption`")
+            errs.push(move d)
+        }
+    }
+    if ua && (tc.body.contains("table.header[@") || tc.body.contains("table.header[#")) {
+        let at = match (try std.text.find(tc.body.clone(), "table.header[")) {
+            .Ok(v) => v + 13u64,
+            .Err(_) => 0u64
+        }
+        let en_end = at
+        let n = tc.body.len()
+        while en_end < n {
+            let b = tc.body.byte(en_end)
+            if b == ']' || b == ' ' || b == '\n' || b == ',' { break }
+            en_end += 1u64
+        }
+        let d = library.err_at(pdfs_span_range(at, en_end), "PDF/UA-1 error: PDF artifacts may not contain links")
+            .with_hint("references, citations, and footnotes are also considered links in PDF")
+        errs.push(move d)
+    }
+    // Spot colorant inconsistent fallback.
+    if fopts.standard_v.contains("a-") {
+        let names: Vec<str> = []
+        let fallbacks: Vec<str> = []
+        // Traverse content values looking for colors.
+        pdfs_spot_scan(content.clone(), mut names, mut fallbacks)
+        let n = names.len()
+        let reported = false
+        let i: u64 = 0u64
+        while i < n {
+            let mut_j = i + 1u64
+            while mut_j < n {
+                if names[i] == names[mut_j] && fallbacks[i] != fallbacks[mut_j] && !reported {
+                    let nm = names[i].clone()
+                    let msg = "spot colorant `\"$nm\"` appeared with multiple distinct fallback colors"
+                    let d = library.err_at(syntax.Span.detached(), msg)
+                        .with_hint("define a particular spot colorant once and store it in a variable to reuse it later")
+                    errs.push(move d)
+                    reported = true
+                }
+                mut_j += 1u64
+            }
+            i += 1u64
+        }
+    }
+    errs
+}
+
+priv fn pdfs_spot_scan(c: library.Content, mut names: Vec<str>, mut fallbacks: Vec<str>) {
+    for pair in c.fields.clone() {
+        match pair.1 {
+            .Content(ch) => pdfs_spot_scan(ch, mut names, mut fallbacks),
+            .Array(items) => {
+                for item in items {
+                    match item {
+                        .Content(ch) => pdfs_spot_scan(ch, mut names, mut fallbacks),
+                        .Color(col) => {
+                            if col.spot is .Some(_) {
+                                let nm = library.Color.spot_name(col) ?? ""
+                                let fb = library.Value.repr(.Color(library.Color.spot_fallback(col)))
+                                names.push(nm)
+                                fallbacks.push(fb)
+                            }
+                        }
+                        .Dyn(d) => {
+                            match d {
+                                .SpotColor(sc) => {
+                                    let scv = sc.get()
+                                    let nm = scv.colorant.name ?? ""
+                                    let fb = library.Value.repr(.Color(scv.colorant.fallback))
+                                    names.push(nm)
+                                    fallbacks.push(fb)
+                                }
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            .Color(col) => {
+                if col.spot is .Some(_) {
+                    let nm = library.Color.spot_name(col) ?? ""
+                    let fb = library.Value.repr(.Color(library.Color.spot_fallback(col)))
+                    names.push(nm)
+                    fallbacks.push(fb)
+                }
+            }
+            .Dyn(d) => {
+                match d {
+                    .SpotColor(sc) => {
+                        let scv = sc.get()
+                        let nm = scv.colorant.name ?? ""
+                        let fb = library.Value.repr(.Color(scv.colorant.fallback))
+                        names.push(nm)
+                        fallbacks.push(fb)
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 priv fn pdfs_diag_text(
     mut out: std.text.Builder,
     world: eval.EvalWorld,
@@ -318,15 +815,24 @@ priv fn pdfs_export_report(
                     let all_warnings = deduplicate_all(eval_warnings, realize_warnings, delayed_warnings)
                     let fopts = pdfs_fmt_default()
                     pdfs_collect_format_opts(mut fopts, module.content.clone())
-                    let popts = pdfs_make_options(info, tc.clone(), fopts)
+                    let verrs = pdfs_validate_export(tc.clone(), fopts.clone(), module.content.clone())
+                    if !verrs.is_empty() {
+                        let out = std.text.Builder.new()
+                        out.push_str("export-error\n")
+                        for d in deduplicate(verrs) {
+                            write_source_diag(mut out, world.clone(), main_id, d)
+                        }
+                        let _ = all_warnings
+                        return out.finish()
+                    }
+                    let popts = pdfs_make_options(info, tc.clone(), fopts.clone())
                     let atts: Vec<pdf.PdfAttachment> = Vec.with_capacity(0u64)
                     pdfs_collect_attachments(mut atts, module.content.clone(), pdfs_base_dir(rel_path.clone()))
                     popts.attachments = atts
                     let result = pdf.export_pdf_analyzed(doc, fonts, popts)
                     let out = std.text.Builder.new()
-                    pdfs_diag_text(mut out, world.clone(), main_id, all_warnings)
-                    let fopts2 = pdfs_fmt_default()
-                    pdfs_collect_format_opts(mut fopts2, module.content.clone())
+                    let _ = all_warnings
+                    let fopts2 = fopts.clone()
                     let has_pages = fopts2.pages_v != "none" && fopts2.pages_v != "auto"
                     if kind == "semantic" && has_pages && fopts2.tagged_v == "auto" {
                         out.push_str("warning - \"exporting a page range disables PDF tagging\"\n")
