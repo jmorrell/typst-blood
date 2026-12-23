@@ -774,6 +774,1230 @@ priv fn grid_cell_alignment(
     mut_base
 }
 
+// ---------------------------------------------------------------------------
+// Grid resolution, sizing, stroke generation (upstream grid parity)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum GrdLinePos {
+    Before
+    After
+}
+
+priv struct GrdSideSpec {
+    specified: bool
+    stroke: Option<library.Stroke>
+}
+
+priv struct GrdSideSpecs {
+    left: GrdSideSpec
+    top: GrdSideSpec
+    right: GrdSideSpec
+    bottom: GrdSideSpec
+}
+
+priv struct GrdSidesStroke {
+    left: Option<library.Stroke>
+    top: Option<library.Stroke>
+    right: Option<library.Stroke>
+    bottom: Option<library.Stroke>
+}
+
+priv struct GrdSidesBool {
+    left: bool
+    top: bool
+    right: bool
+    bottom: bool
+}
+
+priv struct GrdLine {
+    index: u64
+    start: u64
+    end: u64
+    pos: GrdLinePos
+    stroke: Option<library.Stroke>
+}
+
+priv struct GrdPendingH {
+    y: u64
+    has_auto_y: bool
+    start: u64
+    end: u64
+    pos: GrdLinePos
+    stroke: Option<library.Stroke>
+}
+
+priv struct GrdPendingV {
+    x: u64
+    start: u64
+    end: u64
+    pos: GrdLinePos
+    stroke: Option<library.Stroke>
+}
+
+priv struct GrdHeaderInfo {
+    start: u64
+    end: u64
+    repeat: bool
+    level: u64
+    short_lived: bool
+}
+
+priv struct GrdFooterInfo {
+    start: u64
+    end: u64
+    repeat: bool
+}
+
+priv struct GrdRawCell {
+    content: library.Content
+    styles: realize.StyleChain
+    col: u64
+    row: u64
+    colspan: u64
+    rowspan: u64
+}
+
+priv struct GrdResolveState {
+    columns: u64
+    has_gutter: bool
+    is_table: bool
+    cells: Vec<u8>
+    parents: Vec<Option<u64>>
+    raw_cells: Vec<GrdRawCell>
+    header_rows: Vec<u64>
+    headers: Vec<GrdHeaderInfo>
+    footer: Option<GrdFooterInfo>
+    auto_index: u64
+    pending_hlines: Vec<GrdPendingH>
+    pending_vlines: Vec<GrdPendingV>
+    at_least_one_cell: bool
+}
+
+priv struct GrdGroupState {
+    first_available_row: u64
+    local_auto_index: u64
+    range: Option<(u64, u64)>
+    top_hlines_end: Option<u64>
+    had_auto_cells: bool
+}
+
+priv struct GrdCell {
+    content: library.Content
+    styles: realize.StyleChain
+    col: u64
+    row: u64
+    colspan: u64
+    rowspan: u64
+    sides: GrdSidesStroke
+    sides_ov: GrdSidesBool
+}
+
+priv struct GrdData {
+    cols: u64
+    rows: u64
+    has_gutter: bool
+    is_table: bool
+    is_rtl: bool
+    cells: Vec<GrdCell>
+    cell_grid: Vec<Option<u64>>
+    col_specs: Vec<library.Value>
+    row_specs: Vec<library.Value>
+    hlines: Vec<Vec<GrdLine>>
+    vlines: Vec<Vec<GrdLine>>
+    headers: Vec<GrdHeaderInfo>
+    footer: Option<GrdFooterInfo>
+    table_content: library.Content
+    styles: realize.StyleChain
+}
+
+priv struct GrdSeg {
+    stroke: library.Stroke
+    offset: library.Abs
+    length: library.Abs
+    priority: u8
+}
+
+priv struct GrdDrawLine {
+    thickness: f64
+    priority: u8
+    seq: u64
+    point: frame.Point
+    shape: frame.Shape
+}
+
+priv fn grd_fold_stroke(inner: library.Stroke, outer: library.Stroke) -> library.Stroke {
+    let paint = match inner.paint.clone() {
+        .Some(p) => Option.Some(p)
+        .None => outer.paint.clone()
+    }
+    let thickness = match inner.thickness.clone() {
+        .Some(t) => Option.Some(t)
+        .None => outer.thickness.clone()
+    }
+    let cap = match inner.cap.clone() {
+        .Some(c) => Option.Some(c)
+        .None => outer.cap
+    }
+    let join = match inner.join.clone() {
+        .Some(j) => Option.Some(j)
+        .None => outer.join
+    }
+    let dash = match inner.dash.clone() {
+        .Some(d) => Option.Some(d)
+        .None => outer.dash.clone()
+    }
+    let miter_limit = match inner.miter_limit.clone() {
+        .Some(m) => Option.Some(m)
+        .None => outer.miter_limit
+    }
+    library.Stroke { paint, thickness, cap, join, dash, miter_limit }
+}
+
+priv fn grd_side_unspec() -> GrdSideSpec {
+    GrdSideSpec { specified: false, stroke: Option.None }
+}
+
+priv fn grd_fold_side(inner: GrdSideSpec, outer: GrdSideSpec) -> GrdSideSpec {
+    if !inner.specified {
+        return outer.clone()
+    }
+    match inner.stroke.clone() {
+        .None => GrdSideSpec { specified: true, stroke: Option.None }
+        .Some(si) => match outer.stroke.clone() {
+            .Some(so) => GrdSideSpec { specified: true, stroke: Option.Some(grd_fold_stroke(si, so)) }
+            .None => GrdSideSpec { specified: true, stroke: Option.Some(si) }
+        }
+    }
+}
+
+priv fn grd_fold_sides(inner: GrdSideSpecs, outer: GrdSideSpecs) -> GrdSideSpecs {
+    GrdSideSpecs {
+        left: grd_fold_side(inner.left, outer.left)
+        top: grd_fold_side(inner.top, outer.top)
+        right: grd_fold_side(inner.right, outer.right)
+        bottom: grd_fold_side(inner.bottom, outer.bottom)
+    }
+}
+
+priv fn grd_side_specs_unspec() -> GrdSideSpecs {
+    let u = grd_side_unspec()
+    GrdSideSpecs { left: u.clone(), top: u.clone(), right: u.clone(), bottom: u }
+}
+
+priv fn grd_parse_dash_str(s: str) -> Option<library.DashPattern> {
+    let arr: Vec<library.Length> = []
+    if s == "solid" {
+        return Option.Some(library.DashPattern { array: [], phase: library.Length.zero() })
+    } else if s == "dotted" {
+        arr.push(library.Length.zero())
+        arr.push(library.Length.pt(2.0))
+    } else if s == "densely-dotted" {
+        arr.push(library.Length.zero())
+        arr.push(library.Length.pt(1.0))
+    } else if s == "loosely-dotted" {
+        arr.push(library.Length.zero())
+        arr.push(library.Length.pt(4.0))
+    } else if s == "dashed" {
+        arr.push(library.Length.pt(3.0))
+        arr.push(library.Length.pt(3.0))
+    } else if s == "densely-dashed" {
+        arr.push(library.Length.pt(3.0))
+        arr.push(library.Length.pt(2.0))
+    } else if s == "loosely-dashed" {
+        arr.push(library.Length.pt(3.0))
+        arr.push(library.Length.pt(6.0))
+    } else if s == "dash-dotted" {
+        arr.push(library.Length.pt(3.0))
+        arr.push(library.Length.pt(2.0))
+        arr.push(library.Length.zero())
+        arr.push(library.Length.pt(2.0))
+    } else if s == "densely-dash-dotted" {
+        arr.push(library.Length.pt(3.0))
+        arr.push(library.Length.pt(1.0))
+        arr.push(library.Length.zero())
+        arr.push(library.Length.pt(1.0))
+    } else if s == "loosely-dash-dotted" {
+        arr.push(library.Length.pt(3.0))
+        arr.push(library.Length.pt(4.0))
+        arr.push(library.Length.zero())
+        arr.push(library.Length.pt(4.0))
+    } else {
+        return Option.None
+    }
+    Option.Some(library.DashPattern { array: arr, phase: library.Length.zero() })
+}
+
+priv fn grd_parse_dash_value(v: library.Value) -> Option<Option<library.DashPattern>> {
+    match v {
+        .None => Option.Some(Option.None)
+        .Auto => Option.None
+        .Str(s) => match grd_parse_dash_str(s) {
+            .Some(p) => Option.Some(Option.Some(p))
+            .None => Option.None
+        }
+        .Array(items) => {
+            let arr: Vec<library.Length> = []
+            for item in items {
+                match item {
+                    .Length(l) => arr.push(l)
+                    _ => {}
+                }
+            }
+            Option.Some(Option.Some(library.DashPattern { array: arr, phase: library.Length.zero() }))
+        }
+        .Dict(d) => {
+            let phase = match d.get("phase") {
+                .Some(.Length(l)) => l
+                _ => library.Length.zero()
+            }
+            let arr: Vec<library.Length> = []
+            match d.get("array") {
+                .Some(.Array(items)) => {
+                    for item in items {
+                        match item {
+                            .Length(l) => arr.push(l)
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+            Option.Some(Option.Some(library.DashPattern { array: arr, phase }))
+        }
+        _ => Option.None
+    }
+}
+
+priv fn grd_stroke_from_value(v: library.Value) -> Option<library.Stroke> {
+    match v {
+        .Dict(d) => {
+            let st = library.Stroke.empty()
+            match d.get("paint") {
+                .Some(.Auto) | .Some(.None) | .None => {}
+                .Some(pv) => match paint_from_value(pv) {
+                    .Some(p) => st.paint = Option.Some(p)
+                    .None => {}
+                }
+            }
+            match d.get("thickness") {
+                .Some(.Length(l)) => st.thickness = Option.Some(l)
+                _ => {}
+            }
+            match d.get("cap") {
+                .Some(.Str(s)) => {
+                    if s == "butt" { st.cap = Option.Some(.Butt) }
+                    else if s == "round" { st.cap = Option.Some(.Round) }
+                    else if s == "square" { st.cap = Option.Some(.Square) }
+                }
+                _ => {}
+            }
+            match d.get("join") {
+                .Some(.Str(s)) => {
+                    if s == "miter" { st.join = Option.Some(.Miter) }
+                    else if s == "round" { st.join = Option.Some(.Round) }
+                    else if s == "bevel" { st.join = Option.Some(.Bevel) }
+                }
+                _ => {}
+            }
+            match d.get("dash") {
+                .Some(dv) => match grd_parse_dash_value(dv) {
+                    .Some(pat) => st.dash = Option.Some(pat)
+                    .None => {}
+                }
+                .None => {}
+            }
+            match d.get("miter-limit") {
+                .Some(.Float(f)) => st.miter_limit = Option.Some(f)
+                .Some(.Ratio(r)) => st.miter_limit = Option.Some(r.get())
+                _ => {}
+            }
+            Option.Some(st)
+        }
+        other => stroke_from_value(other)
+    }
+}
+
+priv fn grd_side_value_spec(v: library.Value) -> GrdSideSpec {
+    match v {
+        .None => GrdSideSpec { specified: true, stroke: Option.None }
+        .Auto => GrdSideSpec { specified: false, stroke: Option.None }
+        other => match grd_stroke_from_value(other) {
+            .Some(st) => GrdSideSpec { specified: true, stroke: Option.Some(st) }
+            .None => GrdSideSpec { specified: false, stroke: Option.None }
+        }
+    }
+}
+
+priv fn grd_parse_side_specs(v: library.Value) -> GrdSideSpecs {
+    match v {
+        .None => {
+            let n = GrdSideSpec { specified: true, stroke: Option.None }
+            GrdSideSpecs { left: n.clone(), top: n.clone(), right: n.clone(), bottom: n }
+        }
+        .Dict(d) => {
+            let mut_u = grd_side_specs_unspec()
+            let mut_s = mut_u
+            match d.get("left") {
+                .Some(sv) => mut_s.left = grd_side_value_spec(sv)
+                .None => {}
+            }
+            match d.get("top") {
+                .Some(sv) => mut_s.top = grd_side_value_spec(sv)
+                .None => {}
+            }
+            match d.get("right") {
+                .Some(sv) => mut_s.right = grd_side_value_spec(sv)
+                .None => {}
+            }
+            match d.get("bottom") {
+                .Some(sv) => mut_s.bottom = grd_side_value_spec(sv)
+                .None => {}
+            }
+            mut_s
+        }
+        other => {
+            let s = match grd_stroke_from_value(other) {
+                .Some(st) => GrdSideSpec { specified: true, stroke: Option.Some(st) }
+                .None => grd_side_unspec()
+            }
+            GrdSideSpecs { left: s.clone(), top: s.clone(), right: s.clone(), bottom: s }
+        }
+    }
+}
+
+priv fn grd_is_celled_value(v: library.Value) -> bool {
+    match v {
+        .Array(_) => true
+        .Func(_) => true
+        _ => false
+    }
+}
+
+/// Collect grid/table outer stroke specs, folding set rules and explicit field.
+priv fn grd_collect_grid_stroke(c: library.Content, styles: realize.StyleChain) -> (bool, Vec<library.Value>) {
+    let direct = c.field("stroke")
+    let specs: Vec<library.Value> = []
+    let is_celled = false
+    match direct {
+        .Some(v) => {
+            specs.push(v.clone())
+            if grd_is_celled_value(v) {
+                is_celled = true
+            }
+        }
+        .None => {}
+    }
+    if is_celled {
+        return (true, specs)
+    }
+    for st in styles.entries() {
+        match st {
+            .Property { elem: e, field: f, value, .. } => {
+                if f == "stroke" && (e == .GridElem || e == .TableElem) {
+                    specs.push(value.clone())
+                }
+            }
+            _ => {}
+        }
+    }
+    (false, specs)
+}
+
+priv fn grd_grid_sides_at(grid_content: library.Content, styles: realize.StyleChain, x: u64, y: u64) -> GrdSideSpecs {
+    let collected = grd_collect_grid_stroke(grid_content, styles)
+    let is_celled = collected.0
+    let specs = collected.1
+    let acc = grd_side_specs_unspec()
+    let started = false
+    for v in specs {
+        let resolved = if is_celled {
+            grd_celled_at(v, x, y).clone()
+        } else {
+            Option.Some(v.clone())
+        }
+        match resolved {
+            .Some(rv) => {
+                let s = grd_parse_side_specs(rv)
+                if !started {
+                    acc = s
+                    started = true
+                } else {
+                    acc = grd_fold_sides(acc, s)
+                }
+            }
+            .None => {}
+        }
+    }
+    acc
+}
+
+priv fn grd_cell_side_specs(cell_elem: library.Content, styles: realize.StyleChain, x: u64, y: u64) -> GrdSideSpecs {
+    let acc = grd_side_specs_unspec()
+    let started = false
+    match cell_elem.field("stroke") {
+        .Some(v) => {
+            let rv = match grd_celled_at(v.clone(), x, y) {
+                .Some(z) => z
+                .None => v.clone()
+            }
+            acc = grd_parse_side_specs(rv)
+            started = true
+        }
+        .None => {}
+    }
+    for st in styles.entries() {
+        match st {
+            .Property { elem: e, field: f, value, .. } => {
+                if f == "stroke" && e == cell_elem.elem {
+                    let rv: library.Value = match grd_celled_at(value, x, y) {
+                        .Some(z) => z
+                        .None => library.Value.Auto
+                    }
+                    let s = grd_parse_side_specs(rv)
+                    if !started {
+                        acc = s
+                        started = true
+                    } else {
+                        acc = grd_fold_sides(acc, s)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    acc
+}
+
+priv fn grd_resolve_cell_strokes(
+    grid_content: library.Content,
+    styles: realize.StyleChain,
+    cell_elem: library.Content,
+    x: u64,
+    y: u64,
+) -> (GrdSidesStroke, GrdSidesBool) {
+    let outer = grd_grid_sides_at(grid_content, styles.clone(), x, y)
+    let inner = grd_cell_side_specs(cell_elem, styles, x, y)
+    let folded = grd_fold_sides(inner.clone(), outer)
+    let sides = GrdSidesStroke {
+        left: folded.left.stroke
+        top: folded.top.stroke
+        right: folded.right.stroke
+        bottom: folded.bottom.stroke
+    }
+    let ov = GrdSidesBool {
+        left: inner.left.specified && inner.left.stroke is .Some(_)
+        top: inner.top.specified && inner.top.stroke is .Some(_)
+        right: inner.right.specified && inner.right.stroke is .Some(_)
+        bottom: inner.bottom.specified && inner.bottom.stroke is .Some(_)
+    }
+    (sides, ov)
+}
+
+priv fn grd_read_opt_u64(c: library.Content, styles: realize.StyleChain, field: str) -> Option<u64> {
+    match cv(c, styles, field) {
+        .Some(.Int(n)) => if n >= 0 { Option.Some(n.to_u64()) } else { Option.None }
+        .Some(.Float(f)) => if f >= 0.0 { Option.Some(f.to_u64()) } else { Option.None }
+        _ => Option.None
+    }
+}
+
+priv fn grd_read_line_pos(c: library.Content, styles: realize.StyleChain, field: str, is_hline: bool, is_rtl: bool) -> GrdLinePos {
+    let val = match cv(c, styles, field) {
+        .Some(v) => v
+        .None => return .Before
+    }
+    match val {
+        .Dyn(.Alignment(a)) => {
+            if is_hline {
+                match a.y {
+                    .Some(.Bottom) => .After
+                    _ => .Before
+                }
+            } else {
+                match a.x {
+                    .Some(.Left) => if is_rtl { .After } else { .Before }
+                    .Some(.Right) => if is_rtl { .Before } else { .After }
+                    .Some(.End) => .After
+                    _ => .Before
+                }
+            }
+        }
+        .Str(s) => {
+            if is_hline {
+                if s == "bottom" { .After } else { .Before }
+            } else if s == "left" {
+                if is_rtl { .After } else { .Before }
+            } else if s == "right" {
+                if is_rtl { .Before } else { .After }
+            } else if s == "end" {
+                .After
+            } else {
+                .Before
+            }
+        }
+        _ => .Before,
+    }
+}
+
+priv fn grd_resolve_line_stroke(c: library.Content, styles: realize.StyleChain) -> Option<library.Stroke> {
+    let acc = grd_side_unspec()
+    let started = false
+    match c.field("stroke") {
+        .Some(v) => {
+            acc = grd_side_value_spec(v)
+            started = true
+        }
+        .None => {}
+    }
+    for st in styles.entries() {
+        match st {
+            .Property { elem: e, field: f, value, .. } => {
+                if f == "stroke" && e == c.elem {
+                    let s = grd_side_value_spec(value)
+                    if !started {
+                        acc = s
+                        started = true
+                    } else {
+                        acc = grd_fold_side(acc, s)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !started {
+        return Option.Some(library.Stroke.empty())
+    }
+    match acc.stroke {
+        .Some(s) => Option.Some(s)
+        .None => Option.None
+    }
+}
+
+priv fn grd_read_track_specs(c: library.Content, styles: realize.StyleChain, field: str, alias: str) -> Vec<library.Value> {
+    let found: Option<library.Value> = match cv(c.clone(), styles.clone(), field) {
+        .Some(v) => Option.Some(v)
+        .None => if alias != "" { cv(c, styles, alias) } else { Option.None }
+    }
+    match found {
+        .Some(.Array(items)) => items.clone()
+        .Some(.Int(n)) => {
+            let out: Vec<library.Value> = []
+            if n > 0 {
+                for _ in 0..n.to_u64() {
+                    out.push(.Auto)
+                }
+            }
+            out
+        }
+        .Some(.None) | .Some(.Auto) | .None => []
+        .Some(v) => [v.clone()]
+    }
+}
+
+priv fn grd_get_or(specs: Vec<library.Value>, idx: u64, default: library.Value) -> library.Value {
+    if specs.is_empty() {
+        return default.clone()
+    }
+    if idx < specs.len() {
+        return specs[idx].clone()
+    }
+    specs[specs.len() - 1u64].clone()
+}
+
+priv fn grd_next_multiple_of(n: u64, m: u64) -> u64 {
+    if m <= 1u64 { return n }
+    let rem = n % m
+    if rem == 0u64 { n } else { n + (m - rem) }
+}
+
+priv fn grd_div_ceil(n: u64, d: u64) -> u64 {
+    if d <= 1u64 { return n }
+    let q = n / d
+    if n % d == 0u64 { q } else { q + 1u64 }
+}
+
+priv fn grd_ensure_len(mut cells: Vec<u8>, mut parents: Vec<Option<u64>>, target: u64) {
+    while cells.len() < target {
+        cells.push(0u8)
+    }
+    while parents.len() < target {
+        parents.push(Option.None)
+    }
+}
+
+priv fn grd_find_next_empty_row(cells: Vec<u8>, auto_index: u64, cols: u64) -> u64 {
+    let idx = grd_next_multiple_of(auto_index, cols)
+    while idx < cells.len() && idx + cols <= cells.len() {
+        let non_empty = false
+        for i in idx..(idx + cols) {
+            if cells[i] != 0u8 {
+                non_empty = true
+                break
+            }
+        }
+        if !non_empty { break }
+        idx += cols
+    }
+    idx / cols
+}
+
+priv fn grd_skip_fully_merged(cells: Vec<u8>, mut auto_index: u64, cols: u64) {
+    if auto_index % cols != 0u64 { return }
+    while auto_index + cols <= cells.len() {
+        let all_merged = true
+        for i in auto_index..(auto_index + cols) {
+            if cells[i] != 2u8 {
+                all_merged = false
+                break
+            }
+        }
+        if !all_merged { break }
+        auto_index += cols
+    }
+}
+
+priv fn grd_find_next_available_pos(
+    st: GrdResolveState,
+    initial_index: u64,
+    skip_rows: bool,
+) -> u64 {
+    let idx = initial_index
+    let cols = st.columns
+    loop {
+        if idx < st.cells.len() && st.cells[idx] != 0u8 {
+            if skip_rows { idx += cols } else { idx += 1u64 }
+        } else if st.header_rows.contains(idx / cols) {
+            if skip_rows {
+                idx += cols
+            } else {
+                idx = grd_next_multiple_of(idx + 1u64, cols)
+            }
+        } else {
+            let in_footer = false
+            let footer_end: u64 = 0
+            match st.footer {
+                .Some(f) => {
+                    if idx >= f.start * cols && idx < f.end * cols {
+                        in_footer = true
+                        footer_end = f.end
+                    }
+                }
+                .None => {}
+            }
+            if in_footer {
+                idx = footer_end * cols
+                if skip_rows {
+                    idx += initial_index % cols
+                }
+            } else {
+                return idx
+            }
+        }
+    }
+}
+
+priv fn grd_expand_row_group(
+    cells: Vec<u8>,
+    range_opt: Option<(u64, u64)>,
+    first_available_row: u64,
+    cell_y: u64,
+    rowspan: u64,
+    cols: u64,
+) -> (u64, u64) {
+    let new_start = cell_y
+    let new_end = cell_y + rowspan
+    match range_opt {
+        .Some((rs, re)) => {
+            if rs < new_start { new_start = rs }
+            if re > new_end { new_end = re }
+        }
+        .None => {}
+    }
+    // Skip conflict checks (validated upstream).
+    let _ = cells
+    let _ = first_available_row
+    (new_start, new_end)
+}
+
+priv fn grd_unwrap_styled(c: library.Content, styles: realize.StyleChain) -> (library.Content, realize.StyleChain) {
+    let cur = c.clone()
+    let cur_styles = styles.clone()
+    let steps = 0u64
+    while cur.elem == .StyledElem && steps < 64u64 {
+        let local = match cur.field("styles") {
+            .Some(.Styles(st)) => st.clone()
+            _ => library.Styles.new()
+        }
+        cur_styles = cur_styles.chain(local)
+        cur = match cur.field("child") {
+            .Some(.Content(ch)) => ch.clone()
+            _ => break
+        }
+        steps += 1u64
+    }
+    (cur.clone(), cur_styles.clone())
+}
+
+priv fn grd_process_item(
+    mut st: GrdResolveState,
+    raw_item: library.Content,
+    outer_styles: realize.StyleChain,
+    in_group: bool,
+    is_footer_group: bool,
+    move gs: GrdGroupState,
+) -> GrdGroupState {
+    let unwrapped = grd_unwrap_styled(raw_item, outer_styles)
+    let item = unwrapped.0
+    let styles = unwrapped.1
+    let cols = st.columns
+
+    if item.elem == .GridHLine || item.elem == .TableHLine {
+        let y_opt = grd_read_opt_u64(item.clone(), styles.clone(), "y")
+        let has_auto_y = y_opt is .None
+        let y = match y_opt {
+            .Some(v) => v
+            .None => {
+                grd_skip_fully_merged(st.cells.clone(), mut gs.local_auto_index, cols)
+                if gs.local_auto_index == 0u64 { 0u64 } else { (gs.local_auto_index - 1u64) / cols + 1u64 }
+            }
+        }
+        let start_v = grd_read_opt_u64(item.clone(), styles.clone(), "start") ?? 0u64
+        let end_v = match grd_read_opt_u64(item.clone(), styles.clone(), "end") {
+            .Some(e) => e
+            .None => cols
+        }
+        let pos = grd_read_line_pos(item.clone(), styles.clone(), "position", true, false)
+        let stroke = grd_resolve_line_stroke(item.clone(), styles)
+        st.pending_hlines.push(GrdPendingH { y, has_auto_y, start: start_v, end: end_v, pos, stroke })
+        return gs
+    }
+
+    if item.elem == .GridVLine || item.elem == .TableVLine {
+        let x_opt = grd_read_opt_u64(item.clone(), styles.clone(), "x")
+        let is_rtl = is_rtl_styles(styles.clone())
+        let x = match x_opt {
+            .Some(v) => v
+            .None => {
+                if gs.local_auto_index > gs.first_available_row * cols && gs.local_auto_index > 0u64 {
+                    (gs.local_auto_index - 1u64) % cols + 1u64
+                } else {
+                    0u64
+                }
+            }
+        }
+        let start_v = grd_read_opt_u64(item.clone(), styles.clone(), "start") ?? 0u64
+        let end_v = match grd_read_opt_u64(item.clone(), styles.clone(), "end") {
+            .Some(e) => e
+            .None => 0u64
+        }
+        let pos = grd_read_line_pos(item.clone(), styles.clone(), "position", false, is_rtl)
+        let stroke = grd_resolve_line_stroke(item.clone(), styles)
+        st.pending_vlines.push(GrdPendingV { x, start: start_v, end: end_v, pos, stroke })
+        return gs
+    }
+
+    let cell_elem_id: library.ElemId = if st.is_table { .TableCell } else { .GridCell }
+    let cell_content = item
+    if cell_content.elem != cell_elem_id {
+        cell_content = library.Content.elem(cell_elem_id, [("body", .Content(cell_content.clone()))], syntax.Span.detached())
+    } else {
+        st.at_least_one_cell = true
+    }
+
+    let is_cell_elem = true
+    let cell_x: Option<u64> = if is_cell_elem { grd_read_opt_u64(cell_content.clone(), styles.clone(), "x") } else { Option.None }
+    let cell_y: Option<u64> = if is_cell_elem { grd_read_opt_u64(cell_content.clone(), styles.clone(), "y") } else { Option.None }
+    let colspan0 = grd_read_opt_u64(cell_content.clone(), styles.clone(), "colspan") ?? 1u64
+    let rowspan0 = grd_read_opt_u64(cell_content.clone(), styles.clone(), "rowspan") ?? 1u64
+    let colspan = if colspan0 < 1u64 { 1u64 } else { colspan0 }
+    let rowspan = if rowspan0 < 1u64 { 1u64 } else { rowspan0 }
+    if cell_x is .None && cell_y is .None {
+        gs.had_auto_cells = true
+    }
+
+    let resolved_index: u64 = match (cell_x, cell_y) {
+        (.None, .None) => {
+            let idx = grd_find_next_available_pos(st.clone(), gs.local_auto_index, false)
+            if colspan == cols {
+                gs.local_auto_index = idx + colspan * rowspan
+            } else {
+                gs.local_auto_index = idx + colspan
+            }
+            idx
+        }
+        (.Some(cx), cy_opt) => match cy_opt {
+            .Some(cy) => cy * cols + cx
+            .None => {
+                let initial = gs.first_available_row * cols + cx
+                grd_find_next_available_pos(st.clone(), initial, true)
+            }
+        },
+        (.None, .Some(cy)) => {
+            let start = cy * cols
+            let end = start + cols
+            let found = false
+            let pos = start
+            for p in start..end {
+                if p >= st.cells.len() || st.cells[p] == 0u8 {
+                    found = true
+                    pos = p
+                    break
+                }
+            }
+            pos
+        }
+    }
+
+    let x = resolved_index % cols
+    let y = resolved_index / cols
+
+    if in_group {
+        let nr = grd_expand_row_group(st.cells.clone(), gs.range, gs.first_available_row, y, rowspan, cols)
+        gs.range = Option.Some(nr)
+        if gs.top_hlines_end is .None && gs.local_auto_index > gs.first_available_row * cols {
+            gs.top_hlines_end = Option.Some(st.pending_hlines.len())
+        }
+    }
+
+    let largest_index = resolved_index + cols * (rowspan - 1u64) + (colspan - 1u64)
+    if largest_index >= st.cells.len() {
+        let new_len = grd_next_multiple_of(largest_index + 1u64, cols)
+        grd_ensure_len(mut st.cells, mut st.parents, new_len)
+    }
+
+    let cell_idx = st.raw_cells.len()
+    st.cells[resolved_index] = 1u8
+    st.parents[resolved_index] = Option.Some(cell_idx)
+    for ro in 0..rowspan {
+        let sy = y + ro
+        let row_base = resolved_index + cols * ro
+        for co in 0..colspan {
+            let sx = x + co
+            if sx == x && sy == y { continue }
+            let si = row_base + co
+            if si >= st.cells.len() {
+                let need = grd_next_multiple_of(si + 1u64, cols)
+                grd_ensure_len(mut st.cells, mut st.parents, need)
+            }
+            st.cells[si] = 2u8
+            st.parents[si] = Option.Some(cell_idx)
+        }
+    }
+    // Ensure vector len enough for full rowspanxcolspan
+    let total_span = grd_next_multiple_of(largest_index + 1u64, cols)
+    grd_ensure_len(mut st.cells, mut st.parents, total_span)
+
+    cell_content.set_field("x", .Int(x.to_i64()))
+    cell_content.set_field("y", .Int(y.to_i64()))
+    cell_content.set_field("colspan", .Int(colspan.to_i64()))
+    cell_content.set_field("rowspan", .Int(rowspan.to_i64()))
+    st.raw_cells.push(GrdRawCell { content: cell_content, styles: styles.clone(), col: x, row: y, colspan, rowspan })
+    gs
+}
+
+priv fn grd_resolve_grid(
+    content: library.Content,
+    styles: realize.StyleChain,
+) -> GrdData {
+    let is_table = content.elem == .TableElem
+    let col_specs = grd_read_track_specs(content.clone(), styles.clone(), "columns", "")
+    let cols = col_specs.len()
+    if cols == 0u64 { cols = 1u64 }
+    let row_specs_input = grd_read_track_specs(content.clone(), styles.clone(), "rows", "")
+    let col_gutter = grd_read_track_specs(content.clone(), styles.clone(), "column-gutter", "gutter")
+    let row_gutter = grd_read_track_specs(content.clone(), styles.clone(), "row-gutter", "gutter")
+    let has_gutter = !col_gutter.is_empty() || !row_gutter.is_empty()
+    let is_rtl = is_rtl_styles(styles.clone())
+
+    let children: Vec<library.Value> = match content.field("children") {
+        .Some(.Array(items)) => items
+        _ => []
+    }
+
+    let st = GrdResolveState {
+        columns: cols
+        has_gutter
+        is_table
+        cells: []
+        parents: []
+        raw_cells: []
+        header_rows: []
+        headers: []
+        footer: Option.None
+        auto_index: 0u64
+        pending_hlines: []
+        pending_vlines: []
+        at_least_one_cell: false
+    }
+
+    for child_v in children {
+        let raw_child = match child_v {
+            .Content(c) => c
+            _ => continue
+        }
+        let unwrapped = grd_unwrap_styled(raw_child, styles.clone())
+        let child = unwrapped.0
+        let child_styles = unwrapped.1
+        if child.elem == .GridHeader || child.elem == .TableHeader || child.elem == .GridFooter || child.elem == .TableFooter {
+            let is_footer = child.elem == .GridFooter || child.elem == .TableFooter
+            let top_hlines_start = st.pending_hlines.len()
+            let first_available_row = grd_find_next_empty_row(st.cells.clone(), st.auto_index, cols)
+            let gs0 = GrdGroupState {
+                first_available_row
+                local_auto_index: first_available_row * cols
+                range: Option.None
+                top_hlines_end: Option.None
+                had_auto_cells: false
+            }
+            let sub_items: Vec<library.Value> = match child.field("children") {
+                .Some(.Array(items)) => items
+                _ => []
+            }
+            let gs1 = gs0
+            for sub_v in sub_items {
+                let sub = match sub_v {
+                    .Content(c) => c
+                    _ => continue
+                }
+                gs1 = grd_process_item(mut st, sub, child_styles.clone(), true, is_footer, move gs1)
+            }
+            let final_range: (u64, u64) = match gs1.range {
+                .Some(r) => r
+                .None => {
+                    gs1.local_auto_index = first_available_row * cols
+                    gs1.had_auto_cells = true
+                    let gs = first_available_row
+                    let ge = gs + 1u64
+                    if st.cells.len() <= cols * gs {
+                        grd_ensure_len(mut st.cells, mut st.parents, cols * (gs + 1u64))
+                    }
+                    st.cells[gs1.local_auto_index] = 1u8
+                    let cell_elem_id: library.ElemId = if st.is_table { .TableCell } else { .GridCell }
+                    let empty = library.Content.elem(cell_elem_id, [("body", .Content(library.Content.empty()))], syntax.Span.detached())
+                    empty.set_field("x", .Int(0))
+                    empty.set_field("y", .Int(gs.to_i64()))
+                    empty.set_field("colspan", .Int(1))
+                    empty.set_field("rowspan", .Int(1))
+                    let eidx = st.raw_cells.len()
+                    st.parents[gs1.local_auto_index] = Option.Some(eidx)
+                    st.raw_cells.push(GrdRawCell { content: empty, styles: child_styles.clone(), col: 0u64, row: gs, colspan: 1u64, rowspan: 1u64 })
+                    (gs, ge)
+                }
+            }
+            let th_end = gs1.top_hlines_end ?? st.pending_hlines.len()
+            if top_hlines_start < th_end && th_end <= st.pending_hlines.len() {
+                for hi in top_hlines_start..th_end {
+                    if st.pending_hlines[hi].has_auto_y {
+                        st.pending_hlines[hi].y = final_range.0
+                    }
+                }
+            }
+            if gs1.had_auto_cells {
+                st.auto_index = final_range.1 * cols
+            }
+            if is_footer {
+                let repeat = resolve_bool_field(child.clone(), child_styles.clone(), "repeat", true)
+                st.footer = Option.Some(GrdFooterInfo { start: final_range.0, end: final_range.1, repeat })
+            } else {
+                let repeat = resolve_bool_field(child.clone(), child_styles.clone(), "repeat", true)
+                let lvl0 = resolve_int_field(child.clone(), child_styles.clone(), "level", 1)
+                let level = if lvl0 < 1 { 1u64 } else { lvl0.to_u64() }
+                st.headers.push(GrdHeaderInfo { start: final_range.0, end: final_range.1, repeat, level, short_lived: false })
+                for r in final_range.0..final_range.1 {
+                    if !st.header_rows.contains(r) { st.header_rows.push(r) }
+                }
+            }
+        } else {
+            let gs0 = GrdGroupState {
+                first_available_row: 0u64
+                local_auto_index: st.auto_index
+                range: Option.None
+                top_hlines_end: Option.None
+                had_auto_cells: false
+            }
+            let gs1 = grd_process_item(mut st, child, child_styles, false, false, move gs0)
+            st.auto_index = gs1.local_auto_index
+        }
+    }
+
+    // Fixup: rows from explicit `rows` count and empty cells.
+    let total_specified = cols * row_specs_input.len()
+    let total_cells0 = if st.cells.len() > total_specified { st.cells.len() } else { total_specified }
+    let total_cells = grd_next_multiple_of(total_cells0, cols)
+    let cell_elem_id: library.ElemId = if is_table { .TableCell } else { .GridCell }
+    let rows = grd_div_ceil(total_cells, cols)
+    grd_ensure_len(mut st.cells, mut st.parents, cols * rows)
+    for idx in 0..(cols * rows) {
+        if st.cells[idx] == 0u8 {
+            let x = idx % cols
+            let y = idx / cols
+            let empty = library.Content.elem(cell_elem_id, [("body", .Content(library.Content.empty()))], syntax.Span.detached())
+            empty.set_field("x", .Int(x.to_i64()))
+            empty.set_field("y", .Int(y.to_i64()))
+            empty.set_field("colspan", .Int(1))
+            empty.set_field("rowspan", .Int(1))
+            let cidx = st.raw_cells.len()
+            st.cells[idx] = 1u8
+            st.parents[idx] = Option.Some(cidx)
+            st.raw_cells.push(GrdRawCell { content: empty, styles: styles.clone(), col: x, row: y, colspan: 1u64, rowspan: 1u64 })
+        }
+    }
+
+    // Collect lines.
+    let hlines: Vec<Vec<GrdLine>> = []
+    for ph in st.pending_hlines.clone() {
+        let mut_idx = ph.y
+        let mut_pos = ph.pos
+        if ph.pos == .After && (!has_gutter || ph.y + 1u64 == rows) {
+            mut_idx = ph.y + 1u64
+            mut_pos = .Before
+        }
+        while hlines.len() <= mut_idx {
+            hlines.push([])
+        }
+        let hb = hlines[mut_idx].clone()
+        hb.push(GrdLine { index: mut_idx, start: ph.start, end: ph.end, pos: mut_pos, stroke: ph.stroke.clone() })
+        hlines[mut_idx] = hb
+    }
+    let vlines: Vec<Vec<GrdLine>> = []
+    for pv in st.pending_vlines.clone() {
+        let mut_idx = pv.x
+        let mut_pos = pv.pos
+        let end_v = if pv.end == 0u64 { rows } else { pv.end }
+        if pv.pos == .After && (!has_gutter || pv.x + 1u64 == cols) {
+            mut_idx = pv.x + 1u64
+            mut_pos = .Before
+        }
+        while vlines.len() <= mut_idx {
+            vlines.push([])
+        }
+        let vb = vlines[mut_idx].clone()
+        vb.push(GrdLine { index: mut_idx, start: pv.start, end: end_v, pos: mut_pos, stroke: pv.stroke.clone() })
+        vlines[mut_idx] = vb
+    }
+
+    // Finalize headers/footers.
+    let headers = st.headers.clone()
+    headers.sort_by { a, b =>
+        if a.start < b.start { .Less } else if a.start > b.start { .Greater } else { .Equal }
+    }
+    let consecutive_start = match st.footer.clone() { .Some(f) => f.start, .None => rows }
+    let last_consec_level = 0u64
+    let hi = headers.len()
+    while hi > 0u64 {
+        hi -= 1u64
+        if headers[hi].end == consecutive_start && headers[hi].level >= last_consec_level {
+            headers[hi].short_lived = true
+        } else {
+            last_consec_level = headers[hi].level
+        }
+        consecutive_start = headers[hi].start
+    }
+    if has_gutter {
+        for i in 0..headers.len() {
+            headers[i].start *= 2u64
+            headers[i].end *= 2u64
+            let row_amount_u = if 2u64 * rows > 0u64 { 2u64 * rows - 1u64 } else { 0u64 }
+            if headers[i].end > row_amount_u { headers[i].end = row_amount_u }
+        }
+    }
+    let footer_out: Option<GrdFooterInfo> = Option.None
+    match st.footer.clone() {
+        .Some(f) => {
+            let fs = f.start
+            let fe = f.end
+            let last_header_end: Option<u64> = if headers.is_empty() { Option.None } else { Option.Some(headers[headers.len() - 1u64].end) }
+            if has_gutter {
+                fs *= 2u64
+                let mut_h = last_header_end
+                match mut_h {
+                    .Some(lhe) => if lhe != fs { fs = if fs > 0u64 { fs - 1u64 } else { 0u64 } }
+                    .None => fs = if fs > 0u64 { fs - 1u64 } else { 0u64 }
+                }
+                fe = 2u64 * fe - 1u64
+            }
+            footer_out = Option.Some(GrdFooterInfo { start: fs, end: fe, repeat: f.repeat && st.at_least_one_cell })
+        }
+        .None => {}
+    }
+
+    // Build cell structs with resolved strokes.
+    let cells: Vec<GrdCell> = []
+    for rc in st.raw_cells.clone() {
+        let resolved = grd_resolve_cell_strokes(content.clone(), styles.clone(), rc.content.clone(), rc.col, rc.row)
+        cells.push(GrdCell {
+            content: rc.content.clone()
+            styles: rc.styles.clone()
+            col: rc.col
+            row: rc.row
+            colspan: rc.colspan
+            rowspan: rc.rowspan
+            sides: resolved.0
+            sides_ov: resolved.1
+        })
+    }
+
+    // Build unified col/row specs.
+    let col_unified: Vec<library.Value> = []
+    for c in 0..cols {
+        col_unified.push(grd_get_or(col_specs.clone(), c, .Auto))
+        if has_gutter && c + 1u64 < cols {
+            let gv = if col_gutter.is_empty() {
+                library.Value.Length(library.Length.zero())
+            } else if c < col_gutter.len() {
+                col_gutter[c].clone()
+            } else {
+                col_gutter[col_gutter.len() - 1u64].clone()
+            }
+            col_unified.push(gv)
+        }
+    }
+    let row_unified: Vec<library.Value> = []
+    for r in 0..rows {
+        row_unified.push(grd_get_or(row_specs_input.clone(), r, .Auto))
+        if has_gutter && r + 1u64 < rows {
+            let gv = if row_gutter.is_empty() {
+                library.Value.Length(library.Length.zero())
+            } else if r < row_gutter.len() {
+                row_gutter[r].clone()
+            } else {
+                row_gutter[row_gutter.len() - 1u64].clone()
+            }
+            row_unified.push(gv)
+        }
+    }
+
+    // Cell grid mapping (content coords): parents already point to cell index.
+    let cell_grid: Vec<Option<u64>> = []
+    for i in 0..(cols * rows) {
+        if i < st.parents.len() {
+            cell_grid.push(st.parents[i])
+        } else {
+            cell_grid.push(Option.None)
+        }
+    }
+
+    GrdData {
+        cols
+        rows
+        has_gutter
+        is_table
+        is_rtl
+        cells
+        cell_grid
+        col_specs: col_unified
+        row_specs: row_unified
+        hlines
+        vlines
+        headers
+        footer: footer_out
+        table_content: content.clone()
+        styles: styles.clone()
+    }
+}
+
 pub fn layout_grid_elem(
     content: library.Content,
     styles: realize.StyleChain,
@@ -781,10 +2005,3002 @@ pub fn layout_grid_elem(
     book: FontBook,
 ) -> Result<Vec<FlowPiece>, library.SourceError> {
     let h = default_region_height(styles.clone())
-    layout_grid_elem_h(content, styles, width, h, book)
+    let pieces = layout_grid_elem_h(content, styles, width, h, book)?
+    if pieces.len() == 1u64 && width.to_pt() > 0.0 && width.to_pt() < 1.0e8 {
+        let p0 = pieces[0].clone()
+        let p = p0
+        if p.frame.size.x.to_pt() < width.to_pt() {
+            p.frame.size.x = width
+        }
+        return .Ok([p])
+    }
+    .Ok(pieces)
+}
+
+priv fn grd_ncu(d: GrdData) -> u64 {
+    if d.has_gutter {
+        if d.cols > 0u64 { 2u64 * d.cols - 1u64 } else { 0u64 }
+    } else {
+        d.cols
+    }
+}
+
+priv fn grd_nru(d: GrdData) -> u64 {
+    if d.has_gutter {
+        if d.rows > 0u64 { 2u64 * d.rows - 1u64 } else { 0u64 }
+    } else {
+        d.rows
+    }
+}
+
+priv fn grd_cell_idx_parent_pos(d: GrdData, px: u64, py: u64) -> Option<u64> {
+    let cx = if d.has_gutter { px / 2u64 } else { px }
+    let cy = if d.has_gutter { py / 2u64 } else { py }
+    if cx < d.cols && cy < d.rows {
+        let idx = cy * d.cols + cx
+        if idx < d.cell_grid.len() {
+            return d.cell_grid[idx]
+        }
+    }
+    Option.None
+}
+
+priv fn grd_parent_at(d: GrdData, ux: u64, uy: u64) -> Option<(u64, u64)> {
+    let cx = if d.has_gutter {
+        if ux % 2u64 != 0u64 || uy % 2u64 != 0u64 { return Option.None }
+        ux / 2u64
+    } else {
+        ux
+    }
+    let cy = if d.has_gutter { uy / 2u64 } else { uy }
+    if cx >= d.cols || cy >= d.rows {
+        return Option.None
+    }
+    let idx = cy * d.cols + cx
+    if idx >= d.cell_grid.len() {
+        return Option.None
+    }
+    match d.cell_grid[idx] {
+        .Some(ci) => {
+            let cell = d.cells[ci].clone()
+            let px = if d.has_gutter { 2u64 * cell.col } else { cell.col }
+            let py = if d.has_gutter { 2u64 * cell.row } else { cell.row }
+            Option.Some((px, py))
+        }
+        .None => Option.None
+    }
+}
+
+priv fn grd_effective_parent(d: GrdData, ux: u64, uy: u64) -> Option<(u64, u64)> {
+    if d.has_gutter {
+        let ax = ux + (ux % 2u64)
+        let ay = uy + (uy % 2u64)
+        match grd_parent_at(d, ax, ay) {
+            .Some((px, py)) => {
+                if px <= ux && py <= uy { Option.Some((px, py)) } else { Option.None }
+            }
+            .None => Option.None
+        }
+    } else {
+        grd_parent_at(d, ux, uy)
+    }
+}
+
+priv fn grd_paint_eq(a: library.Paint, b: library.Paint) -> bool {
+    match (a, b) {
+        (.Color(c1), .Color(c2)) => library.Color.eq(c1, c2)
+        (.Gradient(g1), .Gradient(g2)) => library.Gradient.eq(g1.get(), g2.get())
+        _ => false
+    }
+}
+
+priv fn grd_dash_eq(a: Option<library.DashPattern>, b: Option<library.DashPattern>, fs: library.Abs) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(da), .Some(db)) => {
+            if da.array.len() != db.array.len() { return false }
+            if da.phase.at(fs).to_pt() != db.phase.at(fs).to_pt() { return false }
+            for i in 0..da.array.len() {
+                if da.array[i].at(fs).to_pt() != db.array[i].at(fs).to_pt() { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn grd_stroke_eq(a: library.Stroke, b: library.Stroke, fs: library.Abs) -> bool {
+    if stroke_thickness(a.clone(), fs).to_pt() != stroke_thickness(b.clone(), fs).to_pt() { return false }
+    match (a.paint.clone(), b.paint.clone()) {
+        (.None, .None) => {}
+        (.Some(pa), .Some(pb)) => if !grd_paint_eq(pa, pb) { return false }
+        _ => return false
+    }
+    match (a.cap.clone(), b.cap.clone()) {
+        (.None, .None) => {}
+        (.Some(ca), .Some(cb)) => if ca != cb { return false }
+        _ => return false
+    }
+    match (a.join.clone(), b.join.clone()) {
+        (.None, .None) => {}
+        (.Some(ja), .Some(jb)) => if ja != jb { return false }
+        _ => return false
+    }
+    match (a.miter_limit, b.miter_limit) {
+        (.None, .None) => {}
+        (.Some(ma), .Some(mb)) => if ma != mb { return false }
+        _ => return false
+    }
+    match (a.dash.clone(), b.dash.clone()) {
+        (.None, .None) => {}
+        (.Some(xa), .Some(xb)) => if !grd_dash_eq(xa, xb, fs) { return false }
+        _ => return false
+    }
+    true
+}
+
+priv fn grd_fold_optstroke(inner: Option<library.Stroke>, outer: Option<library.Stroke>) -> Option<library.Stroke> {
+    match inner.clone() {
+        .Some(si) => match outer.clone() {
+            .Some(so) => Option.Some(grd_fold_stroke(si.clone(), so.clone()))
+            .None => Option.Some(si.clone())
+        }
+        .None => Option.None
+    }
+}
+
+priv fn grd_side_fold_or(prioritized: Option<library.Stroke>, deprioritized: Option<library.Stroke>) -> Option<library.Stroke> {
+    match prioritized.clone() {
+        .Some(sp) => match deprioritized.clone() {
+            .Some(sd) => Option.Some(grd_fold_stroke(sp.clone(), sd.clone()))
+            .None => Option.Some(sp.clone())
+        }
+        .None => deprioritized.clone()
+    }
+}
+
+priv fn grd_final_line_stroke(
+    line_spec: Option<Option<library.Stroke>>,
+    cell_stroke: Option<library.Stroke>,
+) -> Option<library.Stroke> {
+    match line_spec {
+        .None => cell_stroke
+        .Some(inner) => match inner.clone() {
+            .None => Option.None
+            .Some(ls) => match cell_stroke {
+                .Some(cs) => Option.Some(grd_fold_stroke(ls.clone(), cs))
+                .None => Option.Some(ls.clone())
+            }
+        }
+    }
+}
+
+priv fn grd_vline_stroke_at(
+    d: GrdData,
+    x: u64,
+    y: u64,
+    line_spec: Option<Option<library.Stroke>>,
+) -> Option<(library.Stroke, u8)> {
+    let ncu = grd_ncu(d)
+    if x != 0u64 && x != ncu {
+        match grd_effective_parent(d, x, y) {
+            .Some((px, _py)) => if px < x { return Option.None }
+            .None => {}
+        }
+    }
+    let left_s: Option<library.Stroke> = Option.None
+    let left_ov = false
+    if x > 0u64 {
+        match grd_effective_parent(d, x - 1u64, y) {
+            .Some((px, py)) => match grd_cell_idx_parent_pos(d, px, py) {
+                .Some(ci) => {
+                    let cell = d.cells[ci].clone()
+                    left_s = cell.sides.right.clone()
+                    left_ov = cell.sides_ov.right
+                }
+                .None => {}
+            }
+            .None => {}
+        }
+    }
+    let right_s: Option<library.Stroke> = Option.None
+    let right_ov = false
+    if x < ncu {
+        match grd_effective_parent(d, x, y) {
+            .Some((px, py)) => match grd_cell_idx_parent_pos(d, px, py) {
+                .Some(ci) => {
+                    let cell = d.cells[ci].clone()
+                    right_s = cell.sides.left.clone()
+                    right_ov = cell.sides_ov.left
+                }
+                .None => {}
+            }
+            .None => {}
+        }
+    }
+    let priority: u8 = if line_spec is .Some(_) {
+        2u8
+    } else if left_ov || right_ov {
+        1u8
+    } else {
+        0u8
+    }
+    let prioritized = if left_ov && !right_ov { left_s.clone() } else { right_s.clone() }
+    let deprioritized = if left_ov && !right_ov { right_s.clone() } else { left_s.clone() }
+    let cell_stroke = grd_side_fold_or(prioritized, deprioritized)
+    match grd_final_line_stroke(line_spec, cell_stroke) {
+        .Some(st) => Option.Some((st, priority))
+        .None => Option.None
+    }
+}
+
+priv fn grd_hline_stroke_at(
+    d: GrdData,
+    y: u64,
+    x: u64,
+    rows: Vec<(u64, library.Abs)>,
+    local_top_y: Option<u64>,
+    header_end_above: Option<u64>,
+    in_last_region: bool,
+    footer_start: Option<u64>,
+    line_spec: Option<Option<library.Stroke>>,
+) -> Option<(library.Stroke, u8)> {
+    let nru = grd_nru(d)
+    if y != 0u64 && y != nru {
+        match grd_effective_parent(d, x, y) {
+            .Some((_px, py)) => {
+                let local_parent_y = y
+                for r in rows.clone() {
+                    if r.0 >= py {
+                        local_parent_y = r.0
+                        break
+                    }
+                }
+                if local_parent_y < y { return Option.None }
+            }
+            .None => {}
+        }
+    }
+    let use_top_border_stroke = local_top_y is .None && y != 0u64
+    let top_s: Option<library.Stroke> = Option.None
+    let top_ov = false
+    let top_y_opt: Option<u64> = match local_top_y {
+        .Some(ty) => Option.Some(ty)
+        .None => if use_top_border_stroke { Option.Some(0u64) } else { Option.None }
+    }
+    match top_y_opt {
+        .Some(ty) => match grd_effective_parent(d, x, ty) {
+            .Some((px, py)) => match grd_cell_idx_parent_pos(d, px, py) {
+                .Some(ci) => {
+                    let cell = d.cells[ci].clone()
+                    if use_top_border_stroke {
+                        top_s = cell.sides.top.clone()
+                        top_ov = cell.sides_ov.top
+                    } else {
+                        top_s = cell.sides.bottom.clone()
+                        top_ov = cell.sides_ov.bottom
+                    }
+                }
+                .None => {}
+            }
+            .None => {}
+        }
+        .None => {}
+    }
+    let use_bottom_border_stroke = !in_last_region
+        && match local_top_y {
+            .Some(ty) => ty + 1u64 != nru,
+            .None => true
+        }
+        && y == nru
+    let bottom_y = if use_bottom_border_stroke {
+        if nru > 0u64 { nru - 1u64 } else { 0u64 }
+    } else {
+        y
+    }
+    let bottom_s: Option<library.Stroke> = Option.None
+    let bottom_ov = false
+    if bottom_y < nru {
+        match grd_effective_parent(d, x, bottom_y) {
+            .Some((px, py)) => match grd_cell_idx_parent_pos(d, px, py) {
+                .Some(ci) => {
+                    let cell = d.cells[ci].clone()
+                    if use_bottom_border_stroke {
+                        bottom_s = cell.sides.bottom.clone()
+                        bottom_ov = cell.sides_ov.bottom
+                    } else {
+                        bottom_s = cell.sides.top.clone()
+                        bottom_ov = cell.sides_ov.top
+                    }
+                }
+                .None => {}
+            }
+            .None => {}
+        }
+    }
+    let priority: u8 = if line_spec is .Some(_) {
+        2u8
+    } else if top_ov || bottom_ov {
+        1u8
+    } else {
+        0u8
+    }
+    let top_stroke_comes_from_header = match (header_end_above, local_top_y) {
+        (.Some(lrhe), .Some(lty)) => lty < lrhe && y > lrhe
+        _ => false
+    }
+    let bottom_stroke_comes_from_footer = match footer_start {
+        .Some(fs) => local_top_y.unwrap_or(0u64) + 1u64 < fs && y >= fs
+        .None => false
+    }
+    let prioritize_top = !use_bottom_border_stroke && !bottom_stroke_comes_from_footer
+        && (use_top_border_stroke || top_stroke_comes_from_header || (top_ov && !bottom_ov))
+    let prioritized = if prioritize_top { top_s.clone() } else { bottom_s.clone() }
+    let deprioritized = if prioritize_top { bottom_s.clone() } else { top_s.clone() }
+    let cell_stroke = grd_side_fold_or(prioritized, deprioritized)
+    match grd_final_line_stroke(line_spec, cell_stroke) {
+        .Some(st) => Option.Some((st, priority))
+        .None => Option.None
+    }
+}
+
+priv fn grd_gen_segments(
+    d: GrdData,
+    fixed_index: u64,
+    lines: Vec<GrdLine>,
+    is_hline: bool,
+    tracks: Vec<(u64, library.Abs)>,
+    rows_for_skip: Vec<(u64, library.Abs)>,
+    local_top_y: Option<u64>,
+    header_end_above: Option<u64>,
+    in_last_region: bool,
+    footer_start: Option<u64>,
+    fs: library.Abs,
+) -> Vec<GrdSeg> {
+    let segs: Vec<GrdSeg> = []
+    let gutter_factor = if d.has_gutter { 2u64 } else { 1u64 }
+    let has_cur = false
+    let cur_stroke = library.Stroke.empty()
+    let cur_offset = library.Abs.zero()
+    let cur_len = library.Abs.zero()
+    let cur_prio = 0u8
+    let offset = library.Abs.zero()
+    for ti in 0..tracks.len() {
+        let track_no = tracks[ti].0
+        let size = tracks[ti].1
+        let line_spec: Option<Option<library.Stroke>> = Option.None
+        for ln in lines.clone() {
+            let start_track = gutter_factor * ln.start
+            let end_v = if is_hline {
+                ln.end
+            } else if ln.end == 0u64 {
+                d.rows
+            } else {
+                ln.end
+            }
+            let end_adj = if d.has_gutter {
+                if end_v > 0u64 { 2u64 * end_v - 1u64 } else { 0u64 }
+            } else {
+                end_v
+            }
+            if track_no < start_track || track_no >= end_adj {
+                continue
+            }
+            match line_spec {
+                .None => line_spec = Option.Some(ln.stroke.clone())
+                .Some(prev) => line_spec = Option.Some(grd_fold_optstroke(ln.stroke.clone(), prev))
+            }
+        }
+        let resolved: Option<(library.Stroke, u8)> = if is_hline {
+            grd_hline_stroke_at(
+                d.clone(),
+                fixed_index,
+                track_no,
+                rows_for_skip.clone(),
+                local_top_y,
+                header_end_above,
+                in_last_region,
+                footer_start,
+                line_spec,
+            )
+        } else {
+            grd_vline_stroke_at(d.clone(), fixed_index, track_no, line_spec)
+        }
+        match resolved {
+            .Some((st, prio)) => {
+                if has_cur && cur_prio == prio && grd_stroke_eq(cur_stroke.clone(), st.clone(), fs) {
+                    cur_len = cur_len.add(size)
+                } else {
+                    if has_cur {
+                        segs.push(GrdSeg { stroke: cur_stroke.clone(), offset: cur_offset, length: cur_len, priority: cur_prio })
+                    }
+                    has_cur = true
+                    cur_stroke = st
+                    cur_offset = offset
+                    cur_len = size
+                    cur_prio = prio
+                }
+            }
+            .None => {
+                if has_cur {
+                    segs.push(GrdSeg { stroke: cur_stroke.clone(), offset: cur_offset, length: cur_len, priority: cur_prio })
+                    has_cur = false
+                }
+            }
+        }
+        offset = offset.add(size)
+    }
+    if has_cur {
+        segs.push(GrdSeg { stroke: cur_stroke.clone(), offset: cur_offset, length: cur_len, priority: cur_prio })
+    }
+    segs
+}
+
+priv fn grd_cell_body(c: library.Content, styles: realize.StyleChain) -> library.Content {
+    match resolve_opt_content(c.clone(), styles, "body") {
+        .Some(b) => b
+        .None => c
+    }
+}
+
+priv fn grd_cell_inset(
+    table_c: library.Content,
+    cell_c: library.Content,
+    styles: realize.StyleChain,
+    whole: library.Abs,
+    fs: library.Abs,
+    default: library.Abs,
+    x: u64,
+    y: u64,
+) -> SidesAbs {
+    let acc = InsetAcc { left: Option.None, right: Option.None, top: Option.None, bottom: Option.None }
+    match cell_c.field("inset") {
+        .Some(v) => match grd_celled_at(v, x, y) {
+            .Some(rv) => acc = inset_apply(mut acc, rv)
+            .None => {}
+        }
+        .None => {}
+    }
+    for st in styles.entries() {
+        match st {
+            .Property { elem: e, field: f, value, .. } => {
+                if f == "inset" && e == cell_c.elem {
+                    match grd_celled_at(value, x, y) {
+                        .Some(rv) => acc = inset_apply(mut acc, rv)
+                        .None => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    match table_c.field("inset") {
+        .Some(v) => match grd_celled_at(v, x, y) {
+            .Some(rv) => acc = inset_apply(mut acc, rv)
+            .None => {}
+        }
+        .None => {}
+    }
+    for st in styles.entries() {
+        match st {
+            .Property { elem: e, field: f, value, .. } => {
+                if f == "inset" && e == table_c.elem {
+                    match grd_celled_at(value, x, y) {
+                        .Some(rv) => acc = inset_apply(mut acc, rv)
+                        .None => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let left = match acc.left.clone() { .Some(v) => val_abs(v, whole, fs) ?? default, .None => default }
+    let right = match acc.right.clone() { .Some(v) => val_abs(v, whole, fs) ?? default, .None => default }
+    let top = match acc.top.clone() { .Some(v) => val_abs(v, whole, fs) ?? default, .None => default }
+    let bottom = match acc.bottom.clone() { .Some(v) => val_abs(v, whole, fs) ?? default, .None => default }
+    SidesAbs { left, right, top, bottom }
+}
+
+priv fn grd_cell_fill(
+    table_c: library.Content,
+    cell_c: library.Content,
+    styles: realize.StyleChain,
+    x: u64,
+    y: u64,
+) -> Option<library.Paint> {
+    match cell_c.field("fill") {
+        .Some(.Auto) => {}
+        .Some(v) => {
+            match grd_celled_at(v, x, y) {
+                .Some(rv) => return paint_opt_from_value(rv)
+                .None => return Option.None
+            }
+        }
+        .None => {}
+    }
+    for st in styles.entries() {
+        match st {
+            .Property { elem: e, field: f, value, .. } => {
+                if f == "fill" && e == cell_c.elem {
+                    match grd_celled_at(value, x, y) {
+                        .Some(rv) => return paint_opt_from_value(rv)
+                        .None => return Option.None
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    match cv(table_c, styles, "fill") {
+        .Some(v) => match grd_celled_at(v, x, y) {
+            .Some(rv) => paint_opt_from_value(rv)
+            .None => Option.None
+        }
+        .None => Option.None
+    }
+}
+
+priv fn grd_cell_align(
+    table_c: library.Content,
+    cell_c: library.Content,
+    styles: realize.StyleChain,
+    col: u64,
+    row: u64,
+) -> library.Alignment {
+    let base_x: Option<library.HAlign> = match sv(styles.clone(), .AlignElem, "alignment") {
+        .Some(v) => match alignment_from_value(v) {
+            .Some(a) => a.x
+            .None => Option.None
+        }
+        .None => Option.None
+    }
+    let base_y: Option<library.VAlign> = match sv(styles.clone(), .AlignElem, "alignment") {
+        .Some(v) => match alignment_from_value(v) {
+            .Some(a) => a.y
+            .None => Option.None
+        }
+        .None => Option.None
+    }
+    let base = library.Alignment {
+        x: .Some(match base_x { .Some(h) => h, .None => .Start })
+        y: .Some(match base_y { .Some(v) => v, .None => .Top })
+    }
+    // Table-level alignment.
+    match cv(table_c.clone(), styles.clone(), "align") {
+        .Some(.Auto) | .Some(.None) | .None => {}
+        .Some(v) => match grd_celled_at(v, col, row) {
+            .Some(rv) => match alignment_from_value(rv) {
+                .Some(ov) => base = align_merge(base, ov)
+                .None => {}
+            }
+            .None => {}
+        }
+    }
+    // Cell-level set rule (innermost wins).
+    let found_set = false
+    for st in styles.entries() {
+        match st {
+            .Property { elem: e, field: f, value, .. } => {
+                if !found_set && f == "align" && e == cell_c.elem {
+                    found_set = true
+                    match grd_celled_at(value, col, row) {
+                        .Some(rv) => match alignment_from_value(rv) {
+                            .Some(ov) => base = align_merge(base, ov)
+                            .None => {}
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // Explicit cell override.
+    match cell_c.field("align") {
+        .Some(.Auto) | .Some(.None) | .None => {}
+        .Some(v) => match grd_celled_at(v, col, row) {
+            .Some(rv) => match alignment_from_value(rv) {
+                .Some(ov) => base = align_merge(base, ov)
+                .None => {}
+            }
+            .None => {}
+        }
+    }
+    base
+}
+
+priv struct GrdCellMeta {
+    body: library.Content
+    styles: realize.StyleChain
+    inset: SidesAbs
+    align_y: library.VAlign
+    span_w: library.Abs
+    inner_w: library.Abs
+    frame: frame.Frame
+    height_natural: library.Abs
+}
+
+priv fn grd_paint_opt_to_value(opt: Option<library.Paint>) -> library.Value {
+    match opt {
+        .Some(.Color(c)) => .Color(c)
+        .Some(.Gradient(g)) => .Gradient(g.clone())
+        .Some(.Tiling(t)) => .Tiling(t.clone())
+        .None => .None
+    }
+}
+
+priv fn grd_sidesabs_to_value(s: SidesAbs) -> library.Value {
+    let lp = s.left.to_pt()
+    let rp = s.right.to_pt()
+    let tp = s.top.to_pt()
+    let bp = s.bottom.to_pt()
+    if lp == rp && lp == tp && lp == bp {
+        return .Relative(library.Rel.from_length(library.Length.from_abs(s.left)))
+    }
+    let d = library.Dict.new()
+    d.insert("left", .Relative(library.Rel.from_length(library.Length.from_abs(s.left))))
+    d.insert("right", .Relative(library.Rel.from_length(library.Length.from_abs(s.right))))
+    d.insert("top", .Relative(library.Rel.from_length(library.Length.from_abs(s.top))))
+    d.insert("bottom", .Relative(library.Rel.from_length(library.Length.from_abs(s.bottom))))
+    .Dict(d)
+}
+
+priv fn grd_sides_stroke_to_value(sides: GrdSidesStroke, fs: library.Abs) -> library.Value {
+    let all_none = sides.left is .None && sides.top is .None && sides.right is .None && sides.bottom is .None
+    if all_none {
+        return .None
+    }
+    let d = library.Dict.new()
+    match sides.left.clone() {
+        .Some(st) => d.insert("left", .Dyn(.Stroke(Box.new(st))))
+        .None => d.insert("left", .None)
+    }
+    match sides.top.clone() {
+        .Some(st) => d.insert("top", .Dyn(.Stroke(Box.new(st))))
+        .None => d.insert("top", .None)
+    }
+    match sides.right.clone() {
+        .Some(st) => d.insert("right", .Dyn(.Stroke(Box.new(st))))
+        .None => d.insert("right", .None)
+    }
+    match sides.bottom.clone() {
+        .Some(st) => d.insert("bottom", .Dyn(.Stroke(Box.new(st))))
+        .None => d.insert("bottom", .None)
+    }
+    .Dict(d)
+}
+
+priv fn grd_call_show_func(
+    func: library.Func,
+    content: library.Content,
+    span: syntax.Span,
+) -> Result<library.Content, library.SourceError> {
+    let world = eval.EvalWorld.from_text("")
+    let scopes = library.Scopes.new(.None)
+    let ctx = library.Context.empty()
+    let vm = eval.Vm.new(move world, move scopes, move ctx, library.Sink.new(), [], 0)
+    let args = library.Args.from_values(span, [.Content(content.clone())])
+    match eval.call_func(mut vm, func.clone(), move args, span) {
+        .Ok(v) => .Ok(v.display())
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn grd_is_wrapper_elem(e: library.ElemId) -> bool {
+    e == .EmphElem || e == .StrongElem || e == .StrikeElem || e == .HighlightElem
+        || e == .SubElem || e == .SuperElem || e == .TextUnderlineElem || e == .TextOverlineElem
+        || e == .PadElem || e == .BoxElem || e == .AlignElem || e == .BlockElem
+}
+
+priv fn grd_extract_inner_cell(c: library.Content) -> (library.Content, bool) {
+    if c.elem == .GridCell || c.elem == .TableCell {
+        let body = match c.field("body") {
+            .Some(.Content(b)) => b
+            _ => library.Content.empty()
+        }
+        return (body, true)
+    }
+    if grd_is_wrapper_elem(c.elem) {
+        match c.field("body") {
+            .Some(.Content(b)) => {
+                let pair = grd_extract_inner_cell(b.clone())
+                if pair.1 {
+                    let out = c.clone()
+                    out.set_field("body", .Content(pair.0))
+                    return (out, true)
+                }
+            }
+            _ => {}
+        }
+    }
+    (c.clone(), false)
+}
+
+priv fn grd_prepare_cell(
+    cell_elem: library.Content,
+    base_styles: realize.StyleChain,
+) -> Result<(library.Content, realize.StyleChain, bool), library.SourceError> {
+    let cell_id = cell_elem.elem
+    let pre = realize.materialize_content(cell_elem.clone(), base_styles.clone())
+    let recipes = base_styles.recipes()
+    let map = library.Styles.new()
+    let chosen: Option<library.Recipe> = Option.None
+    for r in 0..recipes.len() {
+        let recipe = recipes[r].clone()
+        match recipe.selector.clone() {
+            .Some(sel) => {
+                if realize.selector_matches(sel, pre.clone(), base_styles.clone()) {
+                    match recipe.transform.clone() {
+                        .Style(tf) => map.apply(tf)
+                        _ => if chosen is .None { chosen = Option.Some(recipe.clone()) }
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    let full = base_styles.chain(map)
+    let pre2 = realize.materialize_content(pre.clone(), full.clone())
+    match chosen {
+        .Some(rec) => {
+            match rec.transform.clone() {
+                .Content(c) => return .Ok((c.clone(), full.clone(), false))
+                .Func(func) => {
+                    let out = grd_call_show_func(func, pre2.clone(), rec.span)?
+                    let unw = grd_unwrap_styled(out.clone(), full.clone())
+                    if unw.0.elem == cell_id {
+                        let body = resolve_opt_content(unw.0.clone(), unw.1.clone(), "body") ?? library.Content.empty()
+                        return .Ok((body, unw.1.clone(), true))
+                    }
+                    let inner = grd_extract_inner_cell(unw.0.clone())
+                    if inner.1 {
+                        return .Ok((inner.0, unw.1.clone(), true))
+                    }
+                    return .Ok((out, full.clone(), false))
+                }
+                _ => {}
+            }
+        }
+        .None => {}
+    }
+    let unw = grd_unwrap_styled(pre2.clone(), full.clone())
+    if unw.0.elem == cell_id {
+        let body = resolve_opt_content(unw.0.clone(), unw.1.clone(), "body") ?? library.Content.empty()
+        return .Ok((body, unw.1.clone(), true))
+    }
+    .Ok((pre2, full, true))
+}
+
+priv fn grd_expand_nested_cells(
+    content: library.Content,
+    base_styles: realize.StyleChain,
+    depth: u64,
+) -> Result<library.Content, library.SourceError> {
+    if depth > 16u64 {
+        return .Ok(content.clone())
+    }
+    if content.elem == .GridCell || content.elem == .TableCell {
+        // Extract body directly (guarded rule already applied once).
+        let unw = grd_unwrap_styled(content.clone(), base_styles.clone())
+        let body = resolve_opt_content(unw.0.clone(), unw.1.clone(), "body") ?? library.Content.empty()
+        return .Ok(body)
+    }
+    let is_wrapper = content.elem == .StrongElem || content.elem == .EmphElem
+        || content.elem == .StrikeElem || content.elem == .HighlightElem
+        || content.elem == .SubElem || content.elem == .SuperElem
+        || content.elem == .TextUnderlineElem || content.elem == .TextOverlineElem
+    if is_wrapper {
+        match content.field("body") {
+            .Some(.Content(b)) => {
+                let nb = grd_expand_nested_cells(b.clone(), base_styles, depth + 1u64)?
+                let out = content.clone()
+                out.set_field("body", .Content(nb))
+                return .Ok(out)
+            }
+            _ => {}
+        }
+    }
+    .Ok(content.clone())
+}
+
+priv fn grd_cell_align_stored(
+    table_c: library.Content,
+    cell_c: library.Content,
+    styles: realize.StyleChain,
+    col: u64,
+    row: u64,
+) -> library.Value {
+    let inner: Option<library.Alignment> = Option.None
+    match cell_c.field("align") {
+        .Some(.Auto) | .Some(.None) | .None => {}
+        .Some(v) => match grd_celled_at(v, col, row) {
+            .Some(rv) => match alignment_from_value(rv) {
+                .Some(a) => inner = Option.Some(a)
+                .None => {}
+            }
+            .None => {}
+        }
+    }
+    if inner is .None {
+        for st in styles.entries() {
+            match st {
+                .Property { elem: e, field: f, value, .. } => {
+                    if inner is .None && f == "align" && e == cell_c.elem {
+                        match grd_celled_at(value, col, row) {
+                            .Some(rv) => match alignment_from_value(rv) {
+                                .Some(a) => inner = Option.Some(a)
+                                .None => {}
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let grid_align: Option<library.Alignment> = Option.None
+    match cv(table_c, styles, "align") {
+        .Some(.Auto) | .Some(.None) | .None => {}
+        .Some(v) => match grd_celled_at(v, col, row) {
+            .Some(rv) => match alignment_from_value(rv) {
+                .Some(a) => grid_align = Option.Some(a)
+                .None => {}
+            }
+            .None => {}
+        }
+    }
+    match grid_align {
+        .Some(ga) => {
+            let result = match inner {
+                .Some(inner_a) => align_merge(ga, inner_a)
+                .None => ga
+            }
+            .Dyn(.Alignment(result))
+        }
+        .None => match inner {
+            .Some(inner_a) => .Dyn(.Alignment(inner_a))
+            .None => .Auto
+        }
+    }
+}
+
+priv fn grd_norm_stroke(st0: library.Stroke, fs: library.Abs) -> (library.Stroke, library.Abs) {
+    let t = stroke_thickness(st0.clone(), fs)
+    let paint_use = stroke_paint(st0.clone(), .Color(library.Color.black()))
+    let st_norm = library.Stroke {
+        paint: Option.Some(paint_use)
+        thickness: Option.Some(library.Length.from_abs(t))
+        cap: st0.cap
+        join: st0.join
+        dash: st0.dash.clone()
+        miter_limit: st0.miter_limit
+    }
+    (st_norm, t)
+}
+
+priv fn grd_sort_draw_lines(move lines: Vec<GrdDrawLine>) -> Vec<GrdDrawLine> {
+    // Stable insertion sort by (thickness, priority, seq).
+    let out = move lines
+    let i = 1u64
+    while i < out.len() {
+        let j = i
+        while j > 0u64 {
+            let a = out[j - 1u64].thickness
+            let b = out[j].thickness
+            let a_prio = out[j - 1u64].priority
+            let b_prio = out[j].priority
+            let gt = if b < a { true } else if b > a { false } else if b_prio < a_prio { true } else { false }
+            if !gt { break }
+            let tmp = out[j].clone()
+            out[j] = out[j - 1u64].clone()
+            out[j - 1u64] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv struct GrdLRow {
+    y: u64
+    height: library.Abs
+    is_last: bool
+    is_fr: bool
+    fr: f64
+    cells: Vec<u64>
+    split_frames: Vec<(u64, frame.Frame)>
+}
+
+priv struct GrdFragCursor {
+    ci: u64
+    pieces: Vec<FlowPiece>
+    idx: u64
+    piece_off: library.Abs
+}
+
+priv fn grd_slice_rect_shape(sh: frame.Shape, pos_y: library.Abs, start: library.Abs, end: library.Abs) -> Option<(library.Abs, frame.Shape)> {
+    match sh.geometry.clone() {
+        .Rect(sz) => {
+            let top = pos_y
+            let bot = pos_y.add(sz.y)
+            if bot.to_pt() <= start.to_pt() + 0.001 || top.to_pt() >= end.to_pt() - 0.001 {
+                return Option.None
+            }
+            let nt = if top.to_pt() < start.to_pt() { start } else { top }
+            let nb = if bot.to_pt() > end.to_pt() { end } else { bot }
+            let nh = nb.sub(nt)
+            if nh.to_pt() <= 0.001 { return Option.None }
+            let out = frame.Shape.new(.Rect(frame.Size.new(sz.x, nh)), sh.fill.clone(), sh.fill_rule, sh.stroke.clone())
+            Option.Some((nt.sub(start), out))
+        }
+        _ => Option.Some((pos_y.sub(start), sh.clone()))
+    }
+}
+
+priv fn grd_slice_frame(fr: frame.Frame, start: library.Abs, end: library.Abs, out_h: library.Abs) -> frame.Frame {
+    let out = frame.Frame.new(frame.Size.new(fr.size.x, out_h))
+    out.baseline = fr.baseline
+    for entry0 in fr.items.clone() {
+        let entry = entry0.clone()
+        let pos = entry.0
+        let item = entry.1
+        match item {
+            .Text(t) => {
+                // Text positions are baselines.
+                if pos.y.to_pt() >= start.to_pt() - 0.001 && pos.y.to_pt() < end.to_pt() - 0.001 {
+                    let np = frame.Point.new(pos.x, pos.y.sub(start))
+                    out.push_text(np, t)
+                }
+            }
+            .Shape(sh) => {
+                match grd_slice_rect_shape(sh, pos.y, start, end) {
+                    .Some((ny, nsh)) => {
+                        out.push_shape(frame.Point.new(pos.x, ny), nsh)
+                    }
+                    .None => {}
+                }
+            }
+            .Link(sz, url) => {
+                if pos.y.to_pt() >= start.to_pt() - 0.001 && pos.y.to_pt() < end.to_pt() - 0.001 {
+                    out.items.push((frame.Point.new(pos.x, pos.y.sub(start)), .Link(sz, url)))
+                }
+            }
+            .Group(g) => {
+                // Only slice groups with a pure translation/identity transform.
+                let ty = g.transform.ty
+                let tx = g.transform.tx
+                let is_pure = g.transform.sx == 1.0 && g.transform.sy == 1.0
+                    && g.transform.kx == 0.0 && g.transform.ky == 0.0
+                if is_pure {
+                    let inner_start = start.sub(pos.y).sub(ty)
+                    let inner_end = end.sub(pos.y).sub(ty)
+                    let gap_y = pos.y.add(ty)
+                    if inner_end.to_pt() > 0.0 && inner_start.to_pt() < g.frame.size.y.to_pt() + 0.001 {
+                        let nf = grd_slice_frame(g.frame.clone(), inner_start, inner_end, g.frame.size.y)
+                        if !nf.items.is_empty() {
+                            let np = frame.Point.new(pos.x.add(tx), library.Abs.zero())
+                            out.push_item(np, .Group(frame.GroupItem.new(move nf, frame.Transform.identity(), g.clip.clone())))
+                        }
+                    }
+                } else {
+                    if pos.y.to_pt() >= start.to_pt() - 0.001 && pos.y.to_pt() < end.to_pt() - 0.001 {
+                        let ng = g.clone()
+                        out.push_item(frame.Point.new(pos.x, pos.y.sub(start)), .Group(ng))
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn grd_build_fragment_frame(
+    cur_in: GrdFragCursor,
+    m: GrdCellMeta,
+    slice_h: library.Abs,
+) -> (frame.Frame, GrdFragCursor, library.Abs) {
+    let cur = cur_in.clone()
+    let inner_w = m.inner_w
+    let inner_cap = abs_sub_clamp(slice_h, m.inset.vertical())
+    let inner = frame.Frame.new(frame.Size.new(inner_w, inner_cap))
+    let y = library.Abs.zero()
+    let started = false
+    let placed: Vec<PlaceItem> = []
+    let n = cur.pieces.len()
+    while cur.idx < n {
+        let p = cur.pieces[cur.idx].clone()
+        if p.break_before {
+            cur.idx += 1u64
+            continue
+        }
+        if p.place is .Some(pi) {
+            placed.push(pi)
+            cur.idx += 1u64
+            continue
+        }
+        if p.spacing {
+            if p.before.to_pt() > 0.0 {
+                if started && y.add(p.before).to_pt() <= inner_cap.to_pt() + 0.001 {
+                    y = y.add(p.before)
+                }
+            }
+            cur.idx += 1u64
+            continue
+        }
+        let f = p.frame.clone()
+        let total_h = f.size.y
+        let rem_h = total_h.sub(cur.piece_off)
+        let gap = if started { p.before } else { library.Abs.zero() }
+        let need = y.add(gap).add(rem_h)
+        if need.to_pt() <= inner_cap.to_pt() + 0.001 {
+            if gap.to_pt() > 0.0 { y = y.add(gap) }
+            if cur.piece_off.to_pt() > 0.001 {
+                let sl = grd_slice_frame(f.clone(), cur.piece_off, total_h, rem_h)
+                inner.push_frame(frame.Point.new(library.Abs.zero(), y), move sl)
+            } else {
+                inner.push_frame(frame.Point.new(library.Abs.zero(), y), move f)
+            }
+            y = y.add(rem_h)
+            cur.idx += 1u64
+            cur.piece_off = library.Abs.zero()
+            started = true
+            continue
+        }
+        // Doesn't fit. If nothing placed yet, clip this piece to the remaining capacity.
+        if !started {
+            let take = inner_cap.sub(y)
+            if take.to_pt() > 0.001 {
+                let sl = grd_slice_frame(f.clone(), cur.piece_off, cur.piece_off.add(take), take)
+                inner.push_frame(frame.Point.new(library.Abs.zero(), y), move sl)
+                y = y.add(take)
+                cur.piece_off = cur.piece_off.add(take)
+                if cur.piece_off.to_pt() >= total_h.to_pt() - 0.001 {
+                    cur.idx += 1u64
+                    cur.piece_off = library.Abs.zero()
+                }
+                started = true
+            }
+        }
+        break
+    }
+    for pi in placed {
+        let pos = place_at(pi.clone(), inner_w, inner_cap, y)
+        let pf = pi.frame.clone()
+        inner.push_frame(pos, move pf)
+    }
+    let out = frame.Frame.new(frame.Size.new(m.span_w, slice_h))
+    out.baseline = inner.baseline
+    if !inner.items.is_empty() {
+        out.push_frame(frame.Point.new(m.inset.left, m.inset.top), move inner)
+    }
+    (out, cur, y)
+}
+
+priv fn grd_cursor_done(c: GrdFragCursor) -> bool {
+    c.idx >= c.pieces.len() && c.piece_off.to_pt() <= 0.001
+}
+
+priv struct GrdRowspan {
+    ci: u64
+    y: u64
+    rowspan: u64
+    dx: library.Abs
+    dy: library.Abs
+    first_region: u64
+    heights: Vec<library.Abs>
+    max_resolved_row: Option<u64>
+    is_effectively_unbreakable: bool
+    is_being_repeated: bool
+}
+
+priv struct GrdRegion {
+    cells: Vec<(frame.Point, frame.Frame)>
+    rows: Vec<(u64, library.Abs)>
+    height: library.Abs
+    has_fr: bool
+    repeated_header_rows: u64
+    last_repeated_header_end: u64
+    repeated_height: library.Abs
+}
+
+priv struct GrdPager {
+    d: GrdData
+    fs: library.Abs
+    rcols: Vec<library.Abs>
+    col_xs: Vec<library.Abs>
+    total_w: library.Abs
+    x_offset: library.Abs
+    frame_w: library.Abs
+    row_heights: Vec<library.Abs>
+    metas: Vec<GrdCellMeta>
+    final_frames: Vec<frame.Frame>
+    region_h: library.Abs
+    remaining_h: library.Abs
+    headers: Vec<GrdHeaderInfo>
+    footer: Option<GrdFooterInfo>
+    upcoming_idx: u64
+    pending_headers: Vec<GrdHeaderInfo>
+    repeating_headers: Vec<GrdHeaderInfo>
+    repeating_header_heights: Vec<library.Abs>
+    repeating_header_height: library.Abs
+    regions: Vec<GrdRegion>
+    lrows: Vec<GrdLRow>
+    rowspans: Vec<GrdRowspan>
+    unbreakable_rows_left: u64
+    could_progress: bool
+    repeated_header_rows: u64
+    last_repeated_header_end: u64
+    lrows_orphan_snapshot: Option<u64>
+    footer_height: library.Abs
+    initial_after_repeats: library.Abs
+    in_active_repeatable: bool
+    is_being_repeated: bool
+    laid_out_footer_start: Option<u64>
+    book: FontBook
+}
+
+priv fn grd_expected_line_pos(d: GrdData, index: u64, is_max: bool) -> GrdLinePos {
+    if d.has_gutter && index % 2u64 == 1u64 && !is_max { .After } else { .Before }
+}
+
+priv fn grd_hlines_at(d: GrdData, y: u64) -> Vec<GrdLine> {
+    let nru = grd_nru(d)
+    let idx = if !d.has_gutter {
+        y
+    } else if y == nru {
+        y / 2u64 + 1u64
+    } else {
+        y / 2u64
+    }
+    if idx < d.hlines.len() { d.hlines[idx].clone() } else { [] }
+}
+
+priv fn grd_filter_lines_pos(lines: Vec<GrdLine>, pos: GrdLinePos) -> Vec<GrdLine> {
+    let out: Vec<GrdLine> = []
+    for ln in lines.clone() {
+        if ln.pos == pos { out.push(ln.clone()) }
+    }
+    out
+}
+
+priv fn grd_is_zero_rel_spec(v: library.Value) -> bool {
+    match v {
+        .Length(l) => l.abs.is_zero() && l.em.is_zero(),
+        .Relative(r) => r.rel.is_zero() && r.abs.is_zero(),
+        .Ratio(r) => r.get() == 0.0,
+        _ => false
+    }
+}
+
+priv fn grd_render_region(
+    p: GrdPager,
+    rgn: GrdRegion,
+    region_index: u64,
+    total_regions: u64,
+) -> frame.Frame {
+    let d = p.d
+    let fs = p.fs
+    let rcols = p.rcols.clone()
+    let col_xs = p.col_xs.clone()
+    let total_w = p.total_w
+    let x_offset = p.x_offset
+    let frame_w = p.frame_w
+    let ncu = grd_ncu(d)
+    let nru = grd_nru(d)
+    let in_last_region = region_index + 1u64 == total_regions
+    let footer_start: Option<u64> = match d.footer.clone() {
+        .Some(f) => if f.repeat { Option.Some(f.start) } else { Option.None }
+        .None => Option.None
+    }
+    let out = frame.Frame.new(frame.Size.new(frame_w, rgn.height))
+
+    // Fills.
+    let fill_items: Vec<(frame.Point, frame.Shape)> = []
+    let col_ofs = library.Abs.zero()
+    for xu in 0..ncu {
+        let _col_w = rcols[xu]
+        let dy = library.Abs.zero()
+        for ri in 0..rgn.rows.len() {
+            let ry = rgn.rows[ri].0
+            let rh = rgn.rows[ri].1
+            // Determine fill start at this row.
+            match grd_effective_parent(d.clone(), xu, ry) {
+                .Some((px, py)) => {
+                    if px == xu {
+                        // Is this row the first spanned row in this rgn for parent py?
+                        let first_y: Option<u64> = Option.None
+                        for rj in 0..rgn.rows.len() {
+                            if rgn.rows[rj].0 >= py {
+                                first_y = Option.Some(rgn.rows[rj].0)
+                                break
+                            }
+                        }
+                        let is_start = if py == ry {
+                            true
+                        } else {
+                            match first_y {
+                                .Some(fy) => fy == ry
+                                .None => false
+                            }
+                        }
+                        if is_start {
+                            match grd_cell_idx_parent_pos(d.clone(), px, py) {
+                                .Some(ci) => {
+                                    let cell = d.cells[ci].clone()
+                                    let fill = grd_cell_fill(d.table_content.clone(), cell.content.clone(), cell.styles.clone(), cell.col, cell.row)
+                                    if fill is .Some(_) {
+                                        let eff_cs = if d.has_gutter { 2u64 * cell.colspan - 1u64 } else { cell.colspan }
+                                        let eff_rs = if d.has_gutter { 2u64 * cell.rowspan - 1u64 } else { cell.rowspan }
+                                        let w = library.Abs.zero()
+                                        for k in 0..eff_cs {
+                                            if xu + k < rcols.len() { w = w.add(rcols[xu + k]) }
+                                        }
+                                        let h = library.Abs.zero()
+                                        if eff_rs == 1u64 {
+                                            h = rh
+                                        } else {
+                                            for rj in 0..rgn.rows.len() {
+                                                let ryy = rgn.rows[rj].0
+                                                if ryy >= py && ryy < py + eff_rs {
+                                                    h = h.add(rgn.rows[rj].1)
+                                                }
+                                            }
+                                        }
+                                        let px0 = if d.is_rtl { total_w.sub(col_ofs).sub(w).add(x_offset) } else { col_ofs }
+                                        let geom = frame.Geometry.Rect(frame.Size.new(w, h))
+                                        let shape = make_shape(geom, fill, .None)
+                                        fill_items.push((frame.Point.new(px0, dy), move shape))
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                }
+                .None => {}
+            }
+            dy = dy.add(rh)
+        }
+        col_ofs = col_ofs.add(rcols[xu])
+    }
+
+    // Lines.
+    let draw_lines: Vec<GrdDrawLine> = []
+    let seq = 0u64
+    let row_tracks: Vec<(u64, library.Abs)> = rgn.rows.clone()
+    for x in 0..(ncu + 1u64) {
+        let is_max = x == ncu
+        let expected_pos = grd_expected_line_pos(d.clone(), x, is_max)
+        let line_idx = if !d.has_gutter {
+            x
+        } else if is_max {
+            x / 2u64 + 1u64
+        } else {
+            x / 2u64
+        }
+        let raw_lines: Vec<GrdLine> = if line_idx < d.vlines.len() { d.vlines[line_idx].clone() } else { [] }
+        let filtered = grd_filter_lines_pos(raw_lines, expected_pos)
+        let segs = grd_gen_segments(
+            d.clone(), x, filtered, false, row_tracks.clone(), rgn.rows.clone(),
+            Option.None, Option.None, in_last_region, footer_start, fs,
+        )
+        let dx0 = col_xs[x]
+        let dx = if d.is_rtl { total_w.sub(dx0).add(x_offset) } else { dx0 }
+        for seg in segs {
+            let norm = grd_norm_stroke(seg.stroke.clone(), fs)
+            let st_norm = norm.0
+            let thickness = norm.1
+            let half = thickness.mul(0.5)
+            let target = frame.Point.new(library.Abs.zero(), seg.length.add(thickness))
+            let geom = frame.Geometry.Line(target)
+            let shape = frame.Shape.stroked(geom, st_norm)
+            let point = frame.Point.new(dx, seg.offset.sub(half))
+            draw_lines.push(GrdDrawLine { thickness: thickness.to_pt(), priority: seg.priority, seq, point, shape })
+            seq += 1u64
+        }
+    }
+    let col_tracks: Vec<(u64, library.Abs)> = []
+    for i in 0..ncu { col_tracks.push((i, rcols[i])) }
+    // Hline offsets & indices.
+    let hline_offsets: Vec<library.Abs> = []
+    let ho = library.Abs.zero()
+    hline_offsets.push(ho)
+    for ri in 0..rgn.rows.len() {
+        ho = ho.add(rgn.rows[ri].1)
+        hline_offsets.push(ho)
+    }
+    let hline_indices: Vec<u64> = []
+    for ri in 0..rgn.rows.len() { hline_indices.push(rgn.rows[ri].0) }
+    hline_indices.push(nru)
+    let prev_y: Option<u64> = Option.None
+    for i in 0..hline_indices.len() {
+        let y = hline_indices[i]
+        let dy0 = hline_offsets[i]
+        let expected_prev_pos: GrdLinePos = match prev_y {
+            .Some(py) => grd_expected_line_pos(d.clone(), py + 1u64, py + 1u64 == nru),
+            .None => .Before
+        }
+        let last_rep_above: Option<u64> = if prev_y is .Some(_) && i == rgn.repeated_header_rows {
+            Option.Some(rgn.last_repeated_header_end)
+        } else {
+            Option.None
+        }
+        let prev_lines: Vec<GrdLine> = match prev_y {
+            .Some(py) => {
+                let skip_prev = if py + 1u64 != y {
+                    match last_rep_above {
+                        .Some(lrhe) => py + 1u64 == lrhe
+                        .None => true
+                    }
+                } else { false }
+                // Upstream condition: prev_lines used if prev_y+1 != y and not (last_rep ... prev_y+1 == last_repeated_header_end)
+                let take = py + 1u64 != y && match last_rep_above {
+                    .Some(lrhe) => py + 1u64 != lrhe
+                    .None => true
+                }
+                if take { grd_hlines_at(d.clone(), py + 1u64) } else { [] }
+            }
+            .None => []
+        }
+        let expected_hline_pos = grd_expected_line_pos(d.clone(), y, y == nru)
+        let hlines_at_y = grd_filter_lines_pos(grd_hlines_at(d.clone(), y), expected_hline_pos)
+        let top_border_hlines: Vec<GrdLine> = if prev_y is .None && y != 0u64 {
+            grd_hlines_at(d.clone(), 0u64)
+        } else { [] }
+        let expected_header_line_pos = GrdLinePos.Before
+        let header_hlines: Vec<GrdLine> = match (last_rep_above, prev_y) {
+            (.Some(header_end_above), .Some(py)) => {
+                let allow = if !d.has_gutter { true } else {
+                    py < d.row_specs.len() && grd_is_zero_rel_spec(d.row_specs[py].clone())
+                }
+                if allow {
+                    expected_header_line_pos = grd_expected_line_pos(d.clone(), header_end_above, header_end_above == nru)
+                    grd_hlines_at(d.clone(), header_end_above)
+                } else { [] }
+            }
+            _ => []
+        }
+        // Chain lines in order.
+        let hlines_at_row: Vec<GrdLine> = []
+        for ln in grd_filter_lines_pos(prev_lines, expected_prev_pos) { hlines_at_row.push(ln.clone()) }
+        for ln in hlines_at_y { hlines_at_row.push(ln.clone()) }
+        for ln in grd_filter_lines_pos(top_border_hlines, .Before) { hlines_at_row.push(ln.clone()) }
+        for ln in grd_filter_lines_pos(header_hlines, expected_header_line_pos) { hlines_at_row.push(ln.clone()) }
+        let segs = grd_gen_segments(
+            d.clone(), y, hlines_at_row, true, col_tracks.clone(), rgn.rows.clone(),
+            prev_y, last_rep_above, in_last_region, footer_start, fs,
+        )
+        for seg in segs {
+            let norm = grd_norm_stroke(seg.stroke.clone(), fs)
+            let st_norm = norm.0
+            let thickness = norm.1
+            let half = thickness.mul(0.5)
+            let target = frame.Point.new(seg.length.add(thickness), library.Abs.zero())
+            let geom = frame.Geometry.Line(target)
+            let shape = frame.Shape.stroked(geom, st_norm)
+            let dx = if d.is_rtl { total_w.sub(seg.offset).sub(seg.length).add(x_offset) } else { seg.offset }
+            let point = frame.Point.new(dx.sub(half), dy0)
+            draw_lines.push(GrdDrawLine { thickness: thickness.to_pt(), priority: seg.priority, seq, point, shape })
+            seq += 1u64
+        }
+        prev_y = Option.Some(y)
+    }
+    let sorted_lines = grd_sort_draw_lines(move draw_lines)
+    for fi in 0..fill_items.len() {
+        let it = fill_items[fi].clone()
+        out.push_shape(it.0, move it.1)
+    }
+    for li in 0..sorted_lines.len() {
+        let dl = sorted_lines[li].clone()
+        out.push_shape(dl.point, move dl.shape)
+    }
+    for ci in 0..rgn.cells.len() {
+        let it = rgn.cells[ci].clone()
+        out.push_frame(it.0, move it.1)
+    }
+    out
+}
+
+priv fn grd_cell_pos_x(p: GrdPager, cell: GrdCell, inset_left: library.Abs) -> library.Abs {
+    let ucol = if p.d.has_gutter { 2u64 * cell.col } else { cell.col }
+    if p.d.is_rtl {
+        p.total_w.sub(p.col_xs[ucol]).sub(p.metas[0].span_w).add(inset_left).add(p.x_offset)
+    } else {
+        p.col_xs[ucol].add(inset_left)
+    }
+}
+
+priv fn grd_pager_flush_orphans(mut p: GrdPager) {
+    p.lrows_orphan_snapshot = Option.None
+    if !p.pending_headers.is_empty() {
+        for h in p.pending_headers.clone() {
+            if h.repeat { p.repeating_headers.push(h.clone()) }
+        }
+        p.pending_headers = []
+    }
+}
+
+priv fn grd_pager_push_row(mut p: GrdPager, y: u64, height: library.Abs, is_last: bool, is_fr: bool, fr: f64) {
+    if !p.in_active_repeatable {
+        grd_pager_flush_orphans(mut p)
+    }
+    p.remaining_h = p.remaining_h.sub(height)
+    let cells: Vec<u64> = []
+    if !is_fr {
+        // Collect rowspan1 cells parented at this row.
+        let ncu = grd_ncu(p.d)
+        for xu in 0..ncu {
+            if p.d.has_gutter && xu % 2u64 != 0u64 { continue }
+            match grd_parent_at(p.d.clone(), xu, y) {
+                .Some((px, py)) => {
+                    if px == xu && py == y {
+                        match grd_cell_idx_parent_pos(p.d.clone(), px, py) {
+                            .Some(ci) => {
+                                let cell = p.d.cells[ci].clone()
+                                if cell.rowspan == 1u64 { cells.push(ci) }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    p.lrows.push(GrdLRow { y, height, is_last, is_fr, fr, cells, split_frames: [] })
+}
+
+priv fn grd_pager_row_cells(p: GrdPager, y: u64) -> Vec<u64> {
+    let cells: Vec<u64> = []
+    let ncu = grd_ncu(p.d)
+    for xu in 0..ncu {
+        if p.d.has_gutter && xu % 2u64 != 0u64 { continue }
+        match grd_parent_at(p.d.clone(), xu, y) {
+            .Some((px, py)) => {
+                if px == xu && py == y {
+                    match grd_cell_idx_parent_pos(p.d.clone(), px, py) {
+                        .Some(ci) => {
+                            let cell = p.d.cells[ci].clone()
+                            if cell.rowspan == 1u64 { cells.push(ci) }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    cells
+}
+
+priv fn grd_pager_init_cursors(p: GrdPager, y: u64, book: FontBook) -> Vec<GrdFragCursor> {
+    let cursors: Vec<GrdFragCursor> = []
+    for ci in grd_pager_row_cells(p.clone(), y) {
+        let m = p.metas[ci].clone()
+        let pieces = match collect_container_pieces_h(m.body.clone(), m.styles.clone(), m.inner_w, library.Abs.pt(1.0e9), book.clone()) {
+            .Ok(v) => v
+            .Err(_) => []
+        }
+        let ps = pieces.clone()
+        if ps.is_empty() {
+            ps.push(FlowPiece.new(m.frame.clone(), library.Abs.zero()))
+        }
+        cursors.push(GrdFragCursor { ci, pieces: ps, idx: 0u64, piece_off: library.Abs.zero() })
+    }
+    cursors
+}
+
+priv fn grd_pager_init_cursor_one(p: GrdPager, ci: u64, book: FontBook) -> GrdFragCursor {
+    let m = p.metas[ci].clone()
+    let pieces0 = match collect_container_pieces_h(m.body.clone(), m.styles.clone(), m.inner_w, library.Abs.pt(1.0e9), book.clone()) {
+        .Ok(v) => v
+        .Err(_) => []
+    }
+    let ps = pieces0.clone()
+    if ps.is_empty() {
+        ps.push(FlowPiece.new(m.frame.clone(), library.Abs.zero()))
+    }
+    GrdFragCursor { ci, pieces: ps, idx: 0u64, piece_off: library.Abs.zero() }
+}
+
+priv fn grd_pager_push_split_row(
+    mut p: GrdPager,
+    y: u64,
+    slice_h: library.Abs,
+    is_last: bool,
+    move frames: Vec<(u64, frame.Frame)>,
+) {
+    if !p.in_active_repeatable {
+        grd_pager_flush_orphans(mut p)
+    }
+    p.remaining_h = p.remaining_h.sub(slice_h)
+    p.lrows.push(GrdLRow {
+        y
+        height: slice_h
+        is_last
+        is_fr: false
+        fr: 0.0
+        cells: []
+        split_frames: frames
+    })
+}
+
+priv fn grd_pager_check_rowspans(mut p: GrdPager, y: u64) {
+    let ncu = grd_ncu(p.d)
+    for xu in 0..ncu {
+        if p.d.has_gutter && xu % 2u64 != 0u64 { continue }
+        match grd_parent_at(p.d.clone(), xu, y) {
+            .Some((px, py)) => {
+                if px == xu && py == y {
+                    match grd_cell_idx_parent_pos(p.d.clone(), px, py) {
+                        .Some(ci) => {
+                            let cell = p.d.cells[ci].clone()
+                            let er = if p.d.has_gutter { 2u64 * cell.rowspan - 1u64 } else { cell.rowspan }
+                            if er > 1u64 {
+                                p.rowspans.push(GrdRowspan {
+                                    ci
+                                    y
+                                    rowspan: er
+                                    dx: p.col_xs[xu]
+                                    dy: library.Abs.zero()
+                                    first_region: 18446744073709551615u64
+                                    heights: []
+                                    max_resolved_row: Option.None
+                                    is_effectively_unbreakable: false
+                                    is_being_repeated: p.is_being_repeated
+                                })
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn grd_pager_row_height_at(p: GrdPager, y: u64) -> library.Abs {
+    if y < p.row_heights.len() { p.row_heights[y] } else { library.Abs.zero() }
+}
+
+priv fn grd_pager_may_progress_with_repeats(p: GrdPager) -> bool {
+    // In our flow, we can always create another region when content remains.
+    p.could_progress || p.remaining_h.to_pt() != p.initial_after_repeats.to_pt()
+}
+
+priv fn grd_pager_layout_footer(mut p: GrdPager, footer: GrdFooterInfo, is_being_repeated: bool) {
+    p.remaining_h = p.remaining_h.add(p.footer_height)
+    let footer_len = grd_nru(p.d) - footer.start
+    p.unbreakable_rows_left += footer_len
+    let old_in = p.in_active_repeatable
+    let old_rep = p.is_being_repeated
+    p.in_active_repeatable = footer.repeat
+    p.is_being_repeated = is_being_repeated
+    let y = footer.start
+    while y < grd_nru(p.d) {
+        grd_pager_layout_row(mut p, y, 0u64)
+        y += 1u64
+    }
+    p.in_active_repeatable = old_in
+    p.is_being_repeated = old_rep
+}
+
+priv fn grd_pager_finish_region(mut p: GrdPager, last: bool) -> Result<(), library.SourceError> {
+    // Orphan prevention.
+    match p.lrows_orphan_snapshot.clone() {
+        .Some(snap) => {
+            p.lrows_orphan_snapshot = Option.None
+            if !last {
+                let s = snap
+                while p.lrows.len() > s { let _ = p.lrows.try_pop() }
+                if p.repeated_header_rows > s { p.repeated_header_rows = s }
+                if s == 0u64 { p.last_repeated_header_end = 0u64 }
+            }
+        }
+        .None => {}
+    }
+    // Remove trailing gutter row.
+    if !p.lrows.is_empty() && p.d.has_gutter && p.lrows[p.lrows.len() - 1u64].y % 2u64 == 1u64 {
+        let _ = p.lrows.try_pop()
+        if p.repeated_header_rows > p.lrows.len() { p.repeated_header_rows = p.lrows.len() }
+    }
+    // Add repeated footer at bottom of region if applicable.
+    let footer_would_be_widow = match p.footer.clone() {
+        .Some(f) => f.repeat && p.lrows.is_empty() && p.could_progress,
+        .None => false
+    }
+    p.laid_out_footer_start = Option.None
+    if !footer_would_be_widow {
+        match p.footer.clone() {
+            .Some(f) => {
+                if f.repeat {
+                    let all_before = true
+                    for row in p.lrows.clone() {
+                        if row.y >= f.start { all_before = false; break }
+                    }
+                    if all_before {
+                        p.laid_out_footer_start = Option.Some(f.start)
+                        grd_pager_layout_footer(mut p, f.clone(), true)
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    // Determine row heights for fr rows.
+    let fr_sum = 0.0
+    let used_no_fr = library.Abs.zero()
+    for row in p.lrows.clone() {
+        if row.is_fr { fr_sum += row.fr } else { used_no_fr = used_no_fr.add(row.height) }
+    }
+    let region_h_final = if fr_sum > 0.0 && p.region_h.to_pt() < 1.0e8 {
+        p.region_h
+    } else {
+        used_no_fr
+    }
+    let fr_space_pt = if fr_sum > 0.0 && region_h_final.to_pt() > used_no_fr.to_pt() {
+        region_h_final.to_pt() - used_no_fr.to_pt()
+    } else { 0.0 }
+
+    let current_region = p.regions.len()
+    let new_region = GrdRegion {
+        cells: []
+        rows: []
+        height: region_h_final
+        has_fr: fr_sum > 0.0
+        repeated_header_rows: p.repeated_header_rows
+        last_repeated_header_end: p.last_repeated_header_end
+        repeated_height: library.Abs.zero()
+    }
+    p.regions.push(new_region)
+
+    let pos_y = library.Abs.zero()
+    let repeated_height = library.Abs.zero()
+    // Loop over lrows.
+    let lrows_count = p.lrows.len()
+    for ri in 0..lrows_count {
+        let row = p.lrows[ri].clone()
+        let height = if row.is_fr {
+            let hpt = if fr_sum > 0.0 { fr_space_pt * row.fr / fr_sum } else { 0.0 }
+            library.Abs.pt(hpt)
+        } else {
+            row.height
+        }
+        if ri < p.repeated_header_rows {
+            repeated_height = repeated_height.add(height)
+        }
+        // Update rowspans for this row.
+        for si in 0..p.rowspans.len() {
+            let spans = p.rowspans[si].y <= row.y && row.y < p.rowspans[si].y + p.rowspans[si].rowspan
+            let newer = match p.rowspans[si].max_resolved_row {
+                .Some(mr) => row.y > mr
+                .None => true
+            }
+            if spans && newer {
+                if p.rowspans[si].first_region == 18446744073709551615u64 {
+                    p.rowspans[si].first_region = current_region
+                    p.rowspans[si].dy = pos_y
+                }
+                let needed = (current_region + 1u64).saturating_sub(p.rowspans[si].first_region + p.rowspans[si].heights.len())
+                for _ in 0..needed { p.rowspans[si].heights.push(library.Abs.zero()) }
+                let last_idx = p.rowspans[si].heights.len() - 1u64
+                let curh = p.rowspans[si].heights[last_idx]
+                p.rowspans[si].heights[last_idx] = curh.add(height)
+                if row.is_last {
+                    p.rowspans[si].max_resolved_row = Option.Some(row.y)
+                }
+            }
+        }
+        // Layout ending rowspans (before row cells).
+        let footer_start_opt = p.laid_out_footer_start
+        let si = 0u64
+        while si < p.rowspans.len() {
+            let span = p.rowspans[si].clone()
+            let ends_now = (span.y + span.rowspan < row.y + 1u64)
+                || (span.y + span.rowspan == row.y + 1u64 && row.is_last)
+            let allowed = match footer_start_opt {
+                .Some(fs) => row.y < fs || span.y >= fs,
+                .None => true
+            }
+            if ends_now && allowed {
+                // Remove span.
+                let _ = p.rowspans.try_remove(si)
+                if span.heights.is_empty() { continue }
+                let ci = span.ci
+                let cell = p.d.cells[ci].clone()
+                let m = p.metas[ci].clone()
+                let reg_first = span.first_region
+                // Layout across regions (row-integrity: usually one region).
+                let nheights = span.heights.len()
+                if nheights > 1u64 {
+                    let cur0 = grd_pager_init_cursor_one(p.clone(), ci, p.book.clone())
+                    let cur = cur0
+                    for k in 0..nheights {
+                        let reg_idx = reg_first + k
+                        if reg_idx >= p.regions.len() { continue }
+                        let top_extra = if k == 0u64 { span.dy } else { p.regions[reg_idx].repeated_height }
+                        let avail0 = p.region_h.sub(top_extra)
+                        let avail = if avail0.to_pt() < 0.0 { library.Abs.zero() } else { avail0 }
+                        if avail.to_pt() <= 0.001 { continue }
+                        let preview = grd_build_fragment_frame(cur, m.clone(), avail)
+                        let all_done = grd_cursor_done(preview.1)
+                        let need = preview.2.add(m.inset.vertical())
+                        let slice_h = avail
+                        let fr = preview.0
+                        let new_cur = preview.1
+                        if all_done && need.to_pt() <= avail.to_pt() + 0.001 {
+                            if need.to_pt() <= 0.001 {
+                                cur = new_cur
+                                break
+                            }
+                            let pair2 = grd_build_fragment_frame(cur, m.clone(), need)
+                            let ucol = if p.d.has_gutter { 2u64 * cell.col } else { cell.col }
+                            let cx = if p.d.is_rtl {
+                                p.total_w.sub(p.col_xs[ucol]).sub(m.span_w).add(p.x_offset)
+                            } else {
+                                p.col_xs[ucol]
+                            }
+                            let old_cells = p.regions[reg_idx].cells.clone()
+                            let new_cells = old_cells
+                            new_cells.push((frame.Point.new(cx, top_extra), pair2.0))
+                            p.regions[reg_idx].cells = new_cells
+                            cur = new_cur
+                            break
+                        }
+                        let ucol = if p.d.has_gutter { 2u64 * cell.col } else { cell.col }
+                        let cx = if p.d.is_rtl {
+                            p.total_w.sub(p.col_xs[ucol]).sub(m.span_w).add(p.x_offset)
+                        } else {
+                            p.col_xs[ucol]
+                        }
+                        let old_cells = p.regions[reg_idx].cells.clone()
+                        let new_cells = old_cells
+                        new_cells.push((frame.Point.new(cx, top_extra), fr))
+                        p.regions[reg_idx].cells = new_cells
+                        cur = new_cur
+                    }
+                } else {
+                for k in 0..nheights {
+                    let reg_idx = reg_first + k
+                    if reg_idx >= p.regions.len() { continue }
+                    let h_k = span.heights[k]
+                    // Split body content across region heights if multiple regions.
+                    let span_h = h_k
+                    let inner_h = abs_sub_clamp(span_h, m.inset.vertical())
+                    let fr = p.final_frames[ci].clone()
+                    let ucol = if p.d.has_gutter { 2u64 * cell.col } else { cell.col }
+                    let cx = if p.d.is_rtl {
+                        p.total_w.sub(p.col_xs[ucol]).sub(m.span_w).add(m.inset.left).add(p.x_offset)
+                    } else {
+                        p.col_xs[ucol].add(m.inset.left)
+                    }
+                    let top_extra = if k == 0u64 { span.dy } else { p.regions[reg_idx].repeated_height }
+                    let cy = top_extra.add(m.inset.top).add(align_offset_y(m.align_y, inner_h, fr.size.y))
+                    // Append to target region cells.
+                    let idx_r = reg_idx
+                    let old_cells = p.regions[idx_r].cells.clone()
+                    let new_cells = old_cells
+                    new_cells.push((frame.Point.new(cx, cy), fr))
+                    p.regions[idx_r].cells = new_cells
+                }
+                }
+            } else {
+                si += 1u64
+            }
+        }
+        // Row cells.
+        if !row.is_fr {
+            if !row.split_frames.is_empty() {
+                for pair in row.split_frames.clone() {
+                    let pair_c = pair.clone()
+                    let ci = pair_c.0
+                    let fr = pair_c.1
+                    let cell = p.d.cells[ci].clone()
+                    let m = p.metas[ci].clone()
+                    let ucol = if p.d.has_gutter { 2u64 * cell.col } else { cell.col }
+                    let cx = if p.d.is_rtl {
+                        p.total_w.sub(p.col_xs[ucol]).sub(m.span_w).add(p.x_offset)
+                    } else {
+                        p.col_xs[ucol]
+                    }
+                    p.regions[current_region].cells.push((frame.Point.new(cx, pos_y), fr))
+                }
+            } else {
+            for ci in row.cells.clone() {
+                let cell = p.d.cells[ci].clone()
+                let m = p.metas[ci].clone()
+                let fr = p.final_frames[ci].clone()
+                let inner_h = abs_sub_clamp(height, m.inset.vertical())
+                let ucol = if p.d.has_gutter { 2u64 * cell.col } else { cell.col }
+                let cx = if p.d.is_rtl {
+                    p.total_w.sub(p.col_xs[ucol]).sub(m.span_w).add(m.inset.left).add(p.x_offset)
+                } else {
+                    p.col_xs[ucol].add(m.inset.left)
+                }
+                let cy = pos_y.add(m.inset.top).add(align_offset_y(m.align_y, inner_h, fr.size.y))
+                p.regions[current_region].cells.push((frame.Point.new(cx, cy), fr))
+            }
+            }
+        }
+        // Append row piece to current region rows.
+        let cur_rows = p.regions[current_region].rows.clone()
+        let mut_new_rows = cur_rows
+        mut_new_rows.push((row.y, height))
+        p.regions[current_region].rows = mut_new_rows
+        p.regions[current_region].repeated_height = repeated_height
+        pos_y = pos_y.add(height)
+    }
+    p.regions[current_region].height = if fr_sum > 0.0 { region_h_final } else { pos_y }
+    p.lrows = []
+    if !last {
+        p.repeated_header_rows = 0u64
+        p.last_repeated_header_end = 0u64
+        p.repeating_header_height = library.Abs.zero()
+        p.repeating_header_heights = []
+        // Prepare footer for next region.
+        p.remaining_h = p.region_h
+        match p.footer.clone() {
+            .Some(f) => {
+                if f.repeat {
+                    let fh = library.Abs.zero()
+                    let y0 = f.start
+                    while y0 < grd_nru(p.d) {
+                        fh = fh.add(grd_pager_row_height_at(p, y0))
+                        y0 += 1u64
+                    }
+                    p.footer_height = fh
+                    p.remaining_h = p.remaining_h.sub(fh)
+                }
+            }
+            .None => {}
+        }
+        p.initial_after_repeats = p.remaining_h
+        // Layout active headers if any.
+        if !p.repeating_headers.is_empty() || !p.pending_headers.is_empty() {
+            grd_pager_layout_active_headers(mut p)?
+        }
+    }
+    .Ok(())
+}
+
+priv fn grd_pager_layout_header_rows(mut p: GrdPager, header: GrdHeaderInfo, as_short_lived: bool, is_being_repeated: bool) -> library.Abs {
+    let old_in = p.in_active_repeatable
+    let old_rep = p.is_being_repeated
+    p.in_active_repeatable = !as_short_lived
+    p.is_being_repeated = is_being_repeated
+    let mut_total = library.Abs.zero()
+    let y = header.start
+    while y < header.end {
+        let h0 = grd_pager_row_height_at(p, y)
+        grd_pager_layout_row(mut p, y, 0u64)
+        mut_total = mut_total.add(h0)
+        y += 1u64
+    }
+    p.in_active_repeatable = old_in
+    p.is_being_repeated = old_rep
+    mut_total
+}
+
+priv fn grd_pager_layout_active_headers(mut p: GrdPager) -> Result<(), library.SourceError> {
+    let disambiguator = p.regions.len()
+    // Simulate header height.
+    let total_h = library.Abs.zero()
+    for h in p.repeating_headers.clone() { total_h = total_h.add(grd_pager_header_height(p, h)) }
+    for h in p.pending_headers.clone() { total_h = total_h.add(grd_pager_header_height(p, h)) }
+    let skipped = false
+    while p.unbreakable_rows_left == 0u64 && p.remaining_h.to_pt() < total_h.to_pt() && grd_pager_may_progress_with_repeats(p.clone()) {
+        grd_pager_finish_region(mut p, false)?
+        skipped = true
+        if p.remaining_h.to_pt() == p.initial_after_repeats.to_pt() && p.repeating_headers.is_empty() && p.pending_headers.is_empty() { break }
+    }
+    let _ = skipped
+    let repeating_rows = 0u64
+    for h in p.repeating_headers.clone() { repeating_rows += h.end - h.start }
+    let pending_rows = 0u64
+    for h in p.pending_headers.clone() { pending_rows += h.end - h.start }
+    p.unbreakable_rows_left += repeating_rows + pending_rows
+    if p.repeating_headers.is_empty() {
+        p.last_repeated_header_end = 0u64
+    } else {
+        p.last_repeated_header_end = p.repeating_headers[p.repeating_headers.len() - 1u64].end
+    }
+    p.repeating_header_height = library.Abs.zero()
+    p.repeating_header_heights = []
+    let may_progress = grd_pager_may_progress_with_repeats(p.clone())
+    if may_progress {
+        p.lrows_orphan_snapshot = Option.Some(p.lrows.len())
+    }
+    let ri = 0u64
+    while ri < p.repeating_headers.len() {
+        let h = p.repeating_headers[ri].clone()
+        let hh = grd_pager_layout_header_rows(mut p, h, false, true)
+        p.repeating_header_height = p.repeating_header_height.add(hh)
+        p.repeating_header_heights.push(hh)
+        ri += 1u64
+    }
+    p.repeated_header_rows = p.lrows.len()
+    p.initial_after_repeats = p.remaining_h
+    let has_non_repeated = false
+    for h in p.pending_headers.clone() {
+        if !h.repeat {
+            p.initial_after_repeats = p.remaining_h
+            has_non_repeated = true
+        }
+        let hh = grd_pager_layout_header_rows(mut p, h, false, false)
+        if h.repeat {
+            p.repeating_header_height = p.repeating_header_height.add(hh)
+            p.repeating_header_heights.push(hh)
+        }
+    }
+    if !has_non_repeated {
+        p.initial_after_repeats = p.remaining_h
+    }
+    if !may_progress {
+        grd_pager_flush_orphans(mut p)
+    }
+    .Ok(())
+}
+
+priv fn grd_pager_header_height(p: GrdPager, h: GrdHeaderInfo) -> library.Abs {
+    let total = library.Abs.zero()
+    let y = h.start
+    while y < h.end {
+        total = total.add(grd_pager_row_height_at(p, y))
+        y += 1u64
+    }
+    total
+}
+
+priv fn grd_pager_layout_new_headers(
+    mut p: GrdPager,
+    headers: Vec<GrdHeaderInfo>,
+    short_lived: bool,
+) -> Result<bool, library.SourceError> {
+    let header_h = library.Abs.zero()
+    for h in headers.clone() { header_h = header_h.add(grd_pager_header_height(p, h.clone())) }
+    while p.unbreakable_rows_left == 0u64 && p.remaining_h.to_pt() < header_h.to_pt() && grd_pager_may_progress_with_repeats(p.clone()) {
+        grd_pager_finish_region(mut p, false)?
+    }
+    let should_snapshot = !short_lived && p.lrows_orphan_snapshot is .None && grd_pager_may_progress_with_repeats(p.clone())
+    if should_snapshot {
+        p.lrows_orphan_snapshot = Option.Some(p.lrows.len())
+    }
+    let at_top = p.remaining_h.to_pt() == p.initial_after_repeats.to_pt()
+    let count = 0u64
+    for h in headers.clone() { count += h.end - h.start }
+    p.unbreakable_rows_left += count
+    for h in headers.clone() {
+        let hh = grd_pager_layout_header_rows(mut p, h.clone(), false, false)
+        if !short_lived && h.repeat {
+            p.repeating_header_height = p.repeating_header_height.add(hh)
+            p.repeating_header_heights.push(hh)
+            if at_top {
+                p.initial_after_repeats = p.remaining_h
+            }
+        } else {
+            at_top = false
+        }
+    }
+    .Ok(should_snapshot)
+}
+
+priv fn grd_pager_place_new_headers(mut p: GrdPager, mut consecutive_count: u64) -> Result<(), library.SourceError> {
+    // Determine how many consecutive headers starting at upcoming_idx to process.
+    let start_idx = p.upcoming_idx
+    let count = p.headers.len() - start_idx
+    let latest = p.headers[start_idx + count - 1u64].clone()
+    let next_idx = start_idx + count
+    let have_next = next_idx < p.headers.len()
+    let process_count = count
+    if have_next {
+        let next_h = p.headers[next_idx].clone()
+        let adjacent = next_h.start == latest.end
+        if adjacent && !latest.short_lived && !next_h.short_lived {
+            return .Ok(())
+        }
+        process_count = count
+    }
+    let consecutive: Vec<GrdHeaderInfo> = []
+    for i in 0..process_count { consecutive.push(p.headers[start_idx + i].clone()) }
+    p.upcoming_idx = start_idx + process_count
+    consecutive_count = 0u64
+    if consecutive.is_empty() {
+        grd_pager_flush_orphans(mut p)
+        return .Ok(())
+    }
+    let first_level = consecutive[0].level
+    // Truncate conflicting repeating headers.
+    let keep = 0u64
+    while keep < p.repeating_headers.len() && p.repeating_headers[keep].level < first_level { keep += 1u64 }
+    while p.repeating_headers.len() > keep { let _ = p.repeating_headers.try_pop() }
+    while p.repeating_header_heights.len() > keep {
+        let _ = p.repeating_header_heights.try_pop()
+    }
+    // Recompute repeating_header_height? Upstream drains heights after keep and subtracts; let's recompute sum.
+    p.repeating_header_height = library.Abs.zero()
+    for hh in p.repeating_header_heights.clone() { p.repeating_header_height = p.repeating_header_height.add(hh) }
+    let last_short = consecutive[consecutive.len() - 1u64].short_lived
+    if last_short {
+        grd_pager_flush_orphans(mut p)
+        grd_pager_layout_new_headers(mut p, consecutive, true)?
+    } else {
+        let snap = grd_pager_layout_new_headers(mut p, consecutive.clone(), false)?
+        p.pending_headers = consecutive
+        if !snap {
+            grd_pager_flush_orphans(mut p)
+        }
+    }
+    .Ok(())
+}
+
+priv fn grd_pager_layout_row(mut p: GrdPager, y: u64, disambiguator: u64) {
+    let d = p.d.clone()
+    let is_content_row = !(d.has_gutter && y % 2u64 == 1u64)
+    if p.unbreakable_rows_left == 0u64 && p.remaining_h.to_pt() <= 0.001 && p.remaining_h.to_pt() >= -0.001 && is_content_row {
+        let r = grd_pager_finish_region(mut p, false)
+        if r is .Err(_) {}
+    }
+    if is_content_row {
+        grd_pager_check_rowspans(mut p, y)
+        // Check unbreakable cells group.
+        if p.unbreakable_rows_left == 0u64 {
+            let amount = 0u64
+            let ncu = grd_ncu(d)
+            for xu in 0..ncu {
+                if d.has_gutter && xu % 2u64 != 0u64 { continue }
+                match grd_parent_at(d.clone(), xu, y) {
+                    .Some((px, py)) => {
+                        if px == xu && py == y {
+                            match grd_cell_idx_parent_pos(d.clone(), px, py) {
+                                .Some(ci) => {
+                                    let cell = d.cells[ci].clone()
+                                    let breakable = grd_cell_breakable(d.clone(), cell.clone())
+                                    if !breakable {
+                                        let er = if d.has_gutter { 2u64 * cell.rowspan - 1u64 } else { cell.rowspan }
+                                        if er > amount { amount = er }
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            if amount > 0u64 {
+                // Sum heights of rows in group.
+                let group_h = library.Abs.zero()
+                let nru_here = grd_nru(d)
+                let y_end = if y + amount < nru_here { y + amount } else { nru_here }
+                for yy in y..y_end {
+                    group_h = group_h.add(grd_pager_row_height_at(p.clone(), yy))
+                }
+                while p.remaining_h.to_pt() < group_h.to_pt() && grd_pager_may_progress_with_repeats(p.clone()) {
+                    let r = grd_pager_finish_region(mut p, false)
+                    if r is .Err(_) { break }
+                }
+                p.unbreakable_rows_left = amount
+            }
+        }
+    }
+    if is_content_row || !p.lrows.is_empty() {
+        match d.row_specs[y].clone() {
+            .Auto => {
+                let height = grd_pager_row_height_at(p.clone(), y)
+                let can_split = p.unbreakable_rows_left == 0u64 && !grd_row_in_unbreakable(d.clone(), y)
+                if p.remaining_h.to_pt() < -0.001 {
+                    grd_pager_push_row(mut p, y, height, true, false, 0.0)
+                    if p.unbreakable_rows_left > 0u64 { p.unbreakable_rows_left -= 1u64 }
+                    return
+                }
+                if height.to_pt() > p.remaining_h.to_pt() + 0.001 {
+                    let fits_next = height.to_pt() <= p.initial_after_repeats.to_pt() + 0.001
+                    if fits_next && !p.lrows.is_empty() && grd_pager_may_progress_with_repeats(p.clone()) {
+                        let r = grd_pager_finish_region(mut p, false)
+                        if r is .Err(_) {}
+                    }
+                    if can_split && height.to_pt() > p.remaining_h.to_pt() + 0.001 {
+                        let cursors = grd_pager_init_cursors(p.clone(), y, p.book.clone())
+                        let placed = library.Abs.zero()
+                        let guard = 0u64
+                        while guard < 128u64 {
+                            guard += 1u64
+                            let has_left = false
+                            for c in cursors.clone() {
+                                if !grd_cursor_done(c) { has_left = true }
+                            }
+                            if !has_left && placed.to_pt() >= height.to_pt() - 0.001 { break }
+                            if p.remaining_h.to_pt() <= 0.001 {
+                                let oldrem = p.remaining_h.to_pt()
+                                let oldinit = p.initial_after_repeats.to_pt()
+                                let r = grd_pager_finish_region(mut p, false)
+                                if r is .Err(_) { break }
+                                if p.remaining_h.to_pt() <= 0.001 && p.remaining_h.to_pt() == oldrem && p.initial_after_repeats.to_pt() == oldinit { break }
+                                continue
+                            }
+                            let cap_h = p.remaining_h
+                            // Preview fragmentation at full remaining capacity.
+                            let frames_p: Vec<(u64, frame.Frame)> = []
+                            let new_cursors_p: Vec<GrdFragCursor> = []
+                            let consumed_p: Vec<library.Abs> = []
+                            for c in cursors.clone() {
+                                let ci = c.ci
+                                let m = p.metas[ci].clone()
+                                let cc = c.clone()
+                                let pair = grd_build_fragment_frame(cc, m, cap_h)
+                                frames_p.push((ci, pair.0))
+                                new_cursors_p.push(pair.1)
+                                consumed_p.push(pair.2)
+                            }
+                            let all_done = true
+                            for nc in new_cursors_p.clone() {
+                                if !grd_cursor_done(nc) { all_done = false }
+                            }
+                            let last_h = library.Abs.zero()
+                            if all_done {
+                                for i in 0..new_cursors_p.len() {
+                                    let ci = new_cursors_p[i].ci
+                                    let m = p.metas[ci].clone()
+                                    let need = consumed_p[i].add(m.inset.vertical())
+                                    if need.to_pt() > last_h.to_pt() { last_h = need }
+                                }
+                                if last_h.to_pt() <= 0.001 {
+                                    last_h = height.sub(placed)
+                                    if last_h.to_pt() < 0.0 { last_h = library.Abs.zero() }
+                                }
+                            }
+                            let finish_now = all_done && last_h.to_pt() <= cap_h.to_pt() + 0.001
+                            if finish_now {
+                                // Rebuild with exact last slice height.
+                                let frames_f: Vec<(u64, frame.Frame)> = []
+                                for c in cursors.clone() {
+                                    let ci = c.ci
+                                    let m = p.metas[ci].clone()
+                                    let cc = c.clone()
+                                    let pair = grd_build_fragment_frame(cc, m, last_h)
+                                    frames_f.push((ci, pair.0))
+                                }
+                                grd_pager_push_split_row(mut p, y, last_h, true, move frames_f)
+                                placed = placed.add(last_h)
+                                break
+                            }
+                            // Fill current remaining region and continue.
+                            cursors = new_cursors_p.clone()
+                            grd_pager_push_split_row(mut p, y, cap_h, false, move frames_p)
+                            placed = placed.add(cap_h)
+                            let r = grd_pager_finish_region(mut p, false)
+                            if r is .Err(_) { break }
+                        }
+                        if guard >= 128u64 {
+                            grd_pager_push_row(mut p, y, height, true, false, 0.0)
+                        }
+                        return
+                    }
+                    if !can_split && p.unbreakable_rows_left == 0u64 && grd_pager_may_progress_with_repeats(p.clone()) && !p.lrows.is_empty() {
+                        let r = grd_pager_finish_region(mut p, false)
+                        if r is .Err(_) {}
+                    }
+                }
+                grd_pager_push_row(mut p, y, height, true, false, 0.0)
+            }
+            .Fraction(fr) => {
+                if !p.in_active_repeatable {
+                    grd_pager_flush_orphans(mut p)
+                }
+                grd_pager_push_row(mut p, y, library.Abs.zero(), true, true, fr.get())
+            }
+            other => {
+                let height = val_abs(other, p.region_h, p.fs) ?? library.Abs.zero()
+                let h = height
+                while p.unbreakable_rows_left == 0u64 && p.remaining_h.to_pt() < h.to_pt() && grd_pager_may_progress_with_repeats(p.clone()) {
+                    let r = grd_pager_finish_region(mut p, false)
+                    if r is .Err(_) { break }
+                    if d.has_gutter && y % 2u64 == 1u64 {
+                        return
+                    }
+                }
+                grd_pager_push_row(mut p, y, h, true, false, 0.0)
+            }
+        }
+    }
+    if p.unbreakable_rows_left > 0u64 { p.unbreakable_rows_left -= 1u64 }
+}
+
+priv fn grd_pager_run(mut p: GrdPager) -> Result<Vec<FlowPiece>, library.SourceError> {
+    let nru = grd_nru(p.d)
+    // Initial footer preparation.
+    p.remaining_h = p.region_h
+    match p.footer.clone() {
+        .Some(f) => {
+            if f.repeat {
+                let fh = library.Abs.zero()
+                let y0 = f.start
+                while y0 < nru { fh = fh.add(grd_pager_row_height_at(p.clone(), y0)); y0 += 1u64 }
+                p.footer_height = fh
+                p.remaining_h = p.remaining_h.sub(fh)
+                p.initial_after_repeats = p.remaining_h
+            }
+        }
+        .None => {}
+    }
+    let consecutive_header_count = 0u64
+    let y = 0u64
+    while y < nru {
+        // Headers starting at y.
+        if p.upcoming_idx < p.headers.len() && p.headers[p.upcoming_idx].start <= y {
+            let start_idx = p.upcoming_idx
+            // Collect consecutive headers per upstream splitting logic until not adjacent.
+            let first = p.headers[start_idx].clone()
+            let end_idx = start_idx + 1u64
+            while end_idx < p.headers.len() {
+                let prev = p.headers[end_idx - 1u64].clone()
+                let nxt = p.headers[end_idx].clone()
+                if nxt.start == prev.end && !prev.short_lived && !nxt.short_lived {
+                    end_idx += 1u64
+                } else { break }
+            }
+            // If next header is adjacent but short-lived etc, upstream defers? Simplified: process all ending at start.
+            let consecutive: Vec<GrdHeaderInfo> = []
+            for i in start_idx..end_idx { consecutive.push(p.headers[i].clone()) }
+            p.upcoming_idx = end_idx
+            // Place.
+            let first_level = consecutive[0].level
+            let keep = 0u64
+            while keep < p.repeating_headers.len() && p.repeating_headers[keep].level < first_level { keep += 1u64 }
+            while p.repeating_headers.len() > keep { let _ = p.repeating_headers.try_pop() }
+            while p.repeating_header_heights.len() > keep { let _ = p.repeating_header_heights.try_pop() }
+            p.repeating_header_height = library.Abs.zero()
+            for hh in p.repeating_header_heights.clone() { p.repeating_header_height = p.repeating_header_height.add(hh) }
+            let last_short = consecutive[consecutive.len() - 1u64].short_lived
+            if last_short {
+                grd_pager_flush_orphans(mut p)
+                grd_pager_layout_new_headers(mut p, consecutive, true)?
+            } else {
+                let snap = grd_pager_layout_new_headers(mut p, consecutive.clone(), false)?
+                p.pending_headers = consecutive
+                if !snap { grd_pager_flush_orphans(mut p) }
+            }
+            y = p.headers[end_idx - 1u64].end
+            continue
+        }
+        // Footer rows when repeated.
+        match p.footer.clone() {
+            .Some(f) => {
+                if f.repeat && y >= f.start {
+                    if y == f.start {
+                        grd_pager_layout_footer(mut p, f.clone(), false)
+                        grd_pager_flush_orphans(mut p)
+                    }
+                    y = f.end
+                    continue
+                }
+            }
+            .None => {}
+        }
+        // Normal row.
+        grd_pager_layout_row(mut p, y, 0u64)
+        // Flush orphans after successful row (unless row was header).
+        grd_pager_flush_orphans(mut p)
+        y += 1u64
+    }
+    grd_pager_finish_region(mut p, true)?
+    // Layout any leftover rowspans.
+    for si in 0..p.rowspans.len() {
+        let span = p.rowspans[si].clone()
+        let ci = span.ci
+        let cell = p.d.cells[ci].clone()
+        let m = p.metas[ci].clone()
+        if span.heights.is_empty() { continue }
+        let nheights = span.heights.len()
+        if nheights > 1u64 {
+            let cur0 = grd_pager_init_cursor_one(p.clone(), ci, p.book.clone())
+            let cur = cur0
+            for k in 0..nheights {
+                let reg_idx = span.first_region + k
+                if reg_idx >= p.regions.len() { continue }
+                let top_extra = if k == 0u64 { span.dy } else { p.regions[reg_idx].repeated_height }
+                let avail0 = p.region_h.sub(top_extra)
+                let avail = if avail0.to_pt() < 0.0 { library.Abs.zero() } else { avail0 }
+                if avail.to_pt() <= 0.001 { continue }
+                let preview = grd_build_fragment_frame(cur, m.clone(), avail)
+                let all_done = grd_cursor_done(preview.1)
+                let need = preview.2.add(m.inset.vertical())
+                let ucol = if p.d.has_gutter { 2u64 * cell.col } else { cell.col }
+                let cx = if p.d.is_rtl {
+                    p.total_w.sub(p.col_xs[ucol]).sub(m.span_w).add(p.x_offset)
+                } else {
+                    p.col_xs[ucol]
+                }
+                if all_done && need.to_pt() <= avail.to_pt() + 0.001 {
+                    if need.to_pt() > 0.001 {
+                        let pair2 = grd_build_fragment_frame(cur, m.clone(), need)
+                        p.regions[reg_idx].cells.push((frame.Point.new(cx, top_extra), pair2.0))
+                    }
+                    cur = preview.1
+                    break
+                }
+                p.regions[reg_idx].cells.push((frame.Point.new(cx, top_extra), preview.0))
+                cur = preview.1
+            }
+        } else {
+        let h0 = span.heights[0]
+        let inner_h = abs_sub_clamp(h0, m.inset.vertical())
+        let fr = p.final_frames[ci].clone()
+        let ucol = if p.d.has_gutter { 2u64 * cell.col } else { cell.col }
+        let cx = if p.d.is_rtl {
+            p.total_w.sub(p.col_xs[ucol]).sub(m.span_w).add(m.inset.left).add(p.x_offset)
+        } else {
+            p.col_xs[ucol].add(m.inset.left)
+        }
+        let cy = span.dy.add(m.inset.top).add(align_offset_y(m.align_y, inner_h, fr.size.y))
+        if span.first_region < p.regions.len() {
+            p.regions[span.first_region].cells.push((frame.Point.new(cx, cy), fr))
+        }
+        }
+    }
+    p.rowspans = []
+    // Build rendered frames for all regions.
+    let total_regions = p.regions.len()
+    let frames: Vec<frame.Frame> = []
+    for ri in 0..p.regions.len() {
+        let reg = p.regions[ri].clone()
+        let f = grd_render_region(p.clone(), reg, ri, total_regions)
+        frames.push(f)
+    }
+    let out: Vec<FlowPiece> = []
+    for fi in 0..frames.len() {
+        if fi > 0u64 {
+            out.push(FlowPiece.break_piece(false))
+        }
+        let f = frames[fi].clone()
+        out.push(FlowPiece.new(move f, library.Abs.zero()))
+    }
+    .Ok(out)
+}
+
+priv fn grd_cell_breakable(d: GrdData, cell: GrdCell) -> bool {
+    // breakable if spans at least one auto row or gutter auto.
+    let nru = grd_nru(d)
+    let puy = if d.has_gutter { 2u64 * cell.row } else { cell.row }
+    let er = if d.has_gutter { 2u64 * cell.rowspan - 1u64 } else { cell.rowspan }
+    let out = false
+    for k in 0..er {
+        let y = puy + k
+        if y < nru && (d.row_specs[y] is .Auto) {
+            out = true
+            break
+        }
+    }
+    if !out && d.has_gutter && er > 1u64 {
+        let y0 = puy
+        let k = 0u64
+        while k + 1u64 < er {
+            let gy = y0 + 2u64 * k + 1u64
+            if gy < nru && (d.row_specs[gy] is .Auto) { out = true; break }
+            k += 1u64
+        }
+    }
+    out
+}
+
+priv fn grd_placeholder() -> u64 { 0u64 }
+
+priv fn grd_row_in_unbreakable(d: GrdData, yu: u64) -> bool {
+    for h in d.headers.clone() {
+        if yu >= h.start && yu < h.end { return true }
+    }
+    match d.footer.clone() {
+        .Some(f) => if f.repeat && yu >= f.start && yu < f.end { return true }
+        .None => {}
+    }
+    false
+}
+
+priv fn grd_layout_grid(
+    content: library.Content,
+    styles: realize.StyleChain,
+    width: library.Abs,
+    height: library.Abs,
+    book: FontBook,
+) -> Result<Vec<FlowPiece>, library.SourceError> {
+    let d = grd_resolve_grid(content.clone(), styles.clone())
+    let fs = resolve_font_size(styles.clone())
+    let ncu = grd_ncu(d)
+    let nru = grd_nru(d)
+    let is_table = d.is_table
+    let default_inset_abs = if is_table { library.Abs.pt(5.0) } else { library.Abs.zero() }
+    let default_inset = grd_cell_inset(
+        d.table_content.clone(),
+        library.Content.empty(),
+        styles.clone(),
+        width,
+        fs,
+        default_inset_abs,
+        0u64,
+        0u64,
+    )
+
+    // ------------------------------------------------------------------
+    // Resolve column sizes (unified content + gutter tracks).
+    // ------------------------------------------------------------------
+    let rcols: Vec<library.Abs> = []
+    for _ in 0..ncu { rcols.push(library.Abs.zero()) }
+    let rel = library.Abs.zero()
+    let fr_cols = 0.0
+    for i in 0..ncu {
+        match d.col_specs[i].clone() {
+            .Auto => {}
+            .Fraction(f) => fr_cols += f.get()
+            other => {
+                let a = val_abs(other, width, fs) ?? library.Abs.zero()
+                rcols[i] = a
+                rel = rel.add(a)
+            }
+        }
+    }
+    let unbounded = width.to_pt() <= 0.0
+    let avail_u = width.sub(rel)
+    let avail_pt = if unbounded {
+        1.0e9
+    } else if avail_u.to_pt() < 0.0 {
+        0.0
+    } else {
+        avail_u.to_pt()
+    }
+    let available = library.Abs.pt(avail_pt)
+    let all_frac_cols: Vec<u64> = []
+    for i in 0..ncu {
+        if d.col_specs[i] is .Fraction(_) { all_frac_cols.push(i) }
+    }
+    // Prepare shown cell bodies early for auto column measurement.
+    let pre_bodies: Vec<library.Content> = []
+    let pre_styles: Vec<realize.StyleChain> = []
+    let pre_builtin: Vec<bool> = []
+    let pre_insets: Vec<SidesAbs> = []
+    for ci in 0..d.cells.len() {
+        let cell = d.cells[ci].clone()
+        let inset_pre = grd_cell_inset(
+            d.table_content.clone(),
+            cell.content.clone(),
+            cell.styles.clone(),
+            available,
+            fs,
+            default_inset_abs,
+            cell.col,
+            cell.row,
+        )
+        let align_pre = grd_cell_align_stored(d.table_content.clone(), cell.content.clone(), cell.styles.clone(), cell.col, cell.row)
+        let fill_pre = grd_cell_fill(d.table_content.clone(), cell.content.clone(), cell.styles.clone(), cell.col, cell.row)
+        let pre_cell = cell.content.clone()
+        pre_cell.set_field("fill", grd_paint_opt_to_value(fill_pre))
+        pre_cell.set_field("align", align_pre)
+        pre_cell.set_field("inset", grd_sidesabs_to_value(inset_pre.clone()))
+        pre_cell.set_field("stroke", grd_sides_stroke_to_value(cell.sides.clone(), fs))
+        let prep_pre = grd_prepare_cell(pre_cell, cell.styles.clone())?
+        let body_pre = grd_expand_nested_cells(prep_pre.0, prep_pre.1.clone(), 0u64)?
+        pre_bodies.push(body_pre)
+        pre_styles.push(prep_pre.1.clone())
+        pre_builtin.push(prep_pre.2)
+        pre_insets.push(inset_pre)
+    }
+
+    let auto_total = library.Abs.zero()
+    let auto_count = 0u64
+    if width.to_pt() >= 0.0 {
+        for x in 0..ncu {
+            if !(d.col_specs[x] is .Auto) { continue }
+            let resolved = library.Abs.zero()
+            for ci in 0..d.cells.len() {
+                let cell = d.cells[ci].clone()
+                let pux = if d.has_gutter { 2u64 * cell.col } else { cell.col }
+                let eff_cs = if d.has_gutter { 2u64 * cell.colspan - 1u64 } else { cell.colspan }
+                let last_auto: Option<u64> = Option.None
+                let k = pux + eff_cs
+                while k > pux {
+                    k -= 1u64
+                    if d.col_specs[k] is .Auto {
+                        last_auto = Option.Some(k)
+                        break
+                    }
+                }
+                if last_auto != Option.Some(x) { continue }
+                if eff_cs > 1u64 && width.to_pt() < 1.0e8 && !all_frac_cols.is_empty() {
+                    let spans_all_frac = true
+                    for fc in all_frac_cols.clone() {
+                        if fc < pux || fc >= pux + eff_cs { spans_all_frac = false }
+                    }
+                    if spans_all_frac { continue }
+                }
+                let covered = library.Abs.zero()
+                for kk in pux..x {
+                    covered = covered.add(rcols[kk])
+                }
+                let body = pre_bodies[ci].clone()
+                let extra = if pre_builtin[ci] { pre_insets[ci].horizontal() } else { library.Abs.zero() }
+                let avail_body = if pre_builtin[ci] { available.sub(pre_insets[ci].horizontal()) } else { available }
+                let avail_body_clamped = if avail_body.to_pt() < 0.0 { library.Abs.zero() } else { avail_body }
+                let w0 = measure_natural_width(body, pre_styles[ci].clone(), avail_body_clamped, book.clone())
+                let w = w0.add(extra).sub(covered)
+                if w.to_pt() > resolved.to_pt() { resolved = w }
+            }
+            rcols[x] = resolved
+            auto_total = auto_total.add(resolved)
+            auto_count += 1u64
+        }
+    }
+    let remaining_u = available.sub(auto_total)
+    if unbounded {
+        // On infinite (auto-width) pages, fractional columns do not expand.
+    } else if remaining_u.to_pt() >= 0.0 {
+        if fr_cols > 0.0 {
+            for i in 0..ncu {
+                match d.col_specs[i].clone() {
+                    .Fraction(f) => {
+                        let share = remaining_u.to_pt() * f.get() / fr_cols
+                        rcols[i] = library.Abs.pt(share)
+                    }
+                    _ => {}
+                }
+            }
+        }
+    } else if auto_count > 0u64 {
+        // Shrink auto columns fairly.
+        let fair = -1.0e30
+        let redistribute = available.to_pt()
+        let overlarge = auto_count
+        let changed = true
+        while changed && overlarge > 0u64 {
+            changed = false
+            let last = fair
+            fair = redistribute / overlarge.to_f64()
+            for i in 0..ncu {
+                if (d.col_specs[i] is .Auto) && rcols[i].to_pt() <= fair && rcols[i].to_pt() > last {
+                    redistribute -= rcols[i].to_pt()
+                    overlarge -= 1u64
+                    changed = true
+                }
+            }
+        }
+        for i in 0..ncu {
+            if (d.col_specs[i] is .Auto) && rcols[i].to_pt() > fair {
+                rcols[i] = library.Abs.pt(fair)
+            }
+        }
+    }
+
+    // Unified X positions and total width.
+    let col_xs: Vec<library.Abs> = []
+    let total_w = library.Abs.zero()
+    for i in 0..ncu {
+        col_xs.push(total_w)
+        total_w = total_w.add(rcols[i])
+    }
+    col_xs.push(total_w)
+
+    // ------------------------------------------------------------------
+    // Prepare per-cell metadata (body, inset, alignment, natural frame).
+    // ------------------------------------------------------------------
+    let metas: Vec<GrdCellMeta> = []
+    for ci in 0..d.cells.len() {
+        let cell = d.cells[ci].clone()
+        let ucol = if d.has_gutter { 2u64 * cell.col } else { cell.col }
+        let eff_cs = if d.has_gutter { 2u64 * cell.colspan - 1u64 } else { cell.colspan }
+        let span_w = library.Abs.zero()
+        for k in 0..eff_cs {
+            if ucol + k < rcols.len() { span_w = span_w.add(rcols[ucol + k]) }
+        }
+        let inset_res = grd_cell_inset(
+            d.table_content.clone(),
+            cell.content.clone(),
+            cell.styles.clone(),
+            span_w,
+            fs,
+            default_inset_abs,
+            cell.col,
+            cell.row,
+        )
+        let align_stored = grd_cell_align_stored(d.table_content.clone(), cell.content.clone(), cell.styles.clone(), cell.col, cell.row)
+        let align_res = grd_cell_align(d.table_content.clone(), cell.content.clone(), cell.styles.clone(), cell.col, cell.row)
+        let fill_res = grd_cell_fill(d.table_content.clone(), cell.content.clone(), cell.styles.clone(), cell.col, cell.row)
+        let pre_cell = cell.content.clone()
+        pre_cell.set_field("fill", grd_paint_opt_to_value(fill_res))
+        pre_cell.set_field("align", align_stored)
+        pre_cell.set_field("inset", grd_sidesabs_to_value(inset_res))
+        pre_cell.set_field("stroke", grd_sides_stroke_to_value(cell.sides.clone(), fs))
+        let prep = grd_prepare_cell(pre_cell, cell.styles.clone())?
+        let body0 = prep.0
+        let full_styles = prep.1.clone()
+        let builtin_cell = prep.2
+        let body = grd_expand_nested_cells(body0, full_styles.clone(), 0u64)?
+        let inset = SidesAbs.zero()
+        let align_y: library.VAlign = .Top
+        let layout_styles = full_styles.clone()
+        if builtin_cell {
+            inset = inset_res.clone()
+            align_y = match align_res.y { .Some(v) => v, .None => .Top }
+            layout_styles = chain_prop(full_styles.clone(), .AlignElem, "alignment", .Dyn(.Alignment(align_res.clone())))
+        }
+        let inner_w = abs_sub_clamp(span_w, inset.horizontal())
+        let puy_m = if d.has_gutter { 2u64 * cell.row } else { cell.row }
+        let measure_h = if grd_row_in_unbreakable(d.clone(), puy_m) {
+            library.Abs.zero()
+        } else if height.to_pt() < 1.0e8 {
+            let hh0 = height.sub(inset.vertical())
+            if hh0.to_pt() < 0.0 { library.Abs.zero() } else { hh0 }
+        } else {
+            let hh1 = default_region_height(styles.clone()).sub(inset.vertical())
+            if hh1.to_pt() < 0.0 { library.Abs.zero() } else { hh1 }
+        }
+        let frame0 = layout_content_frame_hf(body.clone(), layout_styles.clone(), inner_w, measure_h, .None, book.clone())?
+        let height_natural = frame0.size.y.add(inset.vertical())
+        metas.push(GrdCellMeta {
+            body
+            styles: layout_styles
+            inset
+            align_y
+            span_w
+            inner_w
+            frame: frame0
+            height_natural
+        })
+    }
+
+    // ------------------------------------------------------------------
+    // Resolve row heights (unified rows + gutters).
+    // ------------------------------------------------------------------
+    let row_heights: Vec<library.Abs> = []
+    for _ in 0..nru { row_heights.push(library.Abs.zero()) }
+    for i in 0..nru {
+        match d.row_specs[i].clone() {
+            .Auto | .Fraction(_) => {}
+            other => {
+                let a = val_abs(other, height, fs) ?? library.Abs.zero()
+                row_heights[i] = a
+            }
+        }
+    }
+    for yu in 0..nru {
+        if !(d.row_specs[yu] is .Auto) { continue }
+        if d.has_gutter && yu % 2u64 == 1u64 {
+            row_heights[yu] = library.Abs.zero()
+            continue
+        }
+        let needed = library.Abs.zero()
+        for ci in 0..d.cells.len() {
+            let cell = d.cells[ci].clone()
+            let puy = if d.has_gutter { 2u64 * cell.row } else { cell.row }
+            let er = if d.has_gutter { 2u64 * cell.rowspan - 1u64 } else { cell.rowspan }
+            if yu < puy || yu >= puy + er { continue }
+            let last_auto: Option<u64> = Option.None
+            let k = puy + er
+            while k > puy {
+                k -= 1u64
+                if d.row_specs[k] is .Auto {
+                    last_auto = Option.Some(k)
+                    break
+                }
+            }
+            if last_auto != Option.Some(yu) { continue }
+            let m = metas[ci].clone()
+            let mut_req = m.height_natural
+            if er > 1u64 {
+                let covered = library.Abs.zero()
+                for rr in puy..yu { covered = covered.add(row_heights[rr]) }
+                let upcoming = library.Abs.zero()
+                for rr in (yu + 1u64)..(puy + er) {
+                    match d.row_specs[rr].clone() {
+                        .Auto | .Fraction(_) => {}
+                        other => { upcoming = upcoming.add(val_abs(other, height, fs) ?? library.Abs.zero()) }
+                    }
+                }
+                let rem = m.height_natural.to_pt() - covered.to_pt() - upcoming.to_pt()
+                mut_req = if rem > 0.0 { library.Abs.pt(rem) } else { library.Abs.zero() }
+            }
+            if mut_req.to_pt() > needed.to_pt() { needed = mut_req }
+        }
+        row_heights[yu] = needed
+    }
+    let fr_rows = 0.0
+    for i in 0..nru {
+        if d.row_specs[i] is .Fraction(f) { fr_rows += f.get() }
+    }
+    if fr_rows > 0.0 && height.to_pt() < 1.0e8 {
+        let used = library.Abs.zero()
+        for i in 0..nru {
+            if !(d.row_specs[i] is .Fraction(_)) { used = used.add(row_heights[i]) }
+        }
+        let rem_pt = height.to_pt() - used.to_pt()
+        let rem2 = if rem_pt > 0.0 { rem_pt } else { 0.0 }
+        for i in 0..nru {
+            if d.row_specs[i] is .Fraction(f) {
+                row_heights[i] = library.Abs.pt(rem2 * f.get() / fr_rows)
+            }
+        }
+    }
+
+    // Row Y positions and total height.
+    let row_ys: Vec<library.Abs> = []
+    let total_h = library.Abs.zero()
+    for i in 0..nru {
+        row_ys.push(total_h)
+        total_h = total_h.add(row_heights[i])
+    }
+    row_ys.push(total_h)
+
+    // Re-layout cells with final row/region bases.
+    let final_frames: Vec<frame.Frame> = []
+    for ci in 0..d.cells.len() {
+        let cell = d.cells[ci].clone()
+        let m = metas[ci].clone()
+        let puy = if d.has_gutter { 2u64 * cell.row } else { cell.row }
+        let er = if d.has_gutter { 2u64 * cell.rowspan - 1u64 } else { cell.rowspan }
+        let span_h = library.Abs.zero()
+        for k in 0..er {
+            if puy + k < row_heights.len() { span_h = span_h.add(row_heights[puy + k]) }
+        }
+        let inner_h = abs_sub_clamp(span_h, m.inset.vertical())
+        let parent_spec_auto = d.row_specs[puy] is .Auto
+        let unbreakable = grd_row_in_unbreakable(d.clone(), puy)
+        let full_h = if parent_spec_auto && !unbreakable && height.to_pt() < 1.0e8 && er == 1u64 {
+            let hh = height.sub(m.inset.vertical())
+            if hh.to_pt() < 0.0 { library.Abs.zero() } else { hh }
+        } else {
+            inner_h
+        }
+        let f2 = layout_content_frame_hf(m.body.clone(), m.styles.clone(), m.inner_w, full_h, .None, book.clone())?
+        final_frames.push(f2)
+    }
+
+    // ------------------------------------------------------------------
+    // Build the frame.
+    // ------------------------------------------------------------------
+    let x_offset = if d.is_rtl && width.to_pt() > total_w.to_pt() { width.sub(total_w) } else { library.Abs.zero() }
+    let frame_w = if d.is_rtl && width.to_pt() > total_w.to_pt() { width } else { total_w }
+    if height.to_pt() < 1.0e8 && total_h.to_pt() > height.to_pt() + 0.001 && !d.cells.is_empty() {
+        let pager = GrdPager {
+            d: d.clone()
+            fs
+            rcols: rcols.clone()
+            col_xs: col_xs.clone()
+            total_w
+            x_offset
+            frame_w
+            row_heights: row_heights.clone()
+            metas: metas.clone()
+            final_frames: final_frames.clone()
+            region_h: height
+            remaining_h: height
+            headers: d.headers.clone()
+            footer: d.footer.clone()
+            upcoming_idx: 0u64
+            pending_headers: []
+            repeating_headers: []
+            repeating_header_heights: []
+            repeating_header_height: library.Abs.zero()
+            regions: []
+            lrows: []
+            rowspans: []
+            unbreakable_rows_left: 0u64
+            could_progress: false
+            repeated_header_rows: 0u64
+            last_repeated_header_end: 0u64
+            lrows_orphan_snapshot: Option.None
+            footer_height: library.Abs.zero()
+            initial_after_repeats: height
+            in_active_repeatable: false
+            is_being_repeated: false
+            laid_out_footer_start: Option.None
+            book: FontBook { faces: book.faces.clone() }
+        }
+        return grd_pager_run(mut pager)
+    }
+    let out_frame = frame.Frame.new(frame.Size.new(frame_w, total_h))
+
+    // 1. Cell fills (column-major over unified tracks).
+    let col_ofs = library.Abs.zero()
+    for xu in 0..ncu {
+        let col_w = rcols[xu]
+        let dy = library.Abs.zero()
+        for yu in 0..nru {
+            let rh = row_heights[yu]
+            match grd_parent_at(d, xu, yu) {
+                .Some((px, py)) => {
+                    if px == xu && py == yu {
+                        match grd_cell_idx_parent_pos(d, px, py) {
+                            .Some(ci) => {
+                                let cell = d.cells[ci].clone()
+                                let fill = grd_cell_fill(d.table_content.clone(), cell.content.clone(), cell.styles.clone(), cell.col, cell.row)
+                                if fill is .Some(_) {
+                                    let eff_cs = if d.has_gutter { 2u64 * cell.colspan - 1u64 } else { cell.colspan }
+                                    let eff_rs = if d.has_gutter { 2u64 * cell.rowspan - 1u64 } else { cell.rowspan }
+                                    let w = library.Abs.zero()
+                                    for k in 0..eff_cs {
+                                        if xu + k < rcols.len() { w = w.add(rcols[xu + k]) }
+                                    }
+                                    let h = library.Abs.zero()
+                                    for k in 0..eff_rs {
+                                        if yu + k < row_heights.len() { h = h.add(row_heights[yu + k]) }
+                                    }
+                                    let px0 = if d.is_rtl { total_w.sub(col_ofs).sub(w).add(x_offset) } else { col_ofs }
+                                    let geom = frame.Geometry.Rect(frame.Size.new(w, h))
+                                    let shape = make_shape(geom, fill, .None)
+                                    out_frame.push_shape(frame.Point.new(px0, dy), move shape)
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+            dy = dy.add(rh)
+        }
+        col_ofs = col_ofs.add(col_w)
+    }
+
+    // 2. Lines.
+    let draw_lines: Vec<GrdDrawLine> = []
+    let seq = 0u64
+    // Vertical lines.
+    let row_sizes: Vec<library.Abs> = []
+    let row_tracks: Vec<(u64, library.Abs)> = []
+    let rows_pairs: Vec<(u64, library.Abs)> = []
+    for i in 0..nru {
+        row_sizes.push(row_heights[i])
+        row_tracks.push((i, row_heights[i]))
+        rows_pairs.push((i, row_heights[i]))
+    }
+    for x in 0..(ncu + 1u64) {
+        let is_max = x == ncu
+        let expected_pos: GrdLinePos = if d.has_gutter && x % 2u64 == 1u64 && !is_max { .After } else { .Before }
+        let line_idx = if !d.has_gutter {
+            x
+        } else if is_max {
+            x / 2u64 + 1u64
+        } else {
+            x / 2u64
+        }
+        let raw_lines: Vec<GrdLine> = if line_idx < d.vlines.len() { d.vlines[line_idx].clone() } else { [] }
+        let filtered: Vec<GrdLine> = []
+        for ln in raw_lines.clone() {
+            if ln.pos == expected_pos { filtered.push(ln.clone()) }
+        }
+        let segs = grd_gen_segments(d.clone(), x, filtered, false, row_tracks.clone(), rows_pairs.clone(), Option.None, Option.None, true, Option.None, fs)
+        let dx0 = col_xs[x]
+        let dx = if d.is_rtl { total_w.sub(dx0).add(x_offset) } else { dx0 }
+        for seg in segs {
+            let norm = grd_norm_stroke(seg.stroke.clone(), fs)
+            let st_norm = norm.0
+            let thickness = norm.1
+            let half = thickness.mul(0.5)
+            let target = frame.Point.new(library.Abs.zero(), seg.length.add(thickness))
+            let geom = frame.Geometry.Line(target)
+            let shape = frame.Shape.stroked(geom, st_norm)
+            let point = frame.Point.new(dx, seg.offset.sub(half))
+            draw_lines.push(GrdDrawLine { thickness: thickness.to_pt(), priority: seg.priority, seq, point, shape })
+            seq += 1u64
+        }
+    }
+    // Horizontal lines.
+    let col_sizes: Vec<library.Abs> = []
+    let col_tracks: Vec<(u64, library.Abs)> = []
+    for i in 0..ncu {
+        col_sizes.push(rcols[i])
+        col_tracks.push((i, rcols[i]))
+    }
+    for y in 0..(nru + 1u64) {
+        let is_max = y == nru
+        let expected_pos: GrdLinePos = if d.has_gutter && y % 2u64 == 1u64 && !is_max { .After } else { .Before }
+        let line_idx = if !d.has_gutter {
+            y
+        } else if is_max {
+            y / 2u64 + 1u64
+        } else {
+            y / 2u64
+        }
+        let raw_lines: Vec<GrdLine> = if line_idx < d.hlines.len() { d.hlines[line_idx].clone() } else { [] }
+        let filtered: Vec<GrdLine> = []
+        for ln in raw_lines.clone() {
+            if ln.pos == expected_pos { filtered.push(ln.clone()) }
+        }
+        let local_top_y: Option<u64> = if y == 0u64 { Option.None } else { Option.Some(y - 1u64) }
+        let segs = grd_gen_segments(d.clone(), y, filtered, true, col_tracks.clone(), rows_pairs.clone(), local_top_y, Option.None, true, Option.None, fs)
+        let dy0 = row_ys[y]
+        for seg in segs {
+            let norm = grd_norm_stroke(seg.stroke.clone(), fs)
+            let st_norm = norm.0
+            let thickness = norm.1
+            let half = thickness.mul(0.5)
+            let target = frame.Point.new(seg.length.add(thickness), library.Abs.zero())
+            let geom = frame.Geometry.Line(target)
+            let shape = frame.Shape.stroked(geom, st_norm)
+            let dx = if d.is_rtl { total_w.sub(seg.offset).sub(seg.length).add(x_offset) } else { seg.offset }
+            let point = frame.Point.new(dx.sub(half), dy0)
+            draw_lines.push(GrdDrawLine { thickness: thickness.to_pt(), priority: seg.priority, seq, point, shape })
+            seq += 1u64
+        }
+    }
+    let sorted_lines = grd_sort_draw_lines(move draw_lines)
+    for li in 0..sorted_lines.len() {
+        let dl = sorted_lines[li].clone()
+        out_frame.push_shape(dl.point, move dl.shape)
+    }
+
+    // 3. Cell contents (row-major unified; rowspans before their ending row).
+    for yu in 0..nru {
+        // Rowspan cells ending at this row are emitted before the row's own cells.
+        if !d.has_gutter || yu % 2u64 == 0u64 {
+            for ci in 0..d.cells.len() {
+                let cell = d.cells[ci].clone()
+                if cell.rowspan <= 1u64 { continue }
+                let puy = if d.has_gutter { 2u64 * cell.row } else { cell.row }
+                let er = if d.has_gutter { 2u64 * cell.rowspan - 1u64 } else { cell.rowspan }
+                if puy + er - 1u64 != yu { continue }
+                let m = metas[ci].clone()
+                let fr = final_frames[ci].clone()
+                let span_h = library.Abs.zero()
+                for k in 0..er {
+                    if puy + k < row_heights.len() { span_h = span_h.add(row_heights[puy + k]) }
+                }
+                let inner_h = abs_sub_clamp(span_h, m.inset.vertical())
+                let ucol = if d.has_gutter { 2u64 * cell.col } else { cell.col }
+                let cy0 = row_ys[puy].add(m.inset.top).add(align_offset_y(m.align_y, inner_h, fr.size.y))
+                let cx0 = if d.is_rtl {
+                    total_w.sub(col_xs[ucol]).sub(m.span_w).add(m.inset.left).add(x_offset)
+                } else {
+                    col_xs[ucol].add(m.inset.left)
+                }
+                out_frame.push_frame(frame.Point.new(cx0, cy0), move fr)
+            }
+        }
+        for xu in 0..ncu {
+            let is_content = !d.has_gutter || (xu % 2u64 == 0u64 && yu % 2u64 == 0u64)
+            if !is_content { continue }
+            match grd_parent_at(d, xu, yu) {
+                .Some((px, py)) => {
+                    if px == xu && py == yu {
+                        match grd_cell_idx_parent_pos(d, px, py) {
+                            .Some(ci) => {
+                                let cell = d.cells[ci].clone()
+                                if cell.rowspan == 1u64 {
+                                    let m = metas[ci].clone()
+                                    let fr = final_frames[ci].clone()
+                                    let span_h = row_heights[yu]
+                                    let inner_h = abs_sub_clamp(span_h, m.inset.vertical())
+                                    let cy0 = row_ys[yu].add(m.inset.top).add(align_offset_y(m.align_y, inner_h, fr.size.y))
+                                    let cx0 = if d.is_rtl {
+                                        total_w.sub(col_xs[xu]).sub(m.span_w).add(m.inset.left).add(x_offset)
+                                    } else {
+                                        col_xs[xu].add(m.inset.left)
+                                    }
+                                    out_frame.push_frame(frame.Point.new(cx0, cy0), move fr)
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+
+    .Ok([FlowPiece.new(move out_frame, library.Abs.zero())])
 }
 
 pub fn layout_grid_elem_h(
+    content: library.Content,
+    styles: realize.StyleChain,
+    width: library.Abs,
+    height: library.Abs,
+    book: FontBook,
+) -> Result<Vec<FlowPiece>, library.SourceError> {
+    grd_layout_grid(content, styles, width, height, book)
+}
+
+priv fn grd_old_layout_grid_elem_h(
     content: library.Content,
     styles: realize.StyleChain,
     width: library.Abs,
