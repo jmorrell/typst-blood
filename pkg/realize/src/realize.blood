@@ -151,6 +151,8 @@ pub struct RealizeOutput {
     pub fragment_kind: FragmentKind
     pub warnings: Vec<library.SourceDiagnostic>
     pub delayed: Vec<library.SourceDiagnostic>
+    pub introspected: bool = false
+    pub measure_misses: Vec<library.MeasureRequest> = []
 }
 
 /// Realize content into a flat list of well-known, styled items.
@@ -185,7 +187,29 @@ pub fn realize_with_world_full(
     styles: StyleChain,
     world: eval.EvalWorld,
 ) -> (Result<RealizeOutput, library.SourceError>, Vec<library.SourceDiagnostic>, Vec<library.SourceDiagnostic>) {
+    realize_with_world_introspector(
+        kind,
+        content,
+        styles,
+        world,
+        library.Introspector.empty(),
+        .None,
+    )
+}
+
+/// Realize content with an evaluator world, an active `Introspector`, and an optional measure cache.
+pub fn realize_with_world_introspector(
+    kind: RealizationKind,
+    content: library.Content,
+    styles: StyleChain,
+    world: eval.EvalWorld,
+    introspector: library.Introspector,
+    measure_cache: Option<Box<Map<str, library.MeasureResult>>>,
+) -> (Result<RealizeOutput, library.SourceError>, Vec<library.SourceDiagnostic>, Vec<library.SourceDiagnostic>) {
     let rules = rules_for(kind)
+    let w = world.clone()
+    w.introspector = .Some(Box.new(introspector.clone()))
+    w.measure_cache = measure_cache.clone()
     let s = State {
         kind
         rules
@@ -201,14 +225,19 @@ pub fn realize_with_world_full(
         show_depth: 0
         next_loc: 1
         next_link_id: 1
-        world: .Some(world.clone())
+        world: .Some(w)
+        introspector: introspector.clone()
+        introspected: false
+        measure_cache: measure_cache.clone()
+        measure_misses: []
     }
     let res = visit(mut s, content, styles)
-    if res is .Ok(_) {
+    if res is .Ok(_) && s.measure_misses.is_empty() {
         res = finish(mut s)
     }
     let warnings = std.mem.replace(mut s.warnings, [])
     let delayed = std.mem.replace(mut s.delayed, [])
+    let misses = std.mem.replace(mut s.measure_misses, [])
     match res {
         .Ok(_) => {
             let pairs = std.mem.replace(mut s.sink, [])
@@ -219,6 +248,8 @@ pub fn realize_with_world_full(
                 fragment_kind: s.fragment_kind
                 warnings: warnings.clone()
                 delayed: delayed.clone()
+                introspected: s.introspected
+                measure_misses: misses
             }
             (.Ok(out), warnings, delayed)
         }
@@ -233,6 +264,17 @@ priv fn realize_inner(
     world: Option<eval.EvalWorld>,
 ) -> Result<RealizeOutput, library.SourceError> {
     let rules = rules_for(kind)
+    let intr = match world.clone() {
+        .Some(w) => match w.introspector {
+            .Some(ib) => ib.get()
+            .None => library.Introspector.empty()
+        }
+        .None => library.Introspector.empty()
+    }
+    let mc: Option<Box<Map<str, library.MeasureResult>>> = match world.clone() {
+        .Some(w) => w.measure_cache
+        .None => .None
+    }
     let s = State {
         kind
         rules
@@ -249,6 +291,10 @@ priv fn realize_inner(
         next_loc: 1
         next_link_id: 1
         world: world.clone()
+        introspector: intr
+        introspected: false
+        measure_cache: mc
+        measure_misses: []
     }
     visit(mut s, content, styles)?
     finish(mut s)?
@@ -256,7 +302,16 @@ priv fn realize_inner(
     let info = std.mem.replace(mut s.info, DocumentInfo.new())
     let warnings = std.mem.replace(mut s.warnings, [])
     let delayed = std.mem.replace(mut s.delayed, [])
-    .Ok(RealizeOutput { pairs, info, fragment_kind: s.fragment_kind, warnings, delayed })
+    let misses = std.mem.replace(mut s.measure_misses, [])
+    .Ok(RealizeOutput {
+        pairs
+        info
+        fragment_kind: s.fragment_kind
+        warnings
+        delayed
+        introspected: s.introspected
+        measure_misses: misses
+    })
 }
 
 /// Hook for applying a user show-rule closure during realization.
@@ -421,6 +476,10 @@ struct State {
     next_loc: u64
     next_link_id: u64
     world: Option<eval.EvalWorld>
+    introspector: library.Introspector
+    introspected: bool
+    measure_cache: Option<Box<Map<str, library.MeasureResult>>>
+    measure_misses: Vec<library.MeasureRequest>
 }
 
 pub fn is_prepared(c: library.Content) -> bool {
@@ -448,6 +507,9 @@ priv fn max_group_error() -> library.SourceError {
 // ---------------------------------------------------------------------------
 
 priv fn visit(mut s: State, content: library.Content, styles: StyleChain) -> Result<(), library.SourceError> {
+    if !s.measure_misses.is_empty() {
+        return .Ok(())
+    }
     if content.elem == .TagElem {
         s.sink.push(Pair { content: content.clone(), styles: styles.clone() })
         return .Ok(())
@@ -627,6 +689,8 @@ priv fn verdict(s: State, content: library.Content, styles: StyleChain) -> Optio
 
     if step is .None && content.elem == .ContextElem && s.world is .Some(_) {
         step = .Some(ShowStep.BuiltinContext)
+    } else if step is .None && content.elem == .CounterDisplayElem && s.world is .Some(_) && !s.introspector.is_empty {
+        step = .Some(ShowStep.BuiltinCounterDisplay)
     } else if step is .None && content.elem == .DocumentElem {
         step = .Some(ShowStep.BuiltinDocument)
     }
@@ -652,6 +716,7 @@ priv struct Verdict {
 priv enum ShowStep {
     Recipe(library.Recipe, u64)
     BuiltinContext
+    BuiltinCounterDisplay
     BuiltinDocument
 }
 
@@ -660,7 +725,9 @@ priv fn delay_result(mut s: State, move res: Result<library.Content, library.Sou
         .Ok(c) => c
         .Err(err) => {
             for d in move err.diags {
-                s.delayed.push(move d)
+                if d.message != "__TYPST_MEASURE_MISS__" {
+                    s.delayed.push(move d)
+                }
             }
             library.Content.empty()
         }
@@ -678,19 +745,73 @@ priv fn eval_func_in_realize(
     let .Some(world) = s.world.clone() else {
         return .Ok(.Content(library.Content.empty()))
     }
+    world.introspector = .Some(Box.new(s.introspector.clone()))
+    world.measure_cache = s.measure_cache.clone()
     let std_scope = library.std_library_scope_with_inputs(world.inputs.clone())
     let math_scope = library.math_library_scope()
     let scopes = library.Scopes.new_with_math(.Some(std_scope), .Some(math_scope))
     let ctx = library.Context {
         location: loc
         styles: .Some(context_styles_map(styles))
+        introspector: .None
     }
     let vm = eval.Vm.new(world, scopes, ctx, library.Sink.new(), [], 0)
     let res = eval.call_func(mut vm, move func, move args, span)
+    if vm.sink.introspected {
+        s.introspected = true
+    }
+    for m in move vm.measure_misses {
+        s.measure_misses.push(move m)
+    }
     for w in move vm.sink.warnings {
         s.warnings.push(move w)
     }
     res
+}
+
+priv fn eval_counter_display_in_realize(
+    mut s: State,
+    content: library.Content,
+    styles: StyleChain,
+) -> Result<library.Content, library.SourceError> {
+    let .Some(world) = s.world.clone() else {
+        return .Ok(content.clone())
+    }
+    let .Some(loc) = content.location else {
+        return .Ok(library.Content.empty())
+    }
+    let key = match content.field("counter") {
+        .Some(.Dyn(.Counter(cb))) => cb.view().key.clone()
+        _ => return .Ok(library.Content.empty())
+    }
+    let numbering = content.field("numbering") ?? .Auto
+    let both = match content.field("both") {
+        .Some(.Bool(b)) => b
+        _ => false
+    }
+    world.introspector = .Some(Box.new(s.introspector.clone()))
+    world.measure_cache = s.measure_cache.clone()
+    let std_scope = library.std_library_scope_with_inputs(world.inputs.clone())
+    let math_scope = library.math_library_scope()
+    let scopes = library.Scopes.new_with_math(.Some(std_scope), .Some(math_scope))
+    let ctx = library.Context {
+        location: .Some(loc)
+        styles: .Some(context_styles_map(styles))
+        introspector: .None
+    }
+    let vm = eval.Vm.new(world, scopes, ctx, library.Sink.new(), [], 0)
+    let res = eval.eval_counter_display(mut vm, key, loc, numbering, both, false, content.span)
+    if vm.sink.introspected {
+        s.introspected = true
+    }
+    for m in move vm.measure_misses {
+        s.measure_misses.push(move m)
+    }
+    for w in move vm.sink.warnings {
+        s.warnings.push(move w)
+    }
+    let val = res?
+    .Ok(val.display().spanned(content.span))
 }
 
 priv fn is_context_prop(item: library.Style, elem: library.ElemId, field: str) -> bool {
@@ -897,6 +1018,11 @@ priv fn visit_show_rules(mut s: State, content: library.Content, styles: StyleCh
             let res = apply_context_elem(mut s, output.clone(), chained)
             output = delay_result(mut s, move res)
         }
+        .Some(.BuiltinCounterDisplay) => {
+            let chained = styles.chain(map.clone())
+            let res = eval_counter_display_in_realize(mut s, output.clone(), chained)
+            output = delay_result(mut s, move res)
+        }
         .Some(.BuiltinDocument) => {
             let diag = library.err_at(output.span, "cannot construct a document")
                 .with_hint("use a `set document(..)` rule to configure metadata")
@@ -1019,11 +1145,24 @@ priv fn prepare(
         push_heading_numbering_warning(mut s, out.clone())
     }
 
+    if out.elem == .RefElem && !s.introspector.is_empty {
+        match out.field("target") {
+            .Some(.Label(l)) => {
+                s.introspected = true
+                match s.introspector.query_label(l.name.clone()) {
+                    .Ok(target_elem) => out.set_field("element", .Content(target_elem))
+                    .Err(msg) => s.delayed.push(library.err_at(out.span, move msg))
+                }
+            }
+            _ => {}
+        }
+    }
+
     let start_tag: Option<library.Content> = .None
     let end_tag: Option<library.Content> = .None
     match out.location {
         .Some(loc) => {
-            start_tag = .Some(make_tag_start(loc, out.elem, out.span))
+            start_tag = .Some(make_tag_start_with_content(loc, out.clone()))
             end_tag = .Some(make_tag_end(loc, out.span))
         }
         .None => {}
