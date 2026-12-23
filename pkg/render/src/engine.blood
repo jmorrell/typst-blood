@@ -460,6 +460,9 @@ priv fn rr_write_bitmap_grad(
                     x.to_i32(),
                     y.to_i32(),
                 )
+                // Matches upstream typst-render/src/text.rs:222 (`color & 0xFF == 0xFF`),
+                // where opaque non-red text (e.g. black 0xFF000000) goes through
+                // alpha_mul(color, 255) -> alpha 254 -> rgb(1, 1, 1) over white.
                 if mask is .None && cov == 255u32 && (color & 0xFFu32) == 255u32 {
                     rc.px[pi] = color
                 } else if mask is .Some(m) {
@@ -502,6 +505,9 @@ priv fn rr_write_bitmap(
             let cov = bmp.coverage[ai].to_u32()
             if cov != 0u32 {
                 let pi = y.to_u64() * cw.to_u64() + x.to_u64()
+                // Matches upstream typst-render/src/text.rs:222 (`color & 0xFF == 0xFF`),
+                // where opaque non-red text (e.g. black 0xFF000000) goes through
+                // alpha_mul(color, 255) -> alpha 254 -> rgb(1, 1, 1) over white.
                 if mask is .None && cov == 255u32 && (color & 0xFFu32) == 255u32 {
                     rc.px[pi] = color
                 } else if mask is .Some(m) {
@@ -976,11 +982,16 @@ priv fn rr_stroke_shape_draw(
             if dashed is .Some(dp_path) {
                 if hairline is .Some(cov) {
                     if use_shader {
-                        if cov != 1.0f32 {
-                            // Pattern apply_opacity: handled via shader pixel path is rare.
+                        let sh = if cov != 1.0f32 {
+                            let scale = std.f32.to_i32_sat(cov * 256.0f32)
+                            let new_alpha = (255i32 * scale) >> 8i32
+                            let opacity = new_alpha.to_f32() / 255.0f32
+                            rrp_shader_with_opacity(shader_in, opacity)
+                        } else {
+                            shader_in
                         }
                         if rs_path_transform(dp_path, st.transform) is .Some(tp) {
-                            let _ = hl_stroke_path_shader(mut rc, tp, shader_in, cap_code)
+                            let _ = hl_stroke_path_shader_masked(mut rc, tp, sh, cap_code, st.mask.clone())
                         }
                     } else {
                         let color = color_in
@@ -991,7 +1002,7 @@ priv fn rr_stroke_shape_draw(
                             color = rr_color_premul_u8_opacity(base_color, opacity)
                         }
                         if rs_path_transform(dp_path, st.transform) is .Some(tp) {
-                            let _ = hl_stroke_path(mut rc, tp, color, cap_code)
+                            let _ = hl_stroke_path_masked(mut rc, tp, color, cap_code, st.mask.clone())
                         }
                     }
                 } else if st_stroke_path(dp_path, width.to_f32(), cap_code, join_code, miter_limit, res_scale) is .Some(stroked) {
@@ -1199,6 +1210,134 @@ priv fn rr_map_glyph_pt(st: RTransform, scale: f64, px: f64, py: f64) -> (f64, f
     )
 }
 
+priv fn rr_stroke_text_glyph(
+    mut rc: RCanvas,
+    raw_glyph: RPath,
+    ts_font: RTransform,
+    state_ts: RState,
+    scale: f32,
+    size: library.Abs,
+    st: library.Stroke,
+    mask: Option<Vec<u8>>,
+) {
+    let thickness_pt = match st.thickness {
+        .Some(l) => rr_resolve_len(l, size)
+        .None => 1.0
+    }
+    if thickness_pt <= 0.0 {
+        return
+    }
+    let width_f = thickness_pt.to_f32() / scale
+    let cap_code: i8 = match st.cap {
+        .Some(.Round) => 1i8
+        .Some(.Square) => 2i8
+        _ => 0i8
+    }
+    let join_code: i8 = match st.join {
+        .Some(.Round) => 1i8
+        .Some(.Bevel) => 2i8
+        _ => 0i8
+    }
+    let miter_limit: f32 = match st.miter_limit {
+        .Some(v) => v.to_f32()
+        .None => 4.0f32
+    }
+    let res_scale = st_compute_resolution_scale(ts_font)
+    let dashed: Option<RPath> = match st.dash {
+        .Some(.Some(dp)) => {
+            if dp.array.is_empty() {
+                .Some(raw_glyph.clone())
+            } else {
+                let n0 = dp.array.len()
+                let pat: Vec<f32> = Vec.with_capacity(n0 * 2u64)
+                for l in dp.array {
+                    if l.abs.is_zero() && l.em.is_zero() {
+                        pat.push(width_f)
+                    } else {
+                        pat.push(l.at(size).to_pt().to_f32() / scale)
+                    }
+                }
+                if (n0 % 2u64) == 1u64 {
+                    let j: u64 = 0u64
+                    while j < n0 {
+                        let v = pat[j]
+                        pat.push(v)
+                        j += 1u64
+                    }
+                }
+                dsh_dash_path(raw_glyph.clone(), pat, dp.phase.at(size).to_pt().to_f32() / scale, res_scale)
+            }
+        }
+        _ => .Some(raw_glyph.clone())
+    }
+    let .Some(dp_path) = dashed else { return }
+    let paint = match st.paint {
+        .Some(p) => p.clone()
+        .None => library.Paint.Color(library.Color.black())
+    }
+    match paint {
+        .Color(c0) => {
+            let color = rr_color_premul_u8(c0)
+            let hairline = rr_treat_hairline(ts_font, width_f)
+            if hairline is .Some(cov) {
+                if cov != 1.0f32 {
+                    let sc = std.f32.to_i32_sat(cov * 256.0f32)
+                    let new_alpha = (255i32 * sc) >> 8i32
+                    let opacity = new_alpha.to_f32() / 255.0f32
+                    color = rr_color_premul_u8_opacity(c0, opacity)
+                }
+                if rs_path_transform(dp_path, ts_font) is .Some(tp) {
+                    let _ = hl_stroke_path_masked(mut rc, tp, color, cap_code, mask)
+                }
+            } else if st_stroke_path(dp_path, width_f, cap_code, join_code, miter_limit, res_scale) is .Some(stroked) {
+                if rs_path_transform(stroked, ts_font) is .Some(tp) {
+                    rs_fill_path_solid(mut rc, tp, .NonZero, color, true, mask)
+                }
+            }
+        }
+        .Gradient(g) => {
+            let aa = rr_gradient_anti_alias(g.view())
+            let sh = rrp_build_gradient_shader(
+                g.get(),
+                state_ts,
+                true,
+                false,
+                .Rect(frame.Size.zero()),
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                ts_font,
+            )
+            if sh.valid {
+                let hairline: Option<f32> = if aa {
+                    rr_treat_hairline(ts_font, width_f)
+                } else {
+                    .None
+                }
+                if hairline is .Some(cov) {
+                    let sh2 = if cov != 1.0f32 {
+                        let sc = std.f32.to_i32_sat(cov * 256.0f32)
+                        let new_alpha = (255i32 * sc) >> 8i32
+                        let opacity = new_alpha.to_f32() / 255.0f32
+                        rrp_shader_with_opacity(sh, opacity)
+                    } else {
+                        sh
+                    }
+                    if rs_path_transform(dp_path, ts_font) is .Some(tp) {
+                        let _ = hl_stroke_path_shader_masked(mut rc, tp, sh2, cap_code, mask)
+                    }
+                } else if st_stroke_path(dp_path, width_f, cap_code, join_code, miter_limit, res_scale) is .Some(stroked) {
+                    if rs_path_transform(stroked, ts_font) is .Some(tp) {
+                        rs_fill_path_shader(mut rc, tp, .NonZero, sh, aa, mask)
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 priv fn rr_render_text(
     mut rc: RCanvas,
     st: RState,
@@ -1214,9 +1353,14 @@ priv fn rr_render_text(
     let y = library.Abs.zero()
     let size = text.size
     let fill = text.fill.clone()
-    let has_stroke = text.stroke is .Some(_)
+    let text_stroke = text.stroke.clone()
+    let has_stroke = text_stroke is .Some(_)
     let fill_color: u32 = match fill.clone() {
         .Color(c) => rr_color_sk_u8(c)
+        _ => 0u32
+    }
+    let fill_color_outline: u32 = match fill.clone() {
+        .Color(c) => rr_color_premul_u8(c)
         _ => 0u32
     }
     let is_solid = match fill.clone() { .Color(_) => true, _ => false }
@@ -1264,29 +1408,22 @@ priv fn rr_render_text(
             if ppem > 100.0f32 || ppem < 0.0f32 || ts.kx != 0.0f32 || ts.ky != 0.0f32
                 || ts.sx != ts.sy || has_stroke
             {
-                // Outline glyph path (exact tiny-skia fill).
-                if is_solid {
-                    if rr_glyph_outline_path(face.clone(), glyph.id) is .Some(raw_glyph) {
-                        let upem = face.units_per_em().to_f32()
-                        if upem > 0.0f32 {
-                            let scale = size.to_pt().to_f32() / upem
-                            let ts_font = rr_pre_scale(ts, scale, 0.0f32 - scale)
-                            if rs_path_transform(raw_glyph, ts_font) is .Some(gp) {
-                                rs_fill_path_solid(mut rc, gp, .NonZero, fill_color, true, st2.mask.clone())
+                // Outline glyph path (exact tiny-skia fill + stroke).
+                if rr_glyph_outline_path(face.clone(), glyph.id) is .Some(raw_glyph) {
+                    let upem = face.units_per_em().to_f32()
+                    if upem > 0.0f32 {
+                        let scale = size.to_pt().to_f32() / upem
+                        let scale_t = rr_from_row(scale, 0.0f32, 0.0f32, 0.0f32 - scale, 0.0f32, 0.0f32)
+                        let ts_font = rr_pre_scale(ts, scale, 0.0f32 - scale)
+                        let state_ts = rr_state_pre_concat(st2, scale_t)
+                        if is_solid {
+                            if rs_path_transform(raw_glyph.clone(), ts_font) is .Some(gp) {
+                                rs_fill_path_solid(mut rc, gp, .NonZero, fill_color_outline, true, st2.mask.clone())
                             }
-                        }
-                    }
-                } else if grad_opt is .Some(g) {
-                    if rr_glyph_outline_path(face.clone(), glyph.id) is .Some(raw_glyph) {
-                        let upem = face.units_per_em().to_f32()
-                        if upem > 0.0f32 {
-                            let scale = size.to_pt().to_f32() / upem
-                            let scale_t = rr_from_row(scale, 0.0f32, 0.0f32, 0.0f32 - scale, 0.0f32, 0.0f32)
-                            let ts_font = rr_pre_scale(ts, scale, 0.0f32 - scale)
-                            let state_ts = rr_state_pre_concat(st2, scale_t)
+                        } else if grad_opt is .Some(g) {
                             let sh = rrp_build_gradient_shader(
                                 g,
-                                state_ts,
+                                state_ts.clone(),
                                 true,
                                 false,
                                 .Rect(frame.Size.zero()),
@@ -1297,7 +1434,7 @@ priv fn rr_render_text(
                                 ts_font,
                             )
                             if sh.valid {
-                                if rs_path_transform(raw_glyph, ts_font) is .Some(gp) {
+                                if rs_path_transform(raw_glyph.clone(), ts_font) is .Some(gp) {
                                     rs_fill_path_shader(
                                         mut rc,
                                         gp,
@@ -1308,6 +1445,18 @@ priv fn rr_render_text(
                                     )
                                 }
                             }
+                        }
+                        if text_stroke is .Some(gst) {
+                            rr_stroke_text_glyph(
+                                mut rc,
+                                raw_glyph,
+                                ts_font,
+                                state_ts,
+                                scale,
+                                size,
+                                gst.clone(),
+                                st2.mask.clone(),
+                            )
                         }
                     }
                 }
