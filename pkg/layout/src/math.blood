@@ -720,6 +720,8 @@ priv struct MthMathProperties {
     pub lspace: Option<library.Em>
     pub rspace: Option<library.Em>
     pub align_form_infix: bool
+    pub shared_relative_to: Option<library.Abs>
+    pub shared_fence_id: Option<u64>
     pub span: syntax.Span
 }
 
@@ -742,6 +744,8 @@ priv fn mth_props_default(styles: library.Styles, span: syntax.Span) -> MthMathP
         lspace: .None
         rspace: .None
         align_form_infix: false
+        shared_relative_to: .None
+        shared_fence_id: .None
         span
     }
 }
@@ -808,7 +812,7 @@ priv enum MthMathKind {
     }
     Accent { base: Box<MthMathItem>, accent: Box<MthMathItem>, below: bool, dotless: bool, exact: bool }
     Line { base: Box<MthMathItem>, above: bool }
-    Cancel { base: Box<MthMathItem>, length: library.Rel, stroke: Option<library.Stroke>, cross: bool, invert_first: bool, background: bool, angle: Option<library.Angle> }
+    Cancel { base: Box<MthMathItem>, length: library.Rel, stroke: Option<library.Stroke>, cross: bool, invert_first: bool, background: bool, angle: Option<library.Angle>, angle_func: Option<library.Func> }
     Primes(i64)
     Text(str)
     Number(str)
@@ -816,6 +820,7 @@ priv enum MthMathKind {
     Box(library.Content)
     Mathml(library.Content)
     External(library.Content)
+    Hidden(Box<MthMathItem>)
 }
 
 priv enum MthMathItem {
@@ -1687,7 +1692,7 @@ priv fn mth_math_scale(styles: library.Styles, size: MthMathSize) -> f64 {
 
 priv fn mth_effective_size(styles: library.Styles, size: MthMathSize) -> library.Abs {
     let base = mth_base_font_size(styles)
-    library.Abs.pt(base.to_pt() * mth_math_scale(styles, size))
+    base.mul(mth_math_scale(styles, size))
 }
 
 // ---------------------------------------------------------------------------
@@ -2209,6 +2214,58 @@ priv fn mth_selector_matches(sel: library.Selector, content: library.Content, st
     }
 }
 
+priv fn mth_is_mathy_elem(e: library.ElemId) -> bool {
+    match e {
+        .AccentElem | .MathAttachElem | .PrimesElem | .ScriptsElem | .LimitsElem
+        | .StretchElem | .CancelElem | .FracElem | .BinomElem | .LrElem | .MidElem
+        | .VecElem | .MatElem | .CasesElem | .AlignPointElem | .ClassElem | .OpElem
+        | .RootElem | .MathUnderlineElem | .MathOverlineElem | .UnderbraceElem
+        | .OverbraceElem | .UnderbracketElem | .OverbracketElem | .UnderparenElem
+        | .OverparenElem | .UndershellElem | .OvershellElem => true,
+        _ => false
+    }
+}
+
+priv fn mth_box_wrap_mathy(content: library.Content) -> library.Content {
+    let out = content.clone()
+    match out.elem {
+        .SequenceElem => {
+            let new_children: Vec<library.Value> = []
+            match out.field("children") {
+                .Some(.Array(items)) => {
+                    for it in items {
+                        match it.clone() {
+                            .Content(c) => new_children.push(.Content(mth_box_wrap_mathy(c))),
+                            other => new_children.push(other),
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if new_children.is_empty() {
+                return out
+            }
+            let seq = library.Content.sequence([])
+            seq.set_field("children", .Array(move new_children))
+            seq
+        }
+        .StyledElem => {
+            match out.field("child") {
+                .Some(.Content(ch)) => out.set_field("child", .Content(mth_box_wrap_mathy(ch))),
+                _ => {}
+            }
+            out
+        }
+        _ => {
+            if mth_is_mathy_elem(out.elem) && out.elem != .EquationElem {
+                library.Content.elem(.EquationElem, [("body", .Content(out.clone())), ("block", .Bool(false))], out.span)
+            } else {
+                out
+            }
+        }
+    }
+}
+
 priv fn mth_apply_content_recipe(sel: library.Selector, content: library.Content, newc: library.Content, span: syntax.Span) -> Option<library.Content> {
     match sel {
         .Regex(pat) => {
@@ -2259,9 +2316,75 @@ priv struct MthRecipeResult {
     pub replaced: bool
 }
 
+priv fn mth_fill_default_fields(content: library.Content) -> library.Content {
+    let out = content.clone()
+    let descs = library.elem_fields(out.elem)
+    for fd in descs {
+        if fd.internal || fd.external || fd.ghost || fd.synthesized || fd.required {
+            continue
+        }
+        if !out.has(fd.name) {
+            match realize.default_field_value(out.elem, fd.name) {
+                .Some(v) => out.set_field(fd.name.clone(), v)
+                .None => {}
+            }
+        }
+    }
+    out
+}
+
+priv fn mth_call_show_func(func: library.Func, content: library.Content, span: syntax.Span) -> Option<library.Content> {
+    let world = eval.EvalWorld.from_text("")
+    let std_scope = library.std_library_scope_with_inputs(world.inputs.clone())
+    let math_scope = library.math_library_scope()
+    let scopes = library.Scopes.new_with_math(.Some(std_scope), .Some(math_scope))
+    let ctx = library.Context.empty()
+    let vm = eval.Vm.new(move world, move scopes, move ctx, library.Sink.new(), [], 0)
+    let filled = mth_fill_default_fields(content.clone())
+    let args = library.Args.from_values(span, [.Content(filled)])
+    let mut_res: Option<library.Content> = match eval.call_func(mut vm, func.clone(), move args, span) {
+        .Ok(v) => .Some(v.display())
+        .Err(_) => .None,
+    }
+    let guard: u64 = 0u64
+    while guard < 16u64 {
+        guard += 1u64
+        match mut_res.clone() {
+            .Some(c) => {
+                if c.elem == .ContextElem {
+                    match c.field("func") {
+                        .Some(.Func(f)) => {
+                            let empty_args = library.Args.new(span)
+                            mut_res = match eval.call_func(mut vm, f, move empty_args, span) {
+                                .Ok(v) => .Some(v.display())
+                                .Err(_) => .None,
+                            }
+                        }
+                        _ => break,
+                    }
+                } else {
+                    break
+                }
+            }
+            .None => break,
+        }
+    }
+    mut_res
+}
+
 priv fn mth_func_apply_to_content(func: library.Func, content: library.Content, span: syntax.Span) -> Option<library.Content> {
     match func {
         .Element(e) => mth_elem_wrap_content(e, content.clone(), span, .None),
+        .Closure(_) => match mth_call_show_func(func.clone(), content.clone(), span) {
+            .Some(c) => {
+                if c.span.is_detached() {
+                    .Some(c.spanned(span))
+                } else {
+                    .Some(c)
+                }
+            }
+            .None => .None,
+        },
         .With { func: inner, args } => {
             let f_inner = inner.get()
             let a_inner = args.get()
@@ -2623,7 +2746,16 @@ priv fn mth_resolve_realized(mut r: MthResolver, content0: library.Content, styl
         .BoxElem => {
             let props = mth_props_new(styles.clone(), .None, span, ms)
             props.spaced = true
-            mth_res_push(mut r, .Comp(mth_mk_comp(.Box(content.clone()), props, styles.clone())))
+            let boxc = content.clone()
+            let body = mth_content_field(content.clone(), "body")
+            boxc.set_field("body", .Content(mth_box_wrap_mathy(body)))
+            mth_res_push(mut r, .Comp(mth_mk_comp(.Box(boxc), props, styles.clone())))
+        }
+        .HideElem => {
+            let body = mth_content_field(content.clone(), "body")
+            let item = mth_res_resolve_into_item(mut r, body, styles.clone(), ms)?
+            let props = mth_props_new(styles.clone(), mth_item_raw_class(item.clone()), span, ms)
+            mth_res_push(mut r, .Comp(mth_mk_comp(.Hidden(Box.new(item)), props, styles.clone())))
         }
         .TagElem => {
             mth_res_push_raw(mut r, .Item(.Tag(span)))
@@ -3142,6 +3274,10 @@ priv fn mth_resolve_cancel(mut r: MthResolver, content: library.Content, styles:
         .Some(.Angle(a)) => .Some(a)
         _ => .None
     }
+    let angle_func: Option<library.Func> = match mth_field_or_style(content.clone(), styles.clone(), .CancelElem, "angle") {
+        .Some(.Func(f)) => .Some(f)
+        _ => .None
+    }
     let background = match mth_field_or_style(content.clone(), styles.clone(), .CancelElem, "background") {
         .Some(.Bool(b)) => b
         _ => false
@@ -3156,6 +3292,7 @@ priv fn mth_resolve_cancel(mut r: MthResolver, content: library.Content, styles:
         invert_first
         background
         angle
+        angle_func
     }, props, styles.clone())))
     .Ok(())
 }
@@ -3346,6 +3483,7 @@ priv fn mth_resolve_lr(mut r: MthResolver, content: library.Content, styles: lib
         }
         .Multiline(rows) => {
             let nrows = rows.len()
+            let fid = syntax.Span.into_raw(content.span)
             let mut_total: Vec<MthRawMathItem> = []
             let row_idx: u64 = 0u64
             for row in rows {
@@ -3363,6 +3501,7 @@ priv fn mth_resolve_lr(mut r: MthResolver, content: library.Content, styles: lib
                         match mut_close.clone() { .Some(x) => .Some(Box.new(x)), .None => .None }
                     } else { .None }
                     let props = mth_props_new(styles.clone(), .None, content.span, ms)
+                    props.shared_fence_id = .Some(fid)
                     let fenced = mth_mk_comp(.Fenced { open: o, close: c, body: Box.new(cell.clone()), balanced: true }, props, styles.clone())
                     mut_total.push(.Item(.Comp(fenced)))
                     col_idx += 1u64
@@ -3397,7 +3536,7 @@ priv fn mth_stretch_mids_deep(item: MthMathItem, info: MthStretchInfo) -> MthMat
                     .Comp(nc)
                 }
                 .Glyph { text, class, stretch, mid_stretched, flac } => {
-                    if mid_stretched == .Some(true) || mid_stretched == .Some(false) {
+                    if mid_stretched == .Some(true) {
                         let ns = stretch
                         ns.y = .Some(info)
                         let nc = comp.clone()
@@ -3406,12 +3545,6 @@ priv fn mth_stretch_mids_deep(item: MthMathItem, info: MthStretchInfo) -> MthMat
                     } else {
                         item.clone()
                     }
-                }
-                .Fenced { open, close, body, balanced } => {
-                    let body2 = mth_stretch_mids_deep(body.get(), info)
-                    let nc = comp.clone()
-                    nc.kind = Box.new(.Fenced { open, close, body: Box.new(body2), balanced })
-                    .Comp(nc)
                 }
                 _ => item.clone()
             }
@@ -3891,10 +4024,6 @@ priv fn mth_frame_descent(f: frame.Frame) -> library.Abs {
 
 priv fn mth_frame_translate(f0: frame.Frame, dx: library.Abs, dy: library.Abs) -> frame.Frame {
     let f = f0.clone()
-    match f.baseline {
-        .Some(b) => { f.baseline = .Some(b.add(dy)) }
-        .None => {}
-    }
     for i in 0..f.items.len() {
         let p = f.items[i].0
         let it = f.items[i].1.clone()
@@ -4906,19 +5035,17 @@ priv fn mth_glyph_into_frame(g: MthGlyphFragment) -> frame.Frame {
     let ascent = mth_glyph_ascent(g.clone())
     let f = frame.Frame.new(frame.Size.new(g.width, g.height))
     f.baseline = .Some(ascent)
-    if !g.glyphs.is_empty() {
-        let item = frame.TextItem.new(
-            g.font_index
-            g.size
-            g.fill.clone()
-            g.stroke.clone()
-            g.text.clone()
-            g.glyphs.clone()
-        )
-        item.lang = g.lang.clone()
-        item.region_code = g.region_code.clone()
-        f.push_text(frame.Point.new(library.Abs.zero(), ascent.add(g.shift).add(g.align)), move item)
-    }
+    let item = frame.TextItem.new(
+        g.font_index
+        g.size
+        g.fill.clone()
+        g.stroke.clone()
+        g.text.clone()
+        g.glyphs.clone()
+    )
+    item.lang = g.lang.clone()
+    item.region_code = g.region_code.clone()
+    f.push_text(frame.Point.new(library.Abs.zero(), ascent.add(g.shift).add(g.align)), move item)
     f
 }
 
@@ -6061,16 +6188,166 @@ priv fn mth_alignment_lspace(cell: MthMathItem) -> Option<library.Abs> {
     .None
 }
 
+priv fn mth_item_fenced_set_shared_rel(item0: MthMathItem, rel: library.Abs) -> MthMathItem {
+    match item0.clone() {
+        .Comp(comp) => {
+            match comp.kind.get() {
+                .Fenced { open, close, body, balanced } => {
+                    let nc = comp.clone()
+                    nc.props.shared_relative_to = .Some(rel)
+                    nc.kind = Box.new(.Fenced { open, close, body, balanced })
+                    .Comp(nc)
+                }
+                _ => item0
+            }
+        }
+        _ => item0
+    }
+}
+
+priv fn mth_item_fenced_id(item0: MthMathItem) -> Option<u64> {
+    match item0.clone() {
+        .Comp(comp) => match comp.kind.get() {
+            .Fenced { .. } => comp.props.shared_fence_id,
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn mth_item_collect_fence_ids(item0: MthMathItem, ids0: Vec<u64>) -> Vec<u64> {
+    let ids = ids0.clone()
+    match item0.clone() {
+        .Comp(comp) => match comp.kind.get() {
+            .Group(items) => {
+                for it in items {
+                    let next = mth_item_collect_fence_ids(it, ids.clone())
+                    ids.clear()
+                    for id in next { ids.push(id) }
+                }
+            }
+            .Fenced { .. } => match comp.props.shared_fence_id {
+                .Some(id) => {
+                    if !ids.contains(id) { ids.push(id) }
+                }
+                .None => {}
+            }
+            _ => {}
+        }
+        _ => {}
+    }
+    ids
+}
+
+priv fn mth_item_shared_fence_best(item0: MthMathItem, id: u64, tctx: MthCtx, book: FontBook, styles: library.Styles, best0: library.Abs) -> Result<library.Abs, library.SourceError> {
+    let best = best0
+    match item0.clone() {
+        .Comp(comp) => match comp.kind.get() {
+            .Group(items) => {
+                let cur = best
+                for it in items {
+                    let r = mth_item_shared_fence_best(it, id, tctx.clone(), book.clone(), styles.clone(), cur)?
+                    if r.to_pt() > cur.to_pt() { cur = r }
+                }
+                best = cur
+            }
+            .Fenced { body, balanced, .. } => {
+                if comp.props.shared_fence_id == .Some(id) {
+                    let b = body.get()
+                    let tctx_local = MthCtx { region_size: tctx.region_size, font_index: tctx.font_index, fragments: [] }
+                    let frags = mth_layout_into_fragments(mut tctx_local, book.clone(), b.clone(), styles.clone())?
+                    let bstyles = match mth_item_styles(b) {
+                        .Some(s) => s
+                        .None => styles.clone()
+                    }
+                    let r = mth_relative_to_from_fragments(frags, tctx_local.clone(), book.clone(), bstyles, balanced)
+                    if r.to_pt() > best.to_pt() { best = r }
+                }
+            }
+            _ => {}
+        }
+        _ => {}
+    }
+    .Ok(best)
+}
+
+priv fn mth_item_apply_shared_fence(item0: MthMathItem, rels: Vec<(u64, library.Abs)>) -> MthMathItem {
+    match item0.clone() {
+        .Comp(comp) => match comp.kind.get() {
+            .Group(items) => {
+                let out_items: Vec<MthMathItem> = []
+                for it in items {
+                    out_items.push(mth_item_apply_shared_fence(it, rels.clone()))
+                }
+                let nc = comp.clone()
+                nc.kind = Box.new(.Group(out_items))
+                .Comp(nc)
+            }
+            .Fenced { open, close, body, balanced } => {
+                match comp.props.shared_fence_id {
+                    .Some(id) => {
+                        let best = library.Abs.zero()
+                        for pair in rels.clone() {
+                            if pair.0 == id { best = pair.1 }
+                        }
+                        let nc = comp.clone()
+                        nc.props.shared_relative_to = .Some(best)
+                        nc.kind = Box.new(.Fenced { open, close, body, balanced })
+                        .Comp(nc)
+                    }
+                    .None => item0
+                }
+            }
+            _ => item0
+        }
+        _ => item0
+    }
+}
+
+priv fn mth_multiline_shared_rows(ctx: MthCtx, book: FontBook, rows0: Vec<Vec<MthMathItem>>, styles: library.Styles) -> Result<Vec<Vec<MthMathItem>>, library.SourceError> {
+    let ids: Vec<u64> = []
+    for row in rows0.clone() {
+        for cell in row {
+            ids = mth_item_collect_fence_ids(cell, ids)
+        }
+    }
+    if ids.is_empty() {
+        return .Ok(rows0.clone())
+    }
+    let rels: Vec<(u64, library.Abs)> = []
+    for id in ids.clone() {
+        let tctx = MthCtx { region_size: ctx.region_size, font_index: ctx.font_index, fragments: [] }
+        let best = library.Abs.zero()
+        for row in rows0.clone() {
+            for cell in row {
+                let r = mth_item_shared_fence_best(cell, id, tctx.clone(), book.clone(), styles.clone(), best)?
+                if r.to_pt() > best.to_pt() { best = r }
+            }
+        }
+        rels.push((id, best))
+    }
+    let out_rows: Vec<Vec<MthMathItem>> = Vec.with_capacity(rows0.len())
+    for row in rows0 {
+        let out_row: Vec<MthMathItem> = Vec.with_capacity(row.len())
+        for cell in row {
+            out_row.push(mth_item_apply_shared_fence(cell, rels.clone()))
+        }
+        out_rows.push(out_row)
+    }
+    .Ok(out_rows)
+}
+
 priv fn mth_layout_multiline(mut ctx: MthCtx, book: FontBook, rows0: Vec<Vec<MthMathItem>>, styles: library.Styles) -> Result<MthRunFrameBuilder, library.SourceError> {
     let nrows = rows0.len()
     let ncols: u64 = if nrows == 0u64 { 0u64 } else { rows0[0u64].len() }
     if nrows == 0u64 || ncols == 0u64 {
         return .Ok(MthRunFrameBuilder { size: frame.Size.zero(), frames: [] })
     }
+    let rows_in = mth_multiline_shared_rows(ctx.clone(), book.clone(), rows0.clone(), styles.clone())?
     let col_widths: Vec<library.Abs> = Vec.with_capacity(ncols)
     for _ in 0..ncols { col_widths.push(library.Abs.zero()) }
     let rows: Vec<Vec<Vec<MthMathFragment>>> = Vec.with_capacity(nrows)
-    for row in rows0 {
+    for row in rows_in {
         let cells = mth_layout_aligned_row(mut ctx, book.clone(), row, styles.clone())?
         for c in 0..cells.len() {
             let width = library.Abs.zero()
@@ -6548,8 +6825,8 @@ priv fn mth_layout_realized(mut ctx: MthCtx, book: FontBook, item: MthMathItem, 
                 .Glyph { text, class, stretch, mid_stretched, flac } => {
                     mth_layout_glyph(mut ctx, book.clone(), text, class, stretch, mid_stretched, flac, styles.clone(), props.clone())?
                 }
-                .Cancel { base, length, stroke, cross, invert_first, background, angle } => {
-                    mth_layout_cancel(mut ctx, book.clone(), props.clone(), styles.clone(), base.get(), length, stroke, cross, invert_first, background, angle)?
+                .Cancel { base, length, stroke, cross, invert_first, background, angle, angle_func } => {
+                    mth_layout_cancel(mut ctx, book.clone(), props.clone(), styles.clone(), base.get(), length, stroke, cross, invert_first, background, angle, angle_func)?
                 }
                 .Radical { radicand, index, sqrt } => {
                     mth_layout_radical(mut ctx, book.clone(), props.clone(), styles.clone(), radicand.get(), index, sqrt.get())?
@@ -6611,6 +6888,14 @@ priv fn mth_layout_realized(mut ctx: MthCtx, book: FontBook, item: MthMathItem, 
                     mth_ctx_push(mut ctx, .Frame(mth_frame_fragment_new(props.clone(), styles.clone(), frame1)))
                 }
                 .Mathml(_) => {}
+                .Hidden(inner) => {
+                    let f0 = mth_layout_into_fragment(mut ctx, book.clone(), inner.get(), styles.clone())?
+                    let frame0 = mth_frag_into_frame(f0)
+                    let blank = frame.Frame.new(frame0.size)
+                    blank.baseline = frame0.baseline
+                    blank.tag_entries = frame0.tag_entries.clone()
+                    mth_ctx_push(mut ctx, .Frame(mth_frame_fragment_new(props.clone(), styles.clone(), blank)))
+                }
                 .External(content) => {
                     let mut_s = styles.clone()
                     match mth_style_get(mut_s.clone(), .TextElem, "font") {
@@ -7478,20 +7763,10 @@ priv fn mth_relative_to_from_fragments(
     best
 }
 
-priv fn mth_item_mids_set_rel(item0: MthMathItem, relative_to: library.Abs) -> MthMathItem {
-    let item = item0.clone()
-    match item.clone() {
+priv fn mth_item_mid_set_rel_one(item0: MthMathItem, relative_to: library.Abs) -> MthMathItem {
+    match item0.clone() {
         .Comp(comp) => {
             match comp.kind.get() {
-                .Group(items) => {
-                    let out_items: Vec<MthMathItem> = []
-                    for it in items {
-                        out_items.push(mth_item_mids_set_rel(it, relative_to))
-                    }
-                    let nc = comp.clone()
-                    nc.kind = Box.new(.Group(out_items))
-                    .Comp(nc)
-                }
                 .Glyph { text, class, stretch, mid_stretched, flac } => {
                     if mid_stretched == .Some(true) {
                         let ns = mth_stretch_relative_to(stretch, relative_to, .Y)
@@ -7499,19 +7774,33 @@ priv fn mth_item_mids_set_rel(item0: MthMathItem, relative_to: library.Abs) -> M
                         nc.kind = Box.new(.Glyph { text, class, stretch: ns, mid_stretched, flac })
                         .Comp(nc)
                     } else {
-                        item.clone()
+                        item0
                     }
                 }
-                .Fenced { open, close, body, balanced } => {
-                    let body2 = mth_item_mids_set_rel(body.get(), relative_to)
-                    let nc = comp.clone()
-                    nc.kind = Box.new(.Fenced { open, close, body: Box.new(body2), balanced })
-                    .Comp(nc)
-                }
-                _ => item.clone()
+                _ => item0
             }
         }
-        _ => item.clone()
+        _ => item0
+    }
+}
+
+priv fn mth_item_mids_set_rel(item0: MthMathItem, relative_to: library.Abs) -> MthMathItem {
+    match item0.clone() {
+        .Comp(comp) => {
+            match comp.kind.get() {
+                .Group(items) => {
+                    let out_items: Vec<MthMathItem> = []
+                    for it in items {
+                        out_items.push(mth_item_mid_set_rel_one(it, relative_to))
+                    }
+                    let nc = comp.clone()
+                    nc.kind = Box.new(.Group(out_items))
+                    .Comp(nc)
+                }
+                _ => mth_item_mid_set_rel_one(item0, relative_to)
+            }
+        }
+        _ => item0
     }
 }
 
@@ -7522,9 +7811,6 @@ priv fn mth_item_has_mid_stretched(item: MthMathItem) -> bool {
                 match comp.kind.get() {
                     .Glyph { mid_stretched, .. } => {
                         if mid_stretched == .Some(true) { return true }
-                    }
-                    .Fenced { body, .. } => {
-                        if mth_item_has_mid_stretched(body.get()) { return true }
                     }
                     _ => {}
                 }
@@ -7550,7 +7836,10 @@ priv fn mth_layout_fenced(
         .Some(s) => s
         .None => styles.clone()
     }
-    let relative_to = mth_relative_to_from_fragments(initial_body.clone(), ctx.clone(), book.clone(), body_styles.clone(), balanced)
+    let relative_to = match props.shared_relative_to {
+        .Some(r) => r
+        .None => mth_relative_to_from_fragments(initial_body.clone(), ctx.clone(), book.clone(), body_styles.clone(), balanced)
+    }
     let has_mid = mth_item_has_mid_stretched(body_item.clone())
     match open {
         .Some(o) => {
@@ -7655,6 +7944,23 @@ priv fn mth_layout_line(
 // Cancel
 // ---------------------------------------------------------------------------
 
+priv fn mth_eval_angle_func(func: library.Func, default_angle: library.Angle) -> Option<library.Angle> {
+    let world = eval.EvalWorld.from_text("")
+    let std_scope = library.std_library_scope_with_inputs(world.inputs.clone())
+    let math_scope = library.math_library_scope()
+    let scopes = library.Scopes.new_with_math(.Some(std_scope), .Some(math_scope))
+    let ctx = library.Context.empty()
+    let vm = eval.Vm.new(move world, move scopes, move ctx, library.Sink.new(), [], 0)
+    let args = library.Args.from_values(syntax.Span.detached(), [.Angle(default_angle)])
+    match eval.call_func(mut vm, func.clone(), move args, syntax.Span.detached()) {
+        .Ok(v) => match v {
+            .Angle(a) => .Some(a)
+            _ => .None
+        }
+        .Err(_) => .None,
+    }
+}
+
 priv fn mth_draw_cancel_line(
     ctx: MthCtx,
     book: FontBook,
@@ -7662,6 +7968,7 @@ priv fn mth_draw_cancel_line(
     stroke_opt: Option<library.Stroke>,
     invert: bool,
     angle_opt: Option<library.Angle>,
+    angle_func: Option<library.Func>,
     body_size: frame.Size,
     styles: library.Styles,
     props: MthMathProperties,
@@ -7672,7 +7979,10 @@ priv fn mth_draw_cancel_line(
     let default_angle = if h > 0.0 { library.Angle.rad(std.f64.atan(w / h)) } else { library.Angle.zero() }
     let angle = match angle_opt {
         .Some(a) => a
-        .None => default_angle
+        .None => match angle_func {
+            .Some(f) => mth_eval_angle_func(f, default_angle) ?? default_angle
+            .None => default_angle
+        }
     }
     if invert {
         angle = angle.neg()
@@ -7704,6 +8014,7 @@ priv fn mth_layout_cancel(
     invert_first: bool,
     background: bool,
     angle: Option<library.Angle>,
+    angle_func: Option<library.Func>,
 ) -> Result<(), library.SourceError> {
     let base = mth_layout_into_fragment(mut ctx, book.clone(), base_item, styles.clone())?
     let body_text_like = mth_frag_is_text_like(base.clone())
@@ -7712,7 +8023,7 @@ priv fn mth_layout_cancel(
     let body_abot = mth_frag_accent_attach_bottom(base.clone())
     let body = mth_frag_into_frame(base)
     let body_size = body.size
-    let first_line = mth_draw_cancel_line(ctx.clone(), book.clone(), length.clone(), stroke.clone(), invert_first, angle.clone(), body_size, styles.clone(), props.clone())
+    let first_line = mth_draw_cancel_line(ctx.clone(), book.clone(), length.clone(), stroke.clone(), invert_first, angle.clone(), angle_func.clone(), body_size, styles.clone(), props.clone())
     let center = frame.Point.new(library.Abs.pt(body_size.x.to_pt() / 2.0), library.Abs.pt(body_size.y.to_pt() / 2.0))
     if background {
         body = mth_frame_prepend_frame(body, center, first_line)
@@ -7720,7 +8031,7 @@ priv fn mth_layout_cancel(
         body.push_frame(center, first_line)
     }
     if cross {
-        let second = mth_draw_cancel_line(ctx.clone(), book.clone(), length, stroke, true, angle, body_size, styles.clone(), props.clone())
+        let second = mth_draw_cancel_line(ctx.clone(), book.clone(), length, stroke, true, angle, angle_func, body_size, styles.clone(), props.clone())
         if background {
             body = mth_frame_prepend_frame(body, center, second)
         } else {
@@ -8229,7 +8540,7 @@ pub fn layout_math_content_par_items(
     let item = mth_resolve_equation(body, styles_snap.clone(), display)?
     if mth_item_is_multiline(item.clone()) {
         let fr = layout_math_content(content, styles, book, display)?
-        return .Ok([MthParItem.Frame(fr)])
+        return .Ok([MthParItem.Space(library.Abs.zero()), MthParItem.Frame(fr), MthParItem.Space(library.Abs.zero())])
     }
     let font_index = mth_select_font_index(book.clone(), styles_snap.clone()) ?? 0u32
     let ctx = MthCtx {
@@ -8238,7 +8549,8 @@ pub fn layout_math_content_par_items(
         fragments: []
     }
     let frags = mth_layout_into_fragments(mut ctx, book.clone(), item.clone(), styles_snap.clone())?
-    let out: Vec<MthParItem> = []
+    let core: Vec<MthParItem> = []
+    let did_split = false
     let cur_frags: Vec<MthMathFragment> = []
     let space_visible = false
     let nf = frags.len()
@@ -8246,7 +8558,7 @@ pub fn layout_math_content_par_items(
     while fi < nf {
         let f = frags[fi].clone()
         if space_visible && mth_frag_class(f.clone()) == .Space {
-            out.push(MthParItem.Space(mth_frag_width(f)))
+            core.push(MthParItem.Space(mth_frag_width(f)))
             fi += 1u64
             continue
         }
@@ -8263,13 +8575,14 @@ pub fn layout_math_content_par_items(
             _ => false
         }
         if is_op {
-            out.push(MthParItem.Frame(mth_par_into_frame(cur_frags.clone(), styles_snap.clone(), book.clone())))
+            did_split = true
+            core.push(MthParItem.Frame(mth_par_into_frame(cur_frags.clone(), styles_snap.clone(), book.clone())))
             cur_frags.clear()
             space_visible = true
             match next_cls {
                 .Some(nc) => {
                     if nc != .Space {
-                        out.push(MthParItem.Space(library.Abs.zero()))
+                        core.push(MthParItem.Space(library.Abs.zero()))
                     }
                 }
                 .None => {}
@@ -8280,16 +8593,31 @@ pub fn layout_math_content_par_items(
         fi += 1u64
     }
     if !cur_frags.is_empty() {
-        out.push(MthParItem.Frame(mth_par_into_frame(cur_frags.clone(), styles_snap.clone(), book.clone())))
+        core.push(MthParItem.Frame(mth_par_into_frame(cur_frags.clone(), styles_snap.clone(), book.clone())))
     }
-    if out.is_empty() {
-        out.push(MthParItem.Frame(layout_math_content(content, styles, book, display)?))
+    if core.is_empty() {
+        core.push(MthParItem.Frame(layout_math_content(content, styles, book, display)?))
+    }
+    let out: Vec<MthParItem> = []
+    if did_split {
+        out.push(MthParItem.Space(library.Abs.zero()))
+    }
+    for it in move core {
+        out.push(move it)
     }
     .Ok(out)
 }
 
 priv fn mth_styles_font_failed(styles_snap: library.Styles, book: FontBook) -> bool {
     mth_styles_font_missing(styles_snap, book)
+}
+
+priv fn mth_wrap_frame_group(f0: frame.Frame) -> frame.Frame {
+    let out = frame.Frame.new(f0.size)
+    out.baseline = f0.baseline
+    out.tag_entries = f0.tag_entries.clone()
+    out.items.push((frame.Point.zero(), .Group(frame.GroupItem.new(f0.clone(), frame.Transform.identity(), .None))))
+    out
 }
 
 priv fn mth_par_into_frame(frags: Vec<MthMathFragment>, styles_snap: library.Styles, book: FontBook) -> frame.Frame {
@@ -8415,7 +8743,7 @@ pub fn layout_equation_inline(
     let out = frame.Frame.new(frame.Size.new(out_w, frame0.size.y))
     out.baseline = frame0.baseline
     out.push_frame(frame.Point.new(x_i, library.Abs.zero()), frame0)
-    .Ok(out)
+    .Ok(mth_wrap_frame_group(out))
 }
 
 priv fn mth_number_frame(num_text: str, num_chain: realize.StyleChain, styles_snap: library.Styles, book: FontBook, rtl: bool) -> frame.Frame {
@@ -8649,7 +8977,7 @@ pub fn layout_equation_block(
             let eq_align_phys = mth_resolve_align_phys(styles_snap.clone(), rtl)
             let region_w = if width.to_pt() > 0.0 && width.to_pt() < 1.0e8 { width } else { builder.size.x.add(full_number_width.mul(2.0)) }
             let out = mth_add_equation_number(builder, number, num_align_x, num_align_y, eq_align_phys, region_w, full_number_width)
-            return .Ok(out)
+            return .Ok(mth_wrap_frame_group(out))
         }
         .None => {}
     }
@@ -8670,7 +8998,7 @@ pub fn layout_equation_block(
     let out = frame.Frame.new(frame.Size.new(out_w, frame0.size.y))
     out.baseline = frame0.baseline
     out.push_frame(frame.Point.new(x, library.Abs.zero()), frame0)
-    .Ok(out)
+    .Ok(mth_wrap_frame_group(out))
 }
 
 pub fn layout_math_frac_content(
