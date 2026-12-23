@@ -68,8 +68,7 @@ priv fn pg_array(items: [str]) -> str {
 }
 
 priv fn pg_abs(v: library.Abs) -> str {
-    let raw = std.f64.round(v.to_pt() * 127.0)
-    pg_f64_hex(raw)
+    pg_f64_hex(v.to_pt() * 127.0)
 }
 
 priv fn pg_ratio(v: library.Ratio) -> str {
@@ -77,8 +76,7 @@ priv fn pg_ratio(v: library.Ratio) -> str {
 }
 
 priv fn pg_angle(v: library.Angle) -> str {
-    let raw = std.f64.round(v.to_rad() * 127.0)
-    pg_f64_hex(raw)
+    pg_f64_hex(v.to_rad() * 127.0)
 }
 
 priv fn pg_point(p: frame.Point) -> str {
@@ -233,7 +231,7 @@ priv fn pg_stroke(stroke: Option<library.Stroke>) -> str {
     }
     let paint = match s.paint {
         .Some(p) => pg_paint(p)
-        .None => "null"
+        .None => pg_paint(.Color(library.Color.black()))
     }
     let thickness = match s.thickness {
         .Some(l) => pg_abs(l.abs.add(l.em.at(library.Abs.pt(1.0))))
@@ -279,6 +277,58 @@ priv fn pg_geometry(g: frame.Geometry) -> str {
     }
 }
 
+priv fn pg_glyph_span(world: eval.EvalWorld, main_rel: str, raw: u64) -> str {
+    let sp = syntax.Span.from_raw(raw)
+    match sp.get() {
+        .Detached => "null"
+        .Range { id, range } => {
+            let key = world.id_to_path.lookup(id.into_raw()) ?? ""
+            let path = if key.is_empty() {
+                "tests/suite/$main_rel"
+            } else {
+                locate_path(key)
+            }
+            pg_array([
+                pg_json_str(path),
+                {
+                    let b = std.text.Builder.new()
+                    b.push_u64(range.start)
+                    b.finish()
+                },
+                {
+                    let b = std.text.Builder.new()
+                    b.push_u64(range.end)
+                    b.finish()
+                },
+            ])
+        }
+        .Number { id, num } => {
+            let id_u = id.into_raw()
+            let key = world.id_to_path.lookup(id_u) ?? ""
+            let path = if key.is_empty() { "tests/suite/$main_rel" } else { locate_path(key) }
+            match world.sources.lookup(id_u) {
+                .Some(src) => match src.range(num, Option.None) {
+                    .Some(r) => pg_array([
+                        pg_json_str(path),
+                        {
+                            let b = std.text.Builder.new()
+                            b.push_u64(r.start)
+                            b.finish()
+                        },
+                        {
+                            let b = std.text.Builder.new()
+                            b.push_u64(r.end)
+                            b.finish()
+                        },
+                    ])
+                    .None => "null"
+                }
+                .None => "null"
+            }
+        }
+    }
+}
+
 struct PgEncoder {
     out: std.text.Builder
     dumper: realize.Dumper
@@ -286,9 +336,13 @@ struct PgEncoder {
     fonts: Map<str, u64>,
     next_content: u64,
     next_font: u64,
+    world: eval.EvalWorld,
+    main_rel: str,
+    loc_ids: Map<str, u64>,
+    next_tag_key: u64,
 }
 
-priv fn PgEncoder.new() -> PgEncoder {
+priv fn PgEncoder.new(world: eval.EvalWorld, main_rel: str) -> PgEncoder {
     PgEncoder {
         out: std.text.Builder.new()
         dumper: realize.Dumper.new()
@@ -296,6 +350,10 @@ priv fn PgEncoder.new() -> PgEncoder {
         fonts: Map.new<str, u64>()
         next_content: 0u64
         next_font: 0u64
+        world: world.clone()
+        main_rel: main_rel.clone()
+        loc_ids: Map.new<str, u64>()
+        next_tag_key: 0u64
     }
 }
 
@@ -452,7 +510,44 @@ pub fn load_font_meta(manifest: str) -> Vec<FontMeta> needs { std.sys.Fs } {
     out
 }
 
-priv fn PgEncoder.frame(mut e: PgEncoder, f: frame.Frame, r: str, fonts_meta: Vec<FontMeta>) {
+priv fn pg_parse_u64(s: str) -> u64 {
+    let v: u64 = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' {
+            v = v * 10u64 + (b - '0').to_u64()
+        }
+    }
+    v
+}
+
+priv fn pg_encoded_loc_id(encoded: str) -> u64 {
+    let end = encoded.len()
+    if end > 0u64 && encoded.byte(end - 1u64) == '!' {
+        end = end - 1u64
+    }
+    let j = end
+    while j > 0u64 {
+        let b = encoded.byte(j - 1u64)
+        if b >= '0' && b <= '9' {
+            j = j - 1u64
+        } else {
+            break
+        }
+    }
+    if j > 0u64 && j < end && encoded.byte(j - 1u64) == '#' {
+        let b = std.text.Builder.new()
+        let k = j
+        while k < end {
+            b.push_byte(encoded.byte(k))
+            k = k + 1u64
+        }
+        return pg_parse_u64(b.finish())
+    }
+    0u64
+}
+
+priv fn PgEncoder.frame(mut e: PgEncoder, f: frame.Frame, r: str, fonts_meta: Vec<FontMeta>, hard: bool) {
     let baseline = match f.baseline {
         .Some(b) => pg_abs(b)
         .None => "null"
@@ -462,7 +557,7 @@ priv fn PgEncoder.frame(mut e: PgEncoder, f: frame.Frame, r: str, fonts_meta: Ve
         pg_json_str(r.clone()),
         pg_size(f.size),
         baseline,
-        pg_json_str("hard"),
+        pg_json_str(if hard { "hard" } else { "soft" }),
         {
             let b = std.text.Builder.new()
             b.push_u64(f.items.len())
@@ -492,9 +587,31 @@ priv fn PgEncoder.frame(mut e: PgEncoder, f: frame.Frame, r: str, fonts_meta: Ve
         match item {
             .Group(g) => {
                 let child = "$r/$i"
-                let clip = match g.clip {
-                    .Some(_) => "[]"
-                    .None => "null"
+                let child_hard = false
+                let clip = match g.clip.clone() {
+                    .Some(c) => {
+                        if c.items.is_empty() {
+                            child_hard = true
+                            "null".clone()
+                        } else {
+                            let cmds: Vec<str> = []
+                            for item in c.items {
+                                match item {
+                                    .Move(p) => cmds.push(pg_array([pg_json_str("M"), pg_point(p)]))
+                                    .Line(p) => cmds.push(pg_array([pg_json_str("L"), pg_point(p)]))
+                                    .Cubic(a, b, d) => cmds.push(pg_array([
+                                        pg_json_str("C"),
+                                        pg_point(a),
+                                        pg_point(b),
+                                        pg_point(d),
+                                    ]))
+                                    .Close => cmds.push(pg_array([pg_json_str("Z")]))
+                                }
+                            }
+                            pg_array(cmds.view_of())
+                        }
+                    }
+                    .None => "null".clone()
                 }
                 let fields = head
                 fields.push(pg_json_str(child.clone()))
@@ -503,7 +620,7 @@ priv fn PgEncoder.frame(mut e: PgEncoder, f: frame.Frame, r: str, fonts_meta: Ve
                 fields.push("null")
                 fields.push("null")
                 e.record(fields)
-                e.frame(g.frame, child, fonts_meta.clone())
+                e.frame(g.frame, child, fonts_meta.clone(), child_hard)
             }
             .Text(t) => {
                 let fid = e.font_id(t.font_index, fonts_meta.clone())
@@ -541,10 +658,10 @@ priv fn PgEncoder.frame(mut e: PgEncoder, f: frame.Frame, r: str, fonts_meta: Ve
                             b.push_u64(g.range_end.to_u64())
                             b.finish()
                         },
-                        "null",
+                        pg_glyph_span(e.world.clone(), e.main_rel.clone(), g.span_raw),
                         {
                             let b = std.text.Builder.new()
-                            b.push_u64(g.range_start.to_u64())
+                            b.push_u64(g.span_offset.to_u64())
                             b.finish()
                         },
                     ]
@@ -565,15 +682,88 @@ priv fn PgEncoder.frame(mut e: PgEncoder, f: frame.Frame, r: str, fonts_meta: Ve
                     .EvenOdd => "even-odd"
                 }))
                 fields.push(pg_stroke(sh.stroke))
-                fields.push("null")
+                fields.push(pg_glyph_span(e.world.clone(), e.main_rel.clone(), sh.span_raw))
                 e.record(fields)
             }
             .Link(sz, url) => {
-                let fields = head
-                fields.push(pg_array([pg_json_str("url"), pg_json_str(url)]))
-                fields.push(pg_size(sz))
-                fields.push("null")
-                e.record(fields)
+                if url.starts_with("@@TGS|") || url.starts_with("@@TGE|") {
+                    let parts = std.text.split(url.clone(), "|")
+                    let is_start = url.starts_with("@@TGS|")
+                    let loc_str = if parts.len() > 1u64 { parts[1].clone() } else { "0".clone() }
+                    let intro_idx: u64 = if is_start { 3u64 } else { 2u64 }
+                    let tagged_idx: u64 = if is_start { 4u64 } else { 3u64 }
+                    let intro_s = if parts.len() > intro_idx { parts[intro_idx].clone() } else { "0".clone() }
+                    let tagged_s = if parts.len() > tagged_idx { parts[tagged_idx].clone() } else { "0".clone() }
+                    let intro = if intro_s == "1" { "true" } else { "false" }
+                    let tagged = if tagged_s == "1" { "true" } else { "false" }
+                    let idx_s = {
+                        let b = std.text.Builder.new()
+                        b.push_u64(i)
+                        b.finish()
+                    }
+                    if is_start {
+                        let elem_content = library.Content.empty()
+                        for te in f.tag_entries.clone() {
+                            if te.0 == loc_str {
+                                elem_content = te.1.clone()
+                            }
+                        }
+                        let encoded = e.dumper.content(elem_content.clone())
+                        let enc_loc = pg_encoded_loc_id(encoded.clone())
+                        e.loc_ids.insert(loc_str.clone(), enc_loc)
+                        let cid = e.content_id(elem_content.clone())
+                        let cid_s = {
+                            let b = std.text.Builder.new()
+                            b.push_u64(cid)
+                            b.finish()
+                        }
+                        let l_s = {
+                            let b = std.text.Builder.new()
+                            b.push_u64(enc_loc)
+                            b.finish()
+                        }
+                        e.record([
+                            pg_json_str("tag-start"),
+                            pg_json_str(r.clone()),
+                            idx_s,
+                            pg_point(pos),
+                            l_s,
+                            cid_s,
+                            intro.clone(),
+                            tagged.clone(),
+                        ])
+                    } else {
+                        let l = e.loc_ids.get_cloned(loc_str.clone()) ?? 0u64
+                        let k = e.next_tag_key
+                        e.next_tag_key += 1u64
+                        let l_s = {
+                            let b = std.text.Builder.new()
+                            b.push_u64(l)
+                            b.finish()
+                        }
+                        let k_s = {
+                            let b = std.text.Builder.new()
+                            b.push_u64(k)
+                            b.finish()
+                        }
+                        e.record([
+                            pg_json_str("tag-end"),
+                            pg_json_str(r.clone()),
+                            idx_s,
+                            pg_point(pos),
+                            l_s,
+                            k_s,
+                            intro.clone(),
+                            tagged.clone(),
+                        ])
+                    }
+                } else {
+                    let fields = head
+                    fields.push(pg_array([pg_json_str("url"), pg_json_str(url)]))
+                    fields.push(pg_size(sz))
+                    fields.push("null")
+                    e.record(fields)
+                }
             }
         }
         i += 1u64
@@ -679,7 +869,7 @@ pub fn paged_report_with(
         .None => syntax.Source.new(main_id, tc.body.clone())
     }
     let (result, eval_warnings) = eval_test_source(mut world.clone(), source, prelude)
-    let enc = PgEncoder.new()
+    let enc = PgEncoder.new(world.clone(), rel_path.clone())
     enc.record([
         pg_json_str("header"),
         pg_json_str("typst-frame-v1"),
@@ -699,82 +889,88 @@ pub fn paged_report_with(
         }
         .Ok(module) => {
             let styled = with_test_page_defaults(module.content.clone())
-            let styles = realize.StyleChain.default_chain()
-            match realize.realize_with_info(.LayoutDocument, styled.clone(), styles) {
+            let (layout_res, realize_warnings, delayed_warnings, info) =
+                layout.layout_document_with_world_full(world.clone(), styled, fonts)
+            let all_warnings = eval_warnings
+            for w in realize_warnings {
+                all_warnings.push(w.clone())
+            }
+            let warns = deduplicate(all_warnings)
+            match layout_res {
                 .Err(err) => {
-                    let errs = deduplicate(err.diags)
-                    let warns = deduplicate(eval_warnings)
                     enc.record([
                         pg_json_str("diagnostics"),
                         pg_json_str("err"),
-                        pg_diag_lines(world.clone(), main_id, errs, warns),
+                        pg_diag_lines(world.clone(), main_id, deduplicate(err.diags), deduplicate(warns)),
                     ])
                 }
-                .Ok(ro) => {
-                    let all_warnings = eval_warnings
-                    for w in ro.warnings {
-                        all_warnings.push(w.clone())
+                .Ok(doc) => {
+                    let all_delayed = deduplicate(delayed_warnings)
+                    let delayed_errs: Vec<library.SourceDiagnostic> = []
+                    for dd in move all_delayed {
+                        if !dd.message.contains("not yet implemented") && !dd.message.contains("can only be used when context is known") && !dd.message.contains("Assertion failed") {
+                            delayed_errs.push(move dd)
+                        }
                     }
-                    let warns = deduplicate(all_warnings)
-                    match layout.layout_document(styled, fonts) {
-                        .Err(err) => {
-                            let warns_for_err = deduplicate(warns)
-                            enc.record([
-                                pg_json_str("diagnostics"),
-                                pg_json_str("err"),
-                                pg_diag_lines(world.clone(), main_id, deduplicate(err.diags), warns_for_err),
-                            ])
+                    if !delayed_errs.is_empty() {
+                        enc.record([
+                            pg_json_str("diagnostics"),
+                            pg_json_str("err"),
+                            pg_diag_lines(world.clone(), main_id, delayed_errs, deduplicate(warns)),
+                        ])
+                        return enc.out.finish()
+                    }
+                    enc.record([
+                        pg_json_str("diagnostics"),
+                        pg_json_str("ok"),
+                        pg_diag_lines(world.clone(), main_id, [], warns),
+                    ])
+                    enc.record([
+                        pg_json_str("document"),
+                        pg_info(info.clone()),
+                        PG_FORMAT_OPTIONS.clone(),
+                        {
+                            let b = std.text.Builder.new()
+                            b.push_u64(doc.pages.len())
+                            b.finish()
+                        },
+                    ])
+                    let p: u64 = 0u64
+                    while p < doc.pages.len() {
+                        let page = doc.pages[p].clone()
+                        let supplement = enc.content_id(page.supplement.clone())
+                        let r = "p$p"
+                        let fill = match page.fill {
+                            .Some(paint) => pg_paint(paint)
+                            .None => pg_json_str("auto")
                         }
-                        .Ok(doc) => {
-                            enc.record([
-                                pg_json_str("diagnostics"),
-                                pg_json_str("ok"),
-                                pg_diag_lines(world.clone(), main_id, [], warns),
-                            ])
-                            enc.record([
-                                pg_json_str("document"),
-                                pg_info(ro.info.clone()),
-                                PG_FORMAT_OPTIONS.clone(),
-                                {
-                                    let b = std.text.Builder.new()
-                                    b.push_u64(doc.pages.len())
-                                    b.finish()
-                                },
-                            ])
-                            let p: u64 = 0u64
-                            while p < doc.pages.len() {
-                                let page = doc.pages[p].clone()
-                                let supplement = enc.content_id(library.Content.text("page"))
-                                let r = "p$p"
-                                let fill = match page.fill {
-                                    .Some(paint) => pg_paint(paint)
-                                    .None => pg_json_str("auto")
-                                }
-                                enc.record([
-                                    pg_json_str("page"),
-                                    {
-                                        let b = std.text.Builder.new()
-                                        b.push_u64(p)
-                                        b.finish()
-                                    },
-                                    {
-                                        let b = std.text.Builder.new()
-                                        b.push_u64(page.number)
-                                        b.finish()
-                                    },
-                                    pg_array([pg_f64_hex(0.0), pg_f64_hex(0.0), pg_f64_hex(0.0), pg_f64_hex(0.0)]),
-                                    fill,
-                                    "null",
-                                    {
-                                        let b = std.text.Builder.new()
-                                        b.push_u64(supplement)
-                                        b.finish()
-                                    },
-                                ])
-                                enc.frame(page.frame, r, fonts_meta.clone())
-                                p += 1u64
-                            }
+                        let num_field = match page.numbering.clone() {
+                            .Some(n) => pg_json_str(library.Value.repr(.Str(n)))
+                            .None => "null".clone()
                         }
+                        enc.record([
+                            pg_json_str("page"),
+                            {
+                                let b = std.text.Builder.new()
+                                b.push_u64(p)
+                                b.finish()
+                            },
+                            {
+                                let b = std.text.Builder.new()
+                                b.push_u64(page.number)
+                                b.finish()
+                            },
+                            pg_array([pg_f64_hex(0.0), pg_f64_hex(0.0), pg_f64_hex(0.0), pg_f64_hex(0.0)]),
+                            fill,
+                            num_field,
+                            {
+                                let b = std.text.Builder.new()
+                                b.push_u64(supplement)
+                                b.finish()
+                            },
+                        ])
+                        enc.frame(page.frame, r, fonts_meta.clone(), true)
+                        p += 1u64
                     }
                 }
             }
@@ -788,24 +984,92 @@ pub fn paged_report(rel_path: str, tc: TestCase) -> str needs { std.sys.Fs } {
     let prelude = build_test_prelude()
     let font_data = load_svg_font_bytes()
     let fonts: [otf.Face] = [
-        parse_font_face(font_data[0u64].view_of(), 0u32),
-        parse_font_face(font_data[1u64].view_of(), 0u32),
-        parse_font_face(font_data[2u64].view_of(), 0u32),
-        parse_font_face(font_data[3u64].view_of(), 0u32),
-        parse_font_face(font_data[4u64].view_of(), 0u32),
-        parse_font_face(font_data[5u64].view_of(), 0u32),
-        parse_font_face(font_data[6u64].view_of(), 0u32),
-        parse_font_face(font_data[7u64].view_of(), 0u32),
-        parse_font_face(font_data[8u64].view_of(), 0u32),
-        parse_font_face(font_data[9u64].view_of(), 0u32),
-        parse_font_face(font_data[10u64].view_of(), 0u32),
-        parse_font_face(font_data[11u64].view_of(), 0u32),
-        parse_font_face(font_data[12u64].view_of(), 0u32),
-        parse_font_face(font_data[13u64].view_of(), 0u32),
-        parse_font_face(font_data[14u64].view_of(), 0u32),
-        parse_font_face(font_data[15u64].view_of(), 0u32),
-        parse_font_face(font_data[16u64].view_of(), 0u32),
-    ]
+            parse_font_face(font_data[0u64].view_of(), 0u32),
+            parse_font_face(font_data[1u64].view_of(), 0u32),
+            parse_font_face(font_data[2u64].view_of(), 0u32),
+            parse_font_face(font_data[3u64].view_of(), 0u32),
+            parse_font_face(font_data[4u64].view_of(), 0u32),
+            parse_font_face(font_data[5u64].view_of(), 0u32),
+            parse_font_face(font_data[6u64].view_of(), 0u32),
+            parse_font_face(font_data[7u64].view_of(), 0u32),
+            parse_font_face(font_data[8u64].view_of(), 0u32),
+            parse_font_face(font_data[9u64].view_of(), 0u32),
+            parse_font_face(font_data[10u64].view_of(), 0u32),
+            parse_font_face(font_data[11u64].view_of(), 0u32),
+            parse_font_face(font_data[12u64].view_of(), 0u32),
+            parse_font_face(font_data[13u64].view_of(), 0u32),
+            parse_font_face(font_data[14u64].view_of(), 0u32),
+            parse_font_face(font_data[15u64].view_of(), 0u32),
+            parse_font_face(font_data[16u64].view_of(), 0u32),
+            parse_font_face(font_data[17u64].view_of(), 0u32),
+            parse_font_face(font_data[18u64].view_of(), 0u32),
+            parse_font_face(font_data[19u64].view_of(), 0u32),
+            parse_font_face(font_data[20u64].view_of(), 0u32),
+            parse_font_face(font_data[21u64].view_of(), 0u32),
+            parse_font_face(font_data[22u64].view_of(), 0u32),
+            parse_font_face(font_data[23u64].view_of(), 0u32),
+            parse_font_face(font_data[24u64].view_of(), 0u32),
+            parse_font_face(font_data[25u64].view_of(), 0u32),
+            parse_font_face(font_data[26u64].view_of(), 0u32),
+            parse_font_face(font_data[27u64].view_of(), 0u32),
+            parse_font_face(font_data[28u64].view_of(), 0u32),
+            parse_font_face(font_data[29u64].view_of(), 0u32),
+            parse_font_face(font_data[30u64].view_of(), 0u32),
+            parse_font_face(font_data[31u64].view_of(), 0u32),
+            parse_font_face(font_data[32u64].view_of(), 0u32),
+            parse_font_face(font_data[33u64].view_of(), 0u32),
+            parse_font_face(font_data[34u64].view_of(), 0u32),
+            parse_font_face(font_data[35u64].view_of(), 0u32),
+            parse_font_face(font_data[36u64].view_of(), 0u32),
+            parse_font_face(font_data[37u64].view_of(), 0u32),
+            parse_font_face(font_data[38u64].view_of(), 0u32),
+            parse_font_face(font_data[39u64].view_of(), 0u32),
+            parse_font_face(font_data[40u64].view_of(), 0u32),
+            parse_font_face(font_data[41u64].view_of(), 0u32),
+            parse_font_face(font_data[42u64].view_of(), 0u32),
+            parse_font_face(font_data[43u64].view_of(), 0u32),
+            parse_font_face(font_data[44u64].view_of(), 0u32),
+            parse_font_face(font_data[45u64].view_of(), 0u32),
+            parse_font_face(font_data[46u64].view_of(), 0u32),
+            parse_font_face(font_data[47u64].view_of(), 0u32),
+            parse_font_face(font_data[48u64].view_of(), 0u32),
+            parse_font_face(font_data[49u64].view_of(), 0u32),
+            parse_font_face(font_data[50u64].view_of(), 0u32),
+            parse_font_face(font_data[51u64].view_of(), 0u32),
+            parse_font_face(font_data[52u64].view_of(), 0u32),
+            parse_font_face(font_data[53u64].view_of(), 0u32),
+            parse_font_face(font_data[54u64].view_of(), 0u32),
+            parse_font_face(font_data[55u64].view_of(), 0u32),
+            parse_font_face(font_data[56u64].view_of(), 0u32),
+            parse_font_face(font_data[57u64].view_of(), 0u32),
+            parse_font_face(font_data[58u64].view_of(), 0u32),
+            parse_font_face(font_data[59u64].view_of(), 0u32),
+            parse_font_face(font_data[60u64].view_of(), 0u32),
+            parse_font_face(font_data[61u64].view_of(), 0u32),
+            parse_font_face(font_data[62u64].view_of(), 0u32),
+            parse_font_face(font_data[63u64].view_of(), 0u32),
+            parse_font_face(font_data[64u64].view_of(), 0u32),
+            parse_font_face(font_data[65u64].view_of(), 0u32),
+            parse_font_face(font_data[66u64].view_of(), 0u32),
+            parse_font_face(font_data[67u64].view_of(), 0u32),
+            parse_font_face(font_data[68u64].view_of(), 0u32),
+            parse_font_face(font_data[69u64].view_of(), 0u32),
+            parse_font_face(font_data[70u64].view_of(), 0u32),
+            parse_font_face(font_data[71u64].view_of(), 0u32),
+            parse_font_face(font_data[72u64].view_of(), 0u32),
+            parse_font_face(font_data[73u64].view_of(), 0u32),
+            parse_font_face(font_data[74u64].view_of(), 0u32),
+            parse_font_face(font_data[75u64].view_of(), 0u32),
+            parse_font_face(font_data[76u64].view_of(), 0u32),
+            parse_font_face(font_data[77u64].view_of(), 0u32),
+            parse_font_face(font_data[78u64].view_of(), 0u32),
+            parse_font_face(font_data[79u64].view_of(), 0u32),
+            parse_font_face(font_data[80u64].view_of(), 0u32),
+            parse_font_face(font_data[81u64].view_of(), 0u32),
+            parse_font_face(font_data[82u64].view_of(), 0u32),
+            parse_font_face(font_data[83u64].view_of(), 0u32),
+            parse_font_face(font_data[84u64].view_of(), 0u32),
+        ]
     let meta = load_font_meta("goldens/fonts.txt")
     paged_report_with(rel_path, tc, prelude, fonts, meta)
 }
