@@ -1,0 +1,967 @@
+namespace render
+
+// Port of tiny-skia-path 0.12.0 path dashing (Path::dash and StrokeDash).
+
+priv struct dsh_StrokeDash {
+    pub array: Vec<f32>
+    pub offset: f32
+    pub interval_len: f32
+    pub first_len: f32
+    pub first_index: i32
+}
+
+@derive(Copy)
+priv struct dsh_Seg {
+    pub kind: u8 // 0 Move, 1 Line, 2 Quad, 3 Cubic, 4 Close
+    pub p0: RPoint
+    pub p1: RPoint
+    pub p2: RPoint
+}
+
+priv struct dsh_PathIter {
+    pub verbs: Vec<u8>
+    pub points: Vec<RPoint>
+    pub verb_index: u64
+    pub points_index: u64
+    pub is_auto_close: bool
+    pub last_move_to: RPoint
+    pub last_point: RPoint
+}
+
+@derive(Copy)
+priv struct dsh_Segment {
+    pub distance: f32
+    pub point_index: i32
+    pub t_value: i32
+    pub kind: u8 // 0 Line, 1 Quad, 2 Cubic
+}
+
+priv struct dsh_ContourMeasure {
+    pub segments: Vec<dsh_Segment>
+    pub points: Vec<RPoint>
+    pub length: f32
+    pub is_closed: bool
+}
+
+priv fn dsh_max_t_value() -> i32 {
+    1073741823i32
+}
+
+priv fn dsh_half(x: f32) -> f32 {
+    x * 0.5f32
+}
+
+priv fn dsh_pt_eq(a: RPoint, b: RPoint) -> bool {
+    a.x == b.x && a.y == b.y
+}
+
+priv fn dsh_point_distance(a: RPoint, b: RPoint) -> f32 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    let mag2 = dx * dx + dy * dy
+    if std.f32.is_finite(mag2) {
+        std.f32.sqrt(mag2)
+    } else {
+        let xx = dx.to_f64()
+        let yy = dy.to_f64()
+        std.f64.sqrt(xx * xx + yy * yy).to_f32()
+    }
+}
+
+priv fn dsh_bound(x: f32, min_v: f32, max_v: f32) -> f32 {
+    std.f32.max(std.f32.min(max_v, x), min_v)
+}
+
+priv fn dsh_interp_t(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+priv fn dsh_interp_safe(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+priv fn dsh_normalized_exclusive_new_bounded(n: f32) -> f32 {
+    let eps = std.f32.from_bits(0x34000000u32)
+    dsh_bound(n, eps, 1.0f32 - eps)
+}
+
+// ---------------------------------------------------------------------------
+// StrokeDash validation
+// ---------------------------------------------------------------------------
+
+priv fn dsh_adjust_dash_offset(offset_in: f32, len: f32) -> f32 {
+    let offset = offset_in
+    if offset < 0.0f32 {
+        offset = 0.0f32 - offset
+        if offset > len {
+            offset = offset % len
+        }
+        offset = len - offset
+        if offset == len {
+            offset = 0.0f32
+        }
+        offset
+    } else if offset >= len {
+        offset % len
+    } else {
+        offset
+    }
+}
+
+priv fn dsh_find_first_interval(dash_array: Vec<f32>, dash_offset: f32) -> (f32, i32) {
+    let off = dash_offset
+    let i: u64 = 0u64
+    while i < dash_array.len() {
+        let gap = dash_array[i]
+        if off > gap || (off == gap && gap != 0.0f32) {
+            off -= gap
+        } else {
+            return (gap - off, i.to_i32())
+        }
+        i += 1u64
+    }
+    (dash_array[0], 0i32)
+}
+
+priv fn dsh_stroke_dash_new(dash_array: Vec<f32>, dash_offset: f32) -> Option<dsh_StrokeDash> {
+    if !std.f32.is_finite(dash_offset) {
+        return .None
+    }
+    let n = dash_array.len()
+    if n < 2u64 || (n % 2u64) != 0u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if dash_array[i] < 0.0f32 {
+            return .None
+        }
+        i += 1u64
+    }
+    let interval_len: f32 = 0.0f32
+    let j: u64 = 0u64
+    while j < n {
+        interval_len += dash_array[j]
+        j += 1u64
+    }
+    if !std.f32.is_finite(interval_len) || !(interval_len > 0.0f32) {
+        return .None
+    }
+    let adj = dsh_adjust_dash_offset(dash_offset, interval_len)
+    let first = dsh_find_first_interval(dash_array, adj)
+    let first_len = first.0
+    let first_index = first.1
+    .Some(dsh_StrokeDash {
+        array: dash_array.clone()
+        offset: adj
+        interval_len: interval_len
+        first_len: first_len
+        first_index: first_index
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Path segment iteration (PathSegmentsIter)
+// ---------------------------------------------------------------------------
+
+priv fn dsh_seg_of(kind: u8, p0: RPoint, p1: RPoint, p2: RPoint) -> dsh_Seg {
+    dsh_Seg { kind: kind, p0: p0, p1: p1, p2: p2 }
+}
+
+priv fn dsh_path_iter_new(path: RPath) -> dsh_PathIter {
+    dsh_PathIter {
+        verbs: path.verbs.clone()
+        points: path.points.clone()
+        verb_index: 0u64
+        points_index: 0u64
+        is_auto_close: false
+        last_move_to: rs_pt(0.0f32, 0.0f32)
+        last_point: rs_pt(0.0f32, 0.0f32)
+    }
+}
+
+priv fn dsh_path_iter_next_verb(it: dsh_PathIter) -> Option<u8> {
+    if it.verb_index < it.verbs.len() {
+        .Some(it.verbs[it.verb_index])
+    } else {
+        .None
+    }
+}
+
+priv fn dsh_path_iter_next(mut it: dsh_PathIter) -> Option<dsh_Seg> {
+    if it.verb_index >= it.verbs.len() {
+        return .None
+    }
+    let verb = it.verbs[it.verb_index]
+    it.verb_index += 1u64
+    let zero = rs_pt(0.0f32, 0.0f32)
+    if verb == 0u8 {
+        it.points_index += 1u64
+        it.last_move_to = it.points[it.points_index - 1u64]
+        it.last_point = it.last_move_to
+        .Some(dsh_seg_of(0u8, it.last_move_to, zero, zero))
+    } else if verb == 1u8 {
+        it.points_index += 1u64
+        it.last_point = it.points[it.points_index - 1u64]
+        .Some(dsh_seg_of(1u8, it.last_point, zero, zero))
+    } else if verb == 2u8 {
+        it.points_index += 2u64
+        let p_end = it.points[it.points_index - 1u64]
+        let p_ctrl = it.points[it.points_index - 2u64]
+        it.last_point = p_end
+        .Some(dsh_seg_of(2u8, p_ctrl, p_end, zero))
+    } else if verb == 3u8 {
+        it.points_index += 3u64
+        let p_end = it.points[it.points_index - 1u64]
+        let p_c2 = it.points[it.points_index - 2u64]
+        let p_c1 = it.points[it.points_index - 3u64]
+        it.last_point = p_end
+        .Some(dsh_seg_of(3u8, p_c1, p_c2, p_end))
+    } else {
+        let seg = if it.is_auto_close && !dsh_pt_eq(it.last_point, it.last_move_to) {
+            it.verb_index -= 1u64
+            dsh_seg_of(1u8, it.last_move_to, zero, zero)
+        } else {
+            dsh_seg_of(4u8, zero, zero, zero)
+        }
+        it.last_point = it.last_move_to
+        .Some(seg)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ContourMeasure
+// ---------------------------------------------------------------------------
+
+priv fn dsh_contour_default() -> dsh_ContourMeasure {
+    dsh_ContourMeasure {
+        segments: Vec.with_capacity(0u64)
+        points: Vec.with_capacity(0u64)
+        length: 0.0f32
+        is_closed: false
+    }
+}
+
+priv fn dsh_zero_points(n: u64) -> Vec<RPoint> {
+    let v: Vec<RPoint> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        v.push(rs_pt(0.0f32, 0.0f32))
+        i += 1u64
+    }
+    v
+}
+
+priv fn dsh_t_span_big_enough(t_span: i32) -> i32 {
+    t_span >> 10i32
+}
+
+priv fn dsh_cheap_dist_exceeds_limit(pt: RPoint, x: f32, y: f32, tolerance: f32) -> bool {
+    let dist = std.f32.max(std.f32.abs(x - pt.x), std.f32.abs(y - pt.y))
+    dist > tolerance
+}
+
+priv fn dsh_quad_too_curvy(p0: RPoint, p1: RPoint, p2: RPoint, tolerance: f32) -> bool {
+    // diff = (a/4 + b/2 + c/4) - (a/2 + c/2)
+    // diff = -a/4 + b/2 - c/4
+    let dx = dsh_half(p1.x) - dsh_half(dsh_half(p0.x + p2.x))
+    let dy = dsh_half(p1.y) - dsh_half(dsh_half(p0.y + p2.y))
+    let dist = std.f32.max(std.f32.abs(dx), std.f32.abs(dy))
+    dist > tolerance
+}
+
+priv fn dsh_cubic_too_curvy(p0: RPoint, p1: RPoint, p2: RPoint, p3: RPoint, tolerance: f32) -> bool {
+    let one_third = 1.0f32 / 3.0f32
+    let two_thirds = 2.0f32 / 3.0f32
+    let n0 = dsh_cheap_dist_exceeds_limit(
+        p1,
+        dsh_interp_safe(p0.x, p3.x, one_third),
+        dsh_interp_safe(p0.y, p3.y, one_third),
+        tolerance,
+    )
+    let n1 = dsh_cheap_dist_exceeds_limit(
+        p2,
+        dsh_interp_safe(p0.x, p3.x, two_thirds),
+        dsh_interp_safe(p0.y, p3.y, two_thirds),
+        tolerance,
+    )
+    n0 || n1
+}
+
+priv fn dsh_chop_quad_at(p0: RPoint, p1: RPoint, p2: RPoint, t: f32, mut dst: Vec<RPoint>) {
+    let p01x = p0.x + (p1.x - p0.x) * t
+    let p01y = p0.y + (p1.y - p0.y) * t
+    let p12x = p1.x + (p2.x - p1.x) * t
+    let p12y = p1.y + (p2.y - p1.y) * t
+    dst[0u64] = p0
+    dst[1u64] = rs_pt(p01x, p01y)
+    dst[2u64] = rs_pt(p01x + (p12x - p01x) * t, p01y + (p12y - p01y) * t)
+    dst[3u64] = rs_pt(p12x, p12y)
+    dst[4u64] = p2
+}
+
+priv fn dsh_chop_cubic_at2(p0: RPoint, p1: RPoint, p2: RPoint, p3: RPoint, t: f32, mut dst: Vec<RPoint>) {
+    let abx = p0.x + (p1.x - p0.x) * t
+    let aby = p0.y + (p1.y - p0.y) * t
+    let bcx = p1.x + (p2.x - p1.x) * t
+    let bcy = p1.y + (p2.y - p1.y) * t
+    let cdx = p2.x + (p3.x - p2.x) * t
+    let cdy = p2.y + (p3.y - p2.y) * t
+    let abcx = abx + (bcx - abx) * t
+    let abcy = aby + (bcy - aby) * t
+    let bcdx = bcx + (cdx - bcx) * t
+    let bcdy = bcy + (cdy - bcy) * t
+    let abcdx = abcx + (bcdx - abcx) * t
+    let abcdy = abcy + (bcdy - abcy) * t
+    dst[0u64] = p0
+    dst[1u64] = rs_pt(abx, aby)
+    dst[2u64] = rs_pt(abcx, abcy)
+    dst[3u64] = rs_pt(abcdx, abcdy)
+    dst[4u64] = rs_pt(bcdx, bcdy)
+    dst[5u64] = rs_pt(cdx, cdy)
+    dst[6u64] = p3
+}
+
+priv fn dsh_compute_line_seg(
+    mut contour: dsh_ContourMeasure,
+    p0: RPoint,
+    p1: RPoint,
+    distance_in: f32,
+    point_index: i32,
+) -> f32 {
+    let d = dsh_point_distance(p0, p1)
+    let prev_d = distance_in
+    let distance = distance_in + d
+    if distance > prev_d {
+        contour.segments.push(dsh_Segment {
+            distance: distance
+            point_index: point_index
+            t_value: dsh_max_t_value()
+            kind: 0u8
+        })
+    }
+    distance
+}
+
+priv fn dsh_compute_quad_segs(
+    mut contour: dsh_ContourMeasure,
+    p0: RPoint,
+    p1: RPoint,
+    p2: RPoint,
+    distance_in: f32,
+    min_t: i32,
+    max_t: i32,
+    point_index: i32,
+    tolerance: f32,
+) -> f32 {
+    let distance = distance_in
+    if dsh_t_span_big_enough(max_t - min_t) != 0i32
+        && dsh_quad_too_curvy(p0, p1, p2, tolerance)
+    {
+        let tmp = dsh_zero_points(5u64)
+        let half_t = (min_t + max_t) >> 1i32
+        dsh_chop_quad_at(p0, p1, p2, 0.5f32, mut tmp)
+        distance = dsh_compute_quad_segs(
+            mut contour,
+            tmp[0u64],
+            tmp[1u64],
+            tmp[2u64],
+            distance,
+            min_t,
+            half_t,
+            point_index,
+            tolerance,
+        )
+        distance = dsh_compute_quad_segs(
+            mut contour,
+            tmp[2u64],
+            tmp[3u64],
+            tmp[4u64],
+            distance,
+            half_t,
+            max_t,
+            point_index,
+            tolerance,
+        )
+    } else {
+        let d = dsh_point_distance(p0, p2)
+        let prev_d = distance
+        distance += d
+        if distance > prev_d {
+            contour.segments.push(dsh_Segment {
+                distance: distance
+                point_index: point_index
+                t_value: max_t
+                kind: 1u8
+            })
+        }
+    }
+    distance
+}
+
+priv fn dsh_compute_cubic_segs(
+    mut contour: dsh_ContourMeasure,
+    p0: RPoint,
+    p1: RPoint,
+    p2: RPoint,
+    p3: RPoint,
+    distance_in: f32,
+    min_t: i32,
+    max_t: i32,
+    point_index: i32,
+    tolerance: f32,
+) -> f32 {
+    let distance = distance_in
+    if dsh_t_span_big_enough(max_t - min_t) != 0i32
+        && dsh_cubic_too_curvy(p0, p1, p2, p3, tolerance)
+    {
+        let tmp = dsh_zero_points(7u64)
+        let half_t = (min_t + max_t) >> 1i32
+        dsh_chop_cubic_at2(p0, p1, p2, p3, 0.5f32, mut tmp)
+        distance = dsh_compute_cubic_segs(
+            mut contour,
+            tmp[0u64],
+            tmp[1u64],
+            tmp[2u64],
+            tmp[3u64],
+            distance,
+            min_t,
+            half_t,
+            point_index,
+            tolerance,
+        )
+        distance = dsh_compute_cubic_segs(
+            mut contour,
+            tmp[3u64],
+            tmp[4u64],
+            tmp[5u64],
+            tmp[6u64],
+            distance,
+            half_t,
+            max_t,
+            point_index,
+            tolerance,
+        )
+    } else {
+        let d = dsh_point_distance(p0, p3)
+        let prev_d = distance
+        distance += d
+        if distance > prev_d {
+            contour.segments.push(dsh_Segment {
+                distance: distance
+                point_index: point_index
+                t_value: max_t
+                kind: 2u8
+            })
+        }
+    }
+    distance
+}
+
+priv fn dsh_contour_next(mut iter: dsh_PathIter, tolerance: f32) -> Option<dsh_ContourMeasure> {
+    let contour = dsh_contour_default()
+    let point_index: i32 = 0i32
+    let distance: f32 = 0.0f32
+    let have_seen_close = false
+    let prev_p = rs_pt(0.0f32, 0.0f32)
+    while dsh_path_iter_next(mut iter) is .Some(seg) {
+        if seg.kind == 0u8 {
+            contour.points.push(seg.p0)
+            prev_p = seg.p0
+        } else if seg.kind == 1u8 {
+            let prev_d = distance
+            distance = dsh_compute_line_seg(mut contour, prev_p, seg.p0, distance, point_index)
+            if distance > prev_d {
+                contour.points.push(seg.p0)
+                point_index += 1i32
+            }
+            prev_p = seg.p0
+        } else if seg.kind == 2u8 {
+            let prev_d = distance
+            distance = dsh_compute_quad_segs(
+                mut contour,
+                prev_p,
+                seg.p0,
+                seg.p1,
+                distance,
+                0i32,
+                dsh_max_t_value(),
+                point_index,
+                tolerance,
+            )
+            if distance > prev_d {
+                contour.points.push(seg.p0)
+                contour.points.push(seg.p1)
+                point_index += 2i32
+            }
+            prev_p = seg.p1
+        } else if seg.kind == 3u8 {
+            let prev_d = distance
+            distance = dsh_compute_cubic_segs(
+                mut contour,
+                prev_p,
+                seg.p0,
+                seg.p1,
+                seg.p2,
+                distance,
+                0i32,
+                dsh_max_t_value(),
+                point_index,
+                tolerance,
+            )
+            if distance > prev_d {
+                contour.points.push(seg.p0)
+                contour.points.push(seg.p1)
+                contour.points.push(seg.p2)
+                point_index += 3i32
+            }
+            prev_p = seg.p2
+        } else {
+            have_seen_close = true
+        }
+        if dsh_path_iter_next_verb(iter) is .Some(v) {
+            if v == 0u8 {
+                break
+            }
+        }
+    }
+    if !std.f32.is_finite(distance) {
+        return .None
+    }
+    if have_seen_close {
+        let prev_d = distance
+        let first_pt = contour.points[0u64]
+        let last_pt = contour.points[point_index.to_u64()]
+        distance = dsh_compute_line_seg(mut contour, last_pt, first_pt, distance, point_index)
+        if distance > prev_d {
+            contour.points.push(first_pt)
+        }
+    }
+    contour.length = distance
+    contour.is_closed = have_seen_close
+    if contour.points.is_empty() {
+        .None
+    } else {
+        .Some(contour)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Segment extraction
+// ---------------------------------------------------------------------------
+
+priv fn dsh_segment_scalar_t(seg: dsh_Segment) -> f32 {
+    // 1/kMaxTValue can't be represented as a float, but it's close and the
+    // limits work fine.
+    let max_t_reciprocal = 1.0f32 / dsh_max_t_value().to_f32()
+    seg.t_value.to_f32() * max_t_reciprocal
+}
+
+priv fn dsh_find_segment(base: Vec<dsh_Segment>, key: f32) -> i32 {
+    let lo: i32 = 0i32
+    let hi: i32 = base.len().to_i32() - 1i32
+    while lo < hi {
+        let mid = (hi + lo) >> 1i32
+        if base[mid.to_u64()].distance < key {
+            lo = mid + 1i32
+        } else {
+            hi = mid
+        }
+    }
+    if base[hi.to_u64()].distance < key {
+        hi += 1i32
+        hi = 0i32 - hi - 1i32
+    } else if key < base[hi.to_u64()].distance {
+        hi = 0i32 - hi - 1i32
+    }
+    hi
+}
+
+priv fn dsh_distance_to_segment(c: dsh_ContourMeasure, distance: f32) -> Option<(i32, f32)> {
+    let raw = dsh_find_segment(c.segments, distance)
+    // don't care if we hit an exact match or not, so we xor index if it is negative
+    let index = if raw < 0i32 { 0i32 - raw - 1i32 } else { raw }
+    let seg = c.segments[index.to_u64()]
+    let start_t: f32 = 0.0f32
+    let start_d: f32 = 0.0f32
+    if index > 0i32 {
+        let prev_seg = c.segments[(index - 1i32).to_u64()]
+        start_d = prev_seg.distance
+        if prev_seg.point_index == seg.point_index {
+            start_t = dsh_segment_scalar_t(prev_seg)
+        }
+    }
+    let seg_t = dsh_segment_scalar_t(seg)
+    let t = start_t + ((seg_t - start_t) * (distance - start_d)) / (seg.distance - start_d)
+    // NormalizedF32::new(t)
+    if !(std.f32.is_finite(t) && t >= 0.0f32 && t <= 1.0f32) {
+        return .None
+    }
+    .Some((index, t))
+}
+
+priv fn dsh_push_segment(
+    c: dsh_ContourMeasure,
+    start_d_in: f32,
+    stop_d_in: f32,
+    start_with_move_to: bool,
+    mut pb: RPathBuilder,
+) {
+    let start_d = if start_d_in < 0.0f32 { 0.0f32 } else { start_d_in }
+    let stop_d = if stop_d_in > c.length { c.length } else { stop_d_in }
+    if !(start_d <= stop_d) {
+        // catch NaN values as well
+        return
+    }
+    if c.segments.is_empty() {
+        return
+    }
+    let start_res = dsh_distance_to_segment(c, start_d)
+    let seg_index: i32 = 0i32
+    let start_t: f32 = 0.0f32
+    if start_res is .Some(v) {
+        seg_index = v.0
+        start_t = v.1
+    } else {
+        return
+    }
+    let seg = c.segments[seg_index.to_u64()]
+    let stop_res = dsh_distance_to_segment(c, stop_d)
+    let stop_seg_index: i32 = 0i32
+    let stop_t: f32 = 0.0f32
+    if stop_res is .Some(v) {
+        stop_seg_index = v.0
+        stop_t = v.1
+    } else {
+        return
+    }
+    let stop_seg = c.segments[stop_seg_index.to_u64()]
+    if start_with_move_to {
+        let pos_res = dsh_compute_pos_tan(c.points, seg.point_index, seg.kind, start_t, true, false)
+        let p = pos_res.0
+        rs_b_move_to(mut pb, p.x, p.y)
+    }
+    if seg.point_index == stop_seg.point_index {
+        dsh_segment_to(c.points, seg.point_index, seg.kind, start_t, stop_t, mut pb)
+    } else {
+        let new_seg_index = seg_index
+        let seg_cur = seg
+        let start_t_cur = start_t
+        while true {
+            dsh_segment_to(c.points, seg_cur.point_index, seg_cur.kind, start_t_cur, 1.0f32, mut pb)
+            let old_point_index = seg_cur.point_index
+            while true {
+                new_seg_index += 1i32
+                if c.segments[new_seg_index.to_u64()].point_index != old_point_index {
+                    break
+                }
+            }
+            seg_cur = c.segments[new_seg_index.to_u64()]
+            start_t_cur = 0.0f32
+            if seg_cur.point_index >= stop_seg.point_index {
+                break
+            }
+        }
+        dsh_segment_to(c.points, seg_cur.point_index, seg_cur.kind, 0.0f32, stop_t, mut pb)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Position/tangent evaluation (compute_pos_tan and path geometry helpers)
+// ---------------------------------------------------------------------------
+
+priv fn dsh_eval_quad_at(p0: RPoint, p1: RPoint, p2: RPoint, t: f32) -> RPoint {
+    let dx = p1.x - p0.x
+    let dy = p1.y - p0.y
+    let bx = dx + dx
+    let by = dy + dy
+    let ax = (p2.x - (p1.x + p1.x)) + p0.x
+    let ay = (p2.y - (p1.y + p1.y)) + p0.y
+    let x = (ax * t + bx) * t + p0.x
+    let y = (ay * t + by) * t + p0.y
+    rs_pt(x, y)
+}
+
+priv fn dsh_eval_quad_tangent_at(p0: RPoint, p1: RPoint, p2: RPoint, t: f32) -> RPoint {
+    if (t == 0.0f32 && dsh_pt_eq(p0, p1)) || (t == 1.0f32 && dsh_pt_eq(p1, p2)) {
+        return rs_pt(p2.x - p0.x, p2.y - p0.y)
+    }
+    let bx = p1.x - p0.x
+    let by = p1.y - p0.y
+    let ax = (p2.x - p1.x) - bx
+    let ay = (p2.y - p1.y) - by
+    let tx = ax * t + bx
+    let ty = ay * t + by
+    rs_pt(tx + tx, ty + ty)
+}
+
+priv fn dsh_eval_cubic_pos_at(p0: RPoint, p1: RPoint, p2: RPoint, p3: RPoint, t: f32) -> RPoint {
+    let ax = (p3.x + 3.0f32 * (p1.x - p2.x)) - p0.x
+    let ay = (p3.y + 3.0f32 * (p1.y - p2.y)) - p0.y
+    let bx = 3.0f32 * ((p2.x - (p1.x + p1.x)) + p0.x)
+    let by = 3.0f32 * ((p2.y - (p1.y + p1.y)) + p0.y)
+    let cx = 3.0f32 * (p1.x - p0.x)
+    let cy = 3.0f32 * (p1.y - p0.y)
+    let x = ((ax * t + bx) * t + cx) * t + p0.x
+    let y = ((ay * t + by) * t + cy) * t + p0.y
+    rs_pt(x, y)
+}
+
+priv fn dsh_eval_cubic_derivative(p0: RPoint, p1: RPoint, p2: RPoint, p3: RPoint, t: f32) -> RPoint {
+    let ax = (p3.x + 3.0f32 * (p1.x - p2.x)) - p0.x
+    let ay = (p3.y + 3.0f32 * (p1.y - p2.y)) - p0.y
+    let b0x = (p2.x - (p1.x + p1.x)) + p0.x
+    let b0y = (p2.y - (p1.y + p1.y)) + p0.y
+    let bx = b0x + b0x
+    let by = b0y + b0y
+    let cx = p1.x - p0.x
+    let cy = p1.y - p0.y
+    let x = (ax * t + bx) * t + cx
+    let y = (ay * t + by) * t + cy
+    rs_pt(x, y)
+}
+
+priv fn dsh_eval_cubic_tangent_at(p0: RPoint, p1: RPoint, p2: RPoint, p3: RPoint, t: f32) -> RPoint {
+    if (t == 0.0f32 && dsh_pt_eq(p0, p1)) || (t == 1.0f32 && dsh_pt_eq(p2, p3)) {
+        let tangent = if t == 0.0f32 {
+            rs_pt(p2.x - p0.x, p2.y - p0.y)
+        } else {
+            rs_pt(p3.x - p1.x, p3.y - p1.y)
+        }
+        if tangent.x == 0.0f32 && tangent.y == 0.0f32 {
+            rs_pt(p3.x - p0.x, p3.y - p0.y)
+        } else {
+            tangent
+        }
+    } else {
+        dsh_eval_cubic_derivative(p0, p1, p2, p3, t)
+    }
+}
+
+priv fn dsh_normalize(x: f32, y: f32) -> RPoint {
+    let xx = x.to_f64()
+    let yy = y.to_f64()
+    let dmag = std.f64.sqrt(xx * xx + yy * yy)
+    let dscale = 1.0f64 / dmag
+    let nx = x * dscale.to_f32()
+    let ny = y * dscale.to_f32()
+    if !std.f32.is_finite(nx) || !std.f32.is_finite(ny) || (nx == 0.0f32 && ny == 0.0f32) {
+        rs_pt(0.0f32, 0.0f32)
+    } else {
+        rs_pt(nx, ny)
+    }
+}
+
+priv fn dsh_compute_pos_tan(
+    points: Vec<RPoint>,
+    point_index: i32,
+    seg_kind: u8,
+    t: f32,
+    want_pos: bool,
+    want_tangent: bool,
+) -> (RPoint, RPoint) {
+    let pos = rs_pt(0.0f32, 0.0f32)
+    let tangent = rs_pt(0.0f32, 0.0f32)
+    let base = point_index.to_u64()
+    if seg_kind == 0u8 {
+        let p0 = points[base]
+        let p1 = points[base + 1u64]
+        if want_pos {
+            pos = rs_pt(dsh_interp_t(p0.x, p1.x, t), dsh_interp_t(p0.y, p1.y, t))
+        }
+        if want_tangent {
+            tangent = dsh_normalize(p1.x - p0.x, p1.y - p0.y)
+        }
+    } else if seg_kind == 1u8 {
+        let p0 = points[base]
+        let p1 = points[base + 1u64]
+        let p2 = points[base + 2u64]
+        if want_pos {
+            pos = dsh_eval_quad_at(p0, p1, p2, t)
+        }
+        if want_tangent {
+            let tan = dsh_eval_quad_tangent_at(p0, p1, p2, t)
+            tangent = dsh_normalize(tan.x, tan.y)
+        }
+    } else {
+        let p0 = points[base]
+        let p1 = points[base + 1u64]
+        let p2 = points[base + 2u64]
+        let p3 = points[base + 3u64]
+        if want_pos {
+            pos = dsh_eval_cubic_pos_at(p0, p1, p2, p3, t)
+        }
+        if want_tangent {
+            let tan = dsh_eval_cubic_tangent_at(p0, p1, p2, p3, t)
+            tangent = dsh_normalize(tan.x, tan.y)
+        }
+    }
+    (pos, tangent)
+}
+
+// ---------------------------------------------------------------------------
+// Emitting dashed segments
+// ---------------------------------------------------------------------------
+
+priv fn dsh_segment_to(
+    points: Vec<RPoint>,
+    point_index: i32,
+    seg_kind: u8,
+    start_t: f32,
+    stop_t: f32,
+    mut pb: RPathBuilder,
+) {
+    if start_t == stop_t {
+        if pb.points.len() > 0u64 {
+            // If the dash as a zero-length on segment, add a corresponding zero-length line.
+            let pt = pb.points[pb.points.len() - 1u64]
+            rs_b_line_to(mut pb, pt.x, pt.y)
+        }
+        return
+    }
+    let base = point_index.to_u64()
+    if seg_kind == 0u8 {
+        let p0 = points[base]
+        let p1 = points[base + 1u64]
+        if stop_t == 1.0f32 {
+            rs_b_line_to(mut pb, p1.x, p1.y)
+        } else {
+            rs_b_line_to(mut pb, dsh_interp_t(p0.x, p1.x, stop_t), dsh_interp_t(p0.y, p1.y, stop_t))
+        }
+    } else if seg_kind == 1u8 {
+        let p0 = points[base]
+        let p1 = points[base + 1u64]
+        let p2 = points[base + 2u64]
+        let tmp0 = dsh_zero_points(5u64)
+        let tmp1 = dsh_zero_points(5u64)
+        if start_t == 0.0f32 {
+            if stop_t == 1.0f32 {
+                rs_b_quad_to(mut pb, p1.x, p1.y, p2.x, p2.y)
+            } else {
+                let stop_b = dsh_normalized_exclusive_new_bounded(stop_t)
+                dsh_chop_quad_at(p0, p1, p2, stop_b, mut tmp0)
+                rs_b_quad_to(mut pb, tmp0[1u64].x, tmp0[1u64].y, tmp0[2u64].x, tmp0[2u64].y)
+            }
+        } else {
+            let start_b = dsh_normalized_exclusive_new_bounded(start_t)
+            dsh_chop_quad_at(p0, p1, p2, start_b, mut tmp0)
+            if stop_t == 1.0f32 {
+                rs_b_quad_to(mut pb, tmp0[3u64].x, tmp0[3u64].y, tmp0[4u64].x, tmp0[4u64].y)
+            } else {
+                let new_t = (stop_t - start_t) / (1.0f32 - start_t)
+                let new_b = dsh_normalized_exclusive_new_bounded(new_t)
+                dsh_chop_quad_at(tmp0[2u64], tmp0[3u64], tmp0[4u64], new_b, mut tmp1)
+                rs_b_quad_to(mut pb, tmp1[1u64].x, tmp1[1u64].y, tmp1[2u64].x, tmp1[2u64].y)
+            }
+        }
+    } else {
+        let p0 = points[base]
+        let p1 = points[base + 1u64]
+        let p2 = points[base + 2u64]
+        let p3 = points[base + 3u64]
+        let tmp0 = dsh_zero_points(7u64)
+        let tmp1 = dsh_zero_points(7u64)
+        if start_t == 0.0f32 {
+            if stop_t == 1.0f32 {
+                rs_b_cubic_to(mut pb, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y)
+            } else {
+                let stop_b = dsh_normalized_exclusive_new_bounded(stop_t)
+                dsh_chop_cubic_at2(p0, p1, p2, p3, stop_b, mut tmp0)
+                rs_b_cubic_to(
+                    mut pb,
+                    tmp0[1u64].x,
+                    tmp0[1u64].y,
+                    tmp0[2u64].x,
+                    tmp0[2u64].y,
+                    tmp0[3u64].x,
+                    tmp0[3u64].y,
+                )
+            }
+        } else {
+            let start_b = dsh_normalized_exclusive_new_bounded(start_t)
+            dsh_chop_cubic_at2(p0, p1, p2, p3, start_b, mut tmp0)
+            if stop_t == 1.0f32 {
+                rs_b_cubic_to(
+                    mut pb,
+                    tmp0[4u64].x,
+                    tmp0[4u64].y,
+                    tmp0[5u64].x,
+                    tmp0[5u64].y,
+                    tmp0[6u64].x,
+                    tmp0[6u64].y,
+                )
+            } else {
+                let new_t = (stop_t - start_t) / (1.0f32 - start_t)
+                let new_b = dsh_normalized_exclusive_new_bounded(new_t)
+                dsh_chop_cubic_at2(tmp0[3u64], tmp0[4u64], tmp0[5u64], tmp0[6u64], new_b, mut tmp1)
+                rs_b_cubic_to(
+                    mut pb,
+                    tmp1[1u64].x,
+                    tmp1[1u64].y,
+                    tmp1[2u64].x,
+                    tmp1[2u64].y,
+                    tmp1[3u64].x,
+                    tmp1[3u64].y,
+                )
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Path::dash entry point
+// ---------------------------------------------------------------------------
+
+priv fn dsh_is_even(x: i32) -> bool {
+    x % 2i32 == 0i32
+}
+
+priv fn dsh_dash_impl(src: RPath, dash: dsh_StrokeDash, res_scale: f32) -> Option<RPath> {
+    let pb = rs_builder_new()
+    let dash_count: f32 = 0.0f32
+    let tolerance = 0.5f32 * (1.0f32 / res_scale)
+    let iter = dsh_path_iter_new(src)
+    while dsh_contour_next(mut iter, tolerance) is .Some(contour) {
+        let skip_first_segment = contour.is_closed
+        let added_segment = false
+        let length = contour.length
+        let index = dash.first_index
+        let max_dash_count = 1000000.0f32
+        let pairs = (dash.array.len() >> 1u64).to_f32()
+        dash_count += (length * pairs) / dash.interval_len
+        if dash_count > max_dash_count {
+            return .None
+        }
+        let distance: f32 = 0.0f32
+        let d_len = dash.first_len
+        while distance < length {
+            added_segment = false
+            if dsh_is_even(index) && !skip_first_segment {
+                added_segment = true
+                dsh_push_segment(contour, distance, distance + d_len, true, mut pb)
+            }
+            distance += d_len
+            // clear this so we only respect it the first time around
+            skip_first_segment = false
+            // wrap around our intervals array if necessary
+            index += 1i32
+            if index == dash.array.len().to_i32() {
+                index = 0i32
+            }
+            // fetch our next d_len
+            d_len = dash.array[index.to_u64()]
+        }
+        // extend if we ended on a segment and we need to join up with the (skipped) initial segment
+        if contour.is_closed && dsh_is_even(dash.first_index) && dash.first_len >= 0.0f32 {
+            dsh_push_segment(contour, 0.0f32, dash.first_len, !added_segment, mut pb)
+        }
+    }
+    rs_b_finish(pb)
+}
+
+pub fn dsh_dash_path(path: RPath, pattern: Vec<f32>, phase: f32, resolution_scale: f32) -> Option<RPath> {
+    match dsh_stroke_dash_new(pattern, phase) {
+        .Some(dash) => dsh_dash_impl(path, dash, resolution_scale)
+        .None => .None
+    }
+}

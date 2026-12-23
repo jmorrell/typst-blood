@@ -1,0 +1,3151 @@
+namespace render
+
+// Port of tiny-skia-path 0.12.0 `src/stroker.rs` (as ported in
+// `.upstream/typst.mbt/tiny_skia_path/stroker.mbt`).
+//
+// Produces a stroked RPath from an RPath. All private helpers are prefixed
+// with `st_` to live safely in the shared package-private namespace.
+
+// ---------------------------------------------------------------------------
+// Scalar helpers (tiny-skia scalar.rs / rust_float.mbt)
+// ---------------------------------------------------------------------------
+
+priv fn st_scalar_nearly_zero() -> f32 { 1.0f32 / 4096.0f32 }
+
+priv fn st_scalar_root_2_over_2() -> f32 { std.f32.from_bits(0x3F3504F3u32) }
+
+priv fn st_curvature_slop() -> f32 { std.f32.from_bits(0x36A7C5ACu32) }
+
+priv fn st_cubic_line_slop() -> f32 { std.f32.from_bits(0x3727C5ACu32) }
+
+priv fn st_f32_1e_8() -> f32 { std.f32.from_bits(0x322BCC77u32) }
+
+priv fn st_float_pi() -> f32 { std.f32.from_bits(0x40490FDBu32) }
+
+priv fn st_is_finite(x: f32) -> bool {
+    x == x && std.f32.abs(x) != std.f32.INFINITY
+}
+
+// Rust f32::min semantics (NaN ignored, -0 < +0).
+priv fn st_fmin(a: f32, b: f32) -> f32 {
+    if std.f32.is_nan(a) {
+        b
+    } else if std.f32.is_nan(b) {
+        a
+    } else if a < b {
+        a
+    } else if b < a {
+        b
+    } else if (a.to_bits() & 0x80000000u32) != 0u32 {
+        a
+    } else {
+        b
+    }
+}
+
+// Rust f32::max semantics (NaN ignored, -0 < +0).
+priv fn st_fmax(a: f32, b: f32) -> f32 {
+    if std.f32.is_nan(a) {
+        b
+    } else if std.f32.is_nan(b) {
+        a
+    } else if a > b {
+        a
+    } else if b > a {
+        b
+    } else if (a.to_bits() & 0x80000000u32) != 0u32 {
+        b
+    } else {
+        a
+    }
+}
+
+priv fn st_half(x: f32) -> f32 { x * 0.5f32 }
+
+priv fn st_sqr(x: f32) -> f32 { x * x }
+
+priv fn st_invert(x: f32) -> f32 { 1.0f32 / x }
+
+// SkTPin: fmax(fmin(max, x), min).
+priv fn st_bound(x: f32, min: f32, max: f32) -> f32 {
+    st_fmax(st_fmin(max, x), min)
+}
+
+priv fn st_is_nearly_zero(x: f32) -> bool {
+    std.f32.abs(x) <= st_scalar_nearly_zero()
+}
+
+priv fn st_is_nearly_zero_tol(x: f32, tolerance: f32) -> bool {
+    std.f32.abs(x) <= tolerance
+}
+
+priv fn st_norm_clamped(n: f32) -> f32 {
+    if st_is_finite(n) {
+        st_bound(n, 0.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+}
+
+priv fn st_norm_exclusive_new_bounded(n: f32) -> f32 {
+    let eps = std.f32.from_bits(0x34000000u32)
+    st_bound(n, eps, 1.0f32 - eps)
+}
+
+// ---------------------------------------------------------------------------
+// Point / vector helpers
+// ---------------------------------------------------------------------------
+
+priv fn st_pt(x: f32, y: f32) -> RPoint { RPoint { x, y } }
+
+priv fn st_p_zero() -> RPoint { st_pt(0.0f32, 0.0f32) }
+
+priv fn st_p_eq(a: RPoint, b: RPoint) -> bool {
+    a.x == b.x && a.y == b.y
+}
+
+priv fn st_p_ne(a: RPoint, b: RPoint) -> bool {
+    !(a.x == b.x && a.y == b.y)
+}
+
+priv fn st_p_add(a: RPoint, b: RPoint) -> RPoint {
+    st_pt(a.x + b.x, a.y + b.y)
+}
+
+priv fn st_p_sub(a: RPoint, b: RPoint) -> RPoint {
+    st_pt(a.x - b.x, a.y - b.y)
+}
+
+priv fn st_p_neg(a: RPoint) -> RPoint {
+    st_pt(-a.x, -a.y)
+}
+
+priv fn st_p_times_2(a: RPoint) -> RPoint {
+    st_p_add(a, a)
+}
+
+priv fn st_p_is_zero(p: RPoint) -> bool {
+    p.x == 0.0f32 && p.y == 0.0f32
+}
+
+// Point::is_finite is `is_finite(self.x * self.y)` in the reference.
+priv fn st_p_is_finite(p: RPoint) -> bool {
+    st_is_finite(p.x * p.y)
+}
+
+priv fn st_p_can_normalize(p: RPoint) -> bool {
+    st_is_finite(p.x) && st_is_finite(p.y) && (p.x != 0.0f32 || p.y != 0.0f32)
+}
+
+priv fn st_p_almost_equal(a: RPoint, b: RPoint) -> bool {
+    !st_p_can_normalize(st_p_sub(a, b))
+}
+
+priv fn st_p_equals_within_tol(a: RPoint, b: RPoint, tolerance: f32) -> bool {
+    st_is_nearly_zero_tol(a.x - b.x, tolerance)
+        && st_is_nearly_zero_tol(a.y - b.y, tolerance)
+}
+
+priv fn st_p_dot(a: RPoint, b: RPoint) -> f32 {
+    a.x * b.x + a.y * b.y
+}
+
+priv fn st_p_cross(a: RPoint, b: RPoint) -> f32 {
+    a.x * b.y - a.y * b.x
+}
+
+priv fn st_p_distance_to_sqd(a: RPoint, b: RPoint) -> f32 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    dx * dx + dy * dy
+}
+
+priv fn st_p_length_sqd(a: RPoint) -> f32 {
+    st_p_dot(a, a)
+}
+
+priv fn st_p_length(p: RPoint) -> f32 {
+    let mag2 = p.x * p.x + p.y * p.y
+    if st_is_finite(mag2) {
+        std.f32.sqrt(mag2)
+    } else {
+        let xx = p.x.to_f64()
+        let yy = p.y.to_f64()
+        std.f64.sqrt(xx * xx + yy * yy).to_f32()
+    }
+}
+
+priv fn st_p_scaled(p: RPoint, scale: f32) -> RPoint {
+    st_pt(p.x * scale, p.y * scale)
+}
+
+priv fn st_p_rotate_cw(p: RPoint) -> RPoint {
+    let q = st_pt(p.y, p.x)
+    st_pt(-q.x, q.y)
+}
+
+priv fn st_p_rotate_ccw(p: RPoint) -> RPoint {
+    let q = st_pt(p.y, p.x)
+    st_pt(q.x, -q.y)
+}
+
+priv fn st_set_point_length(x: f32, y: f32, length: f32) -> (RPoint, bool) {
+    let xx = x.to_f64()
+    let yy = y.to_f64()
+    let dmag = std.f64.sqrt(xx * xx + yy * yy)
+    let dscale = length.to_f64() / dmag
+    let ds = dscale.to_f32()
+    let nx = x * ds
+    let ny = y * ds
+    if !st_is_finite(nx) || !st_is_finite(ny) || (nx == 0.0f32 && ny == 0.0f32) {
+        (st_p_zero(), false)
+    } else {
+        (st_pt(nx, ny), true)
+    }
+}
+
+priv fn st_p_set_normalize(x: f32, y: f32) -> (RPoint, bool) {
+    st_set_point_length(x, y, 1.0f32)
+}
+
+priv fn st_p_set_length(p: RPoint, length: f32) -> (RPoint, bool) {
+    st_set_point_length(p.x, p.y, length)
+}
+
+priv fn st_p_normalize(p: RPoint) -> (RPoint, bool) {
+    st_set_point_length(p.x, p.y, 1.0f32)
+}
+
+priv fn st_degenerate_vector(v: RPoint) -> bool {
+    !st_p_can_normalize(v)
+}
+
+// F32x2 interp: v0 + (v1 - v0) * t (t is splatted).
+priv fn st_v2_interp(v0: RPoint, v1: RPoint, t: f32) -> RPoint {
+    let d = st_p_sub(v1, v0)
+    st_pt(v0.x + d.x * t, v0.y + d.y * t)
+}
+
+// ---------------------------------------------------------------------------
+// Quadratic / cubic evaluation helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct st_QuadCoeff {
+    pub a: RPoint
+    pub b: RPoint
+    pub c: RPoint
+}
+
+@derive(Copy)
+priv struct st_CubicCoeff {
+    pub a: RPoint
+    pub b: RPoint
+    pub c: RPoint
+    pub d: RPoint
+}
+
+priv fn st_quad_coeff_from_points(pts: Vec<RPoint>) -> st_QuadCoeff {
+    let c = pts[0]
+    let p1 = pts[1]
+    let p2 = pts[2]
+    let b = st_p_times_2(st_p_sub(p1, c))
+    let a = st_p_add(st_p_sub(p2, st_p_times_2(p1)), c)
+    st_QuadCoeff { a, b, c }
+}
+
+priv fn st_quad_coeff_eval(co: st_QuadCoeff, t: f32) -> RPoint {
+    let ax = co.a.x * t + co.b.x
+    let ay = co.a.y * t + co.b.y
+    st_pt(ax * t + co.c.x, ay * t + co.c.y)
+}
+
+priv fn st_cubic_coeff_from_points(pts: Vec<RPoint>) -> st_CubicCoeff {
+    let p0 = pts[0]
+    let p1 = pts[1]
+    let p2 = pts[2]
+    let p3 = pts[3]
+    let ax = p3.x + 3.0f32 * (p1.x - p2.x) - p0.x
+    let ay = p3.y + 3.0f32 * (p1.y - p2.y) - p0.y
+    let btx = p2.x - st_p_times_2(p1).x + p0.x
+    let bty = p2.y - st_p_times_2(p1).y + p0.y
+    let bx = 3.0f32 * btx
+    let by = 3.0f32 * bty
+    let cx = 3.0f32 * (p1.x - p0.x)
+    let cy = 3.0f32 * (p1.y - p0.y)
+    st_CubicCoeff { a: st_pt(ax, ay), b: st_pt(bx, by), c: st_pt(cx, cy), d: p0 }
+}
+
+priv fn st_cubic_coeff_eval(co: st_CubicCoeff, t: f32) -> RPoint {
+    let ax = co.a.x * t + co.b.x
+    let ay = co.a.y * t + co.b.y
+    let bx = ax * t + co.c.x
+    let by = ay * t + co.c.y
+    st_pt(bx * t + co.d.x, by * t + co.d.y)
+}
+
+priv fn st_eval_quad_at(src: Vec<RPoint>, t: f32) -> RPoint {
+    st_quad_coeff_eval(st_quad_coeff_from_points(src), t)
+}
+
+priv fn st_eval_quad_tangent_at(src: Vec<RPoint>, tol: f32) -> RPoint {
+    if (tol == 0.0f32 && st_p_eq(src[0], src[1]))
+        || (tol == 1.0f32 && st_p_eq(src[1], src[2])) {
+        return st_p_sub(src[2], src[0])
+    }
+    let p0 = src[0]
+    let p1 = src[1]
+    let p2 = src[2]
+    let b = st_p_sub(p1, p0)
+    let a = st_p_sub(st_p_sub(p2, p1), b)
+    let tx = a.x * tol + b.x
+    let ty = a.y * tol + b.y
+    st_pt(tx + tx, ty + ty)
+}
+
+priv fn st_eval_cubic_pos_at(src: Vec<RPoint>, t: f32) -> RPoint {
+    st_cubic_coeff_eval(st_cubic_coeff_from_points(src), t)
+}
+
+priv fn st_eval_cubic_derivative(src: Vec<RPoint>, t: f32) -> RPoint {
+    let p0 = src[0]
+    let p1 = src[1]
+    let p2 = src[2]
+    let p3 = src[3]
+    let ax = p3.x + 3.0f32 * (p1.x - p2.x) - p0.x
+    let ay = p3.y + 3.0f32 * (p1.y - p2.y) - p0.y
+    let btx = p2.x - st_p_times_2(p1).x + p0.x
+    let bty = p2.y - st_p_times_2(p1).y + p0.y
+    let bx = btx + btx
+    let by = bty + bty
+    let cx = p1.x - p0.x
+    let cy = p1.y - p0.y
+    let co = st_QuadCoeff { a: st_pt(ax, ay), b: st_pt(bx, by), c: st_pt(cx, cy) }
+    st_quad_coeff_eval(co, t)
+}
+
+priv fn st_eval_cubic_tangent_at(src: Vec<RPoint>, t: f32) -> RPoint {
+    if (t == 0.0f32 && st_p_eq(src[0], src[1]))
+        || (t == 1.0f32 && st_p_eq(src[2], src[3])) {
+        let tangent = if t == 0.0f32 {
+            st_p_sub(src[2], src[0])
+        } else {
+            st_p_sub(src[3], src[1])
+        }
+        if tangent.x == 0.0f32 && tangent.y == 0.0f32 {
+            tangent = st_p_sub(src[3], src[0])
+        }
+        tangent
+    } else {
+        st_eval_cubic_derivative(src, t)
+    }
+}
+
+priv fn st_chop_cubic_at2(src: Vec<RPoint>, t: f32, mut dst: Vec<RPoint>) {
+    let p0 = src[0]
+    let p1 = src[1]
+    let p2 = src[2]
+    let p3 = src[3]
+    let ab = st_v2_interp(p0, p1, t)
+    let bc = st_v2_interp(p1, p2, t)
+    let cd = st_v2_interp(p2, p3, t)
+    let abc = st_v2_interp(ab, bc, t)
+    let bcd = st_v2_interp(bc, cd, t)
+    let abcd = st_v2_interp(abc, bcd, t)
+    dst[0] = p0
+    dst[1] = ab
+    dst[2] = abc
+    dst[3] = abcd
+    dst[4] = bcd
+    dst[5] = cd
+    dst[6] = p3
+}
+
+// ---------------------------------------------------------------------------
+// Root solving / inflections / planarity
+// ---------------------------------------------------------------------------
+
+priv fn st_new_t_values() -> Vec<f32> {
+    [0.5f32, 0.5f32, 0.5f32]
+}
+
+priv fn st_valid_unit_divide(numer_in: f32, denom_in: f32) -> Option<f32> {
+    let numer = numer_in
+    let denom = denom_in
+    if numer < 0.0f32 {
+        numer = -numer
+        denom = -denom
+    }
+    if denom == 0.0f32 || numer == 0.0f32 || numer >= denom {
+        return .None
+    }
+    let r = numer / denom
+    if r > 0.0f32 && r < 1.0f32 && st_is_finite(r) {
+        .Some(r)
+    } else {
+        .None
+    }
+}
+
+priv fn st_find_unit_quad_roots(
+    a: f32,
+    b: f32,
+    c: f32,
+    mut roots: Vec<f32>,
+) -> i32 {
+    if a == 0.0f32 {
+        if st_valid_unit_divide(-c, b) is .Some(r) {
+            roots[0] = r
+            return 1i32
+        }
+        return 0i32
+    }
+    let dr0 = b.to_f64() * b.to_f64() - 4.0 * a.to_f64() * c.to_f64()
+    if dr0 < 0.0 {
+        return 0i32
+    }
+    let dr = std.f64.sqrt(dr0)
+    let r = dr.to_f32()
+    if !st_is_finite(r) {
+        return 0i32
+    }
+    let q = if b < 0.0f32 {
+        -(b - r) / 2.0f32
+    } else {
+        -(b + r) / 2.0f32
+    }
+    let roots_offset: u64 = 0u64
+    if st_valid_unit_divide(q, a) is .Some(rv) {
+        roots[roots_offset] = rv
+        roots_offset += 1u64
+    }
+    if st_valid_unit_divide(c, q) is .Some(rv) {
+        roots[roots_offset] = rv
+        roots_offset += 1u64
+    }
+    if roots_offset == 2u64 {
+        if roots[0] > roots[1] {
+            let tmp = roots[0]
+            roots[0] = roots[1]
+            roots[1] = tmp
+        } else if roots[0] == roots[1] {
+            roots_offset -= 1u64
+        }
+    }
+    roots_offset.to_i32()
+}
+
+priv fn st_find_quad_max_curvature(src: Vec<RPoint>) -> f32 {
+    let ax = src[1].x - src[0].x
+    let ay = src[1].y - src[0].y
+    let bx = src[0].x - src[1].x - src[1].x + src[2].x
+    let by = src[0].y - src[1].y - src[1].y + src[2].y
+    let numer = -(ax * bx + ay * by)
+    let denom = bx * bx + by * by
+    if denom < 0.0f32 {
+        numer = -numer
+        denom = -denom
+    }
+    if numer <= 0.0f32 {
+        return 0.0f32
+    }
+    if numer >= denom {
+        return 1.0f32
+    }
+    numer / denom
+}
+
+priv fn st_formulate_f1_dot_f2(src: Vec<f32>) -> Vec<f32> {
+    let a = src[1] - src[0]
+    let b = src[2] - 2.0f32 * src[1] + src[0]
+    let c = src[3] + 3.0f32 * (src[1] - src[2]) - src[0]
+    [c * c, 3.0f32 * b * c, 2.0f32 * b * b + c * a, a * b]
+}
+
+priv fn st_scalar_cube_root(x: f32) -> f32 {
+    std.f32.pow(x, 0.3333333f32)
+}
+
+priv fn st_sort_array3(a: Vec<f32>) -> Vec<f32> {
+    let arr = a.clone()
+    if arr[0] > arr[1] {
+        let t = arr[0]
+        arr[0] = arr[1]
+        arr[1] = t
+    }
+    if arr[1] > arr[2] {
+        let t = arr[1]
+        arr[1] = arr[2]
+        arr[2] = t
+    }
+    if arr[0] > arr[1] {
+        let t = arr[0]
+        arr[0] = arr[1]
+        arr[1] = t
+    }
+    arr
+}
+
+priv fn st_collapse_duplicates3(arr: Vec<f32>) -> i32 {
+    let len = 3i32
+    if arr[1] == arr[2] {
+        len = 2i32
+    }
+    if arr[0] == arr[1] {
+        len = 1i32
+    }
+    len
+}
+
+priv fn st_solve_cubic_poly(coeff: Vec<f32>, mut t_values: Vec<f32>) -> i32 {
+    if st_is_nearly_zero(coeff[0]) {
+        let tmp_t = st_new_t_values()
+        let count = st_find_unit_quad_roots(coeff[1], coeff[2], coeff[3], mut tmp_t)
+        let i = 0i32
+        while i < count {
+            t_values[i.to_u64()] = tmp_t[i.to_u64()]
+            i += 1i32
+        }
+        return count
+    }
+    let inva = st_invert(coeff[0])
+    let a = coeff[1] * inva
+    let b = coeff[2] * inva
+    let c = coeff[3] * inva
+    let q = (a * a - b * 3.0f32) / 9.0f32
+    let r = (2.0f32 * a * a * a - 9.0f32 * a * b + 27.0f32 * c) / 54.0f32
+    let q3 = q * q * q
+    let r2_minus_q3 = r * r - q3
+    let adiv3 = a / 3.0f32
+    if r2_minus_q3 < 0.0f32 {
+        let theta = std.f32.acos(st_bound(r / std.f32.sqrt(q3), -1.0f32, 1.0f32))
+        let neg2_root_q = -2.0f32 * std.f32.sqrt(q)
+        t_values[0] = st_norm_clamped(
+            neg2_root_q * std.f32.cos(theta / 3.0f32) - adiv3,
+        )
+        t_values[1] = st_norm_clamped(
+            neg2_root_q * std.f32.cos((theta + 2.0f32 * st_float_pi()) / 3.0f32) - adiv3,
+        )
+        t_values[2] = st_norm_clamped(
+            neg2_root_q * std.f32.cos((theta - 2.0f32 * st_float_pi()) / 3.0f32) - adiv3,
+        )
+        let sorted = st_sort_array3(t_values)
+        t_values[0] = sorted[0]
+        t_values[1] = sorted[1]
+        t_values[2] = sorted[2]
+        st_collapse_duplicates3(t_values)
+    } else {
+        let a2 = std.f32.abs(r) + std.f32.sqrt(r2_minus_q3)
+        a2 = st_scalar_cube_root(a2)
+        if r > 0.0f32 {
+            a2 = -a2
+        }
+        if a2 != 0.0f32 {
+            a2 += q / a2
+        }
+        t_values[0] = st_norm_clamped(a2 - adiv3)
+        1i32
+    }
+}
+
+priv fn st_find_cubic_max_curvature(cubic: Vec<RPoint>, mut t_values: Vec<f32>) -> i32 {
+    let coeff_x = st_formulate_f1_dot_f2(
+        [cubic[0].x, cubic[1].x, cubic[2].x, cubic[3].x],
+    )
+    let coeff_y = st_formulate_f1_dot_f2(
+        [cubic[0].y, cubic[1].y, cubic[2].y, cubic[3].y],
+    )
+    let coeff: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let i = 0i32
+    while i < 4i32 {
+        coeff[i.to_u64()] = coeff_x[i.to_u64()] + coeff_y[i.to_u64()]
+        i += 1i32
+    }
+    st_solve_cubic_poly(coeff, mut t_values)
+}
+
+priv fn st_find_cubic_inflections(cubic: Vec<RPoint>) -> (Vec<f32>, i32) {
+    let ax = cubic[1].x - cubic[0].x
+    let ay = cubic[1].y - cubic[0].y
+    let bx = cubic[2].x - 2.0f32 * cubic[1].x + cubic[0].x
+    let by = cubic[2].y - 2.0f32 * cubic[1].y + cubic[0].y
+    let cx = cubic[3].x + 3.0f32 * (cubic[1].x - cubic[2].x) - cubic[0].x
+    let cy = cubic[3].y + 3.0f32 * (cubic[1].y - cubic[2].y) - cubic[0].y
+    let t_values = st_new_t_values()
+    let len = st_find_unit_quad_roots(
+        bx * cy - by * cx,
+        ax * cy - ay * cx,
+        ax * by - ay * bx,
+        mut t_values,
+    )
+    (t_values, len)
+}
+
+priv fn st_pt_to_line(pt: RPoint, line_start: RPoint, line_end: RPoint) -> f32 {
+    let dxy = st_p_sub(line_end, line_start)
+    let ab0 = st_p_sub(pt, line_start)
+    let numer = st_p_dot(dxy, ab0)
+    let denom = st_p_dot(dxy, dxy)
+    let t = numer / denom
+    if t >= 0.0f32 && t <= 1.0f32 {
+        let hit = st_pt(
+            line_start.x * (1.0f32 - t) + line_end.x * t,
+            line_start.y * (1.0f32 - t) + line_end.y * t,
+        )
+        st_p_distance_to_sqd(hit, pt)
+    } else {
+        st_p_distance_to_sqd(pt, line_start)
+    }
+}
+
+priv fn st_quad_in_line(quad: Vec<RPoint>) -> bool {
+    let pt_max = -1.0f32
+    let outer1 = 0i32
+    let outer2 = 0i32
+    let index = 0i32
+    while index < 2i32 {
+        let inner = index + 1i32
+        while inner < 3i32 {
+            let test_diff = st_p_sub(quad[inner.to_u64()], quad[index.to_u64()])
+            let test_max = st_fmax(std.f32.abs(test_diff.x), std.f32.abs(test_diff.y))
+            if pt_max < test_max {
+                outer1 = index
+                outer2 = inner
+                pt_max = test_max
+            }
+            inner += 1i32
+        }
+        index += 1i32
+    }
+    let mid = outer1 ^ outer2 ^ 3i32
+    let line_slop = pt_max * pt_max * st_curvature_slop()
+    st_pt_to_line(quad[mid.to_u64()], quad[outer1.to_u64()], quad[outer2.to_u64()])
+        <= line_slop
+}
+
+priv fn st_cubic_in_line(cubic: Vec<RPoint>) -> bool {
+    let pt_max = -1.0f32
+    let outer1 = 0i32
+    let outer2 = 0i32
+    let index = 0i32
+    while index < 3i32 {
+        let inner = index + 1i32
+        while inner < 4i32 {
+            let test_diff = st_p_sub(cubic[inner.to_u64()], cubic[index.to_u64()])
+            let test_max = st_fmax(std.f32.abs(test_diff.x), std.f32.abs(test_diff.y))
+            if pt_max < test_max {
+                outer1 = index
+                outer2 = inner
+                pt_max = test_max
+            }
+            inner += 1i32
+        }
+        index += 1i32
+    }
+    let mid1 = (1i32 + (2i32 >> outer2)) >> outer1
+    let mid2 = outer1 ^ outer2 ^ mid1
+    let line_slop = pt_max * pt_max * st_cubic_line_slop()
+    st_pt_to_line(cubic[mid1.to_u64()], cubic[outer1.to_u64()], cubic[outer2.to_u64()])
+        <= line_slop
+        && st_pt_to_line(cubic[mid2.to_u64()], cubic[outer1.to_u64()], cubic[outer2.to_u64()])
+            <= line_slop
+}
+
+priv fn st_on_same_side(src: Vec<RPoint>, test_index: i32, line_index: i32) -> bool {
+    let origin = src[line_index.to_u64()]
+    let line = st_p_sub(src[(line_index + 1i32).to_u64()], origin)
+    let c0_pt = st_p_sub(src[test_index.to_u64()], origin)
+    let c1_pt = st_p_sub(src[(test_index + 1i32).to_u64()], origin)
+    let c0 = st_p_cross(line, c0_pt)
+    let c1 = st_p_cross(line, c1_pt)
+    c0 * c1 >= 0.0f32
+}
+
+priv fn st_calc_cubic_precision(src: Vec<RPoint>) -> f32 {
+    (st_p_distance_to_sqd(src[1], src[0])
+        + st_p_distance_to_sqd(src[2], src[1])
+        + st_p_distance_to_sqd(src[3], src[2])) * st_f32_1e_8()
+}
+
+priv fn st_find_cubic_cusp(src: Vec<RPoint>) -> Option<f32> {
+    if st_p_eq(src[0], src[1]) {
+        return .None
+    }
+    if st_p_eq(src[2], src[3]) {
+        return .None
+    }
+    if st_on_same_side(src.clone(), 0i32, 2i32)
+        || st_on_same_side(src.clone(), 2i32, 0i32) {
+        return .None
+    }
+    let t_values: Vec<f32> = [0.0f32, 0.0f32, 0.0f32]
+    let len = st_find_cubic_max_curvature(src.clone(), mut t_values)
+    let i = 0i32
+    while i < len {
+        let test_t = t_values[i.to_u64()]
+        if test_t <= 0.0f32 || test_t >= 1.0f32 {
+            i += 1i32
+            continue
+        }
+        let d_pt = st_eval_cubic_derivative(src.clone(), test_t)
+        let d_pt_magnitude = st_p_length_sqd(d_pt)
+        let precision = st_calc_cubic_precision(src.clone())
+        if d_pt_magnitude < precision {
+            return .Some(st_norm_exclusive_new_bounded(test_t))
+        }
+        i += 1i32
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+priv enum st_ReductionType {
+    Point
+    Line
+    Quad
+    Degenerate
+    Degenerate2
+    Degenerate3
+}
+
+priv fn st_check_quad_linear(quad: Vec<RPoint>) -> (RPoint, st_ReductionType) {
+    let degenerate_ab = st_degenerate_vector(st_p_sub(quad[1], quad[0]))
+    let degenerate_bc = st_degenerate_vector(st_p_sub(quad[2], quad[1]))
+    if degenerate_ab && degenerate_bc {
+        return (st_p_zero(), .Point)
+    }
+    if degenerate_ab || degenerate_bc {
+        return (st_p_zero(), .Line)
+    }
+    if !st_quad_in_line(quad.clone()) {
+        return (st_p_zero(), .Quad)
+    }
+    let t = st_find_quad_max_curvature(quad.clone())
+    if t == 0.0f32 || t == 1.0f32 {
+        return (st_p_zero(), .Line)
+    }
+    (st_eval_quad_at(quad, t), .Degenerate)
+}
+
+priv fn st_check_cubic_linear(
+    cubic: Vec<RPoint>,
+    mut reduction: Vec<RPoint>,
+) -> (st_ReductionType, RPoint) {
+    let degenerate_ab = st_degenerate_vector(st_p_sub(cubic[1], cubic[0]))
+    let degenerate_bc = st_degenerate_vector(st_p_sub(cubic[2], cubic[1]))
+    let degenerate_cd = st_degenerate_vector(st_p_sub(cubic[3], cubic[2]))
+    if degenerate_ab && degenerate_bc && degenerate_cd {
+        return (.Point, st_p_zero())
+    }
+    let degen_count = (if degenerate_ab { 1i32 } else { 0i32 })
+        + (if degenerate_bc { 1i32 } else { 0i32 })
+        + (if degenerate_cd { 1i32 } else { 0i32 })
+    if degen_count == 2i32 {
+        return (.Line, st_p_zero())
+    }
+    if !st_cubic_in_line(cubic.clone()) {
+        let tangent_pt = if degenerate_ab { cubic[2] } else { cubic[1] }
+        return (.Quad, tangent_pt)
+    }
+    let t_values: Vec<f32> = [0.0f32, 0.0f32, 0.0f32]
+    let tv_len = st_find_cubic_max_curvature(cubic.clone(), mut t_values)
+    let r_count = 0i32
+    let i = 0i32
+    while i < tv_len {
+        let t = t_values[i.to_u64()]
+        if t <= 0.0f32 || t >= 1.0f32 {
+            i += 1i32
+            continue
+        }
+        reduction[r_count.to_u64()] = st_eval_cubic_pos_at(cubic.clone(), t)
+        let rp = reduction[r_count.to_u64()]
+        if st_p_ne(rp, cubic[0]) && st_p_ne(rp, cubic[3]) {
+            r_count += 1i32
+        }
+        i += 1i32
+    }
+    let rt: st_ReductionType = if r_count == 0i32 {
+        .Line
+    } else if r_count == 1i32 {
+        .Degenerate
+    } else if r_count == 2i32 {
+        .Degenerate2
+    } else if r_count == 3i32 {
+        .Degenerate3
+    } else {
+        .Line
+    }
+    (rt, st_p_zero())
+}
+
+priv fn st_intersect_quad_ray(
+    line: Vec<RPoint>,
+    quad: Vec<RPoint>,
+    mut roots: Vec<f32>,
+) -> i32 {
+    let vec = st_p_sub(line[1], line[0])
+    let r: Vec<f32> = [0.0f32, 0.0f32, 0.0f32]
+    let n = 0i32
+    while n < 3i32 {
+        let qp = quad[n.to_u64()]
+        r[n.to_u64()] = (qp.y - line[0].y) * vec.x
+            - (qp.x - line[0].x) * vec.y
+        n += 1i32
+    }
+    let a = r[2]
+    let b = r[1]
+    let c = r[0]
+    a += c - 2.0f32 * b
+    b -= c
+    st_find_unit_quad_roots(a, 2.0f32 * b, c, mut roots)
+}
+
+priv fn st_points_within_dist(near_pt: RPoint, far_pt: RPoint, limit: f32) -> bool {
+    st_p_distance_to_sqd(near_pt, far_pt) <= limit * limit
+}
+
+priv fn st_sharp_angle(quad: Vec<RPoint>) -> bool {
+    let smaller = st_p_sub(quad[1], quad[0])
+    let larger = st_p_sub(quad[1], quad[2])
+    let smaller_len = st_p_length_sqd(smaller)
+    let larger_len = st_p_length_sqd(larger)
+    if smaller_len > larger_len {
+        let tmp = smaller
+        smaller = larger
+        larger = tmp
+        larger_len = smaller_len
+    }
+    let res = st_p_set_length(smaller, larger_len)
+    let smaller2 = res.0
+    let ok = res.1
+    if !ok {
+        return false
+    }
+    let dot = st_p_dot(smaller2, larger)
+    dot > 0.0f32
+}
+
+priv fn st_pt_in_quad_bounds(quad: Vec<RPoint>, pt: RPoint, inv_res_scale: f32) -> bool {
+    let x_min = st_fmin(st_fmin(quad[0].x, quad[1].x), quad[2].x)
+    if pt.x + inv_res_scale < x_min {
+        return false
+    }
+    let x_max = st_fmax(st_fmax(quad[0].x, quad[1].x), quad[2].x)
+    if pt.x - inv_res_scale > x_max {
+        return false
+    }
+    let y_min = st_fmin(st_fmin(quad[0].y, quad[1].y), quad[2].y)
+    if pt.y + inv_res_scale < y_min {
+        return false
+    }
+    let y_max = st_fmax(st_fmax(quad[0].y, quad[1].y), quad[2].y)
+    if pt.y - inv_res_scale > y_max {
+        return false
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Conics and AutoConicToQuads (path_geometry.mbt)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct st_Conic {
+    pub p0: RPoint
+    pub p1: RPoint
+    pub p2: RPoint
+    pub weight: f32
+}
+
+priv struct st_AutoConic {
+    pub points: Vec<RPoint>
+    pub len: i32
+}
+
+priv fn st_conic_new(p0: RPoint, p1: RPoint, p2: RPoint, weight: f32) -> st_Conic {
+    st_Conic { p0, p1, p2, weight }
+}
+
+priv fn st_conic_compute_quad_pow2(c: st_Conic, tolerance: f32) -> Option<i32> {
+    if tolerance < 0.0f32 || !st_is_finite(tolerance) {
+        return .None
+    }
+    if !st_p_is_finite(c.p0) || !st_p_is_finite(c.p1) || !st_p_is_finite(c.p2) {
+        return .None
+    }
+    let max_conic_to_quad_pow2 = 4i32
+    let a = c.weight - 1.0f32
+    let k = a / (4.0f32 * (2.0f32 + a))
+    let x = k * (c.p0.x - 2.0f32 * c.p1.x + c.p2.x)
+    let y = k * (c.p0.y - 2.0f32 * c.p1.y + c.p2.y)
+    let error = std.f32.sqrt(x * x + y * y)
+    let pow2 = 0i32
+    let i = 0i32
+    while i < max_conic_to_quad_pow2 {
+        if error <= tolerance {
+            break
+        }
+        error *= 0.25f32
+        pow2 += 1i32
+        i += 1i32
+    }
+    .Some(if pow2 > 1i32 { pow2 } else { 1i32 })
+}
+
+priv fn st_subdivide_weight_value(w: f32) -> f32 {
+    std.f32.sqrt(0.5f32 + w * 0.5f32)
+}
+
+priv fn st_conic_chop(c: st_Conic) -> (st_Conic, st_Conic) {
+    let scale = st_invert(1.0f32 + c.weight)
+    let new_w = st_subdivide_weight_value(c.weight)
+    let p0 = c.p0
+    let p1 = c.p1
+    let p2 = c.p2
+    let w = c.weight
+    let wp1 = st_pt(w * p1.x, w * p1.y)
+    let t2 = st_p_times_2(wp1)
+    let sum = st_p_add(st_p_add(p0, t2), p2)
+    let m = st_pt((sum.x * scale) * 0.5f32, (sum.y * scale) * 0.5f32)
+    let m_pt = m
+    if !st_p_is_finite(m_pt) {
+        let w_d = c.weight.to_f64()
+        let w_2 = w_d * 2.0
+        let scale_half = 1.0 / (1.0 + w_d) * 0.5
+        let mx = ((p0.x.to_f64() + w_2 * p1.x.to_f64() + p2.x.to_f64())
+            * scale_half).to_f32()
+        let my = ((p0.y.to_f64() + w_2 * p1.y.to_f64() + p2.y.to_f64())
+            * scale_half).to_f32()
+        m_pt = st_pt(mx, my)
+    }
+    let a1 = st_p_add(p0, wp1)
+    let ctrl0 = st_pt(a1.x * scale, a1.y * scale)
+    let b1 = st_p_add(wp1, p2)
+    let ctrl1 = st_pt(b1.x * scale, b1.y * scale)
+    let d0 = st_Conic { p0: p0, p1: ctrl0, p2: m_pt, weight: new_w }
+    let d1 = st_Conic { p0: m_pt, p1: ctrl1, p2: p2, weight: new_w }
+    (d0, d1)
+}
+
+priv fn st_between(a: f32, b: f32, c: f32) -> bool {
+    (a - b) * (c - b) <= 0.0f32
+}
+
+priv fn st_chop_subdivide(
+    src: st_Conic,
+    mut points: Vec<RPoint>,
+    offset: i32,
+    level: i32,
+) -> i32 {
+    if level == 0i32 {
+        points[offset.to_u64()] = src.p1
+        points[(offset + 1i32).to_u64()] = src.p2
+        return offset + 2i32
+    }
+    let pair = st_conic_chop(src)
+    let d0 = pair.0
+    let d1 = pair.1
+    let start_y = src.p0.y
+    let end_y = src.p2.y
+    if st_between(start_y, src.p1.y, end_y) {
+        let mid_y = d0.p2.y
+        if !st_between(start_y, mid_y, end_y) {
+            let closer_y = if std.f32.abs(mid_y - start_y) < std.f32.abs(mid_y - end_y) {
+                start_y
+            } else {
+                end_y
+            }
+            d0.p2 = st_pt(d0.p2.x, closer_y)
+            d1.p0 = st_pt(d1.p0.x, closer_y)
+        }
+        if !st_between(start_y, d0.p1.y, d0.p2.y) {
+            d0.p1 = st_pt(d0.p1.x, start_y)
+        }
+        if !st_between(d1.p0.y, d1.p1.y, end_y) {
+            d1.p1 = st_pt(d1.p1.x, end_y)
+        }
+    }
+    let lvl = level - 1i32
+    let off = st_chop_subdivide(d0, mut points, offset, lvl)
+    st_chop_subdivide(d1, mut points, off, lvl)
+}
+
+priv fn st_conic_chop_into_quads_pow2(
+    c: st_Conic,
+    pow2: i32,
+    mut points: Vec<RPoint>,
+) -> i32 {
+    points[0] = c.p0
+    let _ = st_chop_subdivide(c, mut points, 1i32, pow2)
+    let quad_count = 1i32 << pow2
+    let pt_count = 2i32 * quad_count + 1i32
+    let any_non_finite = false
+    let i = 0i32
+    while i < pt_count {
+        if !st_p_is_finite(points[i.to_u64()]) {
+            any_non_finite = true
+            break
+        }
+        i += 1i32
+    }
+    if any_non_finite {
+        let j = 1i32
+        while j < pt_count - 1i32 {
+            points[j.to_u64()] = c.p1
+            j += 1i32
+        }
+    }
+    1i32 << pow2
+}
+
+priv fn st_auto_conic_to_quads(
+    pt0: RPoint,
+    pt1: RPoint,
+    pt2: RPoint,
+    weight: f32,
+) -> Option<st_AutoConic> {
+    let conic = st_conic_new(pt0, pt1, pt2, weight)
+    let pow2 = match st_conic_compute_quad_pow2(conic, 0.25f32) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let points: Vec<RPoint> = Vec.with_capacity(64u64)
+    let i = 0i32
+    while i < 64i32 {
+        points.push(st_pt(0.0f32, 0.0f32))
+        i += 1i32
+    }
+    let len = st_conic_chop_into_quads_pow2(conic, pow2, mut points)
+    .Some(st_AutoConic { points, len })
+}
+
+@derive(Copy, Eq)
+priv enum st_PathDirection {
+    CW
+    CCW
+}
+
+// Transform subset needed for Conic::build_unit_arc.
+priv fn st_tf_from_row(
+    sx: f32,
+    ky: f32,
+    kx: f32,
+    sy: f32,
+    tx: f32,
+    ty: f32,
+) -> RTransform {
+    RTransform { sx, ky, kx, sy, tx, ty }
+}
+
+priv fn st_tf_is_identity(t: RTransform) -> bool {
+    t.sx == 1.0f32 && t.ky == 0.0f32 && t.kx == 0.0f32
+        && t.sy == 1.0f32 && t.tx == 0.0f32 && t.ty == 0.0f32
+}
+
+priv fn st_tf_has_skew(t: RTransform) -> bool {
+    t.kx != 0.0f32 || t.ky != 0.0f32
+}
+
+priv fn st_mul_add_mul(a: f32, b: f32, c: f32, d: f32) -> f32 {
+    (a.to_f64() * b.to_f64() + c.to_f64() * d.to_f64()).to_f32()
+}
+
+priv fn st_tf_concat(a: RTransform, b: RTransform) -> RTransform {
+    if st_tf_is_identity(a) {
+        b
+    } else if st_tf_is_identity(b) {
+        a
+    } else if !st_tf_has_skew(a) && !st_tf_has_skew(b) {
+        RTransform {
+            sx: a.sx * b.sx
+            ky: 0.0f32
+            kx: 0.0f32
+            sy: a.sy * b.sy
+            tx: a.sx * b.tx + a.tx
+            ty: a.sy * b.ty + a.ty
+        }
+    } else {
+        RTransform {
+            sx: st_mul_add_mul(a.sx, b.sx, a.kx, b.ky)
+            ky: st_mul_add_mul(a.ky, b.sx, a.sy, b.ky)
+            kx: st_mul_add_mul(a.sx, b.kx, a.kx, b.sy)
+            sy: st_mul_add_mul(a.ky, b.kx, a.sy, b.sy)
+            tx: st_mul_add_mul(a.sx, b.tx, a.kx, b.ty) + a.tx
+            ty: st_mul_add_mul(a.ky, b.tx, a.sy, b.ty) + a.ty
+        }
+    }
+}
+
+priv fn st_tf_map_point(t: RTransform, p: RPoint) -> RPoint {
+    let has_scale = t.sx != 1.0f32 || t.sy != 1.0f32
+    let has_translate = t.tx != 0.0f32 || t.ty != 0.0f32
+    if st_tf_is_identity(t) {
+        p
+    } else if !has_scale && !st_tf_has_skew(t) && has_translate {
+        st_pt(p.x + t.tx, p.y + t.ty)
+    } else if (has_scale || has_translate) && !st_tf_has_skew(t) {
+        st_pt(p.x * t.sx + t.tx, p.y * t.sy + t.ty)
+    } else {
+        st_pt(
+            p.x * t.sx + p.y * t.kx + t.tx,
+            p.x * t.ky + p.y * t.sy + t.ty,
+        )
+    }
+}
+
+priv fn st_conic_build_unit_arc(
+    u_start: RPoint,
+    u_stop: RPoint,
+    dir: st_PathDirection,
+    user_transform: RTransform,
+) -> Option<Vec<st_Conic>> {
+    let x = st_p_dot(u_start, u_stop)
+    let y = st_p_cross(u_start, u_stop)
+    let abs_y = std.f32.abs(y)
+    if abs_y <= st_scalar_nearly_zero()
+        && x > 0.0f32
+        && ((y >= 0.0f32 && dir == .CW) || (y <= 0.0f32 && dir == .CCW)) {
+        return .None
+    }
+    if dir == .CCW {
+        y = -y
+    }
+    let quadrant = 0i32
+    if y == 0.0f32 {
+        quadrant = 2i32
+    } else if x == 0.0f32 {
+        quadrant = if y > 0.0f32 { 1i32 } else { 3i32 }
+    } else {
+        if y < 0.0f32 {
+            quadrant += 2i32
+        }
+        if (x < 0.0f32) != (y < 0.0f32) {
+            quadrant += 1i32
+        }
+    }
+    let qp: Vec<RPoint> = [
+        st_pt(1.0f32, 0.0f32),
+        st_pt(1.0f32, 1.0f32),
+        st_pt(0.0f32, 1.0f32),
+        st_pt(-1.0f32, 1.0f32),
+        st_pt(-1.0f32, 0.0f32),
+        st_pt(-1.0f32, -1.0f32),
+        st_pt(0.0f32, -1.0f32),
+        st_pt(1.0f32, -1.0f32),
+    ]
+    let quadrant_weight = st_scalar_root_2_over_2()
+    let dst: Vec<st_Conic> = []
+    let i = 0i32
+    while i < quadrant {
+        let base = (i * 2i32).to_u64()
+        let conic = st_conic_new(
+            qp[base],
+            qp[base + 1u64],
+            qp[base + 2u64],
+            quadrant_weight,
+        )
+        dst.push(conic)
+        i += 1i32
+    }
+    let final_pt = st_pt(x, y)
+    let last_q = qp[(quadrant * 2i32).to_u64()]
+    let dot = st_p_dot(last_q, final_pt)
+    if dot < 1.0f32 {
+        let off_curve = st_pt(last_q.x + x, last_q.y + y)
+        let cos_theta_over_2 = std.f32.sqrt((1.0f32 + dot) / 2.0f32)
+        let off_len = st_p_set_length(off_curve, st_invert(cos_theta_over_2))
+        let off_curve2 = off_len.0
+        if !st_p_almost_equal(last_q, off_curve2) {
+            dst.push(st_conic_new(last_q, off_curve2, final_pt, cos_theta_over_2))
+        }
+    }
+    let transform = RTransform {
+        sx: u_start.x
+        ky: u_start.y
+        kx: -u_start.y
+        sy: u_start.x
+        tx: 0.0f32
+        ty: 0.0f32
+    }
+    if dir == .CCW {
+        transform = st_tf_concat(
+            transform,
+            st_tf_from_row(1.0f32, 0.0f32, 0.0f32, -1.0f32, 0.0f32, 0.0f32),
+        )
+    }
+    transform = st_tf_concat(user_transform, transform)
+    let out: Vec<st_Conic> = Vec.with_capacity(dst.len())
+    for conic in dst {
+        out.push(st_conic_new(
+            st_tf_map_point(transform, conic.p0),
+            st_tf_map_point(transform, conic.p1),
+            st_tf_map_point(transform, conic.p2),
+            conic.weight,
+        ))
+    }
+    if out.is_empty() {
+        .None
+    } else {
+        .Some(out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PathBuilder mirror (path_builder.mbt)
+// ---------------------------------------------------------------------------
+
+priv struct st_PB {
+    pub verbs: Vec<u8>
+    pub points: Vec<RPoint>
+    pub last_move_to_index: u64
+    pub move_to_required: bool
+}
+
+priv fn st_pb_new() -> st_PB {
+    st_PB {
+        verbs: Vec.with_capacity(0u64)
+        points: Vec.with_capacity(0u64)
+        last_move_to_index: 0u64
+        move_to_required: true
+    }
+}
+
+priv fn st_pb_is_empty(b: st_PB) -> bool {
+    b.verbs.is_empty()
+}
+
+priv fn st_pb_move_to(mut b: st_PB, x: f32, y: f32) {
+    let n = b.verbs.len()
+    if n > 0u64 && b.verbs[n - 1u64] == 0u8 {
+        let pi = b.points.len() - 1u64
+        b.points[pi] = st_pt(x, y)
+    } else {
+        b.last_move_to_index = b.points.len()
+        b.move_to_required = false
+        b.verbs.push(0u8)
+        b.points.push(st_pt(x, y))
+    }
+}
+
+priv fn st_pb_inject_move(mut b: st_PB) {
+    if b.move_to_required {
+        if b.last_move_to_index < b.points.len() {
+            let p = b.points[b.last_move_to_index]
+            st_pb_move_to(mut b, p.x, p.y)
+        } else {
+            st_pb_move_to(mut b, 0.0f32, 0.0f32)
+        }
+    }
+}
+
+priv fn st_pb_line_to(mut b: st_PB, x: f32, y: f32) {
+    st_pb_inject_move(mut b)
+    b.verbs.push(1u8)
+    b.points.push(st_pt(x, y))
+}
+
+priv fn st_pb_quad_to(mut b: st_PB, x1: f32, y1: f32, x: f32, y: f32) {
+    st_pb_inject_move(mut b)
+    b.verbs.push(2u8)
+    b.points.push(st_pt(x1, y1))
+    b.points.push(st_pt(x, y))
+}
+
+priv fn st_pb_cubic_to(
+    mut b: st_PB,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    x: f32,
+    y: f32,
+) {
+    st_pb_inject_move(mut b)
+    b.verbs.push(3u8)
+    b.points.push(st_pt(x1, y1))
+    b.points.push(st_pt(x2, y2))
+    b.points.push(st_pt(x, y))
+}
+
+priv fn st_pb_close(mut b: st_PB) {
+    if !b.verbs.is_empty() && b.verbs[b.verbs.len() - 1u64] != 4u8 {
+        b.verbs.push(4u8)
+    }
+    b.move_to_required = true
+}
+
+priv fn st_pb_last_point(b: st_PB) -> Option<RPoint> {
+    let n = b.points.len()
+    if n > 0u64 {
+        .Some(b.points[n - 1u64])
+    } else {
+        .None
+    }
+}
+
+priv fn st_pb_set_last_point(mut b: st_PB, pt: RPoint) {
+    let n = b.points.len()
+    if n == 0u64 {
+        st_pb_move_to(mut b, pt.x, pt.y)
+    } else {
+        b.points[n - 1u64] = pt
+    }
+}
+
+priv fn st_pb_is_zero_length_since_point(b: st_PB, start_pt_index: u64) -> bool {
+    if start_pt_index >= b.points.len() {
+        return true
+    }
+    let count = b.points.len() - start_pt_index
+    if count < 2u64 {
+        return true
+    }
+    let first = b.points[start_pt_index]
+    let i = 1u64
+    while i < count {
+        let p = b.points[start_pt_index + i]
+        if st_p_ne(first, p) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn st_pb_clear(mut b: st_PB) {
+    b.verbs.clear()
+    b.points.clear()
+    b.last_move_to_index = 0u64
+    b.move_to_required = true
+}
+
+priv fn st_pb_conic_to(
+    mut b: st_PB,
+    x1: f32,
+    y1: f32,
+    x: f32,
+    y: f32,
+    weight: f32,
+) {
+    if !(weight > 0.0f32) {
+        st_pb_line_to(mut b, x, y)
+    } else if !st_is_finite(weight) {
+        st_pb_line_to(mut b, x1, y1)
+        st_pb_line_to(mut b, x, y)
+    } else if weight == 1.0f32 {
+        st_pb_quad_to(mut b, x1, y1, x, y)
+    } else {
+        st_pb_inject_move(mut b)
+        let last = st_pb_last_point(b) ?? st_p_zero()
+        let quadder = st_auto_conic_to_quads(last, st_pt(x1, y1), st_pt(x, y), weight)
+        if quadder is .Some(q) {
+            let offset = 1u64
+            let k = 0i32
+            while k < q.len {
+                let pt1 = q.points[offset]
+                let pt2 = q.points[offset + 1u64]
+                st_pb_quad_to(mut b, pt1.x, pt1.y, pt2.x, pt2.y)
+                offset += 2u64
+                k += 1i32
+            }
+        }
+    }
+}
+
+priv fn st_pb_conic_points_to(
+    mut b: st_PB,
+    pt1: RPoint,
+    pt2: RPoint,
+    weight: f32,
+) {
+    st_pb_conic_to(mut b, pt1.x, pt1.y, pt2.x, pt2.y, weight)
+}
+
+priv fn st_rect_from_ltrb_ok(
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+) -> bool {
+    if !st_is_finite(left) || !st_is_finite(top)
+        || !st_is_finite(right) || !st_is_finite(bottom) {
+        return false
+    }
+    if !(left <= right && top <= bottom) {
+        return false
+    }
+    let w = right.to_f64() - left.to_f64()
+    let h = bottom.to_f64() - top.to_f64()
+    if !(w > std.f32.MIN.to_f64() && w < std.f32.MAX.to_f64()) {
+        return false
+    }
+    if !(h > std.f32.MIN.to_f64() && h < std.f32.MAX.to_f64()) {
+        return false
+    }
+    true
+}
+
+priv fn st_pb_push_oval(
+    mut b: st_PB,
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+) {
+    let cx = st_half(left) + st_half(right)
+    let cy = st_half(top) + st_half(bottom)
+    let oval0 = st_pt(cx, bottom)
+    let oval1 = st_pt(left, cy)
+    let oval2 = st_pt(cx, top)
+    let oval3 = st_pt(right, cy)
+    let rect0 = st_pt(right, bottom)
+    let rect1 = st_pt(left, bottom)
+    let rect2 = st_pt(left, top)
+    let rect3 = st_pt(right, top)
+    let weight = st_scalar_root_2_over_2()
+    st_pb_move_to(mut b, oval3.x, oval3.y)
+    st_pb_conic_points_to(mut b, rect0, oval0, weight)
+    st_pb_conic_points_to(mut b, rect1, oval1, weight)
+    st_pb_conic_points_to(mut b, rect2, oval2, weight)
+    st_pb_conic_points_to(mut b, rect3, oval3, weight)
+    st_pb_close(mut b)
+}
+
+priv fn st_pb_push_circle(mut b: st_PB, x: f32, y: f32, r: f32) {
+    let w = r + r
+    let h = r + r
+    let left = x - r
+    let top = y - r
+    let right = w + left
+    let bottom = h + top
+    if st_rect_from_ltrb_ok(left, top, right, bottom) {
+        st_pb_push_oval(mut b, left, top, right, bottom)
+    }
+}
+
+priv fn st_pb_push_builder(mut b: st_PB, other: st_PB) {
+    if st_pb_is_empty(other) {
+        return
+    }
+    if b.last_move_to_index != 0u64 {
+        b.last_move_to_index = b.points.len() + other.last_move_to_index
+    }
+    for v in other.verbs {
+        b.verbs.push(v)
+    }
+    for p in other.points {
+        b.points.push(p)
+    }
+}
+
+priv fn st_pb_reverse_path_to(mut b: st_PB, other: st_PB) {
+    if other.verbs.is_empty() {
+        return
+    }
+    let points_offset = other.points.len() - 1u64
+    let i = other.verbs.len().to_i64() - 1i64
+    while i >= 0i64 {
+        let verb = other.verbs[i.to_u64()]
+        if verb == 0u8 {
+            break
+        } else if verb == 1u8 {
+            let pt = other.points[points_offset - 1u64]
+            points_offset -= 1u64
+            st_pb_line_to(mut b, pt.x, pt.y)
+        } else if verb == 2u8 {
+            let pt1 = other.points[points_offset - 1u64]
+            let pt2 = other.points[points_offset - 2u64]
+            points_offset -= 2u64
+            st_pb_quad_to(mut b, pt1.x, pt1.y, pt2.x, pt2.y)
+        } else if verb == 3u8 {
+            let pt1 = other.points[points_offset - 1u64]
+            let pt2 = other.points[points_offset - 2u64]
+            let pt3 = other.points[points_offset - 3u64]
+            points_offset -= 3u64
+            st_pb_cubic_to(mut b, pt1.x, pt1.y, pt2.x, pt2.y, pt3.x, pt3.y)
+        }
+        i -= 1i64
+    }
+}
+
+priv fn st_pb_finish(b: st_PB) -> Option<RPath> {
+    let verbs = b.verbs.clone()
+    let points_all = b.points.clone()
+    if b.verbs.is_empty() {
+        return .None
+    }
+    if b.verbs.len() == 1u64 {
+        return .None
+    }
+    if b.points.is_empty() {
+        return .None
+    }
+    let min_x = b.points[0].x
+    let min_y = b.points[0].y
+    let max_x = min_x
+    let max_y = min_y
+    let i = 0u64
+    while i < points_all.len() {
+        let p = points_all[i]
+        if !st_is_finite(p.x) || !st_is_finite(p.y) {
+            return .None
+        }
+        min_x = st_fmin(min_x, p.x)
+        min_y = st_fmin(min_y, p.y)
+        max_x = st_fmax(max_x, p.x)
+        max_y = st_fmax(max_y, p.y)
+        i += 1u64
+    }
+    if !st_rect_from_ltrb_ok(min_x, min_y, max_x, max_y) {
+        return .None
+    }
+    .Some(RPath { verbs, points: points_all, min_x, min_y, max_x, max_y })
+}
+
+// ---------------------------------------------------------------------------
+// Segment iterator over RPath (path.mbt PathSegmentsIter)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct st_SegState {
+    pub verb_index: u64
+    pub points_index: u64
+    pub is_auto_close: bool
+    pub last_move_to: RPoint
+    pub last_point: RPoint
+}
+
+priv enum st_Segment {
+    MoveTo(RPoint)
+    LineTo(RPoint)
+    QuadTo(RPoint, RPoint)
+    CubicTo(RPoint, RPoint, RPoint)
+    Close
+}
+
+priv fn st_seg_state_init() -> st_SegState {
+    st_SegState {
+        verb_index: 0u64
+        points_index: 0u64
+        is_auto_close: false
+        last_move_to: st_p_zero()
+        last_point: st_p_zero()
+    }
+}
+
+priv fn st_iter_next(path: RPath, mut st: st_SegState) -> Option<st_Segment> {
+    if st.verb_index < path.verbs.len() {
+        let verb = path.verbs[st.verb_index]
+        st.verb_index += 1u64
+        if verb == 0u8 {
+            st.points_index += 1u64
+            st.last_move_to = path.points[st.points_index - 1u64]
+            st.last_point = st.last_move_to
+            return .Some(.MoveTo(st.last_move_to))
+        }
+        if verb == 1u8 {
+            st.points_index += 1u64
+            st.last_point = path.points[st.points_index - 1u64]
+            return .Some(.LineTo(st.last_point))
+        }
+        if verb == 2u8 {
+            st.points_index += 2u64
+            st.last_point = path.points[st.points_index - 1u64]
+            let p1 = path.points[st.points_index - 2u64]
+            return .Some(.QuadTo(p1, st.last_point))
+        }
+        if verb == 3u8 {
+            st.points_index += 3u64
+            st.last_point = path.points[st.points_index - 1u64]
+            let p1 = path.points[st.points_index - 3u64]
+            let p2 = path.points[st.points_index - 2u64]
+            return .Some(.CubicTo(p1, p2, st.last_point))
+        }
+        // Close
+        if st.is_auto_close && st_p_ne(st.last_point, st.last_move_to) {
+            st.verb_index -= 1u64
+            let p = st.last_move_to
+            st.last_point = st.last_move_to
+            return .Some(.LineTo(p))
+        }
+        st.last_point = st.last_move_to
+        return .Some(.Close)
+    }
+    .None
+}
+
+priv fn st_has_valid_tangent(path: RPath, state: st_SegState) -> bool {
+    let it = state
+    let done = false
+    let result = false
+    while !done {
+        match st_iter_next(path, mut it) {
+            .Some(seg) => {
+                match seg {
+                    .MoveTo(_) => {
+                        result = false
+                        done = true
+                    }
+                    .LineTo(p) => {
+                        if !st_p_eq(it.last_point, p) {
+                            result = true
+                            done = true
+                        }
+                    }
+                    .QuadTo(p1, p2) => {
+                        if !(st_p_eq(it.last_point, p1) && st_p_eq(it.last_point, p2)) {
+                            result = true
+                            done = true
+                        }
+                    }
+                    .CubicTo(p1, p2, p3) => {
+                        if !(st_p_eq(it.last_point, p1)
+                            && st_p_eq(it.last_point, p2)
+                            && st_p_eq(it.last_point, p3)) {
+                            result = true
+                            done = true
+                        }
+                    }
+                    .Close => {
+                        result = false
+                        done = true
+                    }
+                }
+            }
+            .None => {
+                done = true
+            }
+        }
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Stroker enums / structs
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum st_LineCap {
+    Butt
+    Round
+    Square
+}
+
+@derive(Copy, Eq)
+priv enum st_LineJoin {
+    Miter
+    MiterClip
+    Round
+    Bevel
+}
+
+@derive(Copy, Eq)
+priv enum st_StrokeType {
+    Outer
+    Inner
+}
+
+@derive(Copy, Eq)
+priv enum st_ResultType {
+    Split
+    Degenerate
+    Quad
+}
+
+@derive(Copy, Eq)
+priv enum st_IntersectRayType {
+    CtrlPt
+    ResultType
+}
+
+@derive(Copy, Eq)
+priv enum st_AngleType {
+    Nearly180
+    Sharp
+    Shallow
+    NearlyLine
+}
+
+@derive(Copy)
+priv struct st_QuadConstruct {
+    pub q0: RPoint
+    pub q1: RPoint
+    pub q2: RPoint
+    pub tangent_start: RPoint
+    pub tangent_end: RPoint
+    pub start_t: f32
+    pub mid_t: f32
+    pub end_t: f32
+    pub start_set: bool
+    pub end_set: bool
+    pub opposite_tangents: bool
+}
+
+priv fn st_qc_default() -> st_QuadConstruct {
+    st_QuadConstruct {
+        q0: st_p_zero()
+        q1: st_p_zero()
+        q2: st_p_zero()
+        tangent_start: st_p_zero()
+        tangent_end: st_p_zero()
+        start_t: 0.0f32
+        mid_t: 0.0f32
+        end_t: 0.0f32
+        start_set: false
+        end_set: false
+        opposite_tangents: false
+    }
+}
+
+priv fn st_qc_init(mut qc: st_QuadConstruct, start: f32, end: f32) -> bool {
+    qc.start_t = start
+    qc.mid_t = st_norm_clamped(st_half(start + end))
+    qc.end_t = end
+    qc.start_set = false
+    qc.end_set = false
+    qc.start_t < qc.mid_t && qc.mid_t < qc.end_t
+}
+
+priv fn st_qc_init_with_start(
+    mut qc: st_QuadConstruct,
+    parent: st_QuadConstruct,
+) -> bool {
+    if !st_qc_init(mut qc, parent.start_t, parent.mid_t) {
+        return false
+    }
+    qc.q0 = parent.q0
+    qc.tangent_start = parent.tangent_start
+    qc.start_set = true
+    true
+}
+
+priv fn st_qc_init_with_end(
+    mut qc: st_QuadConstruct,
+    parent: st_QuadConstruct,
+) -> bool {
+    if !st_qc_init(mut qc, parent.mid_t, parent.end_t) {
+        return false
+    }
+    qc.q2 = parent.q2
+    qc.tangent_end = parent.tangent_end
+    qc.end_set = true
+    true
+}
+
+priv struct st_Stroker {
+    pub radius: f32
+    pub inv_miter_limit: f32
+    pub res_scale: f32
+    pub inv_res_scale: f32
+    pub inv_res_scale_squared: f32
+    pub first_normal: RPoint
+    pub prev_normal: RPoint
+    pub first_unit_normal: RPoint
+    pub prev_unit_normal: RPoint
+    pub first_pt: RPoint
+    pub prev_pt: RPoint
+    pub first_outer_pt: RPoint
+    pub first_outer_pt_index_in_contour: u64
+    pub segment_count: i32
+    pub prev_is_line: bool
+    pub capper: st_LineCap
+    pub joiner: st_LineJoin
+    pub inner: st_PB
+    pub outer: st_PB
+    pub cusper: st_PB
+    pub stroke_type: st_StrokeType
+    pub recursion_depth: i32
+    pub found_tangents: bool
+    pub join_completed: bool
+}
+
+priv fn st_stroker_new() -> st_Stroker {
+    st_Stroker {
+        radius: 0.0f32
+        inv_miter_limit: 0.0f32
+        res_scale: 1.0f32
+        inv_res_scale: 1.0f32
+        inv_res_scale_squared: 1.0f32
+        first_normal: st_p_zero()
+        prev_normal: st_p_zero()
+        first_unit_normal: st_p_zero()
+        prev_unit_normal: st_p_zero()
+        first_pt: st_p_zero()
+        prev_pt: st_p_zero()
+        first_outer_pt: st_p_zero()
+        first_outer_pt_index_in_contour: 0u64
+        segment_count: -1i32
+        prev_is_line: false
+        capper: .Butt
+        joiner: .Miter
+        inner: st_pb_new()
+        outer: st_pb_new()
+        cusper: st_pb_new()
+        stroke_type: .Outer
+        recursion_depth: 0i32
+        found_tangents: false
+        join_completed: false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Joiner writer helpers (emulate SwappableBuilders via swapped flag)
+// ---------------------------------------------------------------------------
+
+priv fn st_j_outer_line(
+    mut inner: st_PB,
+    mut outer: st_PB,
+    swapped: bool,
+    x: f32,
+    y: f32,
+) {
+    if swapped {
+        st_pb_line_to(mut inner, x, y)
+    } else {
+        st_pb_line_to(mut outer, x, y)
+    }
+}
+
+priv fn st_j_inner_line(
+    mut inner: st_PB,
+    mut outer: st_PB,
+    swapped: bool,
+    x: f32,
+    y: f32,
+) {
+    if swapped {
+        st_pb_line_to(mut outer, x, y)
+    } else {
+        st_pb_line_to(mut inner, x, y)
+    }
+}
+
+priv fn st_j_outer_set_last(
+    mut inner: st_PB,
+    mut outer: st_PB,
+    swapped: bool,
+    p: RPoint,
+) {
+    if swapped {
+        st_pb_set_last_point(mut inner, p)
+    } else {
+        st_pb_set_last_point(mut outer, p)
+    }
+}
+
+priv fn st_j_outer_conic_points_to(
+    mut inner: st_PB,
+    mut outer: st_PB,
+    swapped: bool,
+    pt1: RPoint,
+    pt2: RPoint,
+    weight: f32,
+) {
+    if swapped {
+        st_pb_conic_points_to(mut inner, pt1, pt2, weight)
+    } else {
+        st_pb_conic_points_to(mut outer, pt1, pt2, weight)
+    }
+}
+
+priv fn st_j_inner_handle(
+    mut inner: st_PB,
+    mut outer: st_PB,
+    swapped: bool,
+    pivot: RPoint,
+    after: RPoint,
+) {
+    st_j_inner_line(mut inner, mut outer, swapped, pivot.x, pivot.y)
+    st_j_inner_line(
+        mut inner,
+        mut outer,
+        swapped,
+        pivot.x - after.x,
+        pivot.y - after.y,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Cap and join procs
+// ---------------------------------------------------------------------------
+
+priv fn st_cap_proc(
+    cap: st_LineCap,
+    pivot: RPoint,
+    normal: RPoint,
+    stop: RPoint,
+    has_other: bool,
+    mut path: st_PB,
+) {
+    if cap == .Butt {
+        st_butt_capper(pivot, normal, stop, has_other, mut path)
+    } else if cap == .Round {
+        st_round_capper(pivot, normal, stop, has_other, mut path)
+    } else {
+        st_square_capper(pivot, normal, stop, has_other, mut path)
+    }
+}
+
+priv fn st_butt_capper(
+    pivot: RPoint,
+    normal: RPoint,
+    stop: RPoint,
+    has_other: bool,
+    mut path: st_PB,
+) {
+    let _ = pivot
+    let _ = normal
+    let _ = has_other
+    st_pb_line_to(mut path, stop.x, stop.y)
+}
+
+priv fn st_round_capper(
+    pivot: RPoint,
+    normal: RPoint,
+    stop: RPoint,
+    has_other: bool,
+    mut path: st_PB,
+) {
+    let _ = has_other
+    let parallel = st_p_rotate_cw(normal)
+    let projected_center = st_p_add(pivot, parallel)
+    let w = st_scalar_root_2_over_2()
+    let p1 = st_p_add(projected_center, normal)
+    st_pb_conic_points_to(mut path, p1, projected_center, w)
+    let p2 = st_p_sub(projected_center, normal)
+    st_pb_conic_points_to(mut path, p2, stop, w)
+}
+
+priv fn st_square_capper(
+    pivot: RPoint,
+    normal: RPoint,
+    stop: RPoint,
+    has_other: bool,
+    mut path: st_PB,
+) {
+    let parallel = st_p_rotate_cw(normal)
+    if has_other {
+        let first = st_pt(
+            pivot.x + normal.x + parallel.x,
+            pivot.y + normal.y + parallel.y,
+        )
+        st_pb_set_last_point(mut path, first)
+        st_pb_line_to(
+            mut path,
+            pivot.x - normal.x + parallel.x,
+            pivot.y - normal.y + parallel.y,
+        )
+    } else {
+        st_pb_line_to(
+            mut path,
+            pivot.x + normal.x + parallel.x,
+            pivot.y + normal.y + parallel.y,
+        )
+        st_pb_line_to(
+            mut path,
+            pivot.x - normal.x + parallel.x,
+            pivot.y - normal.y + parallel.y,
+        )
+        st_pb_line_to(mut path, stop.x, stop.y)
+    }
+}
+
+priv fn st_is_clockwise(before: RPoint, after: RPoint) -> bool {
+    before.x * after.y > before.y * after.x
+}
+
+priv fn st_dot_to_angle_type(dot: f32) -> st_AngleType {
+    if dot >= 0.0f32 {
+        if st_is_nearly_zero(1.0f32 - dot) {
+            .NearlyLine
+        } else {
+            .Shallow
+        }
+    } else if st_is_nearly_zero(1.0f32 + dot) {
+        .Nearly180
+    } else {
+        .Sharp
+    }
+}
+
+priv fn st_bevel_joiner(
+    before_unit_normal: RPoint,
+    pivot: RPoint,
+    after_unit_normal: RPoint,
+    radius: f32,
+    mut inner: st_PB,
+    mut outer: st_PB,
+) {
+    let after = st_p_scaled(after_unit_normal, radius)
+    let swapped = false
+    if !st_is_clockwise(before_unit_normal, after_unit_normal) {
+        swapped = true
+        after = st_p_neg(after)
+    }
+    st_j_outer_line(mut inner, mut outer, swapped, pivot.x + after.x, pivot.y + after.y)
+    st_j_inner_handle(mut inner, mut outer, swapped, pivot, after)
+}
+
+priv fn st_round_joiner(
+    before_unit_normal: RPoint,
+    pivot: RPoint,
+    after_unit_normal: RPoint,
+    radius: f32,
+    mut inner: st_PB,
+    mut outer: st_PB,
+) {
+    let dot_prod = st_p_dot(before_unit_normal, after_unit_normal)
+    let angle_type = st_dot_to_angle_type(dot_prod)
+    if angle_type == .NearlyLine {
+        return
+    }
+    let before = before_unit_normal
+    let after = after_unit_normal
+    let swapped = false
+    let dir: st_PathDirection = .CW
+    if !st_is_clockwise(before, after) {
+        swapped = true
+        before = st_p_neg(before)
+        after = st_p_neg(after)
+        dir = .CCW
+    }
+    let ts = st_tf_from_row(radius, 0.0f32, 0.0f32, radius, pivot.x, pivot.y)
+    let conics_opt = st_conic_build_unit_arc(before, after, dir, ts)
+    if conics_opt is .Some(conics) {
+        for conic in conics {
+            st_j_outer_conic_points_to(
+                mut inner,
+                mut outer,
+                swapped,
+                conic.p1,
+                conic.p2,
+                conic.weight,
+            )
+        }
+        let after_scaled = st_p_scaled(after, radius)
+        st_j_inner_handle(mut inner, mut outer, swapped, pivot, after_scaled)
+    }
+}
+
+priv fn st_miter_do_blunt_or_clipped(
+    mut inner: st_PB,
+    mut outer: st_PB,
+    swapped: bool,
+    pivot: RPoint,
+    radius: f32,
+    prev_is_line: bool,
+    curr_is_line: bool,
+    before_unit: RPoint,
+    mid_unit: RPoint,
+    after_unit: RPoint,
+    inv_miter_limit: f32,
+    miter_clip: bool,
+) {
+    let after = st_p_scaled(after_unit, radius)
+    if miter_clip {
+        let mid_res = st_p_normalize(mid_unit)
+        let mid = mid_res.0
+        let cos_beta = st_p_dot(before_unit, mid)
+        let sin_beta = st_p_cross(before_unit, mid)
+        let x: f32 = if std.f32.abs(sin_beta) <= st_scalar_nearly_zero() {
+            1.0f32 / inv_miter_limit
+        } else {
+            (1.0f32 / inv_miter_limit - cos_beta) / sin_beta
+        }
+        let before = st_p_scaled(before_unit, radius)
+        let before_tangent = st_p_rotate_cw(before)
+        let after_tangent = st_p_rotate_ccw(after)
+        let before_scaled = st_p_scaled(before_tangent, x)
+        let after_scaled = st_p_scaled(after_tangent, x)
+        let c1 = st_p_add(st_p_add(pivot, before), before_scaled)
+        let c2 = st_p_add(st_p_add(pivot, after), after_scaled)
+        if prev_is_line {
+            st_j_outer_set_last(mut inner, mut outer, swapped, c1)
+        } else {
+            st_j_outer_line(mut inner, mut outer, swapped, c1.x, c1.y)
+        }
+        st_j_outer_line(mut inner, mut outer, swapped, c2.x, c2.y)
+    }
+    if !curr_is_line {
+        st_j_outer_line(
+            mut inner,
+            mut outer,
+            swapped,
+            pivot.x + after.x,
+            pivot.y + after.y,
+        )
+    }
+    st_j_inner_handle(mut inner, mut outer, swapped, pivot, after)
+}
+
+priv fn st_miter_do_miter(
+    mut inner: st_PB,
+    mut outer: st_PB,
+    swapped: bool,
+    pivot: RPoint,
+    radius: f32,
+    prev_is_line: bool,
+    curr_is_line: bool,
+    mid: RPoint,
+    after_unit: RPoint,
+) {
+    let after = st_p_scaled(after_unit, radius)
+    if prev_is_line {
+        st_j_outer_set_last(
+            mut inner,
+            mut outer,
+            swapped,
+            st_pt(pivot.x + mid.x, pivot.y + mid.y),
+        )
+    } else {
+        st_j_outer_line(
+            mut inner,
+            mut outer,
+            swapped,
+            pivot.x + mid.x,
+            pivot.y + mid.y,
+        )
+    }
+    if !curr_is_line {
+        st_j_outer_line(
+            mut inner,
+            mut outer,
+            swapped,
+            pivot.x + after.x,
+            pivot.y + after.y,
+        )
+    }
+    st_j_inner_handle(mut inner, mut outer, swapped, pivot, after)
+}
+
+priv fn st_miter_joiner_inner(
+    before_unit_normal: RPoint,
+    pivot: RPoint,
+    after_unit_normal: RPoint,
+    radius: f32,
+    inv_miter_limit: f32,
+    miter_clip: bool,
+    prev_is_line: bool,
+    curr_is_line: bool,
+    mut inner: st_PB,
+    mut outer: st_PB,
+) {
+    let dot_prod = st_p_dot(before_unit_normal, after_unit_normal)
+    let angle_type = st_dot_to_angle_type(dot_prod)
+    let before = before_unit_normal
+    let after = after_unit_normal
+    let swapped = false
+    if angle_type == .NearlyLine {
+        return
+    }
+    if angle_type == .Nearly180 {
+        let mid = st_p_scaled(
+            st_p_sub(after, before),
+            radius / 2.0f32,
+        )
+        st_miter_do_blunt_or_clipped(
+            mut inner,
+            mut outer,
+            swapped,
+            pivot,
+            radius,
+            prev_is_line,
+            false,
+            before,
+            mid,
+            after,
+            inv_miter_limit,
+            miter_clip,
+        )
+        return
+    }
+    let ccw = !st_is_clockwise(before, after)
+    if ccw {
+        swapped = true
+        before = st_p_neg(before)
+        after = st_p_neg(after)
+    }
+    if dot_prod == 0.0f32 && inv_miter_limit <= st_scalar_root_2_over_2() {
+        let mid = st_p_scaled(st_p_add(before, after), radius)
+        st_miter_do_miter(
+            mut inner,
+            mut outer,
+            swapped,
+            pivot,
+            radius,
+            prev_is_line,
+            curr_is_line,
+            mid,
+            after,
+        )
+        return
+    }
+    let mid = if angle_type == .Sharp {
+        let m = st_pt(after.y - before.y, before.x - after.x)
+        if ccw {
+            st_p_neg(m)
+        } else {
+            m
+        }
+    } else {
+        st_pt(before.x + after.x, before.y + after.y)
+    }
+    let sin_half_angle = std.f32.sqrt(st_half(1.0f32 + dot_prod))
+    if sin_half_angle < inv_miter_limit {
+        st_miter_do_blunt_or_clipped(
+            mut inner,
+            mut outer,
+            swapped,
+            pivot,
+            radius,
+            prev_is_line,
+            false,
+            before,
+            mid,
+            after,
+            inv_miter_limit,
+            miter_clip,
+        )
+        return
+    }
+    let len_res = st_p_set_length(mid, radius / sin_half_angle)
+    mid = len_res.0
+    st_miter_do_miter(
+        mut inner,
+        mut outer,
+        swapped,
+        pivot,
+        radius,
+        prev_is_line,
+        curr_is_line,
+        mid,
+        after,
+    )
+}
+
+priv fn st_join_proc(
+    join: st_LineJoin,
+    before_unit_normal: RPoint,
+    pivot: RPoint,
+    after_unit_normal: RPoint,
+    radius: f32,
+    inv_miter_limit: f32,
+    prev_is_line: bool,
+    curr_is_line: bool,
+    mut inner: st_PB,
+    mut outer: st_PB,
+) {
+    if join == .Miter {
+        st_miter_joiner_inner(
+            before_unit_normal,
+            pivot,
+            after_unit_normal,
+            radius,
+            inv_miter_limit,
+            false,
+            prev_is_line,
+            curr_is_line,
+            mut inner,
+            mut outer,
+        )
+    } else if join == .MiterClip {
+        st_miter_joiner_inner(
+            before_unit_normal,
+            pivot,
+            after_unit_normal,
+            radius,
+            inv_miter_limit,
+            true,
+            prev_is_line,
+            curr_is_line,
+            mut inner,
+            mut outer,
+        )
+    } else if join == .Round {
+        st_round_joiner(
+            before_unit_normal,
+            pivot,
+            after_unit_normal,
+            radius,
+            mut inner,
+            mut outer,
+        )
+    } else {
+        st_bevel_joiner(
+            before_unit_normal,
+            pivot,
+            after_unit_normal,
+            radius,
+            mut inner,
+            mut outer,
+        )
+    }
+}
+
+priv fn st_set_normal_unit_normal(
+    before: RPoint,
+    after: RPoint,
+    scale: f32,
+    radius: f32,
+) -> (bool, RPoint, RPoint) {
+    let dx = (after.x - before.x) * scale
+    let dy = (after.y - before.y) * scale
+    let norm_res = st_p_set_normalize(dx, dy)
+    let unit_normal = norm_res.0
+    let ok = norm_res.1
+    if !ok {
+        return (false, st_p_zero(), unit_normal)
+    }
+    let unit2 = st_p_rotate_ccw(unit_normal)
+    (true, st_p_scaled(unit2, radius), unit2)
+}
+
+priv fn st_set_normal_unit_normal2(
+    vec: RPoint,
+    radius: f32,
+) -> (bool, RPoint, RPoint) {
+    let norm_res = st_p_set_normalize(vec.x, vec.y)
+    let unit_normal = norm_res.0
+    let ok = norm_res.1
+    if !ok {
+        return (false, st_p_zero(), unit_normal)
+    }
+    let unit2 = st_p_rotate_ccw(unit_normal)
+    (true, st_p_scaled(unit2, radius), unit2)
+}
+
+// ---------------------------------------------------------------------------
+// Stroker core
+// ---------------------------------------------------------------------------
+
+priv fn st_s_init_quad(
+    mut s: st_Stroker,
+    stroke_type: st_StrokeType,
+    start: f32,
+    end: f32,
+    mut qc: st_QuadConstruct,
+) {
+    s.stroke_type = stroke_type
+    s.found_tangents = false
+    let _ = st_qc_init(mut qc, start, end)
+}
+
+priv fn st_s_set_ray_points(
+    s: st_Stroker,
+    tp: RPoint,
+    dxy: RPoint,
+) -> (RPoint, RPoint) {
+    let len_res = st_p_set_length(dxy, s.radius)
+    let dxy_scaled = len_res.0
+    let ok = len_res.1
+    let dxy2 = if !ok { st_pt(s.radius, 0.0f32) } else { dxy_scaled }
+    let axis_flip: f32 = if s.stroke_type == .Outer { 1.0f32 } else { -1.0f32 }
+    let on_p = st_pt(tp.x + axis_flip * dxy2.y, tp.y - axis_flip * dxy2.x)
+    let tangent = st_pt(on_p.x + dxy2.x, on_p.y + dxy2.y)
+    (on_p, tangent)
+}
+
+priv fn st_s_quad_perp_ray(
+    s: st_Stroker,
+    quad: Vec<RPoint>,
+    t: f32,
+) -> (RPoint, RPoint, RPoint) {
+    let tp = st_eval_quad_at(quad.clone(), t)
+    let dxy = st_eval_quad_tangent_at(quad.clone(), t)
+    if st_p_is_zero(dxy) {
+        dxy = st_p_sub(quad[2], quad[0])
+    }
+    let ray = st_s_set_ray_points(s, tp, dxy)
+    (tp, ray.0, ray.1)
+}
+
+priv fn st_s_cubic_perp_ray(
+    s: st_Stroker,
+    cubic: Vec<RPoint>,
+    t: f32,
+) -> (RPoint, RPoint, RPoint) {
+    let t_pt = st_eval_cubic_pos_at(cubic.clone(), t)
+    let dxy = st_eval_cubic_tangent_at(cubic.clone(), t)
+    let chopped: Vec<RPoint> = Vec.with_capacity(7u64)
+    let i = 0i32
+    while i < 7i32 {
+        chopped.push(st_p_zero())
+        i += 1i32
+    }
+    let c_points = cubic.clone()
+    if dxy.x == 0.0f32 && dxy.y == 0.0f32 {
+        if st_is_nearly_zero(t) {
+            dxy = st_p_sub(cubic[2], cubic[0])
+        } else if st_is_nearly_zero(1.0f32 - t) {
+            dxy = st_p_sub(cubic[3], cubic[1])
+        } else {
+            st_chop_cubic_at2(cubic.clone(), t, mut chopped)
+            dxy = st_p_sub(chopped[3], chopped[2])
+            if dxy.x == 0.0f32 && dxy.y == 0.0f32 {
+                dxy = st_p_sub(chopped[3], chopped[1])
+                c_points = chopped.clone()
+            }
+        }
+        if dxy.x == 0.0f32 && dxy.y == 0.0f32 {
+            dxy = st_p_sub(c_points[3], c_points[0])
+        }
+    }
+    let ray = st_s_set_ray_points(s, t_pt, dxy)
+    (t_pt, ray.0, ray.1)
+}
+
+priv fn st_s_set_cubic_end_normal(
+    s: st_Stroker,
+    cubic: Vec<RPoint>,
+    normal_ab: RPoint,
+    unit_normal_ab: RPoint,
+) -> (RPoint, RPoint) {
+    let ab = st_p_sub(cubic[1], cubic[0])
+    let cd = st_p_sub(cubic[3], cubic[2])
+    let degenerate_ab = st_degenerate_vector(ab)
+    let degenerate_cb = st_degenerate_vector(cd)
+    if degenerate_ab && degenerate_cb {
+        return (normal_ab, unit_normal_ab)
+    }
+    if degenerate_ab {
+        ab = st_p_sub(cubic[2], cubic[0])
+        degenerate_ab = st_degenerate_vector(ab)
+    }
+    if degenerate_cb {
+        cd = st_p_sub(cubic[3], cubic[1])
+        degenerate_cb = st_degenerate_vector(cd)
+    }
+    if degenerate_ab || degenerate_cb {
+        return (normal_ab, unit_normal_ab)
+    }
+    let res = st_set_normal_unit_normal2(cd, s.radius)
+    (res.1, res.2)
+}
+
+priv fn st_s_cubic_quad_ends(
+    s: st_Stroker,
+    cubic: Vec<RPoint>,
+    mut qc: st_QuadConstruct,
+) {
+    if !qc.start_set {
+        let ray = st_s_cubic_perp_ray(s, cubic.clone(), qc.start_t)
+        qc.q0 = ray.1
+        qc.tangent_start = ray.2
+        qc.start_set = true
+    }
+    if !qc.end_set {
+        let ray = st_s_cubic_perp_ray(s, cubic.clone(), qc.end_t)
+        qc.q2 = ray.1
+        qc.tangent_end = ray.2
+        qc.end_set = true
+    }
+}
+
+priv fn st_s_intersect_ray(
+    s: st_Stroker,
+    intersect_ray_type: st_IntersectRayType,
+    mut qc: st_QuadConstruct,
+) -> st_ResultType {
+    let start = qc.q0
+    let end = qc.q2
+    let a_len = st_p_sub(qc.tangent_start, start)
+    let b_len = st_p_sub(qc.tangent_end, end)
+    let denom = st_p_cross(a_len, b_len)
+    if denom == 0.0f32 || !st_is_finite(denom) {
+        qc.opposite_tangents = st_p_dot(a_len, b_len) < 0.0f32
+        return .Degenerate
+    }
+    qc.opposite_tangents = false
+    let ab0 = st_p_sub(start, end)
+    let numer_a = st_p_cross(b_len, ab0)
+    let numer_b = st_p_cross(a_len, ab0)
+    if (numer_a >= 0.0f32) == (numer_b >= 0.0f32) {
+        let dist1 = st_pt_to_line(start, end, qc.tangent_end)
+        let dist2 = st_pt_to_line(end, start, qc.tangent_start)
+        if st_fmax(dist1, dist2) <= s.inv_res_scale_squared {
+            return .Degenerate
+        }
+        return .Split
+    }
+    numer_a /= denom
+    let valid_divide = numer_a > numer_a - 1.0f32
+    if valid_divide {
+        if intersect_ray_type == .CtrlPt {
+            qc.q1 = st_pt(
+                start.x * (1.0f32 - numer_a) + qc.tangent_start.x * numer_a,
+                start.y * (1.0f32 - numer_a) + qc.tangent_start.y * numer_a,
+            )
+        }
+        return .Quad
+    }
+    qc.opposite_tangents = st_p_dot(a_len, b_len) < 0.0f32
+    .Degenerate
+}
+
+priv fn st_s_tangents_meet(
+    s: st_Stroker,
+    cubic: Vec<RPoint>,
+    mut qc: st_QuadConstruct,
+) -> st_ResultType {
+    st_s_cubic_quad_ends(s, cubic, mut qc)
+    st_s_intersect_ray(s, .ResultType, mut qc)
+}
+
+priv fn st_s_add_degenerate_line(mut s: st_Stroker, qc: st_QuadConstruct) {
+    if s.stroke_type == .Outer {
+        st_pb_line_to(mut s.outer, qc.q2.x, qc.q2.y)
+    } else {
+        st_pb_line_to(mut s.inner, qc.q2.x, qc.q2.y)
+    }
+}
+
+priv fn st_qc_quad_vec(qc: st_QuadConstruct) -> Vec<RPoint> {
+    [qc.q0, qc.q1, qc.q2]
+}
+
+priv fn st_s_stroke_close_enough(
+    s: st_Stroker,
+    stroke: Vec<RPoint>,
+    ray0: RPoint,
+    ray1: RPoint,
+    qc: st_QuadConstruct,
+) -> st_ResultType {
+    let half = 0.5f32
+    let stroke_mid = st_eval_quad_at(stroke.clone(), half)
+    if st_points_within_dist(ray0, stroke_mid, s.inv_res_scale) {
+        if st_sharp_angle(st_qc_quad_vec(qc)) {
+            return .Split
+        }
+        return .Quad
+    }
+    if !st_pt_in_quad_bounds(stroke.clone(), ray0, s.inv_res_scale) {
+        return .Split
+    }
+    let roots = st_new_t_values()
+    let ray_line: Vec<RPoint> = [ray0, ray1]
+    let roots_len = st_intersect_quad_ray(ray_line, stroke.clone(), mut roots)
+    if roots_len != 1i32 {
+        return .Split
+    }
+    let quad_pt = st_eval_quad_at(stroke.clone(), roots[0])
+    let error = s.inv_res_scale
+        * (1.0f32 - std.f32.abs(roots[0] - 0.5f32) * 2.0f32)
+    if st_points_within_dist(ray0, quad_pt, error) {
+        if st_sharp_angle(st_qc_quad_vec(qc)) {
+            return .Split
+        }
+        return .Quad
+    }
+    .Split
+}
+
+priv fn st_s_compare_quad_quad(
+    s: st_Stroker,
+    quad: Vec<RPoint>,
+    mut qc: st_QuadConstruct,
+) -> st_ResultType {
+    if !qc.start_set {
+        let ray = st_s_quad_perp_ray(s, quad.clone(), qc.start_t)
+        qc.q0 = ray.1
+        qc.tangent_start = ray.2
+        qc.start_set = true
+    }
+    if !qc.end_set {
+        let ray = st_s_quad_perp_ray(s, quad.clone(), qc.end_t)
+        qc.q2 = ray.1
+        qc.tangent_end = ray.2
+        qc.end_set = true
+    }
+    let result_type = st_s_intersect_ray(s, .CtrlPt, mut qc)
+    if result_type != .Quad {
+        return result_type
+    }
+    let ray = st_s_quad_perp_ray(s, quad.clone(), qc.mid_t)
+    let ray1 = ray.0
+    let ray0 = ray.1
+    let stroke = st_qc_quad_vec(qc)
+    st_s_stroke_close_enough(s, stroke, ray0, ray1, qc)
+}
+
+priv fn st_s_compare_quad_cubic(
+    s: st_Stroker,
+    cubic: Vec<RPoint>,
+    mut qc: st_QuadConstruct,
+) -> st_ResultType {
+    st_s_cubic_quad_ends(s, cubic.clone(), mut qc)
+    let result_type = st_s_intersect_ray(s, .CtrlPt, mut qc)
+    if result_type != .Quad {
+        return result_type
+    }
+    let ray = st_s_cubic_perp_ray(s, cubic, qc.mid_t)
+    let ray1 = ray.0
+    let ray0 = ray.1
+    let stroke = st_qc_quad_vec(qc)
+    st_s_stroke_close_enough(s, stroke, ray0, ray1, qc)
+}
+
+priv fn st_s_cubic_mid_on_line(
+    s: st_Stroker,
+    cubic: Vec<RPoint>,
+    qc: st_QuadConstruct,
+) -> bool {
+    let mid_ray = st_s_cubic_perp_ray(s, cubic, qc.mid_t)
+    let stroke_mid = mid_ray.1
+    let dist = st_pt_to_line(stroke_mid, qc.q0, qc.q2)
+    dist < s.inv_res_scale_squared
+}
+
+priv fn st_s_quad_stroke(
+    mut s: st_Stroker,
+    quad: Vec<RPoint>,
+    mut qc: st_QuadConstruct,
+) -> bool {
+    let result_type = st_s_compare_quad_quad(s, quad.clone(), mut qc)
+    if result_type == .Quad {
+        if s.stroke_type == .Outer {
+            st_pb_quad_to(mut s.outer, qc.q1.x, qc.q1.y, qc.q2.x, qc.q2.y)
+        } else {
+            st_pb_quad_to(mut s.inner, qc.q1.x, qc.q1.y, qc.q2.x, qc.q2.y)
+        }
+        return true
+    }
+    if result_type == .Degenerate {
+        st_s_add_degenerate_line(mut s, qc)
+        return true
+    }
+    s.recursion_depth += 1i32
+    if s.recursion_depth > 33i32 {
+        return false
+    }
+    let half = st_qc_default()
+    let _ = st_qc_init_with_start(mut half, qc)
+    if !st_s_quad_stroke(mut s, quad.clone(), mut half) {
+        return false
+    }
+    let _ = st_qc_init_with_end(mut half, qc)
+    if !st_s_quad_stroke(mut s, quad, mut half) {
+        return false
+    }
+    s.recursion_depth -= 1i32
+    true
+}
+
+priv fn st_s_cubic_stroke(
+    mut s: st_Stroker,
+    cubic: Vec<RPoint>,
+    mut qc: st_QuadConstruct,
+) -> bool {
+    if !s.found_tangents {
+        let result_type = st_s_tangents_meet(s, cubic.clone(), mut qc)
+        if result_type != .Quad {
+            let ok = st_points_within_dist(qc.q0, qc.q2, s.inv_res_scale)
+            if (result_type == .Degenerate || ok)
+                && st_s_cubic_mid_on_line(s, cubic.clone(), qc) {
+                st_s_add_degenerate_line(mut s, qc)
+                return true
+            }
+        } else {
+            s.found_tangents = true
+        }
+    }
+    if s.found_tangents {
+        let result_type2 = st_s_compare_quad_cubic(s, cubic.clone(), mut qc)
+        if result_type2 == .Quad {
+            if s.stroke_type == .Outer {
+                st_pb_quad_to(mut s.outer, qc.q1.x, qc.q1.y, qc.q2.x, qc.q2.y)
+            } else {
+                st_pb_quad_to(mut s.inner, qc.q1.x, qc.q1.y, qc.q2.x, qc.q2.y)
+            }
+            return true
+        }
+        if result_type2 == .Degenerate {
+            if !qc.opposite_tangents {
+                st_s_add_degenerate_line(mut s, qc)
+                return true
+            }
+        }
+    }
+    if !st_is_finite(qc.q2.x) || !st_is_finite(qc.q2.x) {
+        return false
+    }
+    s.recursion_depth += 1i32
+    let limit = if s.found_tangents { 78i32 } else { 15i32 }
+    if s.recursion_depth > limit {
+        return false
+    }
+    let half = st_qc_default()
+    if !st_qc_init_with_start(mut half, qc) {
+        st_s_add_degenerate_line(mut s, qc)
+        s.recursion_depth -= 1i32
+        return true
+    }
+    if !st_s_cubic_stroke(mut s, cubic.clone(), mut half) {
+        return false
+    }
+    if !st_qc_init_with_end(mut half, qc) {
+        st_s_add_degenerate_line(mut s, qc)
+        s.recursion_depth -= 1i32
+        return true
+    }
+    if !st_s_cubic_stroke(mut s, cubic, mut half) {
+        return false
+    }
+    s.recursion_depth -= 1i32
+    true
+}
+
+priv fn st_s_quad_to(mut s: st_Stroker, p1: RPoint, p2: RPoint) {
+    let quad: Vec<RPoint> = [s.prev_pt, p1, p2]
+    let check = st_check_quad_linear(quad.clone())
+    let reduction = check.0
+    let reduction_type = check.1
+    if reduction_type == .Point {
+        st_s_line_to(mut s, p2, false)
+        return
+    }
+    if reduction_type == .Line {
+        st_s_line_to(mut s, p2, false)
+        return
+    }
+    if reduction_type == .Degenerate {
+        st_s_line_to(mut s, reduction, false)
+        let save_joiner = s.joiner
+        s.joiner = .Round
+        st_s_line_to(mut s, p2, false)
+        s.joiner = save_joiner
+        return
+    }
+    let nu = match st_s_pre_join_to(mut s, p1, false) {
+        .Some(v) => v
+        .None => {
+            st_s_line_to(mut s, p2, false)
+            return
+        }
+    }
+    let normal_ab = nu.0
+    let unit_ab = nu.1
+    let qc = st_qc_default()
+    st_s_init_quad(mut s, .Outer, 0.0f32, 1.0f32, mut qc)
+    let _ = st_s_quad_stroke(mut s, quad.clone(), mut qc)
+    st_s_init_quad(mut s, .Inner, 0.0f32, 1.0f32, mut qc)
+    let _ = st_s_quad_stroke(mut s, quad.clone(), mut qc)
+    let bc = st_set_normal_unit_normal(quad[1], quad[2], s.res_scale, s.radius)
+    let ok = bc.0
+    let normal_bc: RPoint = if !ok { normal_ab } else { bc.1 }
+    let unit_bc: RPoint = if !ok { unit_ab } else { bc.2 }
+    st_s_post_join_to(mut s, p2, normal_bc, unit_bc)
+}
+
+priv fn st_s_cubic_to(
+    mut s: st_Stroker,
+    pt1: RPoint,
+    pt2: RPoint,
+    pt3: RPoint,
+) {
+    let cubic: Vec<RPoint> = [s.prev_pt, pt1, pt2, pt3]
+    let reduction: Vec<RPoint> = [st_p_zero(), st_p_zero(), st_p_zero()]
+    let check = st_check_cubic_linear(cubic.clone(), mut reduction)
+    let reduction_type = check.0
+    let tangent_pt = check.1
+    if reduction_type == .Point {
+        st_s_line_to(mut s, pt3, false)
+        return
+    }
+    if reduction_type == .Line {
+        st_s_line_to(mut s, pt3, false)
+        return
+    }
+    if reduction_type is .Degenerate | .Degenerate2 | .Degenerate3 {
+        st_s_line_to(mut s, reduction[0], false)
+        let save_joiner = s.joiner
+        s.joiner = .Round
+        if reduction_type is .Degenerate2 | .Degenerate3 {
+            st_s_line_to(mut s, reduction[1], false)
+        }
+        if reduction_type is .Degenerate3 {
+            st_s_line_to(mut s, reduction[2], false)
+        }
+        st_s_line_to(mut s, pt3, false)
+        s.joiner = save_joiner
+        return
+    }
+    let nu = match st_s_pre_join_to(mut s, tangent_pt, false) {
+        .Some(v) => v
+        .None => {
+            st_s_line_to(mut s, pt3, false)
+            return
+        }
+    }
+    let normal_ab = nu.0
+    let unit_ab = nu.1
+    let infl = st_find_cubic_inflections(cubic.clone())
+    let t_values = infl.0
+    let tv_len = infl.1
+    let last_t = 0.0f32
+    let index = 0i32
+    while index <= tv_len {
+        let next_t = if index < tv_len { t_values[index.to_u64()] } else { 1.0f32 }
+        let qc = st_qc_default()
+        st_s_init_quad(mut s, .Outer, last_t, next_t, mut qc)
+        let _ = st_s_cubic_stroke(mut s, cubic.clone(), mut qc)
+        st_s_init_quad(mut s, .Inner, last_t, next_t, mut qc)
+        let _ = st_s_cubic_stroke(mut s, cubic.clone(), mut qc)
+        last_t = next_t
+        index += 1i32
+    }
+    if st_find_cubic_cusp(cubic.clone()) is .Some(cusp) {
+        let cusp_loc = st_eval_cubic_pos_at(cubic.clone(), cusp)
+        let r = s.radius
+        st_pb_push_circle(mut s.cusper, cusp_loc.x, cusp_loc.y, r)
+    }
+    let end_norm = st_s_set_cubic_end_normal(s, cubic.clone(), normal_ab, unit_ab)
+    let normal_cd = end_norm.0
+    let unit_cd = end_norm.1
+    st_s_post_join_to(mut s, pt3, normal_cd, unit_cd)
+}
+
+priv fn st_s_move_to(mut s: st_Stroker, p: RPoint) {
+    if s.segment_count > 0i32 {
+        st_s_finish_contour(mut s, false, false)
+    }
+    s.segment_count = 0i32
+    s.first_pt = p
+    s.prev_pt = p
+    s.join_completed = false
+}
+
+priv fn st_s_pre_join_to(
+    mut s: st_Stroker,
+    p: RPoint,
+    curr_is_line: bool,
+) -> Option<(RPoint, RPoint)> {
+    let prev_x = s.prev_pt.x
+    let prev_y = s.prev_pt.y
+    let nn = st_set_normal_unit_normal(s.prev_pt, p, s.res_scale, s.radius)
+    let normal_set = nn.0
+    let normal0 = nn.1
+    let unit0 = nn.2
+    let normal: RPoint = if !normal_set {
+        if s.capper == .Butt {
+            return .None
+        }
+        st_pt(s.radius, 0.0f32)
+    } else {
+        normal0
+    }
+    let unit_normal: RPoint = if !normal_set {
+        st_pt(1.0f32, 0.0f32)
+    } else {
+        unit0
+    }
+    if s.segment_count == 0i32 {
+        s.first_normal = normal
+        s.first_unit_normal = unit_normal
+        let op = st_pt(prev_x + normal.x, prev_y + normal.y)
+        s.first_outer_pt = op
+        st_pb_move_to(mut s.outer, op.x, op.y)
+        st_pb_move_to(mut s.inner, prev_x - normal.x, prev_y - normal.y)
+    } else {
+        let joiner = s.joiner
+        let before = s.prev_unit_normal
+        let pivot = s.prev_pt
+        let radius = s.radius
+        let inv = s.inv_miter_limit
+        let pil = s.prev_is_line
+        st_join_proc(
+            joiner,
+            before,
+            pivot,
+            unit_normal,
+            radius,
+            inv,
+            pil,
+            curr_is_line,
+            mut s.inner,
+            mut s.outer,
+        )
+    }
+    s.prev_is_line = curr_is_line
+    .Some((normal, unit_normal))
+}
+
+priv fn st_s_post_join_to(
+    mut s: st_Stroker,
+    p: RPoint,
+    normal: RPoint,
+    unit_normal: RPoint,
+) {
+    s.join_completed = true
+    s.prev_pt = p
+    s.prev_unit_normal = unit_normal
+    s.prev_normal = normal
+    s.segment_count += 1i32
+}
+
+priv fn st_s_line_to(
+    mut s: st_Stroker,
+    p: RPoint,
+    iter_valid_tangent: bool,
+) {
+    let teeny_line = st_p_equals_within_tol(
+        s.prev_pt,
+        p,
+        st_scalar_nearly_zero() * s.inv_res_scale,
+    )
+    if s.capper == .Butt && teeny_line {
+        return
+    }
+    if teeny_line && (s.join_completed || iter_valid_tangent) {
+        return
+    }
+    let nu = match st_s_pre_join_to(mut s, p, true) {
+        .Some(v) => v
+        .None => return
+    }
+    let normal = nu.0
+    let unit_normal = nu.1
+    st_pb_line_to(mut s.outer, p.x + normal.x, p.y + normal.y)
+    st_pb_line_to(mut s.inner, p.x - normal.x, p.y - normal.y)
+    st_s_post_join_to(mut s, p, normal, unit_normal)
+}
+
+priv fn st_s_close(mut s: st_Stroker, is_line: bool) {
+    st_s_finish_contour(mut s, true, is_line)
+}
+
+priv fn st_s_finish_contour(
+    mut s: st_Stroker,
+    close: bool,
+    curr_is_line: bool,
+) {
+    if s.segment_count > 0i32 {
+        if close {
+            let joiner = s.joiner
+            let before = s.prev_unit_normal
+            let pivot = s.prev_pt
+            let after = s.first_unit_normal
+            let radius = s.radius
+            let inv = s.inv_miter_limit
+            let pil = s.prev_is_line
+            st_join_proc(
+                joiner,
+                before,
+                pivot,
+                after,
+                radius,
+                inv,
+                pil,
+                curr_is_line,
+                mut s.inner,
+                mut s.outer,
+            )
+            st_pb_close(mut s.outer)
+            let pt = st_pb_last_point(s.inner) ?? st_p_zero()
+            st_pb_move_to(mut s.outer, pt.x, pt.y)
+            st_pb_reverse_path_to(mut s.outer, s.inner)
+            st_pb_close(mut s.outer)
+        } else {
+            let pt = st_pb_last_point(s.inner) ?? st_p_zero()
+            let has_other = curr_is_line
+            let capper = s.capper
+            let prev_pt = s.prev_pt
+            let prev_normal = s.prev_normal
+            st_cap_proc(capper, prev_pt, prev_normal, pt, has_other, mut s.outer)
+            st_pb_reverse_path_to(mut s.outer, s.inner)
+            let has_other2 = s.prev_is_line
+            let capper2 = s.capper
+            let first_pt = s.first_pt
+            let first_normal = s.first_normal
+            let neg_first_normal = st_p_neg(first_normal)
+            let first_outer_pt = s.first_outer_pt
+            st_cap_proc(
+                capper2,
+                first_pt,
+                neg_first_normal,
+                first_outer_pt,
+                has_other2,
+                mut s.outer,
+            )
+            st_pb_close(mut s.outer)
+        }
+        if !st_pb_is_empty(s.cusper) {
+            let cus = s.cusper.clone()
+            st_pb_push_builder(mut s.outer, cus)
+            st_pb_clear(mut s.cusper)
+        }
+    }
+    st_pb_clear(mut s.inner)
+    s.segment_count = -1i32
+    s.first_outer_pt_index_in_contour = s.outer.points.len()
+}
+
+priv fn st_s_has_only_move_to(s: st_Stroker) -> bool {
+    s.segment_count == 0i32
+}
+
+priv fn st_s_is_current_contour_empty(s: st_Stroker) -> bool {
+    st_pb_is_zero_length_since_point(s.inner, 0u64)
+        && st_pb_is_zero_length_since_point(s.outer, s.first_outer_pt_index_in_contour)
+}
+
+priv fn st_s_finish(mut s: st_Stroker, is_line: bool) -> Option<RPath> {
+    st_s_finish_contour(mut s, false, is_line)
+    let buf = s.outer.clone()
+    s.outer = st_pb_new()
+    st_pb_finish(buf)
+}
+
+priv fn st_s_stroke_inner(
+    mut s: st_Stroker,
+    path: RPath,
+    width: f32,
+    miter_limit: f32,
+    line_cap: st_LineCap,
+    line_join_in: st_LineJoin,
+    res_scale: f32,
+) -> Option<RPath> {
+    let line_join = line_join_in
+    let inv_miter_limit = 0.0f32
+    if line_join == .Miter {
+        if miter_limit <= 1.0f32 {
+            line_join = .Bevel
+        } else {
+            inv_miter_limit = st_invert(miter_limit)
+        }
+    }
+    if line_join == .MiterClip {
+        inv_miter_limit = st_invert(miter_limit)
+    }
+    s.res_scale = res_scale
+    s.inv_res_scale = st_invert(res_scale * 4.0f32)
+    s.inv_res_scale_squared = st_sqr(s.inv_res_scale)
+    s.radius = st_half(width)
+    s.inv_miter_limit = inv_miter_limit
+    s.first_normal = st_p_zero()
+    s.prev_normal = st_p_zero()
+    s.first_unit_normal = st_p_zero()
+    s.prev_unit_normal = st_p_zero()
+    s.first_pt = st_p_zero()
+    s.prev_pt = st_p_zero()
+    s.first_outer_pt = st_p_zero()
+    s.first_outer_pt_index_in_contour = 0u64
+    s.segment_count = -1i32
+    s.prev_is_line = false
+    s.capper = line_cap
+    s.joiner = line_join
+    st_pb_clear(mut s.inner)
+    st_pb_clear(mut s.outer)
+    st_pb_clear(mut s.cusper)
+    s.stroke_type = .Outer
+    s.recursion_depth = 0i32
+    s.found_tangents = false
+    s.join_completed = false
+    let last_segment_is_line = false
+    let iter_state = st_seg_state_init()
+    iter_state.is_auto_close = true
+    let done = false
+    while !done {
+        match st_iter_next(path, mut iter_state) {
+            .Some(segment) => {
+                match segment {
+                    .MoveTo(p) => {
+                        st_s_move_to(mut s, p)
+                    }
+                    .LineTo(p) => {
+                        let has_tan = st_has_valid_tangent(path, iter_state)
+                        st_s_line_to(mut s, p, has_tan)
+                        last_segment_is_line = true
+                    }
+                    .QuadTo(p1, p2) => {
+                        st_s_quad_to(mut s, p1, p2)
+                        last_segment_is_line = false
+                    }
+                    .CubicTo(p1, p2, p3) => {
+                        st_s_cubic_to(mut s, p1, p2, p3)
+                        last_segment_is_line = false
+                    }
+                    .Close => {
+                        let skip_close = false
+                        if line_cap != .Butt {
+                            if st_s_has_only_move_to(s) {
+                                let pt = s.first_pt
+                                st_s_line_to(mut s, pt, false)
+                                last_segment_is_line = true
+                                skip_close = true
+                            } else if st_s_is_current_contour_empty(s) {
+                                last_segment_is_line = true
+                                skip_close = true
+                            }
+                        }
+                        if !skip_close {
+                            st_s_close(mut s, last_segment_is_line)
+                        }
+                    }
+                }
+            }
+            .None => {
+                done = true
+            }
+        }
+    }
+    st_s_finish(mut s, last_segment_is_line)
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+pub fn st_compute_resolution_scale(t: RTransform) -> f32 {
+    let sx = st_p_length(st_pt(t.sx, t.kx))
+    let sy = st_p_length(st_pt(t.ky, t.sy))
+    if st_is_finite(sx) && st_is_finite(sy) {
+        let scale = st_fmax(sx, sy)
+        if scale > 0.0f32 {
+            return scale
+        }
+    }
+    1.0f32
+}
+
+pub fn st_stroke_path(
+    path: RPath,
+    width: f32,
+    cap: i8,
+    join: i8,
+    miter_limit: f32,
+    resolution_scale: f32,
+) -> Option<RPath> {
+    let line_cap: st_LineCap = if cap == 0i8 {
+        .Butt
+    } else if cap == 1i8 {
+        .Round
+    } else if cap == 2i8 {
+        .Square
+    } else {
+        .Butt
+    }
+    let line_join: st_LineJoin = if join == 0i8 {
+        .Miter
+    } else if join == 1i8 {
+        .Round
+    } else if join == 2i8 {
+        .Bevel
+    } else if join == 3i8 {
+        .MiterClip
+    } else {
+        .Miter
+    }
+    if !st_is_finite(width) || !(width > 0.0f32) {
+        return .None
+    }
+    let s = st_stroker_new()
+    st_s_stroke_inner(
+        mut s,
+        path,
+        width,
+        miter_limit,
+        line_cap,
+        line_join,
+        resolution_scale,
+    )
+}

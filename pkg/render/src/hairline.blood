@@ -1,0 +1,1977 @@
+namespace render
+
+// Port of tiny-skia's anti-aliased hairline stroking (solid colors, no mask):
+// scan_hairline_aa.rs, scan_hairline.rs (shared path walking) and
+// line_clipper.rs. All private helpers are prefixed with hl_.
+
+@derive(Copy)
+priv struct hl_Rect {
+    pub l: f32
+    pub t: f32
+    pub r: f32
+    pub b: f32
+}
+
+@derive(Copy)
+priv struct hl_IRect {
+    pub l: i32
+    pub t: i32
+    pub r: i32
+    pub b: i32
+}
+
+@derive(Copy)
+priv struct hl_Screen {
+    pub l: i32
+    pub t: i32
+    pub r: i32
+    pub b: i32
+}
+
+// ---------------------------------------------------------------------------
+// Scalar / wrapping helpers
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn hl_wrap_add(a: i32, b: i32) -> i32 { a + b }
+
+@overflow(wrap)
+priv fn hl_wrap_sub(a: i32, b: i32) -> i32 { a - b }
+
+@overflow(wrap)
+priv fn hl_wrap_add_u32(a: u32, b: u32) -> u32 { a + b }
+
+@overflow(wrap)
+priv fn hl_wrap_mul(a: i32, b: i32) -> i32 { a * b }
+
+priv fn hl_i32_saturate_from(x: f32) -> i32 {
+    let hi = 2147483520.0f32
+    let lo = -2147483520.0f32
+    let x1 = if x < hi { x } else { hi }
+    let x2 = if x1 > lo { x1 } else { lo }
+    std.f32.to_i32(x2)
+}
+
+priv fn hl_i32_saturate_floor(x: f32) -> i32 {
+    hl_i32_saturate_from(std.f32.floor(x))
+}
+
+priv fn hl_i32_saturate_ceil(x: f32) -> i32 {
+    hl_i32_saturate_from(std.f32.ceil(x))
+}
+
+priv fn hl_i32_saturate_sub(a: i32, b: i32) -> i32 {
+    let r = a.to_i64() - b.to_i64()
+    if r > 2147483647i64 {
+        2147483647i32
+    } else if r < -2147483648i64 {
+        -2147483648i32
+    } else {
+        r.to_i32()
+    }
+}
+
+priv fn hl_i32_saturate_add(a: i32, b: i32) -> i32 {
+    let r = a.to_i64() + b.to_i64()
+    if r > 2147483647i64 {
+        2147483647i32
+    } else if r < -2147483648i64 {
+        -2147483648i32
+    } else {
+        r.to_i32()
+    }
+}
+
+// Rust/MoonBit pmin/pmax (F32x2): NaN-tolerant "if b < a { b } else { a }".
+priv fn hl_pmin(a: f32, b: f32) -> f32 {
+    if b < a { b } else { a }
+}
+
+priv fn hl_pmax(a: f32, b: f32) -> f32 {
+    if a < b { b } else { a }
+}
+
+// ---------------------------------------------------------------------------
+// Fixed-point helpers (math.rs)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn hl_fdot6_from_i32(n: i32) -> i32 {
+    (n.to_u32() << 6u32).to_i32()
+}
+
+priv fn hl_fdot6_from_f32(n: f32) -> i32 {
+    std.f32.to_i32(n * 64.0f32)
+}
+
+priv fn hl_fdot6_floor(n: i32) -> i32 {
+    n >> 6i32
+}
+
+@overflow(wrap)
+priv fn hl_fdot6_ceil(n: i32) -> i32 {
+    (n + 63i32) >> 6i32
+}
+
+@overflow(wrap)
+priv fn hl_fdot6_round(n: i32) -> i32 {
+    (n + 32i32) >> 6i32
+}
+
+@overflow(wrap)
+priv fn hl_fdot6_to_fdot16(n: i32) -> i32 {
+    (n.to_u32() << 10u32).to_i32()
+}
+
+@overflow(wrap)
+priv fn hl_fdot8_from_fdot16(x: i32) -> i32 {
+    (x + 0x80i32) >> 8i32
+}
+
+priv fn hl_fdot16_from_f32(x: f32) -> i32 {
+    hl_i32_saturate_from(x * 65536.0f32)
+}
+
+priv fn hl_fdot16_floor_to_i32(x: i32) -> i32 {
+    x >> 16i32
+}
+
+@overflow(wrap)
+priv fn hl_fdot16_ceil_to_i32(x: i32) -> i32 {
+    (x + 65535i32) >> 16i32
+}
+
+@overflow(wrap)
+priv fn hl_fdot16_fast_div(a: i32, b: i32) -> i32 {
+    ((a.to_u32() << 16u32).to_i32()) / b
+}
+
+@overflow(wrap)
+priv fn hl_fdot6_small_scale(value: i32, dot6: i32) -> i32 {
+    ((value * dot6) >> 6i32) & 0xFFi32
+}
+
+// ---------------------------------------------------------------------------
+// Rect / IntRect / ScreenIntRect helpers
+// ---------------------------------------------------------------------------
+
+priv fn hl_rect_from_ltrb(l: f32, t: f32, r: f32, b: f32) -> Option<hl_Rect> {
+    if !st_rect_from_ltrb_ok(l, t, r, b) {
+        return .None
+    }
+    .Some(hl_Rect { l, t, r, b })
+}
+
+priv fn hl_rect_outset(rect: hl_Rect, dx: f32, dy: f32) -> Option<hl_Rect> {
+    hl_rect_from_ltrb(rect.l - dx, rect.t - dy, rect.r + dx, rect.b + dy)
+}
+
+priv fn hl_rect_intersect(a: hl_Rect, b: hl_Rect) -> Option<hl_Rect> {
+    let l = st_fmax(a.l, b.l)
+    let t = st_fmax(a.t, b.t)
+    let r = st_fmin(a.r, b.r)
+    let btm = st_fmin(a.b, b.b)
+    hl_rect_from_ltrb(l, t, r, btm)
+}
+
+priv fn hl_rect_contains(outer: hl_Rect, inner: hl_Rect) -> bool {
+    outer.l <= inner.l && outer.t <= inner.t && outer.r >= inner.r && outer.b >= inner.b
+}
+
+priv fn hl_rect_overlap(a: hl_Rect, b: hl_Rect) -> bool {
+    a.l < b.r && b.l < a.r && a.t < b.b && b.t < a.b
+}
+
+priv fn hl_rect_round_out(rect: hl_Rect) -> Option<hl_IRect> {
+    let l = hl_i32_saturate_floor(rect.l)
+    let t = hl_i32_saturate_floor(rect.t)
+    let r = hl_i32_saturate_ceil(rect.r)
+    let btm = hl_i32_saturate_ceil(rect.b)
+    let w = hl_i32_saturate_sub(r, l)
+    let h = hl_i32_saturate_sub(btm, t)
+    let wu = if w > 1i32 { w.to_u32() } else { 1u32 }
+    let hu = if h > 1i32 { h.to_u32() } else { 1u32 }
+    hl_irect_from_xywh(l, t, wu, hu)
+}
+
+@overflow(wrap)
+priv fn hl_irect_from_xywh(x: i32, y: i32, w: u32, h: u32) -> Option<hl_IRect> {
+    if w > 0x7FFFFFFFu32 || h > 0x7FFFFFFFu32 {
+        return .None
+    }
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+    let xr = x.to_i64() + wi.to_i64()
+    let yb = y.to_i64() + hi.to_i64()
+    if xr > 2147483647i64 || xr < -2147483648i64 {
+        return .None
+    }
+    if yb > 2147483647i64 || yb < -2147483648i64 {
+        return .None
+    }
+    if w == 0u32 || h == 0u32 {
+        return .None
+    }
+    .Some(hl_IRect { l: x, t: y, r: xr.to_i32(), b: yb.to_i32() })
+}
+
+priv fn hl_irect_from_ltrb(l: i32, t: i32, r: i32, btm: i32) -> Option<hl_IRect> {
+    let w = r.to_i64() - l.to_i64()
+    if w > 2147483647i64 || w < -2147483648i64 || w < 0i64 {
+        return .None
+    }
+    let h = btm.to_i64() - t.to_i64()
+    if h > 2147483647i64 || h < -2147483648i64 || h < 0i64 {
+        return .None
+    }
+    hl_irect_from_xywh(l, t, w.to_i32().to_u32(), h.to_i32().to_u32())
+}
+
+priv fn hl_irect_contains(a: hl_IRect, b: hl_IRect) -> bool {
+    a.l <= b.l && a.t <= b.t && a.r >= b.r && a.b >= b.b
+}
+
+priv fn hl_irect_intersect(a: hl_IRect, b: hl_IRect) -> Option<hl_IRect> {
+    let l = if a.l >= b.l { a.l } else { b.l }
+    let t = if a.t >= b.t { a.t } else { b.t }
+    let r = if a.r <= b.r { a.r } else { b.r }
+    let btm = if a.b <= b.b { a.b } else { b.b }
+    hl_irect_from_ltrb(l, t, r, btm)
+}
+
+@overflow(wrap)
+priv fn hl_irect_inset(r: hl_IRect, dx: i32, dy: i32) -> Option<hl_IRect> {
+    hl_irect_from_ltrb(r.l + dx, r.t + dy, r.r - dx, r.b - dy)
+}
+
+priv fn hl_irect_make_outset(r: hl_IRect, dx: i32, dy: i32) -> Option<hl_IRect> {
+    hl_irect_from_ltrb(
+        hl_i32_saturate_sub(r.l, dx),
+        hl_i32_saturate_sub(r.t, dy),
+        hl_i32_saturate_add(r.r, dx),
+        hl_i32_saturate_add(r.b, dy),
+    )
+}
+
+@overflow(wrap)
+priv fn hl_irect_to_rect(r: hl_IRect) -> hl_Rect {
+    let l = r.l.to_f32()
+    let t = r.t.to_f32()
+    let wf = (r.r - r.l).to_u32().to_f32()
+    let hf = (r.b - r.t).to_u32().to_f32()
+    hl_Rect { l, t, r: l + wf, b: t + hf }
+}
+
+priv fn hl_screen_from_xywh(x: u32, y: u32, w: u32, h: u32) -> Option<hl_Screen> {
+    let max = 0x7FFFFFFFu32
+    if x > max || y > max || w > max || h > max {
+        return .None
+    }
+    if w == 0u32 || h == 0u32 {
+        return .None
+    }
+    let xi = x.to_i32()
+    let yi = y.to_i32()
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+    .Some(hl_Screen {
+        l: xi
+        t: yi
+        r: hl_wrap_add(xi, wi)
+        b: hl_wrap_add(yi, hi)
+    })
+}
+
+priv fn hl_screen_from_irect(r: hl_IRect) -> Option<hl_Screen> {
+    if r.l < 0i32 || r.t < 0i32 {
+        return .None
+    }
+    let w = (r.r - r.l).to_u32()
+    let h = (r.b - r.t).to_u32()
+    hl_screen_from_xywh(r.l.to_u32(), r.t.to_u32(), w, h)
+}
+
+@overflow(wrap)
+priv fn hl_screen_to_irect(s: hl_Screen) -> hl_IRect {
+    hl_IRect { l: s.l, t: s.t, r: s.r, b: s.b }
+}
+
+@overflow(wrap)
+priv fn hl_screen_to_rect(s: hl_Screen) -> hl_Rect {
+    let l = s.l.to_u32().to_f32()
+    let t = s.t.to_u32().to_f32()
+    let wf = (s.r - s.l).to_u32().to_f32()
+    let hf = (s.b - s.t).to_u32().to_f32()
+    hl_Rect { l, t, r: l + wf, b: t + hf }
+}
+
+// ---------------------------------------------------------------------------
+// Lowp solid color blending (RasterPipelineBlitter, mask = None)
+// ---------------------------------------------------------------------------
+
+priv fn hl_u16(v: u32) -> u32 {
+    v & 0xFFFFu32
+}
+
+priv fn hl_div255(v: u32) -> u32 {
+    hl_u16(v + 255u32) >> 8u32
+}
+
+priv fn hl_inv16(v: u32) -> u32 {
+    hl_u16(255u32 - v)
+}
+
+priv fn hl_mul16(a: u32, b: u32) -> u32 {
+    hl_u16(a * b)
+}
+
+priv fn hl_lerp16(from: u32, to: u32, t: u32) -> u32 {
+    hl_div255(hl_u16(hl_mul16(from, hl_inv16(t)) + hl_mul16(to, t)))
+}
+
+@overflow(wrap)
+priv fn hl_blend_alpha(mut b: RBlit, x: i32, y: i32, alpha_u8: u32) {
+    if x < 0i32 || y < 0i32 || x >= b.cv.w.to_i32() || y >= b.cv.h.to_i32() {
+        return
+    }
+    let pi = y.to_u64() * b.cv.w.to_u64() + x.to_u64()
+    let color = b.color
+    let sr = rr_red(color) & 0xFFu32
+    let sg = rr_green(color) & 0xFFu32
+    let sb = rr_blue(color) & 0xFFu32
+    let sa = rr_alpha(color) & 0xFFu32
+    let cov = rs_from_float_cov(alpha_u8.to_f32() * (1.0f32 / 255.0f32))
+    let dst = b.cv.px[pi]
+    let dr = rr_red(dst)
+    let dg = rr_green(dst)
+    let db = rr_blue(dst)
+    let da = rr_alpha(dst)
+    let orr: u32 = 0u32
+    let og: u32 = 0u32
+    let ob: u32 = 0u32
+    let oa: u32 = 0u32
+    if sa == 255u32 {
+        // Opaque shader: RasterPipelineBlitter reduces SourceOver to Source,
+        // so coverage is applied with Lerp1Float/LerpU8.
+        orr = hl_lerp16(dr, sr, cov) & 0xFFu32
+        og = hl_lerp16(dg, sg, cov) & 0xFFu32
+        ob = hl_lerp16(db, sb, cov) & 0xFFu32
+        oa = hl_lerp16(da, 255u32, cov) & 0xFFu32
+    } else {
+        // SourceOver pre-scales the source (including alpha) by coverage
+        // (Scale1Float/ScaleU8), then composites with SourceOver.
+        let s_r = hl_div255(hl_mul16(sr, cov))
+        let s_g = hl_div255(hl_mul16(sg, cov))
+        let s_b = hl_div255(hl_mul16(sb, cov))
+        let s_a = hl_div255(hl_mul16(sa, cov))
+        let inv = 255u32 - s_a
+        orr = hl_u16(s_r + hl_div255(hl_mul16(dr, inv))) & 0xFFu32
+        og = hl_u16(s_g + hl_div255(hl_mul16(dg, inv))) & 0xFFu32
+        ob = hl_u16(s_b + hl_div255(hl_mul16(db, inv))) & 0xFFu32
+        oa = hl_u16(s_a + hl_div255(hl_mul16(da, inv))) & 0xFFu32
+    }
+    b.cv.px[pi] = rr_pack(orr, og, ob, oa)
+}
+
+// ---------------------------------------------------------------------------
+// Blitter operations (base RasterPipelineBlitter solid + RectClipBlitter)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn hl_u32_wrapping_lt(a: i32, b: i32, c: i32) -> bool {
+    (a - b).to_u32() < c.to_u32()
+}
+
+@overflow(wrap)
+priv fn hl_compute_anti_width(runs: Vec<i32>, offset_in: i32) -> i32 {
+    let i = offset_in
+    let width = 0i32
+    while runs[i.to_u64()] != 0i32 {
+        let count = runs[i.to_u64()]
+        width += count
+        i += count
+    }
+    width
+}
+
+@overflow(wrap)
+priv fn hl_alpha_runs_break_at(
+    mut alpha: Vec<i32>,
+    alpha_base: i32,
+    mut runs: Vec<i32>,
+    runs_base: i32,
+    x_in: i32,
+) {
+    let x = x_in
+    let alpha_i = alpha_base
+    let run_i = runs_base
+    while x > 0i32 {
+        let n = runs[run_i.to_u64()]
+        if x < n {
+            alpha[(alpha_i + x).to_u64()] = alpha[alpha_i.to_u64()]
+            runs[runs_base.to_u64()] = x & 0xFFFFi32
+            runs[(runs_base + x).to_u64()] = (n - x) & 0xFFFFi32
+            break
+        }
+        run_i += n
+        alpha_i += n
+        x -= n
+    }
+}
+
+@overflow(wrap)
+priv fn hl_base_blit_h(mut b: RBlit, x: i32, y: i32, width: i32) {
+    if width != 0i32 {
+        rs_blit_h(mut b, x, y, width)
+    }
+}
+
+@overflow(wrap)
+priv fn hl_base_blit_v(mut b: RBlit, x: i32, y: i32, height: i32, alpha: i32) {
+    if height <= 0i32 || alpha == 0i32 {
+        return
+    }
+    if alpha == 255i32 {
+        rs_blit_rect_px(mut b, x, y, x + 1i32, y + height)
+        return
+    }
+    let dy = 0i32
+    let a = alpha.to_u32()
+    while dy < height {
+        hl_blend_alpha(mut b, x, y + dy, a)
+        dy += 1i32
+    }
+}
+
+@overflow(wrap)
+priv fn hl_base_blit_anti_h(
+    mut b: RBlit,
+    x_in: i32,
+    y: i32,
+    aa: Vec<i32>,
+    aa_offset_in: i32,
+    runs: Vec<i32>,
+    runs_offset_in: i32,
+) {
+    let x = x_in
+    let aa_off = aa_offset_in
+    let run_off = runs_offset_in
+    let run = runs[run_off.to_u64()]
+    while run != 0i32 {
+        let width = run
+        let alpha = aa[aa_off.to_u64()]
+        if alpha == 255i32 {
+            hl_base_blit_h(mut b, x, y, width)
+        } else if alpha != 0i32 {
+            let i = 0i32
+            let a = alpha.to_u32()
+            while i < width {
+                hl_blend_alpha(mut b, x + i, y, a)
+                i += 1i32
+            }
+        }
+        x += width
+        run_off += run
+        aa_off += run
+        run = runs[run_off.to_u64()]
+    }
+}
+
+@overflow(wrap)
+priv fn hl_blit_anti_h(
+    mut b: RBlit,
+    clip: Option<hl_Screen>,
+    x_in: i32,
+    y: i32,
+    mut aa: Vec<i32>,
+    aa_offset_in: i32,
+    mut runs: Vec<i32>,
+    runs_offset_in: i32,
+) {
+    match clip {
+        .Some(c) => {
+            let ch = c.b - c.t
+            if !hl_u32_wrapping_lt(y, c.t, ch) || x_in.to_u32() >= c.r.to_u32() {
+                return
+            }
+            let x0 = x_in
+            let aw = hl_compute_anti_width(runs, runs_offset_in)
+            let x1 = hl_wrap_add(x_in, aw)
+            if x1.to_u32() <= c.l.to_u32() {
+                return
+            }
+            let aa_off = aa_offset_in
+            let runs_off = runs_offset_in
+            let xs = x0
+            let x1m = x1
+            let a_off = aa_off
+            let r_off = runs_off
+            if xs.to_u32() < c.l.to_u32() {
+                let dx = hl_wrap_sub(c.l, xs)
+                hl_alpha_runs_break_at(mut aa, a_off, mut runs, r_off, dx)
+                a_off = hl_wrap_add(a_off, dx)
+                r_off = hl_wrap_add(r_off, dx)
+                xs = c.l
+            }
+            if x1m.to_u32() > c.r.to_u32() {
+                x1m = c.r
+                let dx = hl_wrap_sub(x1m, xs)
+                hl_alpha_runs_break_at(mut aa, a_off, mut runs, r_off, dx)
+                runs[(r_off + dx).to_u64()] = 0i32
+            }
+            hl_base_blit_anti_h(mut b, xs, y, aa, a_off, runs, r_off)
+        }
+        .None => {
+            hl_base_blit_anti_h(mut b, x_in, y, aa, aa_offset_in, runs, runs_offset_in)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn hl_blit_v(
+    mut b: RBlit,
+    clip: Option<hl_Screen>,
+    x: i32,
+    y: i32,
+    height: i32,
+    alpha: i32,
+) {
+    match clip {
+        .Some(c) => {
+            let cw = c.r - c.l
+            if !hl_u32_wrapping_lt(x, c.l, cw) {
+                return
+            }
+            let y0 = y
+            let y1 = y + height
+            let ya = y0
+            let yb = y1
+            if ya.to_u32() < c.t.to_u32() {
+                ya = c.t
+            }
+            if yb.to_u32() > c.b.to_u32() {
+                yb = c.b
+            }
+            if ya.to_u32() < yb.to_u32() {
+                let h = yb - ya
+                if h != 0i32 {
+                    hl_base_blit_v(mut b, x, ya, h, alpha)
+                }
+            }
+        }
+        .None => {
+            hl_base_blit_v(mut b, x, y, height, alpha)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn hl_blit_anti_h2(
+    mut b: RBlit,
+    clip: Option<hl_Screen>,
+    x: i32,
+    y: i32,
+    alpha0: i32,
+    alpha1: i32,
+) {
+    let aa: Vec<i32> = [alpha0, alpha1]
+    let runs: Vec<i32> = [1i32, 1i32, 0i32]
+    hl_blit_anti_h(mut b, clip, x, y, mut aa, 0i32, mut runs, 0i32)
+}
+
+@overflow(wrap)
+priv fn hl_blit_anti_v2(
+    mut b: RBlit,
+    clip: Option<hl_Screen>,
+    x: i32,
+    y: i32,
+    alpha0: i32,
+    alpha1: i32,
+) {
+    let aa0: Vec<i32> = [alpha0]
+    let runs0: Vec<i32> = [1i32, 0i32]
+    hl_blit_anti_h(mut b, clip, x, y, mut aa0, 0i32, mut runs0, 0i32)
+    let aa1: Vec<i32> = [alpha1]
+    let runs1: Vec<i32> = [1i32, 0i32]
+    hl_blit_anti_h(mut b, clip, x, y + 1i32, mut aa1, 0i32, mut runs1, 0i32)
+}
+
+@overflow(wrap)
+priv fn hl_alpha_mul(value: i32, alpha256: i32) -> i32 {
+    ((value * alpha256) >> 8i32) & 0xFFi32
+}
+
+priv fn hl_zeros_i32(n: u64) -> Vec<i32> {
+    let v: Vec<i32> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        v.push(0i32)
+        i += 1u64
+    }
+    v
+}
+
+priv fn hl_zeros_rpoint(n: u64) -> Vec<RPoint> {
+    let v: Vec<RPoint> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        v.push(st_p_zero())
+        i += 1u64
+    }
+    v
+}
+
+@overflow(wrap)
+priv fn hl_call_hline_blitter(
+    mut b: RBlit,
+    clip: Option<hl_Screen>,
+    x_in: i32,
+    has_y: bool,
+    y: i32,
+    count_in: i32,
+    alpha: i32,
+) {
+    let hline_stack_buffer = 100i32
+    let x = x_in
+    let count = count_in
+    while true {
+        let aa = hl_zeros_i32(hline_stack_buffer.to_u64())
+        let runs = hl_zeros_i32(hline_stack_buffer.to_u64() + 1u64)
+        aa[0] = alpha
+        let n = if count > hline_stack_buffer { hline_stack_buffer } else { count }
+        runs[0] = n & 0xFFFFi32
+        runs[n.to_u64()] = 0i32
+        if has_y {
+            hl_blit_anti_h(mut b, clip, x, y, mut aa, 0i32, mut runs, 0i32)
+        }
+        x = hl_wrap_add(x, n)
+        if n >= count || count == 0i32 {
+            break
+        }
+        count -= n
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Anti-aliased hairline fill_rect (scan_hairline_aa fill_dot8)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn hl_do_scanline(mut b: RBlit, l: i32, top: i32, r: i32, alpha: i32) {
+    if top < 0i32 {
+        return
+    }
+    if (l >> 8i32) == ((r - 1i32) >> 8i32) {
+        if (l >> 8i32) >= 0i32 {
+            hl_blit_v(mut b, .None, l >> 8i32, top, 1i32, hl_alpha_mul(alpha, r - l))
+        }
+        return
+    }
+    let left = l >> 8i32
+    if (l & 0xFFi32) != 0i32 {
+        if (l >> 8i32) >= 0i32 {
+            hl_blit_v(
+                mut b,
+                .None,
+                l >> 8i32,
+                top,
+                1i32,
+                hl_alpha_mul(alpha, 256i32 - (l & 0xFFi32)),
+            )
+        }
+        left += 1i32
+    }
+    let right = r >> 8i32
+    let width = right - left
+    if width > 0i32 {
+        if left >= 0i32 {
+            hl_call_hline_blitter(mut b, .None, left, true, top, width, alpha)
+        }
+    }
+    if (r & 0xFFi32) != 0i32 {
+        if right >= 0i32 {
+            hl_blit_v(mut b, .None, right, top, 1i32, hl_alpha_mul(alpha, r & 0xFFi32))
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn hl_fill_dot8(mut b: RBlit, l: i32, t: i32, r: i32, btm: i32, fill_inner: bool) {
+    if l >= r || t >= btm {
+        return
+    }
+    let top = t >> 8i32
+    if top == ((btm - 1i32) >> 8i32) {
+        hl_do_scanline(mut b, l, top, r, (btm - t - 1i32) & 0xFFi32)
+        return
+    }
+    let top2 = top
+    if (t & 0xFFi32) != 0i32 {
+        hl_do_scanline(mut b, l, top2, r, (256i32 - (t & 0xFFi32)) & 0xFFi32)
+        top2 += 1i32
+    }
+    let bottom = btm >> 8i32
+    let height = bottom - top2
+    if height > 0i32 {
+        let left0 = l >> 8i32
+        if left0 == ((r - 1i32) >> 8i32) {
+            if left0 >= 0i32 && top2 >= 0i32 {
+                hl_blit_v(mut b, .None, left0, top2, height, (r - l - 1i32) & 0xFFi32)
+            }
+        } else {
+            let left = left0
+            if (l & 0xFFi32) != 0i32 {
+                if left0 >= 0i32 && top2 >= 0i32 {
+                    hl_blit_v(
+                        mut b,
+                        .None,
+                        left0,
+                        top2,
+                        height,
+                        (256i32 - (l & 0xFFi32)) & 0xFFi32,
+                    )
+                }
+                left = left0 + 1i32
+            }
+            let right = r >> 8i32
+            let width = right - left
+            if fill_inner {
+                if width > 0i32 {
+                    if left >= 0i32 && top2 >= 0i32 {
+                        rs_blit_rect_px(
+                            mut b,
+                            left,
+                            top2,
+                            hl_wrap_add(left, width),
+                            hl_wrap_add(top2, height),
+                        )
+                    }
+                }
+            }
+            if (r & 0xFFi32) != 0i32 {
+                if right >= 0i32 && top2 >= 0i32 {
+                    hl_blit_v(mut b, .None, right, top2, height, r & 0xFFi32)
+                }
+            }
+        }
+    }
+    if (btm & 0xFFi32) != 0i32 {
+        hl_do_scanline(mut b, l, bottom, r, btm & 0xFFi32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Line clipping (line_clipper.rs)
+// ---------------------------------------------------------------------------
+
+priv fn hl_is_nearly_zero_f32(x: f32) -> bool {
+    std.f32.abs(x) <= (1.0f32 / 4096.0f32)
+}
+
+priv fn hl_ave(a: f32, b: f32) -> f32 {
+    (a + b) * 0.5f32
+}
+
+priv fn hl_pin_unsorted_f64(value: f64, limit0_in: f64, limit1_in: f64) -> f64 {
+    let lo = if limit1_in < limit0_in { limit1_in } else { limit0_in }
+    let hi = if limit1_in < limit0_in { limit0_in } else { limit1_in }
+    if value < lo {
+        lo
+    } else if value > hi {
+        hi
+    } else {
+        value
+    }
+}
+
+priv fn hl_sect_with_horizontal(src0: RPoint, src1: RPoint, y: f32) -> f32 {
+    let dy = src1.y - src0.y
+    if hl_is_nearly_zero_f32(dy) {
+        hl_ave(src0.x, src1.x)
+    } else {
+        let x0 = src0.x.to_f64()
+        let y0 = src0.y.to_f64()
+        let x1 = src1.x.to_f64()
+        let y1 = src1.y.to_f64()
+        let yf = y.to_f64()
+        let result = x0 + ((yf - y0) * (x1 - x0)) / (y1 - y0)
+        hl_pin_unsorted_f64(result, x0, x1).to_f32()
+    }
+}
+
+priv fn hl_sect_with_vertical(src0: RPoint, src1: RPoint, x: f32) -> f32 {
+    let dx = src1.x - src0.x
+    if hl_is_nearly_zero_f32(dx) {
+        hl_ave(src0.y, src1.y)
+    } else {
+        let x0 = src0.x.to_f64()
+        let y0 = src0.y.to_f64()
+        let x1 = src1.x.to_f64()
+        let y1 = src1.y.to_f64()
+        let xf = x.to_f64()
+        let result = y0 + ((xf - x0) * (y1 - y0)) / (x1 - x0)
+        result.to_f32()
+    }
+}
+
+priv fn hl_nested_lt(a: f32, b: f32, dim: f32) -> bool {
+    a <= b && (a < b || dim > 0.0f32)
+}
+
+priv fn hl_line_contains_rect(outer: hl_Rect, inner: hl_Rect) -> bool {
+    outer.l <= inner.l && outer.t <= inner.t && outer.r >= inner.r && outer.b >= inner.b
+}
+
+priv fn hl_line_intersect(p0: RPoint, p1: RPoint, clip: hl_Rect) -> Option<(RPoint, RPoint)> {
+    let bl = st_fmin(p0.x, p1.x)
+    let bt = st_fmin(p0.y, p1.y)
+    let br = st_fmax(p0.x, p1.x)
+    let bb = st_fmax(p0.y, p1.y)
+    if st_rect_from_ltrb_ok(bl, bt, br, bb) {
+        let width = br - bl
+        let height = bb - bt
+        if hl_line_contains_rect(clip, hl_Rect { l: bl, t: bt, r: br, b: bb }) {
+            return .Some((p0, p1))
+        }
+        if hl_nested_lt(br, clip.l, width)
+            || hl_nested_lt(clip.r, bl, width)
+            || hl_nested_lt(bb, clip.t, height)
+            || hl_nested_lt(clip.b, bt, height)
+        {
+            return .None
+        }
+    }
+    let y_less = p0.y < p1.y
+    let iy0: i32 = if y_less { 0i32 } else { 1i32 }
+    let iy1: i32 = if y_less { 1i32 } else { 0i32 }
+    let t0 = p0
+    let t1 = p1
+    let ty0 = if iy0 == 0i32 { t0.y } else { t1.y }
+    if ty0 < clip.t {
+        let sx = hl_sect_with_horizontal(p0, p1, clip.t)
+        if iy0 == 0i32 {
+            t0 = st_pt(sx, clip.t)
+        } else {
+            t1 = st_pt(sx, clip.t)
+        }
+    }
+    let ty1 = if iy1 == 0i32 { t0.y } else { t1.y }
+    if ty1 > clip.b {
+        let sx = hl_sect_with_horizontal(p0, p1, clip.b)
+        if iy1 == 0i32 {
+            t0 = st_pt(sx, clip.b)
+        } else {
+            t1 = st_pt(sx, clip.b)
+        }
+    }
+    let x_less = t0.x < t1.x
+    let ix0: i32 = if x_less { 0i32 } else { 1i32 }
+    let ix1: i32 = if x_less { 1i32 } else { 0i32 }
+    let tx1 = if ix1 == 0i32 { t0.x } else { t1.x }
+    let tx0 = if ix0 == 0i32 { t0.x } else { t1.x }
+    if tx1 <= clip.l || tx0 >= clip.r {
+        if t0.x != t1.x || t0.x < clip.l || t0.x > clip.r {
+            return .None
+        }
+    }
+    if tx0 < clip.l {
+        let sy = hl_sect_with_vertical(p0, p1, clip.l)
+        if ix0 == 0i32 {
+            t0 = st_pt(clip.l, sy)
+        } else {
+            t1 = st_pt(clip.l, sy)
+        }
+    }
+    let tx1b = if ix1 == 0i32 { t0.x } else { t1.x }
+    if tx1b > clip.r {
+        let sy = hl_sect_with_vertical(p0, p1, clip.r)
+        if ix1 == 0i32 {
+            t0 = st_pt(clip.r, sy)
+        } else {
+            t1 = st_pt(clip.r, sy)
+        }
+    }
+    .Some((t0, t1))
+}
+
+// ---------------------------------------------------------------------------
+// Path geometry helpers (tiny-skia-path)
+// ---------------------------------------------------------------------------
+
+priv fn hl_compute_nocheck_bounds(points: Vec<RPoint>) -> Option<hl_Rect> {
+    if points.is_empty() {
+        return .None
+    }
+    let min_x = points[0].x
+    let min_y = points[0].y
+    let max_x = min_x
+    let max_y = min_y
+    let i: u64 = 1u64
+    while i < points.len() {
+        let p = points[i]
+        min_x = hl_pmin(min_x, p.x)
+        min_y = hl_pmin(min_y, p.y)
+        max_x = hl_pmax(max_x, p.x)
+        max_y = hl_pmax(max_y, p.y)
+        i += 1u64
+    }
+    hl_rect_from_ltrb(min_x, min_y, max_x, max_y)
+}
+
+priv fn hl_compute_int_quad_dist(points: Vec<RPoint>) -> u32 {
+    let dx = std.f32.abs((points[0].x + points[2].x) * 0.5f32 - points[1].x)
+    let dy = std.f32.abs((points[0].y + points[2].y) * 0.5f32 - points[1].y)
+    let idx = hl_i32_saturate_from(std.f32.ceil(dx)).to_u32()
+    let idy = hl_i32_saturate_from(std.f32.ceil(dy)).to_u32()
+    if idx > idy {
+        hl_wrap_add_u32(idx, idy >> 1u32)
+    } else {
+        hl_wrap_add_u32(idy, idx >> 1u32)
+    }
+}
+
+priv fn hl_compute_quad_level(points: Vec<RPoint>) -> i32 {
+    let d = hl_compute_int_quad_dist(points)
+    let lz = std.u32.leading_zeros(d).to_i32()
+    let level = (33i32 - lz) >> 1i32
+    if level > 5i32 { 5i32 } else { level }
+}
+
+priv fn hl_lt_90(p0: RPoint, pivot: RPoint, p2: RPoint) -> bool {
+    st_p_dot(st_p_sub(p0, pivot), st_p_sub(p2, pivot)) >= 0.0f32
+}
+
+priv fn hl_quick_cubic_niceness_check(points: Vec<RPoint>) -> bool {
+    hl_lt_90(points[1], points[0], points[3])
+        && hl_lt_90(points[2], points[0], points[3])
+        && hl_lt_90(points[1], points[3], points[0])
+        && hl_lt_90(points[2], points[3], points[0])
+}
+
+priv fn hl_compute_cubic_segments(points: Vec<RPoint>) -> i32 {
+    let p0 = points[0]
+    let p1 = points[1]
+    let p2 = points[2]
+    let p3 = points[3]
+    let one_third = 1.0f32 / 3.0f32
+    let two_third = 2.0f32 / 3.0f32
+    let p13x = one_third * p3.x + two_third * p0.x
+    let p13y = one_third * p3.y + two_third * p0.y
+    let p23x = one_third * p0.x + two_third * p3.x
+    let p23y = one_third * p0.y + two_third * p3.y
+    let d1x = std.f32.abs(p1.x - p13x)
+    let d1y = std.f32.abs(p1.y - p13y)
+    let d2x = std.f32.abs(p2.x - p23x)
+    let d2y = std.f32.abs(p2.y - p23y)
+    let mx = hl_pmax(d1x, d2x)
+    let my = hl_pmax(d1y, d2y)
+    let diff = hl_pmax(mx, my)
+    let tol = 1.0f32 / 8.0f32
+    let i: i32 = 0i32
+    while i < 9i32 {
+        if diff < tol {
+            return 1i32 << i
+        }
+        tol = tol * 4.0f32
+        i += 1i32
+    }
+    1i32 << 9i32
+}
+
+priv fn hl_chop_cubic_at2_into(
+    src: Vec<RPoint>,
+    t: f32,
+    mut dst: Vec<RPoint>,
+    dst_offset: i32,
+) {
+    let p0 = src[0]
+    let p1 = src[1]
+    let p2 = src[2]
+    let p3 = src[3]
+    let ab = st_v2_interp(p0, p1, t)
+    let bc = st_v2_interp(p1, p2, t)
+    let cd = st_v2_interp(p2, p3, t)
+    let abc = st_v2_interp(ab, bc, t)
+    let bcd = st_v2_interp(bc, cd, t)
+    let abcd = st_v2_interp(abc, bcd, t)
+    let o = dst_offset.to_u64()
+    dst[o] = p0
+    dst[o + 1u64] = ab
+    dst[o + 2u64] = abc
+    dst[o + 3u64] = abcd
+    dst[o + 4u64] = bcd
+    dst[o + 5u64] = cd
+    dst[o + 6u64] = p3
+}
+
+priv fn hl_chop_cubic_at(
+    src: Vec<RPoint>,
+    t_values: Vec<f32>,
+    t_len: i32,
+    mut dst: Vec<RPoint>,
+    dst_base: i32,
+) {
+    if t_len == 0i32 {
+        let o = dst_base.to_u64()
+        dst[o] = src[0]
+        dst[o + 1u64] = src[1]
+        dst[o + 2u64] = src[2]
+        dst[o + 3u64] = src[3]
+    } else {
+        let t = t_values[0u64]
+        let cur: Vec<RPoint> = [src[0], src[1], src[2], src[3]]
+        let dst_offset = dst_base
+        let i: i32 = 0i32
+        while i < t_len {
+            hl_chop_cubic_at2_into(cur, t, mut dst, dst_offset)
+            if i == t_len - 1i32 {
+                break
+            }
+            dst_offset += 3i32
+            let o = dst_offset.to_u64()
+            cur[0] = dst[o]
+            cur[1] = dst[o + 1u64]
+            cur[2] = dst[o + 2u64]
+            cur[3] = dst[o + 3u64]
+            let num = t_values[(i + 1i32).to_u64()] - t_values[i.to_u64()]
+            let den = 1.0f32 - t_values[i.to_u64()]
+            let nopt = st_valid_unit_divide(num, den)
+            match nopt {
+                .Some(nv) => t = nv
+                .None => {
+                    let oo = dst_offset.to_u64()
+                    dst[oo + 4u64] = cur[3]
+                    dst[oo + 5u64] = cur[3]
+                    dst[oo + 6u64] = cur[3]
+                    break
+                }
+            }
+            i += 1i32
+        }
+    }
+}
+
+priv fn hl_chop_cubic_at_max_curvature(
+    src: Vec<RPoint>,
+    mut t_values: Vec<f32>,
+    mut dst: Vec<RPoint>,
+) -> i32 {
+    let roots: Vec<f32> = [0.0f32, 0.0f32, 0.0f32]
+    let n = st_find_cubic_max_curvature(src.clone(), mut roots)
+    let count = 0i32
+    let i: i32 = 0i32
+    while i < n {
+        let root = roots[i.to_u64()]
+        if 0.0f32 < root && root < 1.0f32 {
+            t_values[count.to_u64()] = st_norm_exclusive_new_bounded(root)
+            count += 1i32
+        }
+        i += 1i32
+    }
+    if count == 0i32 {
+        let j: i32 = 0i32
+        while j < 4i32 {
+            dst[j.to_u64()] = src[j.to_u64()]
+            j += 1i32
+        }
+    } else {
+        hl_chop_cubic_at(src.clone(), t_values, count, mut dst, 0i32)
+    }
+    count + 1i32
+}
+
+// ---------------------------------------------------------------------------
+// AntiHairBlitter (scan_hairline_aa.rs)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn hl_bad_int(x: i32) -> i32 {
+    x & (0i32 - x)
+}
+
+@overflow(wrap)
+priv fn hl_any_bad_ints(a: i32, b: i32, c: i32, d: i32) -> i32 {
+    (hl_bad_int(a) | hl_bad_int(b) | hl_bad_int(c) | hl_bad_int(d)) >> 31i32
+}
+
+@overflow(wrap)
+priv fn hl_contribution_64(ordinate: i32) -> i32 {
+    ((ordinate - 1i32) & 63i32) + 1i32
+}
+
+@overflow(wrap)
+priv fn hl_sub1_sat(x: i32) -> i32 {
+    if x.to_u32() > 1u32 { x - 1i32 } else { 0i32 }
+}
+
+@overflow(wrap)
+priv fn hl_hair_draw_cap(
+    kind: i32,
+    x: i32,
+    fy_in: i32,
+    slope: i32,
+    mod64: i32,
+    clip: Option<hl_Screen>,
+    mut blit: RBlit,
+) -> i32 {
+    if kind == 0i32 {
+        // HLine
+        let fy0 = fy_in + 32768i32
+        let fy = if fy0 > 0i32 { fy0 } else { 0i32 }
+        let y = fy >> 16i32
+        let a = (fy >> 8i32) & 0xFFi32
+        let ma = hl_fdot6_small_scale(a, mod64)
+        if ma != 0i32 {
+            hl_call_hline_blitter(mut blit, clip, x, true, y, 1i32, ma)
+        }
+        ma = hl_fdot6_small_scale(255i32 - a, mod64)
+        if ma != 0i32 {
+            let has_y = y > 0i32
+            let yy = if has_y { y - 1i32 } else { 0i32 }
+            hl_call_hline_blitter(mut blit, clip, x, has_y, yy, 1i32, ma)
+        }
+        fy - 32768i32
+    } else if kind == 1i32 {
+        // Horish
+        let fy0 = fy_in + 32768i32
+        let fy = if fy0 > 0i32 { fy0 } else { 0i32 }
+        let lower_y = fy >> 16i32
+        let a = (fy >> 8i32) & 0xFFi32
+        let a0 = hl_fdot6_small_scale(255i32 - a, mod64)
+        let a1 = hl_fdot6_small_scale(a, mod64)
+        hl_blit_anti_v2(mut blit, clip, x, hl_sub1_sat(lower_y), a0, a1)
+        fy + slope - 32768i32
+    } else if kind == 2i32 {
+        // VLine
+        let fx0 = fy_in + 32768i32
+        let fx = if fx0 > 0i32 { fx0 } else { 0i32 }
+        let xx = fx >> 16i32
+        let a = (fx >> 8i32) & 0xFFi32
+        let ma = hl_fdot6_small_scale(a, mod64)
+        if ma != 0i32 {
+            hl_blit_v(mut blit, clip, xx, x, 1i32, ma)
+        }
+        ma = hl_fdot6_small_scale(255i32 - a, mod64)
+        if ma != 0i32 {
+            hl_blit_v(mut blit, clip, hl_sub1_sat(xx), x, 1i32, ma)
+        }
+        fx - 32768i32
+    } else {
+        // Vertish
+        let fx0 = fy_in + 32768i32
+        let fx = if fx0 > 0i32 { fx0 } else { 0i32 }
+        let xx = fx >> 16i32
+        let a = (fx >> 8i32) & 0xFFi32
+        let a0 = hl_fdot6_small_scale(255i32 - a, mod64)
+        let a1 = hl_fdot6_small_scale(a, mod64)
+        hl_blit_anti_h2(mut blit, clip, hl_sub1_sat(xx), x, a0, a1)
+        fx + slope - 32768i32
+    }
+}
+
+@overflow(wrap)
+priv fn hl_hair_draw_line(
+    kind: i32,
+    x_in: i32,
+    stop_x: i32,
+    fy_in: i32,
+    slope: i32,
+    clip: Option<hl_Screen>,
+    mut blit: RBlit,
+) -> i32 {
+    if kind == 0i32 {
+        // HLine
+        let count = stop_x - x_in
+        if count == 0i32 {
+            return fy_in
+        }
+        let fy0 = fy_in + 32768i32
+        let fy = if fy0 > 0i32 { fy0 } else { 0i32 }
+        let y = fy >> 16i32
+        let a0 = (fy >> 8i32) & 0xFFi32
+        if a0 != 0i32 {
+            hl_call_hline_blitter(mut blit, clip, x_in, true, y, count, a0)
+        }
+        let a1 = 255i32 - a0
+        if a1 != 0i32 {
+            let has_y = y > 0i32
+            let yy = if has_y { y - 1i32 } else { 0i32 }
+            hl_call_hline_blitter(mut blit, clip, x_in, has_y, yy, count, a1)
+        }
+        fy - 32768i32
+    } else if kind == 1i32 {
+        // Horish
+        let x = x_in
+        let fy = fy_in + 32768i32
+        while true {
+            fy = if fy > 0i32 { fy } else { 0i32 }
+            let lower_y = fy >> 16i32
+            let a = (fy >> 8i32) & 0xFFi32
+            hl_blit_anti_v2(mut blit, clip, x, hl_sub1_sat(lower_y), 255i32 - a, a)
+            fy += slope
+            x += 1i32
+            if x >= stop_x {
+                break
+            }
+        }
+        fy - 32768i32
+    } else if kind == 2i32 {
+        // VLine
+        let y = x_in
+        let stop_y = stop_x
+        let height = stop_y - y
+        if height == 0i32 {
+            return fy_in
+        }
+        let fx0 = fy_in + 32768i32
+        let fx = if fx0 > 0i32 { fx0 } else { 0i32 }
+        let xx = fx >> 16i32
+        let a0 = (fx >> 8i32) & 0xFFi32
+        if a0 != 0i32 {
+            hl_blit_v(mut blit, clip, xx, y, height, a0)
+        }
+        let a1 = 255i32 - a0
+        if a1 != 0i32 {
+            hl_blit_v(mut blit, clip, hl_sub1_sat(xx), y, height, a1)
+        }
+        fx - 32768i32
+    } else {
+        // Vertish
+        let y = x_in
+        let stop_y = stop_x
+        let fx = fy_in + 32768i32
+        while true {
+            fx = if fx > 0i32 { fx } else { 0i32 }
+            let xx = fx >> 16i32
+            let a = (fx >> 8i32) & 0xFFi32
+            hl_blit_anti_h2(mut blit, clip, hl_sub1_sat(xx), y, 255i32 - a, a)
+            fx += slope
+            y += 1i32
+            if y >= stop_y {
+                break
+            }
+        }
+        fx - 32768i32
+    }
+}
+
+@overflow(wrap)
+priv fn hl_do_anti_hairline(
+    x0_in: i32,
+    y0_in: i32,
+    x1_in: i32,
+    y1_in: i32,
+    clip_in: Option<hl_Screen>,
+    mut blit: RBlit,
+) {
+    let x0 = x0_in
+    let y0 = y0_in
+    let x1 = x1_in
+    let y1 = y1_in
+    let clip = clip_in
+    if hl_any_bad_ints(x0, y0, x1, y1) != 0i32 {
+        return
+    }
+    let adx = hl_iabs(x1 - x0)
+    let ady = hl_iabs(y1 - y0)
+    let max_delta = hl_fdot6_from_i32(511i32)
+    if adx > max_delta || ady > max_delta {
+        let hx = (x0 >> 1i32) + (x1 >> 1i32)
+        let hy = (y0 >> 1i32) + (y1 >> 1i32)
+        hl_do_anti_hairline(x0, y0, hx, hy, clip, mut blit)
+        hl_do_anti_hairline(hx, hy, x1, y1, clip, mut blit)
+        return
+    }
+    let scale_start = 0i32
+    let scale_stop = 0i32
+    let istart = 0i32
+    let istop = 0i32
+    let fstart = 0i32
+    let slope = 0i32
+    let kind = 0i32
+    let x0m = x0
+    let y0m = y0
+    let x1m = x1
+    let y1m = y1
+    let clipm = clip
+    if hl_iabs(x1 - x0) > hl_iabs(y1 - y0) {
+        // mostly horizontal
+        if x0m > x1m {
+            let tx = x0m
+            x0m = x1m
+            x1m = tx
+            let ty = y0m
+            y0m = y1m
+            y1m = ty
+        }
+        istart = hl_fdot6_floor(x0m)
+        istop = hl_fdot6_ceil(x1m)
+        fstart = hl_fdot6_to_fdot16(y0m)
+        if y0m == y1m {
+            slope = 0i32
+            kind = 0i32
+        } else {
+            slope = hl_fdot16_fast_div(y1m - y0m, x1m - x0m)
+            fstart += (slope * (32i32 - (x0m & 63i32)) + 32i32) >> 6i32
+            kind = 1i32
+        }
+        if istop - istart == 1i32 {
+            scale_start = x1m - x0m
+            scale_stop = 0i32
+        } else {
+            scale_start = 64i32 - (x0m & 63i32)
+            scale_stop = x1m & 63i32
+        }
+        match clipm {
+            .Some(c) => {
+                let clip_ir = hl_screen_to_irect(c)
+                if istart >= clip_ir.r || istop <= clip_ir.l {
+                    return
+                }
+                if istart < clip_ir.l {
+                    fstart += slope * (clip_ir.l - istart)
+                    istart = clip_ir.l
+                    scale_start = 64i32
+                    if istop - istart == 1i32 {
+                        scale_start = hl_contribution_64(x1m)
+                        scale_stop = 0i32
+                    }
+                }
+                if istop > clip_ir.r {
+                    istop = clip_ir.r
+                    scale_stop = 0i32
+                }
+                if istart == istop {
+                    return
+                }
+                let span = istop - istart - 1i32
+                let top0: i32 = 0i32
+                let bot0: i32 = 0i32
+                if slope >= 0i32 {
+                    top0 = hl_fdot16_floor_to_i32(fstart - 32768i32)
+                    bot0 = hl_fdot16_ceil_to_i32(fstart + span * slope + 32768i32)
+                } else {
+                    bot0 = hl_fdot16_ceil_to_i32(fstart + 32768i32)
+                    top0 = hl_fdot16_floor_to_i32(fstart + span * slope - 32768i32)
+                }
+                let top = top0 - 1i32
+                let bottom = bot0 + 1i32
+                if top >= clip_ir.b || bottom <= clip_ir.t {
+                    return
+                }
+                if clip_ir.t <= top && clip_ir.b >= bottom {
+                    clipm = .None
+                }
+            }
+            .None => {}
+        }
+    } else {
+        // mostly vertical
+        if y0m > y1m {
+            let tx = x0m
+            x0m = x1m
+            x1m = tx
+            let ty = y0m
+            y0m = y1m
+            y1m = ty
+        }
+        istart = hl_fdot6_floor(y0m)
+        istop = hl_fdot6_ceil(y1m)
+        fstart = hl_fdot6_to_fdot16(x0m)
+        if x0m == x1m {
+            if y0m == y1m {
+                return
+            }
+            slope = 0i32
+            kind = 2i32
+        } else {
+            slope = hl_fdot16_fast_div(x1m - x0m, y1m - y0m)
+            fstart += (slope * (32i32 - (y0m & 63i32)) + 32i32) >> 6i32
+            kind = 3i32
+        }
+        if istop - istart == 1i32 {
+            scale_start = y1m - y0m
+            scale_stop = 0i32
+        } else {
+            scale_start = 64i32 - (y0m & 63i32)
+            scale_stop = y1m & 63i32
+        }
+        match clipm {
+            .Some(c) => {
+                let clip_ir = hl_screen_to_irect(c)
+                if istart >= clip_ir.b || istop <= clip_ir.t {
+                    return
+                }
+                if istart < clip_ir.t {
+                    fstart += slope * (clip_ir.t - istart)
+                    istart = clip_ir.t
+                    scale_start = 64i32
+                    if istop - istart == 1i32 {
+                        scale_start = hl_contribution_64(y1m)
+                        scale_stop = 0i32
+                    }
+                }
+                if istop > clip_ir.b {
+                    istop = clip_ir.b
+                    scale_stop = 0i32
+                }
+                if istart == istop {
+                    return
+                }
+                let span = istop - istart - 1i32
+                let left0: i32 = 0i32
+                let right0: i32 = 0i32
+                if slope >= 0i32 {
+                    left0 = hl_fdot16_floor_to_i32(fstart - 32768i32)
+                    right0 = hl_fdot16_ceil_to_i32(fstart + span * slope + 32768i32)
+                } else {
+                    right0 = hl_fdot16_ceil_to_i32(fstart + 32768i32)
+                    left0 = hl_fdot16_floor_to_i32(fstart + span * slope - 32768i32)
+                }
+                let left = left0 - 1i32
+                let right = right0 + 1i32
+                if left >= clip_ir.r || right <= clip_ir.l {
+                    return
+                }
+                if clip_ir.l <= left && clip_ir.r >= right {
+                    clipm = .None
+                }
+            }
+            .None => {}
+        }
+    }
+    let fstart2 = fstart
+    let istart2 = istart
+    let istop2 = istop
+    let final_clip = clipm
+    let f = hl_hair_draw_cap(kind, istart2, fstart2, slope, scale_start, final_clip, mut blit)
+    let is = istart2 + 1i32
+    let extra = if scale_stop > 0i32 { 1i32 } else { 0i32 }
+    let full_spans = istop2 - is - extra
+    if full_spans > 0i32 {
+        f = hl_hair_draw_line(kind, is, is + full_spans, f, slope, final_clip, mut blit)
+    }
+    if scale_stop > 0i32 {
+        let _ = hl_hair_draw_cap(kind, istop2 - 1i32, f, slope, scale_stop, final_clip, mut blit)
+    }
+}
+
+@overflow(wrap)
+priv fn hl_iabs(x: i32) -> i32 {
+    if x < 0i32 { 0i32 - x } else { x }
+}
+
+// ---------------------------------------------------------------------------
+// anti_hair_line_rgn (scan_hairline_aa.rs)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn hl_anti_hair_line_rgn(
+    points: Vec<RPoint>,
+    clip_opt: Option<hl_Screen>,
+    mut blit: RBlit,
+) {
+    let fixed_rect = hl_Rect { l: -32767.0f32, t: -32767.0f32, r: 32767.0f32, b: 32767.0f32 }
+    let clip_bounds: Option<hl_Rect> = match clip_opt {
+        .Some(clip) => hl_rect_outset(hl_screen_to_rect(clip), 1.0f32, 1.0f32),
+        .None => .None,
+    }
+    let seg_count = if points.len() > 0u64 { points.len() - 1u64 } else { 0u64 }
+    let i: u64 = 0u64
+    while i < seg_count {
+        let p0 = points[i]
+        let p1 = points[i + 1u64]
+        i += 1u64
+        match hl_line_intersect(p0, p1, fixed_rect) {
+            .None => {}
+            .Some(pts) => {
+                let clipped_opt: Option<(RPoint, RPoint)> = match clip_bounds {
+                    .Some(cb) => hl_line_intersect(pts.0, pts.1, cb),
+                    .None => .Some(pts),
+                }
+                match clipped_opt {
+                    .None => {}
+                    .Some(pts2) => {
+                        let x0 = hl_fdot6_from_f32(pts2.0.x)
+                        let y0 = hl_fdot6_from_f32(pts2.0.y)
+                        let x1 = hl_fdot6_from_f32(pts2.1.x)
+                        let y1 = hl_fdot6_from_f32(pts2.1.y)
+                        let skipped = false
+                        match clip_opt {
+                            .Some(clip) => {
+                                let left = if x0 < x1 { x0 } else { x1 }
+                                let top = if y0 < y1 { y0 } else { y1 }
+                                let right = if x0 > x1 { x0 } else { x1 }
+                                let bottom = if y0 > y1 { y0 } else { y1 }
+                                let ir_opt = hl_irect_from_ltrb(
+                                    hl_fdot6_floor(left) - 1i32,
+                                    hl_fdot6_floor(top) - 1i32,
+                                    hl_fdot6_ceil(right) + 1i32,
+                                    hl_fdot6_ceil(bottom) + 1i32,
+                                )
+                                match ir_opt {
+                                    .None => return,
+                                    .Some(ir) => {
+                                        let clip_ir = hl_screen_to_irect(clip)
+                                        let inter = hl_irect_intersect(clip_ir, ir)
+                                        match inter {
+                                            .None => {
+                                                skipped = true
+                                            }
+                                            .Some(iv) => {
+                                                if !hl_irect_contains(clip_ir, ir) {
+                                                    skipped = true
+                                                    match hl_screen_from_irect(iv) {
+                                                        .Some(sc) => {
+                                                            hl_do_anti_hairline(
+                                                                x0,
+                                                                y0,
+                                                                x1,
+                                                                y1,
+                                                                .Some(sc),
+                                                                mut blit,
+                                                            )
+                                                        }
+                                                        .None => {}
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                        if !skipped {
+                            hl_do_anti_hairline(x0, y0, x1, y1, .None, mut blit)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Path walking and curve subdivision (scan_hairline.rs shared)
+// ---------------------------------------------------------------------------
+
+priv fn hl_extend_pts(
+    cap: i8,
+    prev_verb: u8,
+    next_verb: Option<u8>,
+    mut points: Vec<RPoint>,
+) {
+    let cap_outset: f32 = if cap == 2i8 { 0.5f32 } else { st_float_pi() / 8.0f32 }
+    let n = points.len().to_i32()
+    if prev_verb == 0u8 {
+        let first = points[0]
+        let offset = 0i32
+        let controls = n - 1i32
+        let tangent = st_p_zero()
+        while true {
+            offset += 1i32
+            tangent = st_p_sub(first, points[offset.to_u64()])
+            if !st_p_is_zero(tangent) {
+                break
+            }
+            controls -= 1i32
+            if controls == 0i32 {
+                break
+            }
+        }
+        if st_p_is_zero(tangent) {
+            tangent = st_pt(1.0f32, 0.0f32)
+            controls = n - 1i32
+        } else {
+            tangent = st_p_normalize(tangent).0
+        }
+        offset = 0i32
+        while true {
+            let p = points[offset.to_u64()]
+            points[offset.to_u64()] = st_pt(
+                p.x + tangent.x * cap_outset,
+                p.y + tangent.y * cap_outset,
+            )
+            offset += 1i32
+            controls += 1i32
+            if controls >= n {
+                break
+            }
+        }
+    }
+    let at_end = match next_verb {
+        .Some(v) => v == 0u8 || v == 4u8,
+        .None => true,
+    }
+    if at_end {
+        let last = points[(n - 1i32).to_u64()]
+        let offset = n - 1i32
+        let controls = n - 1i32
+        let tangent = st_p_zero()
+        while true {
+            offset -= 1i32
+            tangent = st_p_sub(last, points[offset.to_u64()])
+            if !st_p_is_zero(tangent) {
+                break
+            }
+            controls -= 1i32
+            if controls == 0i32 {
+                break
+            }
+        }
+        if st_p_is_zero(tangent) {
+            tangent = st_pt(-1.0f32, 0.0f32)
+            controls = n - 1i32
+        } else {
+            tangent = st_p_normalize(tangent).0
+        }
+        offset = n - 1i32
+        while true {
+            let p = points[offset.to_u64()]
+            points[offset.to_u64()] = st_pt(
+                p.x + tangent.x * cap_outset,
+                p.y + tangent.y * cap_outset,
+            )
+            offset -= 1i32
+            controls += 1i32
+            if controls >= n {
+                break
+            }
+        }
+    }
+}
+
+priv fn hl_hair_quad2(
+    points: Vec<RPoint>,
+    clip: Option<hl_Screen>,
+    level: i32,
+    mut blit: RBlit,
+) {
+    let coeff = st_quad_coeff_from_points(points.clone())
+    let lines = 1i32 << level
+    let tmp = hl_zeros_rpoint((lines + 1i32).to_u64())
+    tmp[0] = points[0]
+    let tx = 0.0f32
+    let ty = 0.0f32
+    let dt = 1.0f32 / lines.to_f32()
+    let i: i32 = 1i32
+    while i < lines {
+        tx = tx + dt
+        ty = ty + dt
+        let vx = (coeff.a.x * tx + coeff.b.x) * tx + coeff.c.x
+        let vy = (coeff.a.y * ty + coeff.b.y) * ty + coeff.c.y
+        tmp[i.to_u64()] = st_pt(vx, vy)
+        i += 1i32
+    }
+    tmp[lines.to_u64()] = points[2]
+    hl_anti_hair_line_rgn(tmp, clip, mut blit)
+}
+
+priv fn hl_hair_quad(
+    points: Vec<RPoint>,
+    clip_in: Option<hl_Screen>,
+    inset_clip: Option<hl_IRect>,
+    outset_clip: Option<hl_IRect>,
+    level: i32,
+    mut blit: RBlit,
+) {
+    let clip = clip_in
+    match inset_clip {
+        .Some(ins) => {
+            let inset_rect = hl_irect_to_rect(ins)
+            match outset_clip {
+                .Some(outs) => {
+                    let outset_rect = hl_irect_to_rect(outs)
+                    match hl_compute_nocheck_bounds(points.clone()) {
+                        .Some(bounds) => {
+                            if !hl_rect_overlap(outset_rect, bounds) {
+                                return
+                            } else if hl_rect_contains(inset_rect, bounds) {
+                                clip = .None
+                            }
+                        }
+                        .None => return,
+                    }
+                }
+                .None => return,
+            }
+        }
+        .None => {}
+    }
+    hl_hair_quad2(points, clip, level, mut blit)
+}
+
+priv fn hl_hair_cubic2(
+    points: Vec<RPoint>,
+    clip: Option<hl_Screen>,
+    mut blit: RBlit,
+) {
+    let lines = hl_compute_cubic_segments(points.clone())
+    if lines == 1i32 {
+        let seg: Vec<RPoint> = [points[0], points[3]]
+        hl_anti_hair_line_rgn(seg, clip, mut blit)
+        return
+    }
+    let coeff = st_cubic_coeff_from_points(points.clone())
+    let tmp = hl_zeros_rpoint(513u64)
+    let dt = 1.0f32 / lines.to_f32()
+    let tx = 0.0f32
+    let ty = 0.0f32
+    tmp[0] = points[0]
+    let i: i32 = 1i32
+    while i < lines {
+        tx = tx + dt
+        ty = ty + dt
+        let fx = ((coeff.a.x * tx + coeff.b.x) * tx + coeff.c.x) * tx + coeff.d.x
+        let fy = ((coeff.a.y * ty + coeff.b.y) * ty + coeff.c.y) * ty + coeff.d.y
+        tmp[i.to_u64()] = st_pt(fx, fy)
+        i += 1i32
+    }
+    let all_finite = true
+    let k: u64 = 0u64
+    while k < tmp.len() {
+        let p = tmp[k]
+        if !st_is_finite(p.x * p.y) {
+            all_finite = false
+            break
+        }
+        k += 1u64
+    }
+    if all_finite {
+        tmp[lines.to_u64()] = points[3]
+        let out: Vec<RPoint> = Vec.with_capacity((lines + 1i32).to_u64())
+        let j: i32 = 0i32
+        while j <= lines {
+            out.push(tmp[j.to_u64()])
+            j += 1i32
+        }
+        hl_anti_hair_line_rgn(out, clip, mut blit)
+    }
+}
+
+priv fn hl_hair_cubic(
+    points: Vec<RPoint>,
+    clip_in: Option<hl_Screen>,
+    inset_clip: Option<hl_IRect>,
+    outset_clip: Option<hl_IRect>,
+    mut blit: RBlit,
+) {
+    let clip = clip_in
+    match inset_clip {
+        .Some(ins) => {
+            let inset_rect = hl_irect_to_rect(ins)
+            match outset_clip {
+                .Some(outs) => {
+                    let outset_rect = hl_irect_to_rect(outs)
+                    match hl_compute_nocheck_bounds(points.clone()) {
+                        .Some(bounds) => {
+                            if !hl_rect_overlap(outset_rect, bounds) {
+                                return
+                            } else if hl_rect_contains(inset_rect, bounds) {
+                                clip = .None
+                            }
+                        }
+                        .None => return,
+                    }
+                }
+                .None => return,
+            }
+        }
+        .None => {}
+    }
+    if hl_quick_cubic_niceness_check(points.clone()) {
+        hl_hair_cubic2(points, clip, mut blit)
+    } else {
+        let tmp = hl_zeros_rpoint(13u64)
+        let t_values = st_new_t_values()
+        let count = hl_chop_cubic_at_max_curvature(points, mut t_values, mut tmp)
+        let i: i32 = 0i32
+        while i < count {
+            let off = (i * 3i32).to_u64()
+            let new_points: Vec<RPoint> = [
+                tmp[off],
+                tmp[off + 1u64],
+                tmp[off + 2u64],
+                tmp[off + 3u64],
+            ]
+            hl_hair_cubic2(new_points, clip, mut blit)
+            i += 1i32
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// hairline_stroke_path_impl
+// ---------------------------------------------------------------------------
+
+priv fn hl_hairline_stroke_path_impl(
+    path: RPath,
+    cap: i8,
+    clip: hl_Screen,
+    mut blit: RBlit,
+) {
+    let inset_clip: Option<hl_IRect> = .None
+    let outset_clip: Option<hl_IRect> = .None
+    let cap_out: f32 = if cap == 0i8 { 1.0f32 } else { 2.0f32 }
+    let bounds = hl_Rect { l: path.min_x, t: path.min_y, r: path.max_x, b: path.max_y }
+    let outset_opt = hl_rect_outset(bounds, cap_out, cap_out)
+    let ibounds_opt: Option<hl_IRect> = match outset_opt {
+        .Some(r) => hl_rect_round_out(r),
+        .None => Option.None,
+    }
+    let ibounds = match ibounds_opt {
+        .Some(v) => v,
+        .None => return,
+    }
+    let clip_ir = hl_screen_to_irect(clip)
+    match hl_irect_intersect(clip_ir, ibounds) {
+        .None => return,
+        .Some(_) => {}
+    }
+    if !hl_irect_contains(clip_ir, ibounds) {
+        match hl_irect_make_outset(clip_ir, 1i32, 1i32) {
+            .Some(v) => outset_clip = .Some(v),
+            .None => return,
+        }
+        match hl_irect_inset(clip_ir, 1i32, 1i32) {
+            .Some(v) => inset_clip = .Some(v),
+            .None => return,
+        }
+    }
+    let verbs = path.verbs.clone()
+    let points = path.points.clone()
+    let vi: u64 = 0u64
+    let pi: u64 = 0u64
+    let prev_verb: u8 = 0u8
+    let first_pt = st_p_zero()
+    let last_pt = st_p_zero()
+    while vi < verbs.len() {
+        let verb = verbs[vi]
+        vi += 1u64
+        let next_verb: Option<u8> = if vi < verbs.len() { .Some(verbs[vi]) } else { .None }
+        let last_pt2 = st_p_zero()
+        if verb == 0u8 {
+            pi += 1u64
+            let p = points[pi - 1u64]
+            first_pt = p
+            last_pt = p
+            last_pt2 = p
+        } else if verb == 1u8 {
+            pi += 1u64
+            let p = points[pi - 1u64]
+            let pts: Vec<RPoint> = [last_pt, p]
+            if cap != 0i8 {
+                hl_extend_pts(cap, prev_verb, next_verb, mut pts)
+            }
+            hl_anti_hair_line_rgn(pts.clone(), .Some(clip), mut blit)
+            last_pt = p
+            last_pt2 = pts[0]
+        } else if verb == 2u8 {
+            pi += 2u64
+            let p0 = points[pi - 2u64]
+            let p1 = points[pi - 1u64]
+            let pts: Vec<RPoint> = [last_pt, p0, p1]
+            if cap != 0i8 {
+                hl_extend_pts(cap, prev_verb, next_verb, mut pts)
+            }
+            let level = hl_compute_quad_level(pts.clone())
+            hl_hair_quad(pts.clone(), .Some(clip), inset_clip, outset_clip, level, mut blit)
+            last_pt = p1
+            last_pt2 = pts[0]
+        } else if verb == 3u8 {
+            pi += 3u64
+            let p0 = points[pi - 3u64]
+            let p1 = points[pi - 2u64]
+            let p2 = points[pi - 1u64]
+            let pts: Vec<RPoint> = [last_pt, p0, p1, p2]
+            if cap != 0i8 {
+                hl_extend_pts(cap, prev_verb, next_verb, mut pts)
+            }
+            hl_hair_cubic(pts.clone(), .Some(clip), inset_clip, outset_clip, mut blit)
+            last_pt = p2
+            last_pt2 = pts[0]
+        } else {
+            let pts: Vec<RPoint> = [last_pt, first_pt]
+            if cap != 0i8 && prev_verb == 0u8 {
+                hl_extend_pts(cap, prev_verb, next_verb, mut pts)
+            }
+            hl_anti_hair_line_rgn(pts.clone(), .Some(clip), mut blit)
+            last_pt2 = pts[0]
+        }
+        if cap != 0i8 {
+            if prev_verb == 0u8 && (verb == 1u8 || verb == 2u8 || verb == 3u8) {
+                first_pt = last_pt2
+            }
+            prev_verb = verb
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public entry points
+// ---------------------------------------------------------------------------
+
+priv fn hl_render_stroke_path(mut cv: RCanvas, path: RPath, color: u32, cap: i8) {
+    let cw = cv.w
+    let ch = cv.h
+    if cw == 0u32 || ch == 0u32 || cw > 0x7FFFFFFFu32 || ch > 0x7FFFFFFFu32 {
+        return
+    }
+    let clip = hl_Screen { l: 0i32, t: 0i32, r: cw.to_i32(), b: ch.to_i32() }
+    let blit = RBlit { cv, color, mask: .None }
+    hl_hairline_stroke_path_impl(path, cap, clip, mut blit)
+    cv = blit.cv
+}
+
+pub fn hl_stroke_path(mut cv: RCanvas, path: RPath, color: u32, cap: i8) -> RCanvas {
+    hl_render_stroke_path(mut cv, path, color, cap)
+    cv.clone()
+}
+
+priv fn hl_render_fill_rect(
+    mut cv: RCanvas,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    color: u32,
+) {
+    let cw = cv.w
+    let ch = cv.h
+    if cw == 0u32 || ch == 0u32 || cw > 0x7FFFFFFFu32 || ch > 0x7FFFFFFFu32 {
+        return
+    }
+    let rect_opt = hl_rect_from_ltrb(x0, y0, x1, y1)
+    match rect_opt {
+        .None => return,
+        .Some(rect) => {
+            let clip = hl_Screen { l: 0i32, t: 0i32, r: cw.to_i32(), b: ch.to_i32() }
+            let clip_rect = hl_screen_to_rect(clip)
+            match hl_rect_intersect(rect, clip_rect) {
+                .None => return,
+                .Some(inter) => {
+                    let l = hl_fdot8_from_fdot16(hl_fdot16_from_f32(inter.l))
+                    let t = hl_fdot8_from_fdot16(hl_fdot16_from_f32(inter.t))
+                    let r = hl_fdot8_from_fdot16(hl_fdot16_from_f32(inter.r))
+                    let btm = hl_fdot8_from_fdot16(hl_fdot16_from_f32(inter.b))
+                    let blit = RBlit { cv, color, mask: .None }
+                    hl_fill_dot8(mut blit, l, t, r, btm, true)
+                    cv = blit.cv
+                }
+            }
+        }
+    }
+}
+
+pub fn hl_fill_rect(
+    mut cv: RCanvas,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    color: u32,
+) -> RCanvas {
+    hl_render_fill_rect(mut cv, x0, y0, x1, y1, color)
+    cv.clone()
+}
