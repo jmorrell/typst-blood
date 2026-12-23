@@ -1,13 +1,453 @@
 namespace cli
 
+@derive(Copy, Eq, Show)
+priv enum Format {
+    Html
+    Svg
+    Pdf
+    Png
+}
+
+priv fn emit_out(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(s)
+}
+
+priv fn emit_err(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_err_bytes(s)
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b = std.text.Builder.new()
+    for c in s.chars() {
+        let cp: u32 = c
+        if cp >= 0x41u32 && cp <= 0x5Au32 {
+            b.push_scalar(cp + 32u32)
+        } else {
+            b.push_scalar(cp)
+        }
+    }
+    b.finish()
+}
+
+priv fn parse_format(name: str) -> Option<Format> {
+    let lower = ascii_lower(name)
+    if lower == "html" {
+        .Some(.Html)
+    } else if lower == "svg" {
+        .Some(.Svg)
+    } else if lower == "pdf" {
+        .Some(.Pdf)
+    } else if lower == "png" {
+        .Some(.Png)
+    } else {
+        .None
+    }
+}
+
+priv fn format_ext(f: Format) -> str {
+    match f {
+        .Html => "html"
+        .Svg => "svg"
+        .Pdf => "pdf"
+        .Png => "png"
+    }
+}
+
+priv fn print_diags(source: syntax.Source, diags: Vec<library.SourceDiagnostic>) needs { std.sys.Stdio } {
+    if diags.is_empty() {
+        return
+    }
+    let b = std.text.Builder.new()
+    for d in diags {
+        let kind = match d.severity {
+            .Error => "error"
+            .Warning => "warning"
+        }
+        let loc: Option<(u64, u64)> = match d.span.get() {
+            .Detached => .None
+            .Number { num, sub_range, .. } => match source.range(num, sub_range) {
+                .Some(r) => source.lines.byte_to_line_column(r.start)
+                .None => .None
+            }
+            .Range { range, .. } => source.lines.byte_to_line_column(range.start)
+        }
+        match loc {
+            .Some((line, col)) => {
+                b.push_u64(line + 1u64)
+                b.push_byte(':')
+                b.push_u64(col + 1u64)
+                b.push_str(": ")
+            }
+            .None => {}
+        }
+        b.push_str(kind)
+        b.push_str(": ")
+        b.push_str(d.message)
+        b.push_byte('\n')
+        for hint in d.hints {
+            b.push_str("  hint: ")
+            b.push_str(hint.message)
+            b.push_byte('\n')
+        }
+    }
+    emit_err(b.finish())
+}
+
+priv fn read_input(path: str) -> Option<str> needs { std.sys.Stdio, std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        _ => {
+            emit_err("error: cannot read `$path`\n")
+            .None
+        }
+    }
+}
+
+priv fn run_parse(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let text = match read_input(path) {
+        .Some(t) => t,
+        .None => return 1
+    }
+    let source = syntax.Source.detached(text)
+    emit_out(std.text.concat(source.root.debug_fmt(), "\n"))
+    let (errors, warnings) = source.root.errors_and_warnings()
+    let has_errors = !errors.is_empty()
+    let diags: Vec<library.SourceDiagnostic> = []
+    for e in move errors {
+        diags.push(library.from_syntax_diag(move e))
+    }
+    for w in move warnings {
+        diags.push(library.from_syntax_diag(move w))
+    }
+    print_diags(source, diags)
+    if has_errors {
+        1
+    } else {
+        0
+    }
+}
+
+priv fn run_eval(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let text = match read_input(path) {
+        .Some(t) => t,
+        .None => return 1
+    }
+    let source = syntax.Source.new(syntax.FileId.main_default(), text.clone())
+    let world = eval.EvalWorld.from_main(source.clone())
+    let (module, warnings) = match eval.eval_source(mut world, source.clone()) {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            print_diags(source, e.diags)
+            return 1
+        }
+    }
+    print_diags(source, warnings)
+    let repr = library.Content.repr(module.content)
+    emit_out(std.text.concat(repr, "\n"))
+    0
+}
+
+priv fn load_font_dir(dir: str, mut blobs: Vec<Vec<u8>>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    for entry in entries {
+        if entry.kind is std.sys.FileKind.File {
+            let name = entry.name.clone()
+            if name.ends_with(".otf") || name.ends_with(".ttf") {
+                let font_path = std.path.join(dir, name)
+                let bytes = std.sys.Fs.read(font_path)?
+                blobs.push(move bytes)
+            }
+        }
+    }
+}
+
+priv fn write_result(input: str, output: str, fmt: Format, data: Vec<u8>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let n = data.len()
+    let ok: bool = try {
+        std.sys.Fs.write(output, data)?
+        true
+    } catch {
+        _ => false
+    }
+    if !ok {
+        emit_err("error: failed to write `$output`\n")
+        return 1
+    }
+    let ext = format_ext(fmt)
+    emit_out("typst-blood: compiled $input -> $output ($ext, $n bytes)\n")
+    0
+}
+
+priv fn run_compile(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let input: Option<str> = .None
+    let output: Option<str> = .None
+    let fmt_opt: Option<Format> = .None
+    let font_dirs: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--format" {
+            if i + 1u64 >= args.len() {
+                emit_err("error: --format requires a value\n")
+                return 2
+            }
+            i += 1u64
+            let val = args[i].clone()
+            match parse_format(val) {
+                .Some(f) => fmt_opt = .Some(f)
+                .None => {
+                    emit_err("error: unknown format `$val` (expected svg, pdf, png, or html)\n")
+                    return 2
+                }
+            }
+        } else if a.starts_with("--format=") {
+            let v: view str = a[9u64..a.len()]
+            let val = v.to_owned()
+            match parse_format(val) {
+                .Some(f) => fmt_opt = .Some(f)
+                .None => {
+                    emit_err("error: unknown format `$val` (expected svg, pdf, png, or html)\n")
+                    return 2
+                }
+            }
+        } else if a == "--font-path" {
+            if i + 1u64 >= args.len() {
+                emit_err("error: --font-path requires a directory\n")
+                return 2
+            }
+            i += 1u64
+            font_dirs.push(args[i].clone())
+        } else if a.starts_with("--font-path=") {
+            let v: view str = a[12u64..a.len()]
+            let dir = v.to_owned()
+            if dir.is_empty() {
+                emit_err("error: --font-path requires a directory\n")
+                return 2
+            }
+            font_dirs.push(move dir)
+        } else if a.starts_with("--") {
+            emit_err("error: unknown option `$a`\n")
+            return 2
+        } else if input is .None {
+            input = .Some(a)
+        } else if output is .None {
+            output = .Some(a)
+        } else {
+            emit_err("error: unexpected argument `$a`\n")
+            return 2
+        }
+        i += 1u64
+    }
+
+    let input_path = match input {
+        .Some(p) => p,
+        .None => {
+            emit_err("usage: typst-blood compile <input.typ> [output.{svg,pdf,png,html}] [--format svg|pdf|png|html] [--font-path DIR]\n")
+            return 2
+        }
+    }
+
+    let fmt: Format = match fmt_opt {
+        .Some(f) => f
+        .None => match output {
+            .Some(o) => match std.path.extension_view(o) {
+                .Some(v) => parse_format(v.to_owned()) ?? .Svg
+                .None => .Svg
+            }
+            .None => .Svg
+        }
+    }
+    let ext = format_ext(fmt)
+    let output_path = match output {
+        .Some(o) => o,
+        .None => try {
+            std.path.with_extension(input_path, ext)?
+        } catch {
+            _ => std.text.concat(input_path, std.text.concat(".", ext))
+        }
+    }
+
+    let text = match read_input(input_path) {
+        .Some(t) => t,
+        .None => return 1
+    }
+    let source = syntax.Source.new(syntax.FileId.main_default(), text.clone())
+    let world = eval.EvalWorld.from_main(source.clone())
+    let (module, warnings) = match eval.eval_source(mut world, source.clone()) {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            print_diags(source, e.diags)
+            return 1
+        }
+    }
+    print_diags(source, warnings)
+    let content = module.content
+
+    if fmt is .Html {
+        let doc = match html.convert_document(content) {
+            .Ok(d) => d,
+            .Err(e) => {
+                print_diags(source, e.diags)
+                return 1
+            }
+        }
+        let encoded = match html.encode_html(doc, true) {
+            .Ok(s) => s,
+            .Err(e) => {
+                print_diags(source, e.diags)
+                return 1
+            }
+        }
+        return write_result(input_path, output_path, fmt, std.bytes.of_str(encoded))
+    }
+
+    let font_blobs: Vec<Vec<u8>> = []
+    if font_dirs.is_empty() {
+        let default_dir = ".upstream/typst-assets/files/fonts"
+        let exists = try {
+            std.sys.Fs.exists(default_dir)?
+        } catch {
+            _ => false
+        }
+        if exists {
+            let loaded: bool = try {
+                load_font_dir(default_dir, mut font_blobs)?
+                true
+            } catch {
+                _ => false
+            }
+            if !loaded {
+                emit_err("error: cannot read font directory `$default_dir`\n")
+                return 1
+            }
+        }
+    } else {
+        for dir in font_dirs {
+            let loaded: bool = try {
+                load_font_dir(dir, mut font_blobs)?
+                true
+            } catch {
+                _ => false
+            }
+            if !loaded {
+                emit_err("error: cannot read font directory `$dir`\n")
+                return 1
+            }
+        }
+    }
+
+    // Use a raw `buf` rather than `Vec`: Blood's lowerer currently rejects
+    // `Vec.push` for `otf.Face` values that carry a borrowed byte view.
+    let faces_buf: buf<otf.Face> = std.buf.new<otf.Face>()
+    for i in 0..font_blobs.len() {
+        let count = otf.face_count(font_blobs[i].view_of())
+        let j: u32 = 0u32
+        while j < count {
+            if otf.Face.parse(font_blobs[i].view_of(), j) is .Some(face) {
+                std.buf.push(mut faces_buf, move face)
+            }
+            j += 1u32
+        }
+    }
+    let faces: [otf.Face] = std.buf.slice(faces_buf, 0u64, std.buf.len(faces_buf))
+
+    match fmt {
+        .Svg => {
+            let doc = match layout.layout_document(content, faces) {
+                .Ok(d) => d,
+                .Err(e) => {
+                    print_diags(source, e.diags)
+                    return 1
+                }
+            }
+            let out_svg = svg.export_svg_merged(doc, library.Abs.pt(10.0), faces)
+            write_result(input_path, output_path, fmt, std.bytes.of_str(out_svg))
+        }
+        .Pdf => {
+            let doc = match layout.layout_document(content, faces) {
+                .Ok(d) => d,
+                .Err(e) => {
+                    print_diags(source, e.diags)
+                    return 1
+                }
+            }
+            let bytes = pdf.export_pdf(doc, faces)
+            write_result(input_path, output_path, fmt, bytes)
+        }
+        .Png => {
+            let doc = match layout.layout_document(content, faces) {
+                .Ok(d) => d,
+                .Err(e) => {
+                    print_diags(source, e.diags)
+                    return 1
+                }
+            }
+            if doc.pages.is_empty() {
+                emit_err("error: cannot render an empty document\n")
+                return 1
+            }
+            let page = doc.pages[0].clone()
+            let pm = render.render_page(page, 144.0, faces)
+            let bytes = render.encode_png(pm)
+            write_result(input_path, output_path, fmt, bytes)
+        }
+        .Html => 1
+    }
+}
+
+priv fn run_main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.is_empty() {
+        emit_err("usage: typst-blood <compile|parse|eval|--version> ...\n")
+        return 2
+    }
+    let cmd = args[0].clone()
+    if cmd == "--version" || cmd == "-V" {
+        emit_out(std.text.concat(syntax.version(), "\n"))
+        return 0
+    }
+    if cmd == "parse" {
+        if args.len() < 2u64 {
+            emit_err("usage: typst-blood parse <input.typ>\n")
+            return 2
+        }
+        return run_parse(args[1].clone())
+    }
+    if cmd == "eval" {
+        if args.len() < 2u64 {
+            emit_err("usage: typst-blood eval <input.typ>\n")
+            return 2
+        }
+        return run_eval(args[1].clone())
+    }
+    if cmd == "compile" {
+        let rest: Vec<str> = []
+        for i in 1..args.len() {
+            rest.push(args[i].clone())
+        }
+        return run_compile(rest)
+    }
+    emit_err("error: unknown command `$cmd`\n")
+    2
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        let msg = "${syntax.version()}\n"
-        let _ = try std.sys.Stdio.write_out(msg)
-        0
+        run_main()
     }
 }
 
 test "cli smoke" {
     assert syntax.version().contains("e58a63af")
+}
+
+test "cli format parsing" {
+    assert parse_format("svg") is .Some(.Svg)
+    assert parse_format("HTML") is .Some(.Html)
+    assert parse_format("pdf") is .Some(.Pdf)
+    assert parse_format("png") is .Some(.Png)
+    assert parse_format("bmp") is .None
+    assert format_ext(.Svg) == "svg"
+    assert format_ext(.Html) == "html"
 }
