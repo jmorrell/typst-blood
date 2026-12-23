@@ -1,0 +1,2962 @@
+namespace html
+
+// ---------------------------------------------------------------------------
+// Math IR (port of typst-library/src/math/ir/{item,process,multiline,resolve}.rs)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum MathSize {
+    ScriptScript
+    Script
+    Text
+    Display
+}
+
+@derive(Copy, Eq, Show)
+pub enum MathLimits {
+    Never
+    Display
+    Always
+}
+
+pub struct MathStretch {
+    pub x_explicit: bool
+    pub y_explicit: bool
+    pub x_min: Option<library.Rel>
+    pub y_min: Option<library.Rel>
+}
+
+pub fn MathStretch.none() -> MathStretch {
+    MathStretch { x_explicit: false, y_explicit: false, x_min: .None, y_min: .None }
+}
+
+pub fn MathStretch.with_y_default() -> MathStretch {
+    // Large operator in display style: non-explicit vertical stretch.
+    MathStretch { x_explicit: false, y_explicit: false, x_min: .None, y_min: .None }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FixedAlign {
+    Start
+    Center
+    End
+}
+
+@derive(Copy, Eq, Show)
+pub enum MathAlternator {
+    None_
+    Right
+}
+
+pub struct MathProperties {
+    pub limits: MathLimits
+    pub class: Option<unicode.MathClass>
+    pub size: MathSize
+    pub cramped: bool
+    pub ignorant: bool
+    pub spaced: bool
+    pub lspace: Option<f64>
+    pub rspace: Option<f64>
+    pub align_form_infix: bool
+    pub span: syntax.Span
+}
+
+pub struct MathComponent {
+    pub kind: Box<MathKind>
+    pub props: MathProperties
+    pub styles: library.Styles
+}
+
+priv fn mk_comp(move kind: MathKind, props: MathProperties, styles: library.Styles) -> MathComponent {
+    MathComponent { kind: Box.new(move kind), props: props.clone(), styles: styles.clone() }
+}
+
+pub enum MathKind {
+    Group(Vec<MathItem>)
+    Multiline(Vec<Vec<MathItem>>)
+    Radical { radicand: MathItem, index: Option<MathItem> }
+    Fenced { open: Option<MathItem>, close: Option<MathItem>, body: MathItem }
+    Fraction { numerator: MathItem, denominator: MathItem, line: bool }
+    SkewedFraction { numerator: MathItem }
+    Table {
+        cells: Vec<Vec<Vec<MathItem>>>,
+        align: FixedAlign,
+        alternator: MathAlternator
+    }
+    Scripts {
+        base: MathItem,
+        top: Option<MathItem>,
+        bottom: Option<MathItem>,
+        top_left: Option<MathItem>,
+        bottom_left: Option<MathItem>,
+        top_right: Option<MathItem>,
+        bottom_right: Option<MathItem>
+    }
+    Accent { base: MathItem, accent: MathItem, below: bool, dotless: bool, exact: bool }
+    Line { base: MathItem, above: bool }
+    Cancel { base: MathItem }
+    Primes(i64)
+    Text(str)
+    Number(str)
+    Glyph { text: str, class: unicode.MathClass, stretch: MathStretch, mid_stretched: Option<bool> }
+    Box(library.Content)
+    Mathml { elem: library.Content, body: Option<MathItem> }
+    External(library.Content)
+}
+
+pub enum MathItem {
+    Comp(MathComponent)
+    Spacing(str, f64, bool) // css width, em key, weak
+    Space
+    Tag(syntax.Span)
+}
+
+priv enum RawMathItem {
+    Item(MathItem)
+    Linebreak
+    Align
+}
+
+pub enum GroupResult {
+    Flat(Vec<MathItem>)
+    Multiline(Vec<Vec<MathItem>>)
+}
+
+pub struct Resolver {
+    pub items: Vec<RawMathItem>
+    pub span: syntax.Span
+    pub warnings: Vec<library.SourceDiagnostic>
+}
+
+@derive(Copy)
+pub struct MStyle {
+    pub size: MathSize
+    pub cramped: bool
+}
+
+priv fn mstyle_new(size: MathSize, cramped: bool) -> MStyle {
+    MStyle { size, cramped }
+}
+
+priv fn size_rank(s: MathSize) -> u8 {
+    match s {
+        .ScriptScript => 0
+        .Script => 1
+        .Text => 2
+        .Display => 3
+    }
+}
+
+priv fn size_is_script(s: MathSize) -> bool {
+    size_rank(s) <= 1
+}
+
+priv fn size_gt_script(s: MathSize) -> bool {
+    size_rank(s) > 1
+}
+
+priv fn style_for_superscript(ms: MStyle) -> MStyle {
+    let size: MathSize = match ms.size {
+        .Display | .Text => .Script
+        .Script | .ScriptScript => .ScriptScript
+    }
+    MStyle { size, cramped: ms.cramped }
+}
+
+priv fn style_for_subscript(ms: MStyle) -> MStyle {
+    let sup = style_for_superscript(ms)
+    MStyle { size: sup.size, cramped: true }
+}
+
+priv fn style_for_numerator(ms: MStyle) -> MStyle {
+    let size: MathSize = match ms.size {
+        .Display => .Text
+        .Text => .Script
+        .Script | .ScriptScript => .ScriptScript
+    }
+    MStyle { size, cramped: ms.cramped }
+}
+
+priv fn style_for_denominator(ms: MStyle) -> MStyle {
+    let num = style_for_numerator(ms)
+    MStyle { size: num.size, cramped: true }
+}
+
+priv fn style_cramped(ms: MStyle) -> MStyle {
+    MStyle { size: ms.size, cramped: true }
+}
+
+// ---------------------------------------------------------------------------
+// Style helpers
+// ---------------------------------------------------------------------------
+
+priv fn mstyle_get(styles: library.Styles, elem: library.ElemId, field: str) -> Option<library.Value> {
+    let n = styles.items.len()
+    let i: u64 = 0
+    while i < n {
+        let idx = n - 1 - i
+        match styles.items[idx] {
+            .Property { elem: e, field: f, value, .. } => {
+                if e == elem && f == field {
+                    return .Some(value.clone())
+                }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn mstyle_get_str(styles: library.Styles, elem: library.ElemId, field: str) -> Option<str> {
+    match mstyle_get(styles, elem, field) {
+        .Some(.Str(s)) => .Some(s.clone())
+        .Some(.Symbol(sym)) => .Some(sym.get() ?? "")
+        _ => .None
+    }
+}
+
+priv fn mstyle_get_bool(styles: library.Styles, elem: library.ElemId, field: str) -> Option<bool> {
+    match mstyle_get(styles, elem, field) {
+        .Some(.Bool(b)) => .Some(b)
+        _ => .None
+    }
+}
+
+priv fn field_or_style(content: library.Content, styles: library.Styles, elem: library.ElemId, field: str) -> Option<library.Value> {
+    match content.field(field) {
+        .Some(v) => .Some(v)
+        .None => mstyle_get(styles, elem, field)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Item queries / modifications
+// ---------------------------------------------------------------------------
+
+priv fn props_class(props: MathProperties) -> unicode.MathClass {
+    match props.class {
+        .Some(c) => c
+        .None => .Normal
+    }
+}
+
+priv fn math_item_class(item: MathItem) -> unicode.MathClass {
+    match math_item_raw_class(item) {
+        .Some(c) => c
+        .None => .Normal
+    }
+}
+
+priv fn math_item_raw_class(item: MathItem) -> Option<unicode.MathClass> {
+    match item {
+        .Comp(comp) => comp.props.class
+        .Spacing(_, _, _) | .Space => .Some(.Space)
+        .Tag(_) => .Some(.Special)
+    }
+}
+
+priv fn math_item_rclass(item: MathItem) -> unicode.MathClass {
+    match item {
+        .Comp(comp) => {
+            if comp.props.class is .None {
+                match comp.kind.get() {
+                    .Fenced { close, .. } => {
+                        if close is .Some(_) {
+                            return .Closing
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            math_item_class(item)
+        }
+        _ => math_item_class(item)
+    }
+}
+
+priv fn math_item_lclass(item: MathItem) -> unicode.MathClass {
+    match item {
+        .Comp(comp) => {
+            if comp.props.class is .None {
+                match comp.kind.get() {
+                    .Fenced { open, .. } => {
+                        if open is .Some(_) {
+                            return .Opening
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            math_item_class(item)
+        }
+        _ => math_item_class(item)
+    }
+}
+
+priv fn math_item_size(item: MathItem) -> Option<MathSize> {
+    match item {
+        .Comp(comp) => .Some(comp.props.size)
+        _ => .None
+    }
+}
+
+priv fn math_item_is_spaced(item: MathItem) -> bool {
+    if math_item_class(item) == .Fence {
+        return true
+    }
+    match item {
+        .Comp(comp) => {
+            comp.props.spaced && (props_class(comp.props.clone()) == .Normal || props_class(comp.props.clone()) == .Alphabetic)
+        }
+        _ => false
+    }
+}
+
+priv fn math_item_is_ignorant(item: MathItem) -> bool {
+    match item {
+        .Comp(comp) => comp.props.ignorant
+        .Tag(_) => true
+        _ => false
+    }
+}
+
+priv fn math_item_limits(item: MathItem) -> MathLimits {
+    match item {
+        .Comp(comp) => comp.props.limits
+        _ => .Never
+    }
+}
+
+priv fn math_item_as_slice(item: MathItem) -> Vec<MathItem> {
+    match item {
+        .Comp(comp) => match comp.kind.get() {
+            .Group(items) => items,
+            _ => [item.clone()]
+        }
+        _ => [item.clone()]
+    }
+}
+
+priv fn math_item_set_limits(item: MathItem, limits: MathLimits) -> MathItem {
+    match item {
+        .Comp(comp) => {
+            let nc = comp.clone()
+            nc.props.limits = limits
+            .Comp(nc)
+        }
+        _ => item
+    }
+}
+
+priv fn math_item_set_class(item: MathItem, class: unicode.MathClass) -> MathItem {
+    match item {
+        .Comp(comp) => {
+            let nc = comp.clone()
+            nc.props.class = .Some(class)
+            .Comp(nc)
+        }
+        _ => item
+    }
+}
+
+priv fn math_item_set_explicit_class(item: MathItem, class: unicode.MathClass) -> MathItem {
+    let out = math_item_set_class(item, class)
+    match out {
+        .Comp(comp) => {
+            let nc = comp.clone()
+            match comp.kind.get() {
+                .Glyph { text, stretch, mid_stretched, .. } => {
+                    nc.kind = Box.new(.Glyph { text, class, stretch: stretch.clone(), mid_stretched })
+                }
+                _ => {}
+            }
+            .Comp(nc)
+        }
+        _ => out
+    }
+}
+
+priv fn math_item_set_lspace(item: MathItem, lspace: Option<f64>) -> MathItem {
+    match item {
+        .Comp(comp) => {
+            if comp.props.lspace is .None {
+                let nc = comp.clone()
+                nc.props.lspace = lspace
+                .Comp(nc)
+            } else {
+                item
+            }
+        }
+        _ => item
+    }
+}
+
+priv fn math_item_set_rspace(item: MathItem, rspace: Option<f64>) -> MathItem {
+    match item {
+        .Comp(comp) => {
+            if comp.props.rspace is .None {
+                let nc = comp.clone()
+                nc.props.rspace = rspace
+                .Comp(nc)
+            } else {
+                item
+            }
+        }
+        _ => item
+    }
+}
+
+priv fn math_item_set_align_form_infix(item: MathItem) -> MathItem {
+    match item {
+        .Comp(comp) => {
+            let nc = comp.clone()
+            nc.props.align_form_infix = true
+            .Comp(nc)
+        }
+        _ => item
+    }
+}
+
+priv fn math_item_set_mid_stretched(item: MathItem, value: Option<bool>) -> MathItem {
+    match item {
+        .Comp(comp) => {
+            let nc = comp.clone()
+            match comp.kind.get() {
+                .Glyph { text, class, stretch, .. } => {
+                    nc.kind = Box.new(.Glyph { text, class, stretch, mid_stretched: value })
+                }
+                _ => nc.kind = Box.new(comp.kind.get())
+            }
+            .Comp(nc)
+        }
+        _ => item
+    }
+}
+
+priv fn math_item_set_stretch(item: MathItem, stretch: MathStretch) -> MathItem {
+    match item {
+        .Comp(comp) => {
+            let nc = comp.clone()
+            match comp.kind.get() {
+                .Glyph { text, class, mid_stretched, .. } => {
+                    nc.kind = Box.new(.Glyph { text, class, stretch: stretch.clone(), mid_stretched })
+                }
+                _ => {}
+            }
+            .Comp(nc)
+        }
+        _ => item
+    }
+}
+
+priv fn math_item_update_stretch(item: MathItem, stretch: MathStretch) -> MathItem {
+    math_item_set_stretch(item, stretch)
+}
+
+priv fn math_item_set_y_stretch(item: MathItem, explicit: bool, min: Option<library.Rel>) -> MathItem {
+    match item {
+        .Comp(comp) => {
+            let nc = comp.clone()
+            match comp.kind.get() {
+                .Glyph { text, class, stretch, mid_stretched } => {
+                    let mut_s = stretch.clone()
+                    mut_s.y_explicit = explicit || mut_s.y_explicit
+                    if min is .Some(_) {
+                        mut_s.y_min = min.clone()
+                    }
+                    nc.kind = Box.new(.Glyph { text, class, stretch: mut_s, mid_stretched })
+                }
+                _ => {}
+            }
+            .Comp(nc)
+        }
+        _ => item
+    }
+}
+
+priv fn math_item_set_x_stretch(item: MathItem, explicit: bool, min: Option<library.Rel>) -> MathItem {
+    match item {
+        .Comp(comp) => {
+            let nc = comp.clone()
+            match comp.kind.get() {
+                .Glyph { text, class, stretch, mid_stretched } => {
+                    let mut_s = stretch.clone()
+                    mut_s.x_explicit = explicit || mut_s.x_explicit
+                    if min is .Some(_) {
+                        mut_s.x_min = min.clone()
+                    }
+                    nc.kind = Box.new(.Glyph { text, class, stretch: mut_s, mid_stretched })
+                }
+                _ => {}
+            }
+            .Comp(nc)
+        }
+        _ => item
+    }
+}
+
+priv fn rel_from_value(v: library.Value) -> Option<library.Rel> {
+    match v {
+        .Relative(r) => .Some(r.clone()),
+        .Ratio(r) => .Some(library.Rel.from_ratio(r.clone())),
+        .Length(l) => .Some(library.Rel.from_length(l.clone())),
+        _ => .None
+    }
+}
+
+priv fn rel_requested(r: library.Rel) -> Option<library.Rel> {
+    if r.is_one() { .None } else { .Some(r) }
+}
+
+priv fn rel_combine_req(a: Option<library.Rel>, b: Option<library.Rel>) -> Option<library.Rel> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => {
+            let rel = x.rel.mul_ratio(y.rel)
+            let abs = y.rel.of_length(x.abs).add(y.abs)
+            .Some(library.Rel.new(rel, abs))
+        }
+        (.Some(x), .None) => .Some(x),
+        (.None, .Some(y)) => .Some(y),
+        (.None, .None) => .None
+    }
+}
+
+priv fn math_item_update_stretch_both(item: MathItem, req: Option<library.Rel>) -> MathItem {
+    match item {
+        .Comp(comp) => {
+            let nc = comp.clone()
+            match comp.kind.get() {
+                .Glyph { text, class, stretch, mid_stretched } => {
+                    let mut_s = stretch.clone()
+                    mut_s.x_explicit = true
+                    mut_s.y_explicit = true
+                    mut_s.x_min = rel_combine_req(mut_s.x_min.clone(), req.clone())
+                    mut_s.y_min = rel_combine_req(mut_s.y_min.clone(), req)
+                    nc.kind = Box.new(.Glyph { text, class, stretch: mut_s, mid_stretched })
+                }
+                _ => {}
+            }
+            .Comp(nc)
+        }
+        _ => item
+    }
+}
+
+priv fn math_item_replace_y_stretch(item: MathItem, req: Option<library.Rel>) -> MathItem {
+    match item {
+        .Comp(comp) => {
+            let nc = comp.clone()
+            match comp.kind.get() {
+                .Glyph { text, class, stretch, mid_stretched } => {
+                    let mut_s = stretch.clone()
+                    mut_s.y_explicit = true
+                    mut_s.y_min = req
+                    nc.kind = Box.new(.Glyph { text, class, stretch: mut_s, mid_stretched })
+                }
+                _ => {}
+            }
+            .Comp(nc)
+        }
+        _ => item
+    }
+}
+
+priv fn math_item_wrap(move items: Vec<MathItem>, styles: library.Styles, ms: MStyle) -> MathItem {
+    if items.len() == 1 {
+        let first = items[0].clone()
+        return first
+    }
+    let props = math_props_new(styles.clone(), .None, syntax.Span.detached(), ms)
+    .Comp(mk_comp(.Group(items), props, styles))
+}
+
+priv fn content_plain_text(content: library.Content) -> str {
+    match content.elem {
+        .TextElem => match content.field("text") {
+            .Some(.Str(s)) => s.clone()
+            _ => "".clone()
+        }
+        .SymbolElem => match content.field("text") {
+            .Some(.Str(s)) => s.clone()
+            _ => "".clone()
+        }
+        .SequenceElem => {
+            let b = std.text.Builder.new()
+            match content.field("children") {
+                .Some(.Array(items)) => {
+                    for item in items {
+                        match item {
+                            .Content(c) => b.push_str(content_plain_text(c))
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+            b.finish()
+        }
+        .StyledElem => match content.field("child") {
+            .Some(.Content(c)) => content_plain_text(c)
+            _ => "".clone()
+        }
+        .SpaceElem => " ".clone()
+        _ => "".clone()
+    }
+}
+
+priv fn math_props_default(styles: library.Styles, span: syntax.Span) -> MathProperties {
+    MathProperties {
+        limits: .Never,
+        class: .None,
+        size: .Text,
+        cramped: false,
+        ignorant: false,
+        spaced: false,
+        lspace: .None,
+        rspace: .None,
+        align_form_infix: false,
+        span
+    }
+}
+
+priv fn math_props_new(styles: library.Styles, class: Option<unicode.MathClass>, span: syntax.Span, ms: MStyle) -> MathProperties {
+    let base = math_props_default(styles, span)
+    base.class = class
+    base.size = ms.size
+    base.cramped = ms.cramped
+    base
+}
+
+// ---------------------------------------------------------------------------
+// Process group (spacing, multiline, align)
+// ---------------------------------------------------------------------------
+
+priv struct Preprocessed {
+    items: Vec<RawMathItem>
+    had_linebreaks: bool
+    has_align: bool
+    linebreaks: u64
+}
+
+priv fn math_buffer_last_index(buffer: Vec<RawMathItem>) -> Option<u64> {
+    let n = buffer.len()
+    let i: u64 = 0
+    while i < n {
+        let idx = n - 1 - i
+        match buffer[idx] {
+            .Item(item) => {
+                if !math_item_is_ignorant(item) {
+                    return .Some(idx)
+                }
+            }
+            _ => return .Some(idx)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn math_spacing_between(l: MathItem, r: MathItem, space: Option<MathItem>) -> (MathItem, MathItem, Option<MathItem>) {
+    let mut_l = l.clone()
+    let mut_r = r.clone()
+    let lc = math_item_rclass(l.clone())
+    let rc = math_item_lclass(r.clone())
+    let l_script = match math_item_size(l.clone()) {
+        .Some(s) => size_is_script(s)
+        .None => false
+    }
+    let r_script = match math_item_size(r.clone()) {
+        .Some(s) => size_is_script(s)
+        .None => false
+    }
+    let thin = 1.0 / 6.0
+    let med = 2.0 / 9.0
+    let thick = 5.0 / 18.0
+    let mut_ret: Option<MathItem> = .None
+    if rc == .Punctuation {
+        // no spacing
+    } else if lc == .Punctuation {
+        if !l_script {
+            mut_l = math_item_set_rspace(mut_l, .Some(thin))
+        }
+    } else if lc == .Opening || rc == .Closing {
+        // no spacing
+    } else if lc == .Relation && rc == .Relation {
+        // no spacing
+    } else if lc == .Relation {
+        if !l_script {
+            mut_l = math_item_set_rspace(mut_l, .Some(thick))
+        }
+    } else if rc == .Relation {
+        if !r_script {
+            mut_r = math_item_set_lspace(mut_r, .Some(thick))
+        }
+    } else if lc == .Binary {
+        if !l_script {
+            mut_l = math_item_set_rspace(mut_l, .Some(med))
+        }
+    } else if rc == .Binary {
+        if !r_script {
+            mut_r = math_item_set_lspace(mut_r, .Some(med))
+        }
+    } else if lc == .Large && (rc == .Opening || rc == .Fence) {
+        // no spacing
+    } else if lc == .Large {
+        mut_l = math_item_set_rspace(mut_l, .Some(thin))
+    } else if rc == .Large {
+        mut_r = math_item_set_lspace(mut_r, .Some(thin))
+    } else if math_item_is_spaced(l.clone()) || math_item_is_spaced(r.clone()) {
+        mut_ret = space.clone()
+    }
+    (mut_l, mut_r, mut_ret)
+}
+
+priv fn math_preprocess(items: Vec<RawMathItem>, closing: bool, strip_linebreaks: bool) -> Preprocessed {
+    let resolved: Vec<RawMathItem> = []
+    let last: Option<u64> = .None
+    let space: Option<MathItem> = .None
+    let had_linebreaks = false
+    let has_align = false
+    let linebreaks: u64 = 0
+    let mut_n = items.len()
+    for raw_in in items {
+        // Handle non-item raws first.
+        let raw = raw_in.clone()
+        match raw.clone() {
+            .Item(.Tag(_)) => {
+                resolved.push(raw.clone())
+                continue
+            }
+            .Item(.Space) => {
+                if last is .Some(_) {
+                    space = .Some(.Space)
+                }
+                continue
+            }
+            .Item(.Spacing(css, key, weak)) => {
+                last = .None
+                space = .None
+                if weak {
+                    match math_buffer_last_index(resolved.clone()) {
+                        .Some(idx) => {
+                            match resolved[idx] {
+                                .Item(.Spacing(pcss, pkey, true)) => {
+                                    if pkey < key {
+                                        resolved[idx] = .Item(.Spacing(css, key, true))
+                                    }
+                                    continue
+                                }
+                                _ => {}
+                            }
+                        }
+                        .None => continue
+                    }
+                }
+                resolved.push(.Item(.Spacing(css, key, weak)))
+                continue
+            }
+            .Align => {
+                has_align = true
+                resolved.push(.Align)
+                continue
+            }
+            .Linebreak => {
+                had_linebreaks = true
+                if strip_linebreaks {
+                    continue
+                }
+                linebreaks += 1
+                resolved.push(.Linebreak)
+                space = .None
+                last = .None
+                continue
+            }
+            .Item(_) => {}
+        }
+        let item: MathItem = match raw {
+            .Item(it) => it,
+            _ => .Space
+        }
+        let mut_maybe: MathItem = item.clone()
+        // Convert Vary to Binary if preceded by a non-operator.
+        if math_item_class(item.clone()) == .Vary {
+            match last {
+                .Some(i) => {
+                    match resolved[i] {
+                        .Item(prev) => {
+                            let pc = math_item_class(prev)
+                            if pc == .Normal || pc == .Alphabetic || pc == .Closing || pc == .Fence {
+                                mut_maybe = math_item_set_class(item.clone(), .Binary)
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        let mut_item = mut_maybe
+        if !math_item_is_ignorant(mut_item.clone()) {
+            match last {
+                .Some(i) => {
+                    match resolved[i] {
+                        .Item(prev) => {
+                            let taken = space
+                            space = .None
+                            let (nl, nr, ins) = math_spacing_between(prev, mut_item, taken)
+                            resolved[i] = .Item(nl)
+                            mut_item = nr
+                            if ins is .Some(s) {
+                                let _ = try resolved.insert(i + 1, .Item(s))
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                .None => {}
+            }
+            last = .Some(resolved.len())
+        }
+        resolved.push(.Item(mut_item))
+    }
+
+    // Closing punctuation spacing and trailing weak spacing.
+    match math_buffer_last_index(resolved.clone()) {
+        .Some(idx) => {
+            if closing {
+                match resolved[idx] {
+                    .Item(item) => {
+                        if math_item_rclass(item.clone()) == .Punctuation {
+                            let ok = match math_item_size(item.clone()) {
+                                .None => true
+                                .Some(s) => size_gt_script(s)
+                            }
+                            if ok {
+                                let updated = math_item_set_rspace(item, .Some(1.0 / 6.0))
+                                resolved[idx] = .Item(updated)
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                match resolved[idx] {
+                    .Item(.Spacing(_, _, true)) => {
+                        let _ = try resolved.remove(idx)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .None => {}
+    }
+
+    // Strip final trailing linebreak.
+    if !closing {
+        match math_buffer_last_index(resolved.clone()) {
+            .Some(idx) => {
+                match resolved[idx] {
+                    .Linebreak => {
+                        let _ = try resolved.remove(idx)
+                        if linebreaks > 0 {
+                            linebreaks -= 1
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    Preprocessed { items: resolved, had_linebreaks, has_align, linebreaks }
+}
+
+priv fn split_at_align(items: Vec<RawMathItem>, styles: library.Styles, ms: MStyle) -> Vec<MathItem> {
+    let cols: Vec<Vec<MathItem>> = [[]]
+    let at_boundary = false
+    for raw in items {
+        match raw {
+            .Align => {
+                cols.push([])
+                at_boundary = true
+            }
+            .Linebreak => {}
+            .Item(item) => {
+                let mut_it = item.clone()
+                if at_boundary && !math_item_is_ignorant(mut_it.clone()) {
+                    if cols.len() % 2 == 0 {
+                        let c = math_item_class(mut_it.clone())
+                        if c == .Relation || c == .Binary {
+                            mut_it = math_item_set_align_form_infix(mut_it)
+                        }
+                    }
+                    at_boundary = false
+                }
+                let last_idx = cols.len() - 1
+                cols[last_idx].push(mut_it)
+            }
+        }
+    }
+    let out: Vec<MathItem> = []
+    let ci: u64 = 0
+    while ci < cols.len() {
+        out.push(math_item_wrap(cols[ci].clone(), styles.clone(), ms))
+        ci += 1
+    }
+    out
+}
+
+pub fn process_group(items: Vec<RawMathItem>, styles: library.Styles, ms: MStyle, closing: bool, pad: bool, split: bool) -> GroupResult {
+    let preprocessed = math_preprocess(items, closing, false)
+    if preprocessed.linebreaks > 0 || (split && preprocessed.has_align) {
+        let rows: Vec<Vec<MathItem>> = []
+        let row: Vec<RawMathItem> = []
+        let all = preprocessed.items
+        let all2: Vec<RawMathItem> = []
+        for it in all {
+            all2.push(it.clone())
+        }
+        all2.push(.Linebreak)
+        for it in all2 {
+            match it {
+                .Linebreak => {
+                    let items = std.mem.replace(mut row, [])
+                    rows.push(split_at_align(items, styles.clone(), ms))
+                }
+                other => row.push(other.clone())
+            }
+        }
+        if pad {
+            let ncols: u64 = 0
+            for r in rows {
+                if r.len() > ncols {
+                    ncols = r.len()
+                }
+            }
+            let ri: u64 = 0
+            while ri < rows.len() {
+                rows[ri] = row_pad_to(rows[ri].clone(), ncols, styles.clone(), ms)
+                ri += 1
+            }
+        }
+        .Multiline(rows)
+    } else {
+        let out: Vec<MathItem> = []
+        for it in preprocessed.items {
+            match it {
+                .Align => {}
+                .Item(item) => out.push(item.clone())
+                .Linebreak => {}
+            }
+        }
+        .Flat(out)
+    }
+}
+
+priv fn process_table_cell(items: Vec<RawMathItem>, styles: library.Styles, ms: MStyle) -> (Vec<MathItem>, bool) {
+    let pre = math_preprocess(items, false, true)
+    let cols: Vec<MathItem> = if pre.has_align {
+        split_at_align(pre.items, styles.clone(), ms)
+    } else {
+        let flat_items: Vec<MathItem> = []
+        for it in pre.items.clone() {
+            match it {
+                .Item(item) => flat_items.push(item.clone())
+                _ => {}
+            }
+        }
+        [math_item_wrap(flat_items, styles.clone(), ms)]
+    }
+    (cols, pre.had_linebreaks)
+}
+
+// ---------------------------------------------------------------------------
+// Resolver
+// ---------------------------------------------------------------------------
+
+priv fn res_push(mut r: Resolver, move item: MathItem) {
+    r.items.push(.Item(move item))
+}
+
+priv fn res_push_raw(mut r: Resolver, move raw: RawMathItem) {
+    r.items.push(move raw)
+}
+
+priv fn res_drain_from(mut r: Resolver, start: u64) -> Vec<RawMathItem> {
+    let out: Vec<RawMathItem> = []
+    let n = r.items.len()
+    let i = start
+    while i < n {
+        out.push(r.items[i].clone())
+        i += 1
+    }
+    r.items.truncate(start)
+    out
+}
+
+priv fn res_resolve_into_items(mut r: Resolver, content: library.Content, styles: library.Styles, ms: MStyle) -> Result<u64, library.SourceError> {
+    let start = r.items.len()
+    resolve_into_self(mut r, content, styles, ms)?
+    .Ok(start)
+}
+
+priv fn res_resolve_into_item(mut r: Resolver, content: library.Content, styles: library.Styles, ms: MStyle) -> Result<MathItem, library.SourceError> {
+    let start = res_resolve_into_items(mut r, content, styles.clone(), ms)?
+    let len = r.items.len() - start
+    if len == 1 {
+        let last = r.items[r.items.len() - 1].clone()
+        match last {
+            .Item(item) => {
+                let _ = try r.items.pop()
+                return .Ok(item)
+            }
+            _ => {}
+        }
+    }
+    let drained = res_drain_from(mut r, start)
+    match process_group(drained, styles.clone(), ms, false, true, false) {
+        .Multiline(rows) => {
+            let props = math_props_new(styles.clone(), .None, syntax.Span.detached(), ms)
+            .Ok(.Comp(mk_comp(.Multiline(rows), props, styles)))
+        }
+        .Flat(items) => .Ok(math_item_wrap(items, styles, ms))
+    }
+}
+
+priv fn unwrap_equation_content(content: library.Content) -> library.Content {
+    let cur = content.clone()
+    while cur.elem == .EquationElem {
+        let body = content_field(cur.clone(), "body")
+        cur = body
+    }
+    cur.clone()
+}
+
+priv fn resolve_into_self(mut r: Resolver, content: library.Content, styles: library.Styles, ms: MStyle) -> Result<(), library.SourceError> {
+    if content.elem == .SequenceElem {
+        let children: Vec<library.Content> = []
+        match content.field("children") {
+            .Some(.Array(items)) => {
+                for item in items {
+                    match item {
+                        .Content(c) => children.push(c.clone())
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        let ci: u64 = 0
+        while ci < children.len() {
+            let cur = children[ci].clone()
+            if ci + 1 < children.len() && cur.elem == .SymbolElem && children[ci + 1].elem == .LrElem {
+                let stext = content_field_str(cur.clone(), "text") ?? ""
+                if is_known_accent_raw(stext.clone()) {
+                    let lr_body = content_field(children[ci + 1].clone(), "body")
+                    match strip_call_parens(lr_body) {
+                        .Some(inner) => {
+                            let dotless_sym: bool = match mstyle_get_bool(styles.clone(), .AccentElem, "dotless") {
+                                .Some(b) => b
+                                _ => true
+                            }
+                            let size_sym = mstyle_get(styles.clone(), .AccentElem, "size")
+                            resolve_accent_parts(mut r, inner, stext, dotless_sym, size_sym, styles.clone(), ms, cur.span)?
+                            ci += 2
+                            continue
+                        }
+                        .None => {}
+                    }
+                } else {
+                    let cp_opt = single_char_cp(stext.clone())
+                    match cp_opt {
+                        .Some(cp) => {
+                            let cclass = unicode.default_math_class(cp)
+                            let is_delim = cclass == .Some(.Opening) || cclass == .Some(.Closing) || cclass == .Some(.Fence)
+                            if is_delim {
+                                let lr_body = content_field(children[ci + 1].clone(), "body")
+                                match strip_call_parens(lr_body) {
+                                    .Some(inner) => {
+                                        let m = delimiter_mirror(cp)
+                                        let close_text = std.text.from_scalar(m)
+                                        let open_props = math_props_new(styles.clone(), .Some(.Opening), cur.span, ms)
+                                        let open_item: MathItem = .Comp(mk_comp(.Glyph {
+                                            text: stext.clone(),
+                                            class: .Opening,
+                                            stretch: MathStretch.none(),
+                                            mid_stretched: .None
+                                        }, open_props, styles.clone()))
+                                        let open_item = apply_stretch(open_item, true, .None)
+                                        let mclass = unicode.default_math_class(m)
+                                        let close_props = math_props_new(styles.clone(), .Some(.Closing), cur.span, ms)
+                                        let close_item: MathItem = .Comp(mk_comp(.Glyph {
+                                            text: close_text,
+                                            class: .Closing,
+                                            stretch: MathStretch.none(),
+                                            mid_stretched: .None
+                                        }, close_props, styles.clone()))
+                                        let close_item = apply_stretch(close_item, true, .None)
+                                        let body_item = res_resolve_into_item(mut r, inner, styles.clone(), ms)?
+                                        let body_item = scale_mid_items_recursive(body_item, .None)
+                                        let props = math_props_new(styles.clone(), .None, cur.span, ms)
+                                        res_push(mut r, .Comp(mk_comp(.Fenced { open: .Some(open_item), close: .Some(close_item), body: body_item }, props, styles.clone())))
+                                        ci += 2
+                                        continue
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            resolve_into_self(mut r, cur, styles.clone(), ms)?
+            ci += 1
+        }
+        return .Ok(())
+    }
+    if content.elem == .StyledElem {
+        let local = match content.field("styles") {
+            .Some(.Styles(s)) => s
+            _ => library.Styles.new()
+        }
+        let combined = combine_styles(styles.clone(), local)
+        match content.field("child") {
+            .Some(.Content(c)) => resolve_into_self(mut r, c, combined, ms)?
+            _ => {}
+        }
+        return .Ok(())
+    }
+    if content.elem == .EquationElem {
+        let body = content_field(content, "body")
+        resolve_into_self(mut r, body, styles, ms)?
+        return .Ok(())
+    }
+    resolve_realized(mut r, content, styles, ms)
+}
+
+priv fn mstyle_from_styles(styles: library.Styles, base: MStyle) -> MStyle {
+    let out = base
+    match mstyle_get(styles, .EquationElem, "cramped") {
+        .Some(.Bool(b)) => { out.cramped = b }
+        _ => {}
+    }
+    match mstyle_get(styles, .EquationElem, "size") {
+        .Some(.Str(s)) => {
+            if s == "display" { out.size = .Display }
+            else if s == "text" { out.size = .Text }
+            else if s == "script" { out.size = .Script }
+            else if s == "scriptscript" { out.size = .ScriptScript }
+        }
+        _ => {}
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Text styling (subset of codex::styling)
+// ---------------------------------------------------------------------------
+
+priv fn is_styling_latin(cp: u32) -> bool {
+    (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')
+}
+priv fn is_styling_upper_greek(cp: u32) -> bool {
+    (cp >= 0x0391u32 && cp <= 0x03A9u32) || cp == 0x2207u32 || cp == 0x03F4u32
+}
+priv fn is_styling_lower_greek(cp: u32) -> bool {
+    (cp >= 0x03B1u32 && cp <= 0x03C9u32) || cp == 0x2202u32 || cp == 0x03F5u32
+        || cp == 0x03D1u32 || cp == 0x03F0u32 || cp == 0x03D5u32 || cp == 0x03F1u32 || cp == 0x03D6u32
+}
+priv fn is_styling_greek(cp: u32) -> bool {
+    is_styling_upper_greek(cp) || is_styling_lower_greek(cp)
+}
+
+priv fn styling_add_delta(cp: u32, delta: i64) -> u32 {
+    (cp.to_i64() + delta).to_u32()
+}
+
+priv fn styling_to_italic(cp: u32) -> u32 {
+    let delta: i64 = 0
+    if cp == 0x68u32 { delta = 0x20A6 }
+    else if cp == 0x0127u32 { delta = 0x1FE8 }
+    else if cp >= 0x41u32 && cp <= 0x5Au32 { delta = 0x1D3F3 }
+    else if cp >= 0x61u32 && cp <= 0x7Au32 { delta = 0x1D3ED }
+    else if cp == 0x0131u32 { delta = 0x1D573 }
+    else if cp == 0x0237u32 { delta = 0x1D46E }
+    else if cp >= 0x0391u32 && cp <= 0x03A1u32 { delta = 0x1D351 }
+    else if cp == 0x03F4u32 { delta = 0x1D2FF }
+    else if cp >= 0x03A3u32 && cp <= 0x03A9u32 { delta = 0x1D351 }
+    else if cp == 0x2207u32 { delta = 0x1B4F4 }
+    else if cp >= 0x03B1u32 && cp <= 0x03C9u32 { delta = 0x1D34B }
+    else if cp == 0x2202u32 { delta = 0x1B513 }
+    else if cp == 0x03F5u32 { delta = 0x1D321 }
+    else if cp == 0x03D1u32 { delta = 0x1D346 }
+    else if cp == 0x03F0u32 { delta = 0x1D328 }
+    else if cp == 0x03D5u32 { delta = 0x1D344 }
+    else if cp == 0x03F1u32 { delta = 0x1D329 }
+    else if cp == 0x03D6u32 { delta = 0x1D345 }
+    else { return cp }
+    styling_add_delta(cp, delta)
+}
+
+priv fn styling_to_hebrew(cp: u32) -> u32 {
+    if cp >= 0x05D0u32 && cp <= 0x05D3u32 {
+        styling_add_delta(cp, 0x1B65)
+    } else {
+        cp
+    }
+}
+
+priv fn styling_to_bold(cp: u32) -> u32 {
+    let delta: i64 = 0
+    if cp >= 0x41u32 && cp <= 0x5Au32 { delta = 0x1D3BF }
+    else if cp >= 0x61u32 && cp <= 0x7Au32 { delta = 0x1D3B9 }
+    else if cp >= 0x0391u32 && cp <= 0x03A1u32 { delta = 0x1D317 }
+    else if cp == 0x03F4u32 { delta = 0x1D2C5 }
+    else if cp >= 0x03A3u32 && cp <= 0x03A9u32 { delta = 0x1D317 }
+    else if cp == 0x2207u32 { delta = 0x1B4BA }
+    else if cp >= 0x03B1u32 && cp <= 0x03C9u32 { delta = 0x1D311 }
+    else if cp == 0x2202u32 { delta = 0x1B4D9 }
+    else if cp == 0x03F5u32 { delta = 0x1D2E7 }
+    else if cp == 0x03D1u32 { delta = 0x1D30C }
+    else if cp == 0x03F0u32 { delta = 0x1D2EE }
+    else if cp == 0x03D5u32 { delta = 0x1D30A }
+    else if cp == 0x03F1u32 { delta = 0x1D2EF }
+    else if cp == 0x03D6u32 { delta = 0x1D30B }
+    else if cp >= 0x03DCu32 && cp <= 0x03DDu32 { delta = 0x1D3EE }
+    else if cp >= 0x30u32 && cp <= 0x39u32 { delta = 0x1D79E }
+    else { return cp }
+    styling_add_delta(cp, delta)
+}
+
+priv fn styling_to_bold_italic(cp: u32) -> u32 {
+    let delta: i64 = 0
+    if cp >= 0x41u32 && cp <= 0x5Au32 { delta = 0x1D427 }
+    else if cp >= 0x61u32 && cp <= 0x7Au32 { delta = 0x1D421 }
+    else if cp >= 0x0391u32 && cp <= 0x03A1u32 { delta = 0x1D38B }
+    else if cp == 0x03F4u32 { delta = 0x1D339 }
+    else if cp >= 0x03A3u32 && cp <= 0x03A9u32 { delta = 0x1D38B }
+    else if cp == 0x2207u32 { delta = 0x1B52E }
+    else if cp >= 0x03B1u32 && cp <= 0x03C9u32 { delta = 0x1D385 }
+    else if cp == 0x2202u32 { delta = 0x1B54D }
+    else if cp == 0x03F5u32 { delta = 0x1D35B }
+    else if cp == 0x03D1u32 { delta = 0x1D380 }
+    else if cp == 0x03F0u32 { delta = 0x1D362 }
+    else if cp == 0x03D5u32 { delta = 0x1D37E }
+    else if cp == 0x03F1u32 { delta = 0x1D363 }
+    else if cp == 0x03D6u32 { delta = 0x1D37F }
+    else { return cp }
+    styling_add_delta(cp, delta)
+}
+
+priv fn math_styled_text(text: str, variant: Option<str>, bold: bool, italic: Option<bool>) -> str {
+    let b = std.text.Builder.new()
+    let idx: u64 = 0
+    let is_plain = match variant {
+        .Some(v) => v == "plain" || v == "serif",
+        .None => true
+    }
+    while idx < text.len() {
+        let dec = std.text.decode_char(text, idx)
+        let cp: u32 = dec.c
+        let mut_cp = cp
+        if is_plain {
+            let do_italic: Option<bool> = italic
+            let italic_latin = is_styling_latin(cp)
+            let italic_greek = is_styling_lower_greek(cp) && (do_italic is .None || do_italic == .Some(true))
+            let explicit_italic = do_italic == .Some(true)
+            if bold {
+                match do_italic {
+                    .Some(false) => { if is_styling_latin(cp) || is_styling_greek(cp) { mut_cp = styling_to_bold(cp) } }
+                    .Some(true) => { if is_styling_latin(cp) || is_styling_greek(cp) { mut_cp = styling_to_bold_italic(cp) } }
+                    .None => {
+                        if is_styling_latin(cp) || is_styling_lower_greek(cp) { mut_cp = styling_to_bold_italic(cp) }
+                        else if is_styling_upper_greek(cp) { mut_cp = styling_to_bold(cp) }
+                        else if (cp >= '0' && cp <= '9') || cp == 0x03DCu32 || cp == 0x03DDu32 { mut_cp = styling_to_bold(cp) }
+                    }
+                }
+            } else {
+                if italic_latin && (explicit_italic || do_italic is .None) {
+                    mut_cp = styling_to_italic(cp)
+                } else if italic_greek {
+                    mut_cp = styling_to_italic(cp)
+                } else if explicit_italic && is_styling_greek(cp) {
+                    mut_cp = styling_to_italic(cp)
+                } else if (do_italic is .None || explicit_italic) && (cp == 0x0131u32 || cp == 0x0237u32 || cp == 0x0127u32) {
+                    mut_cp = styling_to_italic(cp)
+                } else if (do_italic is .None || explicit_italic) && cp >= 0x05D0u32 && cp <= 0x05D9u32 {
+                    mut_cp = styling_to_hebrew(cp)
+                }
+            }
+        }
+        b.push_scalar(mut_cp)
+        idx += dec.len
+    }
+    b.finish()
+}
+
+priv fn is_prime_text(text: str) -> bool {
+    if text == "\u{2032}" || text == "\u{2033}" || text == "\u{2034}" || text == "\u{2057}" {
+        true
+    } else {
+        false
+    }
+}
+
+priv fn text_is_number(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let dots: u64 = 0
+    let digits: u64 = 0
+    for c in text.chars() {
+        let cp: u32 = c
+        if cp == 0x2Eu32 {
+            dots += 1
+        } else if cp >= 0x30u32 && cp <= 0x39u32 {
+            digits += 1
+        } else {
+            return false
+        }
+    }
+    digits > 0 && dots <= 1
+}
+
+priv fn is_known_accent_raw(s: str) -> bool {
+    // Direct combining accent codepoints.
+    let cp: u32 = 0
+    if s.len() > 0 {
+        let dc = std.text.decode_char(s, 0)
+        let cc: u32 = dc.c
+        cp = cc
+    }
+    if (cp >= 0x0300u32 && cp <= 0x030Cu32) || cp == 0x030Au32 || cp == 0x030Bu32
+        || (cp >= 0x20D0u32 && cp <= 0x20D7u32) || cp == 0x20DBu32 || cp == 0x20DCu32
+        || cp == 0x20E1u32 || cp == 0x0338u32 {
+        return true
+    }
+    s == "`" || s == "´" || s == "^" || s == "ˆ" || s == "~" || s == "∼" || s == "˜"
+        || s == "¯" || s == "-" || s == "–" || s == "‾" || s == "−" || s == "˘"
+        || s == "." || s == "˙" || s == "⋅" || s == "¨" || s == "∘" || s == "○"
+        || s == "˝" || s == "ˇ" || s == "←" || s == "→" || s == "⟶"
+        || s == "↔" || s == "↔\u{fe0e}" || s == "⟷" || s == "↼" || s == "⇀"
+        || s == "grave" || s == "acute" || s == "hat" || s == "tilde"
+        || s == "macron" || s == "dash" || s == "breve" || s == "dot"
+        || s == "diaer" || s == "circle" || s == "caron" || s == "arrow" || s == "harpoon"
+}
+
+priv fn strip_call_parens(body: library.Content) -> Option<library.Content> {
+    if body.elem != .SequenceElem {
+        return .None
+    }
+    let children: Vec<library.Content> = []
+    match body.field("children") {
+        .Some(.Array(items)) => {
+            for item in items {
+                match item {
+                    .Content(c) => children.push(c.clone())
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    if children.len() < 2 {
+        return .None
+    }
+    let first = children[0].clone()
+    let last = children[children.len() - 1].clone()
+    let ft = content_field_str(first.clone(), "text") ?? ""
+    let lt = content_field_str(last.clone(), "text") ?? ""
+    if ft != "(" || lt != ")" {
+        return .None
+    }
+    let inner: Vec<library.Content> = []
+    let k: u64 = 1
+    while k + 1 < children.len() {
+        inner.push(children[k].clone())
+        k += 1
+    }
+    .Some(library.Content.sequence(inner))
+}
+
+// ---------------------------------------------------------------------------
+// resolve_realized
+// ---------------------------------------------------------------------------
+
+priv fn resolve_realized(mut r: Resolver, content: library.Content, styles: library.Styles, ms: MStyle) -> Result<(), library.SourceError> {
+    let span = content.span
+    match content.elem {
+        .SymbolElem => {
+            let text = match content.field("text") {
+                .Some(.Str(s)) => s
+                _ => ""
+            }
+            let variant = mstyle_get_str(styles.clone(), .EquationElem, "variant")
+            let bold = mstyle_get_bool(styles.clone(), .EquationElem, "bold") ?? false
+            let italic = mstyle_get_bool(styles.clone(), .EquationElem, "italic")
+            let idx: u64 = 0
+            while idx < text.len() {
+                let glen = next_grapheme_len_safe(text, idx)
+                let cluster: view str = text[idx..idx + glen]
+                let cluster_s = cluster.clone()
+                idx += glen
+                // Check all default ignorable.
+                let ignorable = true
+                let first_cp: u32 = 0
+                let first = true
+                for c in cluster_s.chars() {
+                    let cp: u32 = c
+                    if first { first_cp = cp; first = false }
+                    if !unicode.is_default_ignorable(cp) {
+                        ignorable = false
+                    }
+                }
+                if ignorable {
+                    continue
+                }
+                let styled = math_styled_text(cluster_s, variant.clone(), bold, italic)
+                let dc = std.text.decode_char(styled, 0)
+                let scp: u32 = dc.c
+                let class_opt = unicode.default_math_class(scp)
+                let class_val: unicode.MathClass = match class_opt {
+                    .Some(c) => c
+                    .None => .Normal
+                }
+                let limits = limits_for_char(scp, class_opt)
+                let props = math_props_new(styles.clone(), class_opt, span, ms)
+                props.limits = limits
+                let stretch = MathStretch.none()
+                let glyph = mk_comp(.Glyph { text: styled, class: class_val, stretch, mid_stretched: .None }, props, styles.clone())
+                res_push(mut r, .Comp(glyph))
+            }
+        }
+        .TextElem => {
+            let text = match content.field("text") {
+                .Some(.Str(s)) => s
+                _ => ""
+            }
+            let variant = mstyle_get_str(styles.clone(), .EquationElem, "variant")
+            let bold = mstyle_get_bool(styles.clone(), .EquationElem, "bold") ?? false
+            let italic_style = mstyle_get_bool(styles.clone(), .EquationElem, "italic")
+            let italic: Option<bool> = match italic_style {
+                .Some(b) => .Some(b)
+                .None => .Some(false)
+            }
+            let styled = math_styled_text(text, variant, bold, italic)
+            if text_is_number(styled.clone()) {
+                let props = math_props_new(styles.clone(), .None, span, ms)
+                res_push(mut r, .Comp(mk_comp(.Number(styled), props, styles.clone())))
+            } else {
+                // Split newlines into multiline if needed.
+                if styled.is_empty() {
+                    let rows: Vec<Vec<MathItem>> = []
+                    let props = math_props_new(styles.clone(), .None, span, ms)
+                    res_push(mut r, .Comp(mk_comp(.Multiline(rows), props, styles.clone())))
+                    return .Ok(())
+                }
+                let lines = split_text_newlines(styled.clone())
+                if lines.len() == 1 {
+                    let props = math_props_new(styles.clone(), .Some(.Alphabetic), span, ms)
+                    props.spaced = true
+                    res_push(mut r, .Comp(mk_comp(.Text(lines[0].clone()), props, styles.clone())))
+                } else {
+                    let rows: Vec<Vec<MathItem>> = []
+                    for line in lines {
+                        let props = math_props_new(styles.clone(), .Some(.Alphabetic), span, ms)
+                        props.spaced = true
+                        let item: MathItem = .Comp(mk_comp(.Text(line.clone()), props, styles.clone()))
+                        rows.push([item])
+                    }
+                    let props = math_props_new(styles.clone(), .None, span, ms)
+                    res_push(mut r, .Comp(mk_comp(.Multiline(rows), props, styles.clone())))
+                }
+            }
+        }
+        .SpaceElem => {
+            res_push(mut r, .Space)
+        }
+        .HElem => {
+            let zero = match content.field("amount") {
+                .Some(.Length(l)) => l.is_zero(),
+                .Some(.Relative(r)) => r.is_zero(),
+                .Some(.Ratio(r)) => r.is_zero(),
+                .Some(.Fraction(f)) => f.is_zero(),
+                _ => false
+            }
+            if !zero {
+                match content.field("amount") {
+                    .Some(.Relative(rel)) => {
+                        let width = rel.abs
+                        let css = css_length(width.clone())
+                        let em_key = width.em.get() + width.abs.to_pt() / 11.0
+                        let weak = content_field_bool(content.clone(), "weak", false)
+                        res_push_raw(mut r, .Item(.Spacing(css, em_key, weak)))
+                    }
+                    .Some(.Length(l)) => {
+                        let css = css_length(l.clone())
+                        let em_key = l.em.get() + l.abs.to_pt() / 11.0
+                        let weak = content_field_bool(content.clone(), "weak", false)
+                        res_push_raw(mut r, .Item(.Spacing(css, em_key, weak)))
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .AlignPointElem => {
+            res_push_raw(mut r, .Align)
+        }
+        .LinebreakElem => {
+            res_push_raw(mut r, .Linebreak)
+        }
+        .PrimesElem => {
+            let count = content_field_int(content.clone(), "count", 1)
+            if count >= 1 && count <= 4 {
+                let c = match count {
+                    1 => 0x2032u32
+                    2 => 0x2033u32
+                    3 => 0x2034u32
+                    _ => 0x2057u32
+                }
+                let ch = std.text.from_scalar(c)
+                let props = math_props_new(styles.clone(), .None, span, ms)
+                let class_opt = unicode.default_math_class(c)
+                props.class = class_opt
+                let class_val: unicode.MathClass = match class_opt {
+                    .Some(cl) => cl
+                    .None => .Normal
+                }
+                let glyph = mk_comp(.Glyph { text: ch, class: class_val, stretch: MathStretch.none(), mid_stretched: .None }, props, styles.clone())
+                res_push(mut r, .Comp(glyph))
+            } else {
+                let props = math_props_new(styles.clone(), .None, span, ms)
+                res_push(mut r, .Comp(mk_comp(.Primes(count), props, styles.clone())))
+            }
+        }
+        .FracElem => resolve_frac(mut r, content, styles, ms)?,
+        .BinomElem => resolve_binom(mut r, content, styles, ms)?,
+        .RootElem => resolve_root(mut r, content, styles, ms)?,
+        .AccentElem => resolve_accent(mut r, content, styles, ms)?,
+        .MathAttachElem => resolve_attach(mut r, content, styles, ms)?,
+        .ScriptsElem => {
+            let body = content_field(content, "body")
+            let start = res_resolve_into_items(mut r, body, styles.clone(), ms)?
+            let drained = res_drain_from(mut r, start)
+            // Set limits Never on each item.
+            for raw in drained {
+                match raw {
+                    .Item(item) => {
+                        let ni = math_item_set_limits(item, .Never)
+                        res_push(mut r, ni)
+                    }
+                    other => res_push_raw(mut r, other.clone())
+                }
+            }
+        }
+        .LimitsElem => {
+            let body = content_field(content, "body")
+            let inline = content_field_bool(content.clone(), "inline", true)
+            let lim: MathLimits = if inline { .Always } else { .Display }
+            let start = res_resolve_into_items(mut r, body, styles.clone(), ms)?
+            let drained = res_drain_from(mut r, start)
+            for raw in drained {
+                match raw {
+                    .Item(item) => {
+                        let ni = math_item_set_limits(item, lim)
+                        res_push(mut r, ni)
+                    }
+                    other => res_push_raw(mut r, other.clone())
+                }
+            }
+        }
+        .StretchElem => {
+            let body = content_field(content, "body")
+            let item = res_resolve_into_item(mut r, body, styles.clone(), ms)?
+            let req: Option<library.Rel> = match content.field("size") {
+                .Some(v) => match rel_from_value(v) {
+                    .Some(rel) => rel_requested(rel),
+                    .None => .None
+                }
+                .None => .None
+            }
+            let ni = math_item_update_stretch_both(item, req)
+            res_push(mut r, ni)
+        }
+        .CancelElem => {
+            let body = content_field(content, "body")
+            let item = res_resolve_into_item(mut r, body, styles.clone(), ms)?
+            let props = math_props_new(styles.clone(), .None, span, ms)
+            let base_class = math_item_raw_class(item.clone())
+            props.class = base_class
+            res_push(mut r, .Comp(mk_comp(.Cancel { base: item }, props, styles.clone())))
+        }
+        .MathUnderlineElem => {
+            let body = content_field(content, "body")
+            let item = res_resolve_into_item(mut r, body, styles.clone(), ms)?
+            let props = math_props_new(styles.clone(), .None, span, ms)
+            props.class = math_item_raw_class(item.clone())
+            res_push(mut r, .Comp(mk_comp(.Line { base: item, above: false }, props, styles.clone())))
+        }
+        .MathOverlineElem => {
+            let body = content_field(content, "body")
+            let base = res_resolve_into_item(mut r, body, styles.clone(), style_cramped(ms))?
+            let props = math_props_new(styles.clone(), .None, span, ms)
+            props.class = math_item_raw_class(base.clone())
+            res_push(mut r, .Comp(mk_comp(.Line { base, above: true }, props, styles.clone())))
+        }
+        .ClassElem => {
+            let cls: unicode.MathClass = match content.field("class") {
+                .Some(.Str(s)) => math_class_from_name(s.clone())
+                .Some(.Symbol(sym)) => math_class_from_name(sym.get() ?? "")
+                _ => .Normal
+            }
+            let body = content_field(content.clone(), "body")
+            let mut_style = styles.clone()
+            if cls == .Unary && body.elem == .SymbolElem {
+                let t = content_field_str(body.clone(), "text") ?? ""
+                if t == "d" || t == "D" {
+                    mut_style.push(.Property { elem: .EquationElem, field: "italic", value: .Bool(false), span: content.span })
+                }
+            }
+            let item = res_resolve_into_item(mut r, body, mut_style, ms)?
+            let item = math_item_set_explicit_class(item, cls)
+            let item = math_item_set_limits(item, limits_for_class(cls))
+            res_push(mut r, item)
+        }
+        .OpElem => {
+            let text = content_field(content, "text")
+            let item = res_resolve_into_item(mut r, text, styles.clone(), ms)?
+            let item = math_item_set_class(item, .Large)
+            let lim: MathLimits = if content_field_bool(content.clone(), "limits", false) { .Display } else { .Never }
+            let item = math_item_set_limits(item, lim)
+            res_push(mut r, item)
+        }
+        .LrElem => resolve_lr(mut r, content, styles, ms)?,
+        .MidElem => {
+            let body = content_field(content, "body")
+            let start = res_resolve_into_items(mut r, body, styles.clone(), ms)?
+            let drained = res_drain_from(mut r, start)
+            for raw in drained {
+                match raw {
+                    .Item(item) => {
+                        let item = math_item_set_mid_stretched(item, .Some(false))
+                        let item = math_item_set_class(item, .Relation)
+                        res_push(mut r, item)
+                    }
+                    other => res_push_raw(mut r, other.clone())
+                }
+            }
+        }
+        .VecElem => resolve_vec(mut r, content, styles, ms)?,
+        .MatElem => resolve_mat(mut r, content, styles, ms)?,
+        .CasesElem => resolve_cases(mut r, content, styles, ms)?,
+        .UnderbraceElem | .OverbraceElem | .UnderbracketElem | .OverbracketElem
+        | .UnderparenElem | .OverparenElem | .UndershellElem | .OvershellElem => {
+            resolve_underoverspreader(mut r, content, styles, ms)?
+        }
+        .HtmlElem => {
+            // MathML HTML element inside math.
+            let body_opt: Option<library.Content> = match content.field("body") {
+                .Some(.Content(b)) => .Some(b),
+                _ => .None
+            }
+            let body_item: Option<MathItem> = match body_opt {
+                .Some(b) => .Some(res_resolve_into_item(mut r, b, styles.clone(), ms)?),
+                .None => .None
+            }
+            let props = math_props_new(styles.clone(), .None, span, ms)
+            res_push(mut r, .Comp(mk_comp(.Mathml { elem: content.clone(), body: body_item }, props, styles.clone())))
+        }
+        .BoxElem => {
+            let props = math_props_new(styles.clone(), .None, span, ms)
+            props.spaced = true
+            res_push(mut r, .Comp(mk_comp(.Box(content.clone()), props, styles.clone())))
+        }
+        .TagElem => {
+            res_push_raw(mut r, .Item(.Tag(span)))
+        }
+        _ => {
+            // External content (ignored placeholder for now).
+            let props = math_props_new(styles.clone(), .None, span, ms)
+            props.spaced = true
+            res_push(mut r, .Comp(mk_comp(.External(content.clone()), props, styles.clone())))
+        }
+    }
+    .Ok(())
+}
+
+priv fn next_grapheme_len_safe(text: str, idx: u64) -> u64 {
+    let glen = unicode.next_grapheme_len(text, idx)
+    if glen == 0 { 1 } else { glen }
+}
+
+priv fn row_pad_to(row: Vec<MathItem>, length: u64, styles: library.Styles, ms: MStyle) -> Vec<MathItem> {
+    let out = row.clone()
+    while out.len() < length {
+        let empty: Vec<MathItem> = []
+        out.push(math_item_wrap(move empty, styles.clone(), ms))
+    }
+    out
+}
+
+priv fn split_text_newlines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let idx: u64 = 0
+    while idx < text.len() {
+        if text.byte(idx) == '\n' {
+            let mut_end = idx
+            if mut_end > start && text.byte(mut_end - 1) == '\r' {
+                mut_end -= 1
+            }
+            let v: view str = text[start..mut_end]
+            out.push(v.to_owned())
+            start = idx + 1
+        }
+        idx += 1
+    }
+    let v: view str = text[start..text.len()]
+    out.push(v.to_owned())
+    if out.len() > 1 && out[out.len() - 1].is_empty() {
+        let _ = try out.pop()
+    }
+    out
+}
+
+priv fn limits_for_char(cp: u32, class: Option<unicode.MathClass>) -> MathLimits {
+    match class {
+        .Some(.Large) => {
+            let integral = (cp >= 0x222Bu32 && cp <= 0x2233u32) || (cp >= 0x2A0Bu32 && cp <= 0x2A1Cu32)
+            if integral { .Never } else { .Display }
+        }
+        .Some(.Relation) => .Always
+        _ => .Never
+    }
+}
+
+pub fn limits_for_class(class: unicode.MathClass) -> MathLimits {
+    match class {
+        .Large => .Display
+        .Relation => .Always
+        _ => .Never
+    }
+}
+
+pub fn math_class_from_name(name: str) -> unicode.MathClass {
+    if name == "normal" { .Normal }
+    else if name == "alphabetic" { .Alphabetic }
+    else if name == "binary" { .Binary }
+    else if name == "closing" { .Closing }
+    else if name == "diacritic" { .Diacritic }
+    else if name == "fence" { .Fence }
+    else if name == "glyph-part" { .GlyphPart }
+    else if name == "large" { .Large }
+    else if name == "opening" { .Opening }
+    else if name == "punctuation" { .Punctuation }
+    else if name == "relation" { .Relation }
+    else if name == "space" { .Space }
+    else if name == "unary" { .Unary }
+    else if name == "vary" { .Vary }
+    else if name == "special" { .Special }
+    else { .Normal }
+}
+
+// ---------------------------------------------------------------------------
+// CSS helpers for spacing/rel
+// ---------------------------------------------------------------------------
+
+pub fn css_number(v: f64, precision: u8) -> str {
+    let rounded = utils.round_with_precision(v, precision.to_i16())
+    let s = utils.format_float_display(rounded)
+    s
+}
+
+pub fn css_length(l: library.Length) -> str {
+    let parts: Vec<str> = []
+    let em = l.em.get()
+    let abs_pt = l.abs.to_pt()
+    if em != 0.0 {
+        parts.push("${css_number(em, 4u8)}em")
+    }
+    if abs_pt != 0.0 {
+        parts.push("${css_number(abs_pt, 4u8)}pt")
+    }
+    if parts.is_empty() {
+        return "0"
+    }
+    if parts.len() == 1 {
+        return parts[0].clone()
+    }
+    let b = std.text.Builder.new()
+    b.push_str("calc(")
+    for i in 0..parts.len() {
+        if i > 0 {
+            b.push_str(" + ")
+        }
+        b.push_str(parts[i])
+    }
+    b.push_byte(')')
+    b.finish()
+}
+
+pub fn css_ratio(r: library.Ratio) -> str {
+    let v = r.get() * 100.0
+    "${css_number(v, 2u8)}%"
+}
+
+pub fn css_abs_pt(v: f64) -> str {
+    "${css_number(v, 4u8)}pt"
+}
+
+pub fn css_rel_length(r: library.Rel) -> str {
+    let parts: Vec<str> = []
+    let ratio = r.rel.get()
+    if ratio != 0.0 {
+        parts.push(css_ratio(r.rel))
+    }
+    let em = r.abs.em.get()
+    let pt = r.abs.abs.to_pt()
+    if em != 0.0 {
+        parts.push("${css_number(em, 4u8)}em")
+    }
+    if pt != 0.0 {
+        parts.push("${css_number(pt, 4u8)}pt")
+    }
+    if parts.is_empty() { return "0" }
+    if parts.len() == 1 { return parts[0].clone() }
+    let b = std.text.Builder.new()
+    b.push_str("calc(")
+    for i in 0..parts.len() {
+        if i > 0 { b.push_str(" + ") }
+        b.push_str(parts[i])
+    }
+    b.push_byte(')')
+    b.finish()
+}
+
+pub fn css_value_rel(v: library.Value) -> str {
+    match v {
+        .Relative(r) => css_rel_length(r),
+        .Ratio(r) => css_ratio(r),
+        .Length(l) => css_length(l),
+        _ => "0"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Element resolvers
+// ---------------------------------------------------------------------------
+
+priv fn resolve_frac(mut r: Resolver, content: library.Content, styles: library.Styles, ms: MStyle) -> Result<(), library.SourceError> {
+    let style: str = match field_or_style(content.clone(), styles.clone(), .FracElem, "style") {
+        .Some(.Str(s)) => s.clone()
+        .Some(.Symbol(sym)) => sym.get() ?? "vertical"
+        _ => "vertical".clone()
+    }
+    if style == "skewed" {
+        let num = content_field(content.clone(), "num")
+        let denom = content_field(content.clone(), "denom")
+        let numerator = res_resolve_into_item(mut r, num, styles.clone(), style_for_numerator(ms))?
+        let props = math_props_new(styles.clone(), .None, content.span, ms)
+        res_push(mut r, .Comp(mk_comp(.SkewedFraction { numerator }, props, styles.clone())))
+        return .Ok(())
+    }
+    if style == "horizontal" {
+        let num = content_field(content.clone(), "num")
+        let denom = content_field(content.clone(), "denom")
+        let num_depar = content_field_bool(content.clone(), "num-deparenthesized", false)
+        let denom_depar = content_field_bool(content.clone(), "denom-deparenthesized", false)
+        let num_c = num
+        let den_c = denom
+        // Re-add grouping parentheses if deparenthesized.
+        if num_depar {
+            let op = library.Content.symbol_elem("(")
+            let cl = library.Content.symbol_elem(")")
+            num_c = library.Content.elem(.LrElem, [("body", .Content(library.Content.add(library.Content.add(op, num_c), cl)))], content.span)
+        }
+        let num_item = res_resolve_into_item(mut r, num_c, styles.clone(), ms)?
+        res_push(mut r, num_item)
+        // Slash
+        let slash_props = math_props_new(styles.clone(), .Some(.Binary), content.span, ms)
+        slash_props.lspace = .Some(0.0)
+        slash_props.rspace = .Some(0.0)
+        slash_props.class = .Some(.Binary)
+        let slash = mk_comp(.Glyph {
+                text: "/".clone(),
+                class: .Binary,
+                stretch: MathStretch.none(),
+                mid_stretched: .None
+            }, slash_props, styles.clone())
+        res_push(mut r, .Comp(slash))
+        if denom_depar {
+            let op = library.Content.symbol_elem("(")
+            let cl = library.Content.symbol_elem(")")
+            den_c = library.Content.elem(.LrElem, [("body", .Content(library.Content.add(library.Content.add(op, den_c), cl)))], content.span)
+        }
+        let den_item = res_resolve_into_item(mut r, den_c, styles.clone(), ms)?
+        res_push(mut r, den_item)
+        return .Ok(())
+    }
+    // Vertical
+    let num = content_field(content.clone(), "num")
+    let denom = content_field(content.clone(), "denom")
+    let numerator = res_resolve_into_item(mut r, num, styles.clone(), style_for_numerator(ms))?
+    let denominator = res_resolve_into_item(mut r, denom, styles.clone(), style_for_denominator(ms))?
+    let props = math_props_new(styles.clone(), .None, content.span, ms)
+    res_push(mut r, .Comp(mk_comp(.Fraction { numerator, denominator, line: true }, props, styles.clone())))
+    .Ok(())
+}
+
+priv fn resolve_binom(mut r: Resolver, content: library.Content, styles: library.Styles, ms: MStyle) -> Result<(), library.SourceError> {
+    let upper = content_field(content.clone(), "upper")
+    let lowers = content_array_children(content.clone(), "lower")
+    let numerator = res_resolve_into_item(mut r, upper, styles.clone(), style_for_numerator(ms))?
+    // Denominator: commas between lower items.
+    let denom_content: library.Content = if lowers.is_empty() {
+        library.Content.empty()
+    } else if lowers.len() == 1 {
+        lowers[0].clone()
+    } else {
+        let seq: Vec<library.Content> = []
+        for i in 0..lowers.len() {
+            if i > 0 {
+                seq.push(library.Content.symbol_elem(","))
+            }
+            seq.push(lowers[i].clone())
+        }
+        library.Content.sequence(seq)
+    }
+    let denominator = res_resolve_into_item(mut r, denom_content, styles.clone(), style_for_denominator(ms))?
+    let frac_props = math_props_new(styles.clone(), .None, content.span, ms)
+    let frac: MathItem = .Comp(mk_comp(.Fraction { numerator, denominator, line: false }, frac_props, styles.clone()))
+    let mut_frac = math_item_replace_y_stretch(frac, .None)
+    let open_props = math_props_new(styles.clone(), .Some(.Opening), content.span, ms)
+    let open: MathItem = .Comp(mk_comp(.Glyph { text: "(".clone(), class: .Opening, stretch: MathStretch.none(), mid_stretched: .None }, open_props, styles.clone()))
+    let open = math_item_replace_y_stretch(open, .None)
+    let close_props = math_props_new(styles.clone(), .Some(.Closing), content.span, ms)
+    let close: MathItem = .Comp(mk_comp(.Glyph { text: ")".clone(), class: .Closing, stretch: MathStretch.none(), mid_stretched: .None }, close_props, styles.clone()))
+    let close = math_item_replace_y_stretch(close, .None)
+    let props = math_props_new(styles.clone(), .None, content.span, ms)
+    res_push(mut r, .Comp(mk_comp(.Fenced { open: .Some(open), close: .Some(close), body: mut_frac }, props, styles.clone())))
+    .Ok(())
+}
+
+priv fn resolve_root(mut r: Resolver, content: library.Content, styles: library.Styles, ms: MStyle) -> Result<(), library.SourceError> {
+    let radicand_c = content_field(content.clone(), "radicand")
+    let radicand = res_resolve_into_item(mut r, radicand_c, styles.clone(), style_cramped(ms))?
+    let index_opt_c: Option<library.Content> = match content.field("index") {
+        .Some(.Content(c)) => {
+            if c.is_empty() { .None } else { .Some(c.clone()) }
+        }
+        _ => .None
+    }
+    let index: Option<MathItem> = match index_opt_c {
+        .Some(ic) => {
+            let ms_idx = MStyle { size: .ScriptScript, cramped: true }
+            .Some(res_resolve_into_item(mut r, ic, styles.clone(), ms_idx)?)
+        }
+        .None => .None
+    }
+    let props = math_props_new(styles.clone(), .None, content.span, ms)
+    res_push(mut r, .Comp(mk_comp(.Radical { radicand, index }, props, styles.clone())))
+    .Ok(())
+}
+
+pub fn is_bottom_accent_char(cp: u32) -> bool {
+    cp == 0x23DFu32 || cp == 0x23B5u32 || cp == 0x23DDu32 || cp == 0x23E1u32
+        || cp == 0x0323u32 || cp == 0x032Du32 || cp == 0x032Eu32 || cp == 0x032Fu32
+        || cp == 0x0330u32 || cp == 0x0331u32 || cp == 0x0332u32 || cp == 0x0333u32
+        || cp == 0x032Cu32 || cp == 0x20ECu32 || cp == 0x20EDu32 || cp == 0x20EEu32
+        || cp == 0x20EFu32 || cp == 0x20E8u32
+}
+
+pub fn normalize_accent_value(value: str) -> str {
+    // Map named/character accents to combining forms (port of accent.rs ACCENTS).
+    if value == "`" { return "\u{0300}" }
+    if value == "´" { return "\u{0301}" }
+    if value == "^" || value == "ˆ" { return "\u{0302}" }
+    if value == "~" || value == "∼" || value == "˜" { return "\u{0303}" }
+    if value == "¯" { return "\u{0304}" }
+    if value == "-" || value == "–" || value == "‾" || value == "−" { return "\u{0305}" }
+    if value == "˘" { return "\u{0306}" }
+    if value == "." || value == "˙" || value == "⋅" { return "\u{0307}" }
+    if value == "¨" { return "\u{0308}" }
+    if value == "∘" || value == "○" { return "\u{030a}" }
+    if value == "˝" { return "\u{030b}" }
+    if value == "ˇ" { return "\u{030c}" }
+    if value == "←" { return "\u{20d6}" }
+    if value == "→" || value == "⟶" { return "\u{20d7}" }
+    if value == "↔" || value == "↔\u{fe0e}" || value == "⟷" { return "\u{20e1}" }
+    if value == "↼" { return "\u{20d0}" }
+    if value == "⇀" { return "\u{20d1}" }
+    // Resolve symbolic names that may reach us unparsed.
+    if value == "grave" { return "\u{0300}" }
+    if value == "acute" { return "\u{0301}" }
+    if value == "hat" { return "\u{0302}" }
+    if value == "tilde" { return "\u{0303}" }
+    if value == "macron" { return "\u{0304}" }
+    if value == "dash" { return "\u{0305}" }
+    if value == "breve" { return "\u{0306}" }
+    if value == "dot" { return "\u{0307}" }
+    if value == "diaer" { return "\u{0308}" }
+    if value == "circle" { return "\u{030a}" }
+    if value == "caron" { return "\u{030c}" }
+    if value == "arrow" { return "\u{20d7}" }
+    if value == "harpoon" { return "\u{20d1}" }
+    value.clone()
+}
+
+priv fn resolve_accent_parts(mut r: Resolver, base_c: library.Content, accent_raw: str, dotless: bool, size_val: Option<library.Value>, styles: library.Styles, ms: MStyle, span: syntax.Span) -> Result<(), library.SourceError> {
+    let accent_text = normalize_accent_value(accent_raw)
+    let below = if accent_text.len() > 0 {
+        let dc = std.text.decode_char(accent_text, 0)
+        let cc: u32 = dc.c
+        is_bottom_accent_char(cc)
+    } else {
+        false
+    }
+    let base_ms: MStyle = if below { ms } else { style_cramped(ms) }
+    let base = res_resolve_into_item(mut r, base_c, styles.clone(), base_ms)?
+    let accent_props = math_props_new(styles.clone(), .Some(.Diacritic), span, ms)
+    let size_rel: Option<library.Rel> = match size_val {
+        .Some(v) => rel_from_value(v),
+        .None => .None
+    }
+    let mut_stretch = MathStretch.none()
+    mut_stretch.x_explicit = true
+    mut_stretch.x_min = size_rel
+    let accent_item: MathItem = .Comp(mk_comp(.Glyph {
+        text: accent_text.clone(),
+        class: .Diacritic,
+        stretch: mut_stretch,
+        mid_stretched: .None
+    }, accent_props, styles.clone()))
+    let props = math_props_new(styles.clone(), .None, span, ms)
+    props.class = math_item_raw_class(base.clone())
+    res_push(mut r, .Comp(mk_comp(.Accent { base, accent: accent_item, below, dotless, exact: false }, props, styles.clone())))
+    .Ok(())
+}
+
+priv fn resolve_accent(mut r: Resolver, content: library.Content, styles: library.Styles, ms: MStyle) -> Result<(), library.SourceError> {
+    let base_c = content_field(content.clone(), "base")
+    let accent_raw: str = match content.field("accent") {
+        .Some(.Str(s)) => s.clone()
+        .Some(.Symbol(sym)) => sym.get() ?? ""
+        .Some(.Content(c)) => content_plain_text(c)
+        _ => "".clone()
+    }
+    let dotless = match field_or_style(content.clone(), styles.clone(), .AccentElem, "dotless") {
+        .Some(.Bool(b)) => b
+        _ => true
+    }
+    let size_val = field_or_style(content.clone(), styles.clone(), .AccentElem, "size")
+    resolve_accent_parts(mut r, base_c, accent_raw, dotless, size_val, styles, ms, content.span)
+}
+
+// Attachment merging
+priv struct AttachSlots {
+    pub slots: Vec<Option<library.Content>>
+    pub no_inner_tr: Vec<bool>
+    pub t_inside_tr: Vec<bool>
+}
+
+priv fn slot_idx(level: u64, which: u64) -> u64 {
+    level * 6 + which
+}
+
+priv fn attach_shift(mut slots: Vec<Option<library.Content>>, level: u64, which: u64) -> Option<library.Content> {
+    if level == 0 {
+        // no outer
+        return .None
+    }
+    let idx = slot_idx(level, which)
+    let outer_idx = slot_idx(level - 1, which)
+    let val = slots[outer_idx].clone()
+    // shift levels level-1 down to 1
+    let k = level - 1
+    while k > 0 {
+        let cur = slot_idx(k, which)
+        let prev = slot_idx(k - 1, which)
+        slots[cur] = slots[prev].clone()
+        k -= 1
+    }
+    slots[slot_idx(0, which)] = .None
+    slots[idx] = val.clone()
+    val
+}
+
+priv fn attach_unmerge(mut slots: Vec<Option<library.Content>>, level: u64, which: u64, content: library.Content) {
+    // Starting at level-1 outward, place content and shift old values outward.
+    if level == 0 {
+        return
+    }
+    let mut_data: Option<library.Content> = .Some(content.clone())
+    let k = level
+    while k > 0 && mut_data is .Some(_) {
+        let idx = slot_idx(k - 1, which)
+        let old = slots[idx].clone()
+        slots[idx] = mut_data
+        mut_data = old
+        k -= 1
+    }
+}
+
+priv fn resolve_attach(mut r: Resolver, content: library.Content, styles: library.Styles, ms: MStyle) -> Result<(), library.SourceError> {
+    // Flatten nested attach chain (outer to inner).
+    let chain: Vec<library.Content> = []
+    let c0 = content.clone()
+    let base_content = collect_attach_chain(c0, mut chain)
+    let n = chain.len()
+    let slots: Vec<Option<library.Content>> = Vec.with_capacity(n * 6)
+    for _ in 0..(n * 6) {
+        slots.push(.None)
+    }
+    let no_inner_tr: Vec<bool> = []
+    let t_inside_tr: Vec<bool> = []
+    let prev_t_inside = false
+    for i in 0..n {
+        let lvl = chain[i].clone()
+        let t = content_field_opt(lvl.clone(), "t")
+        let b = content_field_opt(lvl.clone(), "b")
+        let tl = content_field_opt(lvl.clone(), "tl")
+        let tr = content_field_opt(lvl.clone(), "tr")
+        let bl = content_field_opt(lvl.clone(), "bl")
+        let br = content_field_opt(lvl.clone(), "br")
+        slots[slot_idx(i, 0)] = t.clone()
+        slots[slot_idx(i, 1)] = b.clone()
+        slots[slot_idx(i, 2)] = tl.clone()
+        slots[slot_idx(i, 3)] = tr.clone()
+        slots[slot_idx(i, 4)] = bl.clone()
+        slots[slot_idx(i, 5)] = br.clone()
+        let no_tr = tr is .None
+        let t_in = no_tr && (t is .Some(_) || prev_t_inside)
+        no_inner_tr.push(no_tr)
+        t_inside_tr.push(t_in)
+        prev_t_inside = t_in
+    }
+    // Unwrap equation wrappers from base.
+    let base_clean = unwrap_equation_content(base_content)
+    // Resolve inner attachments into this level: for each level, missing slot pulls from outer chain.
+    // (We must process outer->inner so shifts occur in order.)
+    for i in 0..n {
+        let lvl = chain[i].clone()
+        let t = content_field_opt(lvl.clone(), "t")
+        let b = content_field_opt(lvl.clone(), "b")
+        let tl = content_field_opt(lvl.clone(), "tl")
+        let tr = content_field_opt(lvl.clone(), "tr")
+        let bl = content_field_opt(lvl.clone(), "bl")
+        let br = content_field_opt(lvl.clone(), "br")
+        if t is .None { let _ = attach_shift(mut slots, i, 0) }
+        if b is .None { let _ = attach_shift(mut slots, i, 1) }
+        if tl is .None { let _ = attach_shift(mut slots, i, 2) }
+        if tr is .None { let _ = attach_shift(mut slots, i, 3) }
+        if bl is .None { let _ = attach_shift(mut slots, i, 4) }
+        if br is .None { let _ = attach_shift(mut slots, i, 5) }
+    }
+    let mut_base = res_resolve_into_item(mut r, base_clean, styles.clone(), ms)?
+    // Build scripts from inner level to outer.
+    let mut_idx = n
+    while mut_idx > 0 {
+        mut_idx -= 1
+        let i = mut_idx
+        let t_opt = slots[slot_idx(i, 0)].clone()
+        let b_opt = slots[slot_idx(i, 1)].clone()
+        let tl_opt = slots[slot_idx(i, 2)].clone()
+        let tr_opt = slots[slot_idx(i, 3)].clone()
+        let bl_opt = slots[slot_idx(i, 4)].clone()
+        let br_opt = slots[slot_idx(i, 5)].clone()
+        let all_none = t_opt is .None && b_opt is .None && tl_opt is .None
+            && tr_opt is .None && bl_opt is .None && br_opt is .None
+        if all_none {
+            continue
+        }
+        let limits_active = match math_item_limits(mut_base.clone()) {
+            .Always => true
+            .Display => ms.size == .Display
+            .Never => false
+        }
+        let mut_t = t_opt
+        let mut_tr = tr_opt
+        let mut_b = b_opt
+        let mut_br = br_opt
+        // Handle limits / primes merging
+        if !limits_active {
+            match (mut_t.clone(), mut_tr.clone()) {
+                (.Some(tc), .Some(trc)) => {
+                    let primed = trc.elem == .PrimesElem
+                    if primed && no_inner_no(no_inner_tr, i) && t_inside_tr[i] {
+                        // unmerge tr back to outer chain
+                        attach_unmerge(mut slots, i, 3, trc.clone())
+                        mut_t = .None
+                        mut_tr = .Some(tc)
+                    } else if primed {
+                        // tr + t combined
+                        let combined = library.Content.add(trc, tc)
+                        mut_t = .None
+                        mut_tr = .Some(combined)
+                    }
+                }
+                (.Some(tc), .None) => {
+                    mut_t = .None
+                    mut_tr = .Some(tc)
+                }
+                _ => {}
+            }
+        }
+        if !limits_active && mut_br is .None {
+            mut_br = mut_b.clone()
+            mut_b = .None
+        }
+        let sup_ms = style_for_superscript(ms)
+        let sub_ms = style_for_subscript(ms)
+        let top: Option<MathItem> = match mut_t.clone() {
+            .Some(c) => .Some(res_resolve_into_item(mut r, c, styles.clone(), sup_ms)?),
+            .None => .None
+        }
+        let bottom: Option<MathItem> = match mut_b.clone() {
+            .Some(c) => .Some(res_resolve_into_item(mut r, c, styles.clone(), sub_ms)?),
+            .None => .None
+        }
+        let top_left: Option<MathItem> = match tl_opt.clone() {
+            .Some(c) => .Some(res_resolve_into_item(mut r, c, styles.clone(), sup_ms)?),
+            .None => .None
+        }
+        let bottom_left: Option<MathItem> = match bl_opt.clone() {
+            .Some(c) => .Some(res_resolve_into_item(mut r, c, styles.clone(), sub_ms)?),
+            .None => .None
+        }
+        let top_right: Option<MathItem> = match mut_tr.clone() {
+            .Some(c) => .Some(res_resolve_into_item(mut r, c, styles.clone(), sup_ms)?),
+            .None => .None
+        }
+        let bottom_right: Option<MathItem> = match mut_br.clone() {
+            .Some(c) => .Some(res_resolve_into_item(mut r, c, styles.clone(), sub_ms)?),
+            .None => .None
+        }
+        let mut_props = math_props_new(styles.clone(), math_item_raw_class(mut_base.clone()), syntax.Span.detached(), ms)
+        mut_base = .Comp(mk_comp(.Scripts { base: mut_base, top, bottom, top_left, bottom_left, top_right, bottom_right }, mut_props, styles.clone()))
+    }
+    res_push(mut r, mut_base)
+    .Ok(())
+}
+
+priv fn no_inner_no(v: Vec<bool>, i: u64) -> bool {
+    v[i]
+}
+
+priv fn collect_attach_chain(cur0: library.Content, mut chain: Vec<library.Content>) -> library.Content {
+    let cur = cur0.clone()
+    while cur.elem == .MathAttachElem || cur.elem == .EquationElem || cur.elem == .StyledElem {
+        if cur.elem == .MathAttachElem {
+            chain.push(cur.clone())
+            let next = content_field(cur.clone(), "base")
+            cur = next
+        } else if cur.elem == .EquationElem {
+            let next = content_field(cur.clone(), "body")
+            cur = next
+        } else {
+            let next = content_field(cur.clone(), "child")
+            cur = next
+        }
+    }
+    cur.clone()
+}
+
+priv fn resolve_lr(mut r: Resolver, content: library.Content, styles: library.Styles, ms: MStyle) -> Result<(), library.SourceError> {
+    let mut_body = content_field(content.clone(), "body")
+    // Extract nested EquationElem.
+    let mut_body = unwrap_equation_content(mut_body)
+    // Extract implicit LrElem with size one.
+    let mut_body2 = mut_body
+    loop {
+        if mut_body2.elem == .LrElem {
+            let sz_one = match mut_body2.field("size") {
+                .Some(.Relative(rel)) => rel.is_one(),
+                .None => true,
+                _ => false
+            }
+            if sz_one {
+                mut_body2 = content_field(mut_body2, "body")
+                continue
+            }
+        }
+        break
+    }
+    let body = mut_body2
+    let start = res_resolve_into_items(mut r, body, styles.clone(), ms)?
+    // Drain all produced items, then process as group manually.
+    let inner_raw = res_drain_from(mut r, start)
+    // Ignore leading/trailing ignorant items.
+    let keep_start: u64 = 0
+    let n = inner_raw.len()
+    while keep_start < n {
+        if raw_is_ignorant(inner_raw[keep_start].clone()) { keep_start += 1 } else { break }
+    }
+    let keep_end = n
+    while keep_end > keep_start {
+        if raw_is_ignorant(inner_raw[keep_end - 1].clone()) { keep_end -= 1 } else { break }
+    }
+    let inner_items: Vec<RawMathItem> = []
+    for k in keep_start..keep_end {
+        inner_items.push(inner_raw[k].clone())
+    }
+    let lr_size_val = field_or_style(content.clone(), styles.clone(), .LrElem, "size")
+    let size_rel_req: Option<library.Rel> = match lr_size_val {
+        .Some(v) => match rel_from_value(v) {
+            .Some(rel) => rel_requested(rel),
+            .None => .None
+        }
+        .None => .None
+    }
+    // Scale up first/last delimiters; handle single item.
+    let inner_vec: Vec<RawMathItem> = inner_items
+    if inner_vec.len() == 1 {
+        match inner_vec[0].clone() {
+            .Item(one) => {
+                // If Fenced single item, stretch its delimiters.
+                match one.clone() {
+                    .Comp(comp) => {
+                        match comp.kind.get() {
+                            .Fenced { open, close, body } => {
+                                let open2: Option<MathItem> = match open.clone() {
+                                    .Some(o) => .Some(apply_stretch(o, true, size_rel_req.clone())),
+                                    .None => .None
+                                }
+                                let close2: Option<MathItem> = match close.clone() {
+                                    .Some(c) => .Some(apply_stretch(c, true, size_rel_req.clone())),
+                                    .None => .None
+                                }
+                                // Scale mid-stretched glyphs inside the body.
+                                let body2: MathItem = match body.clone() {
+                                    .Comp(bcomp) => {
+                                        match bcomp.kind.get() {
+                                            .Group(items) => {
+                                                let out_items: Vec<MathItem> = []
+                                                for it in items {
+                                                    let ni = stretch_mid_if_needed(it, size_rel_req.clone())
+                                                    out_items.push(ni)
+                                                }
+                                                let bp = bcomp.props.clone()
+                                                .Comp(mk_comp(.Group(out_items), bp, bcomp.styles.clone()))
+                                            }
+                                            _ => stretch_mid_if_needed(body.clone(), size_rel_req.clone())
+                                        }
+                                    }
+                                    _ => stretch_mid_if_needed(body.clone(), size_rel_req.clone())
+                                }
+                                res_push(mut r, .Comp(mk_comp(.Fenced { open: open2, close: close2, body: body2 }, comp.props.clone(), comp.styles.clone())))
+                            }
+                            _ => {
+                                let one2 = apply_stretch(one, true, size_rel_req.clone())
+                                res_push(mut r, one2)
+                            }
+                        }
+                    }
+                    _ => res_push(mut r, one)
+                }
+            }
+            other => res_push_raw(mut r, other.clone())
+        }
+        return .Ok(())
+    }
+    // Scale first and last delimiters before classifying them.
+    let processed_items: Vec<RawMathItem> = []
+    let ninner = inner_vec.len()
+    for k in 0..ninner {
+        match inner_vec[k].clone() {
+            .Item(item) => {
+                let mut_it = item.clone()
+                if k == 0 {
+                    let c = math_item_class(mut_it.clone())
+                    if c == .Opening || c == .Closing || c == .Fence {
+                        mut_it = apply_stretch(mut_it, true, size_rel_req.clone())
+                        mut_it = math_item_set_class(mut_it, .Opening)
+                    }
+                }
+                if k + 1 == ninner && ninner > 1 {
+                    let c = math_item_class(mut_it.clone())
+                    if c == .Opening || c == .Closing || c == .Fence {
+                        mut_it = apply_stretch(mut_it, true, size_rel_req.clone())
+                        mut_it = math_item_set_class(mut_it, .Closing)
+                    }
+                }
+                processed_items.push(.Item(mut_it))
+            }
+            other => processed_items.push(other.clone())
+        }
+    }
+    let closing_exists = if processed_items.len() > 0 {
+        match processed_items[processed_items.len() - 1].clone() {
+            .Item(item) => math_item_class(item.clone()) == .Closing,
+            _ => false
+        }
+    } else { false }
+    let opening_exists = if processed_items.len() > 0 {
+        match processed_items[0].clone() {
+            .Item(item) => math_item_class(item.clone()) == .Opening,
+            _ => false
+        }
+    } else { false }
+    // Handle mid-stretched glyphs.
+    let mid_items: Vec<RawMathItem> = []
+    for raw in processed_items {
+        match raw {
+            .Item(item) => {
+                let mid: Option<bool> = match item.clone() {
+                    .Comp(comp) => match comp.kind.get() {
+                        .Glyph { mid_stretched, .. } => mid_stretched
+                        _ => .None
+                    }
+                    _ => .None
+                }
+                if mid == .Some(false) {
+                    let item = math_item_set_mid_stretched(item, .Some(true))
+                    let item = apply_stretch(item, true, size_rel_req.clone())
+                    mid_items.push(.Item(item.clone()))
+                } else {
+                    mid_items.push(.Item(item.clone()))
+                }
+            }
+            other => mid_items.push(other.clone())
+        }
+    }
+    // Remove weak spacing after opening / before closing.
+    let len = mid_items.len()
+    let mut_kept: Vec<RawMathItem> = []
+    for k in 0..len {
+        let discard = ((k == 1 && opening_exists) || (k + 2 == len && closing_exists)) && raw_is_weak_spacing(mid_items[k].clone())
+        if !discard {
+            mut_kept.push(mid_items[k].clone())
+        }
+    }
+    let mut_open: Option<MathItem> = .None
+    let mut_close: Option<MathItem> = .None
+    if opening_exists && mut_kept.len() > 0 {
+        match mut_kept[0].clone() {
+            .Item(it) => {
+                mut_open = .Some(it)
+                let _ = try mut_kept.remove(0)
+            }
+            _ => {}
+        }
+    }
+    if closing_exists && mut_kept.len() > 0 {
+        let last_idx = mut_kept.len() - 1
+        match mut_kept[last_idx].clone() {
+            .Item(it) => {
+                mut_close = .Some(it)
+                let _ = try mut_kept.remove(last_idx)
+            }
+            _ => {}
+        }
+    }
+    match process_group(mut_kept, styles.clone(), ms, mut_close is .Some(_), false, true) {
+        .Flat(items) => {
+            let body_item = math_item_wrap(items, styles.clone(), ms)
+            let props = math_props_new(styles.clone(), .None, content.span, ms)
+            res_push(mut r, .Comp(mk_comp(.Fenced { open: mut_open, close: mut_close, body: body_item }, props, styles.clone())))
+        }
+        .Multiline(rows) => {
+            // Simplified: expand rows as nested fenced cells with linebreaks/aligns.
+            let nrows = rows.len()
+            let mut_total_kept: Vec<RawMathItem> = []
+            let row_idx: u64 = 0
+            for r in rows {
+                if row_idx > 0 {
+                    mut_total_kept.push(.Linebreak)
+                }
+                let col_idx: u64 = 0
+                for cell in r {
+                    if col_idx > 0 {
+                        mut_total_kept.push(.Align)
+                    }
+                    let is_first = row_idx == 0 && col_idx == 0
+                    let is_last = row_idx + 1 == nrows && col_idx + 1 == r.len()
+                    let o: Option<MathItem> = if is_first { mut_open.clone() } else { .None }
+                    let c: Option<MathItem> = if is_last { mut_close.clone() } else { .None }
+                    let props = math_props_new(styles.clone(), .None, content.span, ms)
+                    let fenced = mk_comp(.Fenced { open: o, close: c, body: cell.clone() }, props, styles.clone())
+                    mut_total_kept.push(.Item(.Comp(fenced)))
+                    col_idx += 1
+                }
+                row_idx += 1
+            }
+            for raw in mut_total_kept {
+                res_push_raw(mut r, raw.clone())
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn raw_is_ignorant(raw: RawMathItem) -> bool {
+    match raw {
+        .Item(item) => math_item_is_ignorant(item),
+        _ => false
+    }
+}
+
+priv fn raw_is_weak_spacing(raw: RawMathItem) -> bool {
+    match raw {
+        .Item(.Spacing(_, _, weak)) => weak,
+        _ => false
+    }
+}
+
+priv fn scale_mid_items_recursive(item: MathItem, min_rel: Option<library.Rel>) -> MathItem {
+    match item.clone() {
+        .Comp(comp) => {
+            match comp.kind.get() {
+                .Group(items) => {
+                    let out_items: Vec<MathItem> = []
+                    for it in items {
+                        let mut_x = it.clone()
+                        match it.clone() {
+                            .Comp(gc) => {
+                                match gc.kind.get() {
+                                    .Glyph { mid_stretched, .. } => {
+                                        if mid_stretched == .Some(false) {
+                                            let ni = math_item_set_mid_stretched(it.clone(), .Some(true))
+                                            mut_x = apply_stretch(ni, true, min_rel.clone())
+                                        }
+                                    }
+                                    _ => { mut_x = scale_mid_items_recursive(it.clone(), min_rel.clone()) }
+                                }
+                            }
+                            _ => {}
+                        }
+                        out_items.push(mut_x)
+                    }
+                    let nc = comp.clone()
+                    nc.kind = Box.new(.Group(out_items))
+                    .Comp(nc)
+                }
+                .Glyph { mid_stretched, .. } => {
+                    if mid_stretched == .Some(false) {
+                        let ni = math_item_set_mid_stretched(item.clone(), .Some(true))
+                        return apply_stretch(ni, true, min_rel)
+                    }
+                    item.clone()
+                }
+                .Fenced { open, close, body } => {
+                    let body2 = scale_mid_items_recursive(body, min_rel)
+                    let nc = comp.clone()
+                    nc.kind = Box.new(.Fenced { open, close, body: body2 })
+                    .Comp(nc)
+                }
+                _ => item.clone()
+            }
+        }
+        _ => item.clone()
+    }
+}
+
+priv fn stretch_mid_if_needed(item: MathItem, min_rel: Option<library.Rel>) -> MathItem {
+    match item.clone() {
+        .Comp(comp) => {
+            match comp.kind.get() {
+                .Glyph { mid_stretched, .. } => {
+                    if mid_stretched == .Some(true) {
+                        return apply_stretch(item, true, min_rel)
+                    }
+                }
+                _ => {}
+            }
+            item.clone()
+        }
+        _ => item.clone()
+    }
+}
+
+priv fn apply_stretch(item: MathItem, explicit: bool, min_rel: Option<library.Rel>) -> MathItem {
+    let _ = explicit
+    math_item_replace_y_stretch(item, min_rel)
+}
+
+priv fn resolve_vec(mut r: Resolver, content: library.Content, styles: library.Styles, ms: MStyle) -> Result<(), library.SourceError> {
+    let children = content_array_children(content.clone(), "children")
+    let rows: Vec<Vec<library.Content>> = []
+    for ch in children {
+        rows.push([ch.clone()])
+    }
+    let align = parse_halign(field_or_style(content.clone(), styles.clone(), .VecElem, "align"), .Center)
+    let gap = parse_rel_len(field_or_style(content.clone(), styles.clone(), .VecElem, "gap"))
+    let cell_styles = style_for_denominator(ms)
+    let cells = resolve_cells(mut r, rows, styles.clone(), cell_styles, align, .Right, gap, "elements")?
+    let delim = parse_delimiter_pair(field_or_style(content.clone(), styles.clone(), .VecElem, "delim"), "(", ")")
+    let left: Option<str> = delim.0
+    let right: Option<str> = delim.1
+    resolve_delimiters(mut r, cells, styles, ms, left, right, content.span, align, .Right)
+    .Ok(())
+}
+
+priv fn resolve_mat(mut r: Resolver, content: library.Content, styles: library.Styles, ms: MStyle) -> Result<(), library.SourceError> {
+    let rows: Vec<Vec<library.Content>> = []
+    match content.field("rows") {
+        .Some(.Array(row_vals)) => {
+            let any_array = false
+            for rv in row_vals.clone() {
+                if rv is .Array(_) { any_array = true }
+            }
+            if any_array {
+                for rv in row_vals {
+                    match rv {
+                        .Array(cells) => {
+                            let row: Vec<library.Content> = []
+                            for cv in cells {
+                                match cv {
+                                    .Content(c) => row.push(c.clone())
+                                    other => row.push(other.clone().display())
+                                }
+                            }
+                            rows.push(row)
+                        }
+                        .Content(rc) => rows.push([rc.clone()]),
+                        _ => {}
+                    }
+                }
+            } else if !row_vals.is_empty() {
+                let row: Vec<library.Content> = []
+                for rv in row_vals {
+                    match rv {
+                        .Content(c) => row.push(c.clone()),
+                        other => row.push(other.clone().display())
+                    }
+                }
+                rows.push(row)
+            }
+        }
+        _ => {}
+    }
+    if rows.is_empty() {
+        let empty_row: Vec<library.Content> = []
+        rows.push(empty_row)
+    }
+    // Validate augment line offsets.
+    let nrows = rows.len()
+    let ncols: u64 = if rows.is_empty() { 0 } else { rows[0].len() }
+    match content.field("augment") {
+        .Some(.Int(n)) => {
+            // Single vertical line offset.
+            let off = n
+            if off > ncols.to_i64() || (off < 0 && (0i64 - off) > nrows.to_i64()) {
+                if off > ncols.to_i64() {
+                    return .Err(library.SourceError.single(library.err_at(content.span, "cannot draw a vertical line at offset ${off} in a matrix with ${ncols} columns")))
+                } else {
+                    let aoff = 0i64 - off
+                    return .Err(library.SourceError.single(library.err_at(content.span, "cannot draw a vertical line at offset ${off} in a matrix with ${nrows} rows")))
+                }
+            }
+        }
+        _ => {}
+    }
+    let align = parse_halign(field_or_style(content.clone(), styles.clone(), .MatElem, "align"), .Center)
+    let gap = parse_rel_len(field_or_style(content.clone(), styles.clone(), .MatElem, "gap"))
+    let cell_styles = style_for_denominator(ms)
+    let cells = resolve_cells(mut r, rows, styles.clone(), cell_styles, align, .Right, gap, "cells")?
+    let delim = parse_delimiter_pair(field_or_style(content.clone(), styles.clone(), .MatElem, "delim"), "(", ")")
+    let left: Option<str> = delim.0
+    let right: Option<str> = delim.1
+    resolve_delimiters(mut r, cells, styles, ms, left, right, content.span, align, .Right)
+    .Ok(())
+}
+
+priv fn resolve_cases(mut r: Resolver, content: library.Content, styles: library.Styles, ms: MStyle) -> Result<(), library.SourceError> {
+    let children = content_array_children(content.clone(), "children")
+    let rows: Vec<Vec<library.Content>> = []
+    for ch in children {
+        rows.push([ch.clone()])
+    }
+    let gap = parse_rel_len(field_or_style(content.clone(), styles.clone(), .CasesElem, "gap"))
+    let cell_styles = style_for_denominator(ms)
+    let cells = resolve_cells(mut r, rows, styles.clone(), cell_styles, .Start, .None_, gap, "branches")?
+    let delim = parse_delimiter_pair(field_or_style(content.clone(), styles.clone(), .CasesElem, "delim"), "{", "}")
+    let reverse = match field_or_style(content.clone(), styles.clone(), .CasesElem, "reverse") {
+        .Some(.Bool(b)) => b
+        _ => false
+    }
+    let left: Option<str> = if reverse { .None } else { delim.0 }
+    let right: Option<str> = if reverse { delim.1 } else { .None }
+    resolve_delimiters(mut r, cells, styles, ms, left, right, content.span, .Start, .None_)
+    .Ok(())
+}
+
+priv fn parse_halign(v: Option<library.Value>, default: FixedAlign) -> FixedAlign {
+    match v {
+        .Some(.Dyn(.Alignment(a))) => {
+            match a.x {
+                .Some(.Start) | .Some(.Left) => .Start
+                .Some(.Center) => .Center
+                .Some(.End) | .Some(.Right) => .End
+                _ => default
+            }
+        }
+        .Some(.Str(s)) => {
+            if s == "start" || s == "left" { .Start }
+            else if s == "end" || s == "right" { .End }
+            else { default }
+        }
+        _ => default
+    }
+}
+
+priv fn parse_rel_len(v: Option<library.Value>) -> Option<f64> {
+    match v {
+        .Some(.Relative(r)) => {
+            if r.rel.is_zero() && r.abs.abs.is_zero() {
+                .Some(r.abs.em.get())
+            } else {
+                .Some(r.rel.get() + r.abs.em.get())
+            }
+        }
+        .Some(.Length(l)) => .Some(l.em.get()),
+        .Some(.Ratio(r)) => .Some(r.get()),
+        _ => .None
+    }
+}
+
+priv fn parse_delimiter_pair(v: Option<library.Value>, dopen: str, dclose: str) -> (Option<str>, Option<str>) {
+    match v {
+        .Some(.None) => (.None, .None),
+        .Some(.Str(s)) => parse_delim_str(s.clone(), dopen, dclose),
+        .Some(.Symbol(sym)) => parse_delim_str(sym.get() ?? "", dopen, dclose),
+        .Some(.Array(items)) => {
+            let a: Option<str> = if items.len() > 0 { value_to_delim(items[0].clone()) } else { .None }
+            let b: Option<str> = if items.len() > 1 { value_to_delim(items[1].clone()) } else { .None }
+            (a, b)
+        }
+        _ => {
+            if dopen.is_empty() && dclose.is_empty() {
+                (.None, .None)
+            } else {
+                let o: Option<str> = if dopen.is_empty() { .None } else { .Some(dopen.clone()) }
+                let c: Option<str> = if dclose.is_empty() { .None } else { .Some(dclose.clone()) }
+                (o, c)
+            }
+        }
+    }
+}
+
+priv fn value_to_delim(v: library.Value) -> Option<str> {
+    match v {
+        .Str(s) => if s.is_empty() { .None } else { .Some(s.clone()) },
+        .Symbol(sym) => {
+            let s = sym.get() ?? ""
+            if s.is_empty() { .None } else { .Some(s) }
+        }
+        .None => .None,
+        _ => .None
+    }
+}
+
+priv fn delimiter_mirror(cp: u32) -> u32 {
+    if cp == 0x298Du32 { return 0x2990u32 }
+    if cp == 0x298Fu32 { return 0x298Eu32 }
+    if cp == 0x5Bu32 { return 0x5Du32 }
+    if cp == 0x5Du32 { return 0x5Bu32 }
+    if cp == 0x7Bu32 { return 0x7Du32 }
+    if cp == 0x7Du32 { return 0x7Bu32 }
+    match unicode.default_math_class(cp) {
+        .Some(.Opening) => cp + 1u32
+        .Some(.Closing) => cp - 1u32
+        _ => cp
+    }
+}
+
+priv fn parse_delim_str(s: str, dopen: str, dclose: str) -> (Option<str>, Option<str>) {
+    if s == "none" { return (.None, .None) }
+    if s.is_empty() {
+        if dopen.is_empty() && dclose.is_empty() { return (.None, .None) }
+        let o: Option<str> = if dopen.is_empty() { .None } else { .Some(dopen.clone()) }
+        let c: Option<str> = if dclose.is_empty() { .None } else { .Some(dclose.clone()) }
+        return (o, c)
+    }
+    // Single grapheme delimiter: find matching counterpart.
+    let glen = next_grapheme_len_safe(s, 0)
+    if glen == s.len() {
+        let dc = std.text.decode_char(s, 0)
+        let cp: u32 = dc.c
+        let m = delimiter_mirror(cp)
+        return (.Some(std.text.from_scalar(cp)), .Some(std.text.from_scalar(m)))
+    }
+    (.Some(s.clone()), .None)
+}
+
+priv fn resolve_cells(
+    mut r: Resolver,
+    rows: Vec<Vec<library.Content>>,
+    styles: library.Styles,
+    cell_styles: MStyle,
+    align: FixedAlign,
+    alternator: MathAlternator,
+    gap: Option<f64>,
+    children: str
+) -> Result<Vec<Vec<Vec<MathItem>>>, library.SourceError> {
+    let cells: Vec<Vec<Vec<MathItem>>> = []
+    for row in rows {
+        let resolved_row: Vec<Vec<MathItem>> = []
+        for cell in row {
+            let start = res_resolve_into_items(mut r, cell.clone(), styles.clone(), cell_styles)?
+            let raw = res_drain_from(mut r, start)
+            let (sub_cols, had_lb) = process_table_cell(raw, styles.clone(), cell_styles)
+            if had_lb {
+                let d = library.SourceDiagnostic.warning(syntax.DiagSpan.from_span(cell.span, .None), "linebreaks are ignored in ${children}")
+                    .with_hint("use commas instead to separate each line")
+                r.warnings.push(d)
+            }
+            resolved_row.push(sub_cols)
+        }
+        cells.push(resolved_row)
+    }
+    // Pad sub-columns.
+    let ncols: u64 = if cells.is_empty() { 0 } else { cells[0].len() }
+    let c: u64 = 0
+    while c < ncols {
+        let max: u64 = 0
+        for row in cells {
+            if c < row.len() && row[c].len() > max {
+                max = row[c].len()
+            }
+        }
+        for row in mut cells {
+            if c < row.len() {
+                let col = row[c].clone()
+                if col.len() < max {
+                    let padded = row[c].clone()
+                    while padded.len() < max {
+                        let empty: Vec<MathItem> = []
+                        padded.push(math_item_wrap(move empty, styles.clone(), cell_styles))
+                    }
+                    row[c] = padded
+                }
+            }
+        }
+        c += 1
+    }
+    .Ok(cells)
+}
+
+priv fn resolve_delimiters(
+    mut r: Resolver,
+    cells: Vec<Vec<Vec<MathItem>>>,
+    styles: library.Styles,
+    ms: MStyle,
+    left: Option<str>,
+    right: Option<str>,
+    span: syntax.Span,
+    align: FixedAlign,
+    alternator: MathAlternator
+) -> Result<(), library.SourceError> {
+    let props = math_props_new(styles.clone(), .None, span, ms)
+    let table: MathItem = .Comp(mk_comp(.Table { cells: cells.clone(), align, alternator }, props, styles.clone()))
+    // For cases/vec/mat we need accurate align/alternator; passed via table props below.
+    // Actually wrap through a helper that takes align/alternator:
+    // resolved by caller modifying kind; here defaults will be overwritten.
+    let open: Option<MathItem> = match left {
+        .Some(s) => {
+            let cp = if s.is_empty() { 0u32 } else { let dc = std.text.decode_char(s, 0)
+                let cc: u32 = dc.c
+                cc }
+            let class: unicode.MathClass = match unicode.default_math_class(cp) {
+                .Some(c) => c
+                .None => .Normal
+            }
+            let p = math_props_new(styles.clone(), unicode.default_math_class(cp), span, ms)
+            let g: MathItem = .Comp(mk_comp(.Glyph { text: s.clone(), class, stretch: MathStretch.none(), mid_stretched: .None }, p, styles.clone()))
+            .Some(apply_stretch(g, true, .None))
+        }
+        .None => .None
+    }
+    let close: Option<MathItem> = match right {
+        .Some(s) => {
+            let cp = if s.is_empty() { 0u32 } else { let dc = std.text.decode_char(s, 0)
+                let cc: u32 = dc.c
+                cc }
+            let class: unicode.MathClass = match unicode.default_math_class(cp) {
+                .Some(c) => c
+                .None => .Normal
+            }
+            let p = math_props_new(styles.clone(), unicode.default_math_class(cp), span, ms)
+            let g: MathItem = .Comp(mk_comp(.Glyph { text: s.clone(), class, stretch: MathStretch.none(), mid_stretched: .None }, p, styles.clone()))
+            .Some(apply_stretch(g, true, .None))
+        }
+        .None => .None
+    }
+    let props2 = math_props_new(styles.clone(), .None, span, ms)
+    res_push(mut r, .Comp(mk_comp(.Fenced { open, close, body: table }, props2, styles.clone())))
+    .Ok(())
+}
+
+priv fn resolve_underoverspreader(mut r: Resolver, content: library.Content, styles: library.Styles, ms: MStyle) -> Result<(), library.SourceError> {
+    let body = content_field(content.clone(), "body")
+    let base = res_resolve_into_item(mut r, body, styles.clone(), ms)?
+    let (cp, below): (u32, bool) = match content.elem {
+        .UnderbraceElem => (0x23DFu32, true)
+        .OverbraceElem => (0x23DEu32, false)
+        .UnderbracketElem => (0x23B5u32, true)
+        .OverbracketElem => (0x23B4u32, false)
+        .UnderparenElem => (0x23DDu32, true)
+        .OverparenElem => (0x23DCu32, false)
+        .UndershellElem => (0x23E1u32, true)
+        .OvershellElem => (0x23E0u32, false)
+        _ => (0x23DFu32, true)
+    }
+    let accent_props = math_props_new(styles.clone(), .Some(.Diacritic), content.span, ms)
+    let mut_stretch = MathStretch.none()
+    mut_stretch.x_explicit = true
+    let accent: MathItem = .Comp(mk_comp(.Glyph {
+            text: std.text.from_scalar(cp),
+            class: .Diacritic,
+            stretch: mut_stretch,
+            mid_stretched: .None
+        }, accent_props, styles.clone()))
+    let accent_props2 = math_props_new(styles.clone(), .None, content.span, ms)
+    let acc_item: MathItem = .Comp(mk_comp(.Accent { base, accent, below, dotless: false, exact: true }, accent_props2, styles.clone()))
+    let ann_opt = content_field_opt(content.clone(), "annotation")
+    match ann_opt {
+        .Some(ann) => {
+            if below {
+                let ann_item = res_resolve_into_item(mut r, ann, styles.clone(), style_for_subscript(ms))?
+                let props = math_props_new(styles.clone(), math_item_raw_class(acc_item.clone()), syntax.Span.detached(), ms)
+                res_push(mut r, .Comp(mk_comp(.Scripts { base: acc_item, top: .None, bottom: .Some(ann_item), top_left: .None, bottom_left: .None, top_right: .None, bottom_right: .None }, props, styles.clone())))
+            } else {
+                let ann_item = res_resolve_into_item(mut r, ann, styles.clone(), style_for_superscript(ms))?
+                let props = math_props_new(styles.clone(), math_item_raw_class(acc_item.clone()), syntax.Span.detached(), ms)
+                res_push(mut r, .Comp(mk_comp(.Scripts { base: acc_item, top: .Some(ann_item), bottom: .None, top_left: .None, bottom_left: .None, top_right: .None, bottom_right: .None }, props, styles.clone())))
+            }
+        }
+        .None => res_push(mut r, acc_item)
+    }
+    .Ok(())
+}
+
+// compute accept helper used to compile mstyle accessors (unused)
+priv fn math_item_field_props(item: MathItem) -> Option<MathProperties> {
+    match item {
+        .Comp(comp) => .Some(comp.props.clone())
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public entry: resolve equation body into MathItem
+// ---------------------------------------------------------------------------
+
+pub fn resolve_math_equation(body: library.Content, styles: library.Styles, block: bool, mut cs: ConvState) -> Result<MathItem, library.SourceError> {
+    let r = Resolver { items: [], span: body.span, warnings: [] }
+    let ms = MStyle { size: if block { .Display } else { .Text }, cramped: false }
+    let ms2 = mstyle_from_styles(styles.clone(), ms)
+    resolve_into_self(mut r, body, styles.clone(), ms2)?
+    for w in r.warnings.clone() {
+        cs.warnings.push(w.clone())
+    }
+    let drained = std.mem.replace(mut r.items, [])
+    match process_group(drained, styles.clone(), ms2, false, true, false) {
+        .Multiline(rows) => {
+            let props = math_props_new(styles.clone(), .None, syntax.Span.detached(), ms2)
+            .Ok(.Comp(mk_comp(.Multiline(rows), props, styles)))
+        }
+        .Flat(items) => .Ok(math_item_wrap(items, styles, ms2))
+    }
+}

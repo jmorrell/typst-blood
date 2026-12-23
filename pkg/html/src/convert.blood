@@ -21,10 +21,27 @@ priv struct ConvItem {
     pub styles: library.Styles
 }
 
+priv struct FootnoteNote {
+    pub num: i64
+    pub body: library.Content
+    pub styles: library.Styles
+    pub key: str
+    pub marker_key: str
+    pub entry_key: str
+    pub marker_id: str
+    pub label: Option<str>
+    pub numbered: bool
+}
+
 priv struct ConvState {
     pub doc_title: Option<str>
     pub has_equations: bool
     pub warnings: Vec<library.SourceDiagnostic>
+    pub footnotes: Vec<FootnoteNote>
+    pub footnote_next: i64
+    pub footnote_by_span: Vec<(syntax.Span, u64)>
+    pub footnote_labels: Vec<(str, u64)>
+    pub quote_depth: u64
 }
 
 pub struct ConvertedDocument {
@@ -33,7 +50,16 @@ pub struct ConvertedDocument {
 }
 
 priv fn conv_state_new(doc_title: Option<str>) -> ConvState {
-    ConvState { doc_title: doc_title.clone(), has_equations: false, warnings: [] }
+    ConvState {
+        doc_title: doc_title.clone(),
+        has_equations: false,
+        warnings: [],
+        footnotes: [],
+        footnote_next: 0,
+        footnote_by_span: [],
+        footnote_labels: [],
+        quote_depth: 0
+    }
 }
 
 priv fn conv_state_warn(mut cs: ConvState, span: syntax.Span, move message: str) {
@@ -218,10 +244,11 @@ priv struct NodeConv {
     whitespace: Whitespace
     output: Vec<HtmlNode>
     trailing: Option<TrailingWhitespace>
+    skip_space: bool
 }
 
 priv fn node_conv_new(whitespace: Whitespace) -> NodeConv {
-    NodeConv { whitespace, output: [], trailing: .None }
+    NodeConv { whitespace, output: [], trailing: .None, skip_space: false }
 }
 
 priv fn pre_wrap(move nodes: Vec<HtmlNode>) -> HtmlElement {
@@ -253,6 +280,18 @@ priv fn conv_flush_whitespace(mut c: NodeConv) {
 }
 
 priv fn conv_push(mut c: NodeConv, move node: HtmlNode) {
+    if c.skip_space {
+        match node {
+            .Text(s) => {
+                if s == " " || s == "\t" {
+                    c.skip_space = false
+                    return
+                }
+                c.skip_space = false
+            }
+            _ => { c.skip_space = false }
+        }
+    }
     let ws_text: Option<str> = match node {
         .Text(s) => {
             if s == " " || s == "\t" {
@@ -561,10 +600,10 @@ priv enum FlowEffect {
     Interrupt
 }
 
-priv fn flow_effect(content: library.Content) -> FlowEffect {
+priv fn flow_effect(content: library.Content, styles: library.Styles) -> FlowEffect {
     match content.elem {
         .SpaceElem => .Inner,
-        .TextElem | .HElem | .LinebreakElem | .SmartQuoteElem | .BoxElem => .Trigger,
+        .TextElem | .SymbolElem | .HElem | .LinebreakElem | .SmartQuoteElem | .BoxElem => .Trigger,
         .HtmlElem => {
             let tag = content_field_str(content, "tag") ?? ""
             if should_group_into_pars(tag) { .Trigger } else { .Neutral }
@@ -572,12 +611,19 @@ priv fn flow_effect(content: library.Content) -> FlowEffect {
         .ParElem => .Neutral,
         .StrongElem | .EmphElem | .LinkElem | .DirectLinkElem | .SubElem
         | .SuperElem | .TextUnderlineElem | .TextOverlineElem | .StrikeElem
-        | .HighlightElem | .SmallcapsElem | .CslLightElem => .Trigger,
+        | .HighlightElem | .SmallcapsElem | .CslLightElem | .FootnoteElem | .RefElem => .Trigger,
         .RawElem => {
             if content_field_bool(content, "block", false) { .Interrupt } else { .Trigger }
         }
         .QuoteElem => {
-            if content_field_bool(content, "block", false) { .Interrupt } else { .Trigger }
+            let block = match content.field("block") {
+                .Some(.Bool(b)) => b
+                _ => match style_get(styles.clone(), .QuoteElem, "block") {
+                    .Some(.Bool(b)) => b
+                    _ => false
+                }
+            }
+            if block { .Interrupt } else { .Trigger }
         }
         .EquationElem => {
             if content_field_bool(content, "block", false) { .Interrupt } else { .Trigger }
@@ -587,6 +633,12 @@ priv fn flow_effect(content: library.Content) -> FlowEffect {
         | .TermsElem | .FigureElem | .TableElem | .BlockElem | .FrameElem
         | .CslIndentElem | .OutlineElem | .FootnoteContainer => .Interrupt,
         .ParbreakElem => .Interrupt,
+        .AccentElem | .MathAttachElem | .PrimesElem | .ScriptsElem | .LimitsElem
+        | .StretchElem | .CancelElem | .FracElem | .BinomElem | .LrElem | .MidElem
+        | .VecElem | .MatElem | .CasesElem | .AlignPointElem | .ClassElem | .OpElem
+        | .RootElem | .MathUnderlineElem | .MathOverlineElem | .UnderbraceElem
+        | .OverbraceElem | .UnderbracketElem | .OverbracketElem | .UnderparenElem
+        | .OverparenElem | .UndershellElem | .OvershellElem => .Trigger,
         .MetadataElem | .TagElem | .TargetElem => .Inner,
         .SequenceElem | .StyledElem => .Trigger,
         _ => .Interrupt,
@@ -620,6 +672,7 @@ priv fn flatten_items(content: library.Content, styles: library.Styles, mut out:
         }
         return
     }
+
     out.push(ConvItem { content: content.clone(), styles: styles.clone() })
 }
 
@@ -628,7 +681,7 @@ priv fn has_interrupt(items: Vec<ConvItem>) -> bool {
         if item.content.elem == .ParbreakElem {
             return true
         }
-        match flow_effect(item.content) {
+        match flow_effect(item.content.clone(), item.styles.clone()) {
             .Interrupt => return true
             _ => {}
         }
@@ -637,16 +690,51 @@ priv fn has_interrupt(items: Vec<ConvItem>) -> bool {
 }
 
 priv fn is_group_inner(item: ConvItem) -> bool {
-    match flow_effect(item.content) {
+    match flow_effect(item.content.clone(), item.styles.clone()) {
         .Inner => true
         _ => false
     }
 }
 
+priv fn styles_with_recipe_style(styles: library.Styles, target_elem: library.ElemId) -> library.Styles {
+    let out = styles.clone()
+    for item in styles.items.clone() {
+        match item {
+            .Recipe(rec) => {
+                let matches = match rec.selector.clone() {
+                    .None => true,
+                    .Some(.Elem { elem, .. }) => elem == target_elem,
+                    _ => false
+                }
+                if matches {
+                    match rec.transform.clone() {
+                        .Style(inner) => {
+                            for st in inner.items {
+                                match st.clone() {
+                                    .Property { elem, field, value, span } => out.push(.Property { elem, field, value, span }),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 priv fn convert_par_group(items: Vec<ConvItem>, mut cs: ConvState) -> Result<HtmlNode, library.SourceError> {
     let nc = node_conv_new(.Normal)
     for item in items {
-        emit_item(mut nc, item.content, item.styles, .Normal, mut cs)?
+        let eff = if item.content.elem == .FootnoteElem {
+            item.styles.clone()
+        } else {
+            styles_with_recipe_style(item.styles.clone(), .ParElem)
+        }
+        emit_item(mut nc, item.content, eff, .Normal, mut cs)?
     }
     let children = protect_spaces(conv_finish(mut nc))
     .Ok(.Element(HtmlElement.new("p").with_children(move children)))
@@ -658,7 +746,7 @@ priv fn convert_flow(items: Vec<ConvItem>, force_pars: bool, mut cs: ConvState) 
     let group_has_trigger = false
 
     for item in items {
-        let effect = flow_effect(item.content)
+        let effect = flow_effect(item.content.clone(), item.styles.clone())
         match effect {
             .Interrupt => {
                 if group_has_trigger {
@@ -780,11 +868,107 @@ pub fn convert_document_with_title(content: library.Content, title: Option<str>)
     }
 }
 
+priv fn find_doc_format(content: library.Content, in_container: bool) -> Option<(syntax.Span, bool)> {
+    if content.elem == .StyledElem {
+        match content.field("styles") {
+            .Some(.Styles(st)) => {
+                for item in st.items {
+                    match item {
+                        .Property { elem, field, span, .. } => {
+                            if elem == .DocumentElem && field == "format" {
+                                return .Some((span, in_container))
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        match content.field("child") {
+            .Some(.Content(c)) => return find_doc_format(c, in_container),
+            _ => {}
+        }
+        return .None
+    }
+    if content.elem == .SequenceElem {
+        match content.field("children") {
+            .Some(.Array(items)) => {
+                for item in items {
+                    match item {
+                        .Content(c) => {
+                            match find_doc_format(c, in_container) {
+                                .Some(r) => return .Some(r),
+                                .None => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        return .None
+    }
+    let inner_cont = in_container || content.elem == .BlockElem || content.elem == .BoxElem || content.elem == .ParElem
+    for pair in content.fields {
+        match pair.1.clone() {
+            .Content(c) => {
+                match find_doc_format(c, inner_cont) {
+                    .Some(r) => return .Some(r),
+                    .None => {}
+                }
+            }
+            .Array(items) => {
+                for it in items {
+                    match it {
+                        .Content(c) => {
+                            match find_doc_format(c, inner_cont) {
+                                .Some(r) => return .Some(r),
+                                .None => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
 pub fn convert_document_full(content: library.Content, title: Option<str>) -> Result<ConvertedDocument, library.SourceError> {
+    match find_doc_format(content.clone(), false) {
+        .Some((sp, in_cont)) => {
+            if in_cont {
+                return .Err(conv_err(sp, "document set rules are not allowed inside of containers"))
+            } else {
+                return .Err(conv_err(sp, "setting the document format is only supported in the bundle target"))
+            }
+        }
+        .None => {}
+    }
     let cs = conv_state_new(title)
     let styles = library.Styles.new()
-    let nodes = convert_document_nodes(content, styles, mut cs)?
-    let doc = finalize_dom(nodes, cs.doc_title, cs.has_equations)?
+    let nodes = convert_document_nodes(content, styles.clone(), mut cs)?
+    let mut_all_nodes = nodes.clone()
+    let fn_nodes = convert_footnote_entries(styles, mut cs)?
+    for n in move fn_nodes {
+        mut_all_nodes.push(move n)
+    }
+    let doc_info = doc_info_new()
+    collect_doc_info(content.clone(), mut doc_info)
+    let doc_raw = finalize_dom(mut_all_nodes, cs.doc_title, cs.has_equations, doc_info)?
+    let map: Vec<(str, str)> = []
+    let counter: u64 = 0
+    let root1 = loc_ids_pass1(.Element(doc_raw.root.clone()), mut map, mut counter)
+    let root2 = loc_ids_pass2(root1, map.clone())
+    let root_elem = match root2 {
+        .Element(e) => e
+        _ => doc_raw.root.clone()
+    }
+    let doc = HtmlDocument { info_title: doc_raw.info_title, root: root_elem }
     let warnings: Vec<library.SourceDiagnostic> = []
     warnings.push(html_export_warning())
     for w in move cs.warnings {
@@ -836,7 +1020,123 @@ pub fn convert_block_nodes(content: library.Content) -> Result<Vec<HtmlNode>, li
 // Finalization (port of document.rs `finalize_dom` / `head_element`).
 // ---------------------------------------------------------------------------
 
-priv fn head_element(title: Option<str>, has_equations: bool) -> HtmlElement {
+priv struct DocInfo {
+    pub author: Vec<str>
+    pub keywords: Vec<str>
+    pub description: Option<str>
+    pub lang: Option<str>
+    pub regi: Option<str>
+}
+
+priv fn doc_info_new() -> DocInfo {
+    DocInfo { author: [], keywords: [], description: .None, lang: .None, regi: .None }
+}
+
+priv fn value_to_str_list(v: library.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match v {
+        .Str(s) => out.push(s.clone()),
+        .Array(items) => {
+            for it in items {
+                match it {
+                    .Str(s) => out.push(s.clone()),
+                    .Symbol(sym) => out.push(sym.get() ?? ""),
+                    .Content(c) => out.push(content_plain_text(c)),
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn value_to_plain_str(v: library.Value) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone()),
+        .Symbol(sym) => .Some(sym.get() ?? ""),
+        .Content(c) => .Some(content_plain_text(c)),
+        _ => .None
+    }
+}
+
+priv fn collect_doc_info(content: library.Content, mut info: DocInfo) {
+    if content.elem == .StyledElem {
+        match content.field("styles") {
+            .Some(.Styles(st)) => {
+                for item in st.items {
+                    match item {
+                        .Property { elem, field, value, .. } => {
+                            if elem == .DocumentElem {
+                                if field == "author" { info.author = value_to_str_list(value.clone()) }
+                                else if field == "keywords" { info.keywords = value_to_str_list(value.clone()) }
+                                else if field == "description" {
+                                    info.description = value_to_plain_str(value.clone())
+                                }
+                            } else if elem == .TextElem {
+                                if field == "lang" {
+                                    info.lang = value_to_plain_str(value.clone())
+                                } else if field == "region" {
+                                    match value {
+                                        .None => info.regi = .None,
+                                        _ => info.regi = value_to_plain_str(value.clone())
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        match content.field("child") {
+            .Some(.Content(c)) => collect_doc_info(c, mut info)
+            _ => {}
+        }
+        return
+    }
+    if content.elem == .SequenceElem {
+        match content.field("children") {
+            .Some(.Array(items)) => {
+                for item in items {
+                    match item {
+                        .Content(c) => collect_doc_info(c, mut info),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        return
+    }
+    for pair in content.fields {
+        match pair.1.clone() {
+            .Content(c) => collect_doc_info(c, mut info),
+            .Array(items) => {
+                for it in items {
+                    match it {
+                        .Content(c) => collect_doc_info(c, mut info),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn doc_info_lang(info: DocInfo) -> str {
+    match info.lang.clone() {
+        .Some(l) => match info.regi.clone() {
+            .Some(r) => "${l.clone()}-${r.clone()}",
+            .None => l.clone()
+        }
+        .None => "en".clone()
+    }
+}
+
+priv fn head_element(title: Option<str>, has_equations: bool, info: DocInfo) -> HtmlElement {
     let children: Vec<HtmlNode> = []
     children.push(.Element(HtmlElement.new("meta").with_attr("charset", "utf-8")))
     children.push(.Element(
@@ -852,6 +1152,29 @@ priv fn head_element(title: Option<str>, has_equations: bool) -> HtmlElement {
         }
         .None => {}
     }
+    match info.description {
+        .Some(d) => {
+            children.push(.Element(
+                HtmlElement.new("meta").with_attr("name", "description").with_attr("content", d.clone()),
+            ))
+        }
+        .None => {}
+    }
+    for a in info.author.clone() {
+        children.push(.Element(
+            HtmlElement.new("meta").with_attr("name", "author").with_attr("content", a.clone()),
+        ))
+    }
+    if !info.keywords.is_empty() {
+        let b = std.text.Builder.new()
+        for i in 0..info.keywords.len() {
+            if i > 0 { b.push_str(", ") }
+            b.push_str(info.keywords[i].clone())
+        }
+        children.push(.Element(
+            HtmlElement.new("meta").with_attr("name", "keywords").with_attr("content", b.finish()),
+        ))
+    }
     if has_equations {
         children.push(.Element(
             HtmlElement.new("style").with_children([.Text(equation_css())]),
@@ -860,7 +1183,7 @@ priv fn head_element(title: Option<str>, has_equations: bool) -> HtmlElement {
     HtmlElement.new("head").with_children(children)
 }
 
-priv fn finalize_dom(nodes: Vec<HtmlNode>, title: Option<str>, has_equations: bool) -> Result<HtmlDocument, library.SourceError> {
+priv fn finalize_dom(nodes: Vec<HtmlNode>, title: Option<str>, has_equations: bool, info: DocInfo) -> Result<HtmlDocument, library.SourceError> {
     let count: u64 = 0
     for node in nodes {
         match node {
@@ -880,7 +1203,7 @@ priv fn finalize_dom(nodes: Vec<HtmlNode>, title: Option<str>, has_equations: bo
                 } else if elem.tag == "body" && count == 1 {
                     needs_body = false
                 } else if elem.tag == "html" || elem.tag == "body" {
-                    return .Err(conv_err(syntax.Span.detached(), "`<${elem.tag}>` element must be the only element in the document"))
+                    return .Err(conv_err(elem.span, "`<${elem.tag}>` element must be the only element in the document"))
                 }
             }
             _ => {}
@@ -903,13 +1226,76 @@ priv fn finalize_dom(nodes: Vec<HtmlNode>, title: Option<str>, has_equations: bo
                 nodes.clone()
             }
             let html = HtmlElement.new("html")
-                .with_attr("lang", "en")
-            html.children.push(.Element(head_element(title.clone(), has_equations)))
+                .with_attr("lang", doc_info_lang(info.clone()))
+            html.children.push(.Element(head_element(title.clone(), has_equations, info.clone())))
             for bn in move body_nodes {
                 html.children.push(move bn)
             }
             .Ok(HtmlDocument { info_title: title.clone(), root: html })
         }
+    }
+}
+
+priv fn loc_ids_pass1(node: HtmlNode, mut map: Vec<(str, str)>, mut counter: u64) -> HtmlNode {
+    match node.clone() {
+        .Element(elem) => {
+            let out = elem.clone()
+            let new_attrs: Vec<(str, str)> = []
+            for pair in elem.attrs {
+                if pair.0 == "id" && pair.1.starts_with("__id_") {
+                    counter += 1
+                    let loc = "loc-${counter}".clone()
+                    map.push((pair.1.clone(), loc.clone()))
+                    new_attrs.push(("id".clone(), loc))
+                } else {
+                    new_attrs.push((pair.0.clone(), pair.1.clone()))
+                }
+            }
+            out.attrs = new_attrs
+            let new_children: Vec<HtmlNode> = []
+            for ch in elem.children {
+                new_children.push(loc_ids_pass1(ch.clone(), mut map, mut counter))
+            }
+            out.children = new_children
+            .Element(out)
+        }
+        _ => node.clone()
+    }
+}
+
+priv fn loc_lookup(map: Vec<(str, str)>, key: str) -> str {
+    for pair in map {
+        if pair.0 == key {
+            return pair.1.clone()
+        }
+    }
+    key.clone()
+}
+
+priv fn loc_ids_pass2(node: HtmlNode, map: Vec<(str, str)>) -> HtmlNode {
+    match node.clone() {
+        .Element(elem) => {
+            let out = elem.clone()
+            let new_attrs: Vec<(str, str)> = []
+            for pair in elem.attrs {
+                if pair.0 == "href" && pair.1.starts_with("#__id_") {
+                    let raw: view str = pair.1[1..pair.1.len()]
+                    let key = raw.to_owned()
+                    let loc = loc_lookup(map.clone(), key)
+                    new_attrs.push(("href".clone(), "#${loc}"))
+                } else {
+                    new_attrs.push((pair.0.clone(), pair.1.clone()))
+                }
+            }
+            out.attrs = new_attrs
+            let new_children: Vec<HtmlNode> = []
+            for ch in elem.children {
+                new_children.push(loc_ids_pass2(ch.clone(), map.clone()))
+            }
+            out.children = new_children
+            .Element(out)
+        }
+        _ => node.clone()
     }
 }
 
@@ -923,7 +1309,26 @@ priv fn convert_item_nodes(content: library.Content, styles: library.Styles, whi
     .Ok(conv_finish(mut nc))
 }
 
+priv fn is_mathy_html_elem(elem: library.ElemId) -> bool {
+    match elem {
+        .AccentElem | .MathAttachElem | .PrimesElem | .ScriptsElem | .LimitsElem
+        | .StretchElem | .CancelElem | .FracElem | .BinomElem | .LrElem | .MidElem
+        | .VecElem | .MatElem | .CasesElem | .AlignPointElem | .ClassElem | .OpElem
+        | .RootElem | .MathUnderlineElem | .MathOverlineElem | .UnderbraceElem
+        | .OverbraceElem | .UnderbracketElem | .OverbracketElem | .UnderparenElem
+        | .OverparenElem | .UndershellElem | .OvershellElem => true,
+        _ => false
+    }
+}
+
 priv fn emit_item(mut c: NodeConv, content: library.Content, styles: library.Styles, whitespace: Whitespace, mut cs: ConvState) -> Result<(), library.SourceError> {
+    if is_mathy_html_elem(content.elem) {
+        cs.has_equations = true
+        let nodes = math_nodes_equation(content.clone(), styles.clone(), false, mut cs)?
+        let el = HtmlElement.new("math").with_children(nodes)
+        conv_push(mut c, .Element(el))
+        return .Ok(())
+    }
     match content.elem {
         .HtmlElem => {
             let nodes = convert_html_elem(content, styles, whitespace, mut cs)?
@@ -953,7 +1358,9 @@ priv fn emit_item(mut c: NodeConv, content: library.Content, styles: library.Sty
             if whitespace == .Pre {
                 conv_push(mut c, .Text("\n"))
             } else {
+                conv_drop_trailing_ws(mut c)
                 conv_push(mut c, .Element(HtmlElement.new("br")))
+                c.skip_space = true
             }
         }
         .SmartQuoteElem => {
@@ -961,7 +1368,21 @@ priv fn emit_item(mut c: NodeConv, content: library.Content, styles: library.Sty
             let enabled = content_field_bool(content, "enabled", true)
             let quote = if enabled {
                 let before = last_char_nodes(c.output)
-                smart_quote(before, double, content_field_bool(content, "alternative", false))
+                let alt = content_field_bool(content, "alternative", false)
+                let style_quotes: Option<library.Value> = match style_get(styles.clone(), .SmartQuoteElem, "quotes") {
+                    .Some(.Array(items)) => {
+                        if items.len() >= 2 { .Some(.Array(items.clone())) } else { .None }
+                    }
+                    _ => .None
+                }
+                match style_quotes {
+                    .Some(.Array(items)) => {
+                        let open = match items[0].clone() { .Str(s) => s.clone(), .Symbol(sym) => sym.get() ?? "", _ => "" }
+                        let close = match items[1].clone() { .Str(s) => s.clone(), .Symbol(sym) => sym.get() ?? "", _ => "" }
+                        if is_opening_context(before) { open } else { close }
+                    }
+                    _ => smart_quote(before, double, alt)
+                }
             } else {
                 if double { "\"" } else { "'" }
             }
@@ -988,6 +1409,12 @@ priv fn emit_item(mut c: NodeConv, content: library.Content, styles: library.Sty
             let children = convert_element_body(body, styles, "p", whitespace, mut cs)?
             let el = HtmlElement.new("p").with_children(children)
             conv_push(mut c, .Element(el))
+        }
+        .FootnoteElem => {
+            emit_footnote(mut c, content, styles, mut cs)?
+        }
+        .RefElem => {
+            emit_ref(mut c, content, styles, mut cs)?
         }
         .StrongElem => emit_simple_tag(mut c, "strong", content, styles, whitespace, mut cs)?,
         .EmphElem => emit_simple_tag(mut c, "em", content, styles, whitespace, mut cs)?,
@@ -1028,7 +1455,7 @@ priv fn emit_item(mut c: NodeConv, content: library.Content, styles: library.Sty
             cs.has_equations = true
             let block = content_field_bool(content, "block", false)
             let body = content_field(content, "body")
-            let nodes = math_nodes(body, styles, .None, mut cs)?
+            let nodes = math_nodes_equation(body, styles, block, mut cs)?
             let el = HtmlElement.new("math").with_children(nodes)
             if block {
                 conv_push(mut c, .Element(el.with_attr("display", "block")))
@@ -1041,6 +1468,224 @@ priv fn emit_item(mut c: NodeConv, content: library.Content, styles: library.Sty
             let name = content.elem.name()
             conv_state_warn(mut cs, content.span, "${name} was ignored during HTML export")
         }
+    }
+    .Ok(())
+}
+
+priv fn conv_drop_trailing_ws(mut c: NodeConv) {
+    match c.trailing {
+        .Some(t) => {
+            c.output.truncate(t.from)
+            c.trailing = .None
+        }
+        .None => {}
+    }
+}
+
+priv fn styles_properties_only(styles: library.Styles) -> library.Styles {
+    let out = library.Styles.new()
+    for item in styles.items {
+        match item.clone() {
+            .Property { elem, field, value, span } => out.push(.Property { elem, field, value, span }),
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn footnote_body_of(content: library.Content) -> Option<library.Content> {
+    match content.field("body") {
+        .Some(.Content(b)) => .Some(b.clone())
+        _ => .None
+    }
+}
+
+priv fn footnote_idx_by_span(cs: ConvState, span: syntax.Span) -> Option<u64> {
+    for pair in cs.footnote_by_span {
+        if pair.0 == span {
+            return .Some(pair.1)
+        }
+    }
+    .None
+}
+
+priv fn scan_footnotes_in_content(content: library.Content, styles: library.Styles, mut cs: ConvState) {
+    if content.elem == .FootnoteElem {
+        if footnote_body_of(content.clone()) is .Some(body) {
+            let already = footnote_idx_by_span(cs.clone(), content.span)
+            if already is .None {
+                let num = cs.footnote_next + 1
+                cs.footnote_next = num
+                let idx = cs.footnotes.len()
+                let key = "_fn_${idx}".clone()
+                let lbl: Option<str> = match content.label { .Some(l) => .Some(l.clone()), .None => .None }
+                let marker_id = match lbl.clone() { .Some(l) => l.clone(), .None => "__id_m_${idx}__".clone() }
+                let note = FootnoteNote {
+                    num,
+                    body: body.clone(),
+                    styles: styles_properties_only(styles.clone()),
+                    key: key,
+                    marker_key: "__id_m_${idx}__".clone(),
+                    entry_key: "__id_e_${idx}__".clone(),
+                    marker_id,
+                    label: lbl.clone(),
+                    numbered: true
+                }
+                match lbl { .Some(l) => cs.footnote_labels.push((l, idx)), .None => {} }
+                cs.footnotes.push(note)
+                cs.footnote_by_span.push((content.span, idx))
+                scan_footnotes_in_content(body, styles.clone(), mut cs)
+            }
+        }
+        return
+    }
+    for pair in content.fields {
+        scan_footnotes_in_value(pair.1.clone(), styles.clone(), mut cs)
+    }
+}
+
+priv fn scan_footnotes_in_value(v: library.Value, styles: library.Styles, mut cs: ConvState) {
+    match v {
+        .Content(c) => scan_footnotes_in_content(c, styles.clone(), mut cs)
+        .Array(items) => {
+            for it in items {
+                scan_footnotes_in_value(it.clone(), styles.clone(), mut cs)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn ensure_footnote(content: library.Content, styles: library.Styles, mut cs: ConvState) -> Option<(i64, u64)> {
+    match footnote_body_of(content.clone()) {
+        .Some(body) => {
+            match footnote_idx_by_span(cs.clone(), content.span) {
+                .Some(idx) => {
+                    let num = cs.footnotes[idx].num
+                    .Some((num, idx))
+                }
+                .None => {
+                    let num = cs.footnote_next + 1
+                    cs.footnote_next = num
+                    let idx = cs.footnotes.len()
+                    let lbl: Option<str> = match content.label { .Some(l) => .Some(l.clone()), .None => .None }
+                    let marker_id = match lbl.clone() { .Some(l) => l.clone(), .None => "__id_m_${idx}__".clone() }
+                    let note = FootnoteNote {
+                        num,
+                        body: body.clone(),
+                        styles: styles_properties_only(styles.clone()),
+                        key: "_fn_${idx}".clone(),
+                        marker_key: "__id_m_${idx}__".clone(),
+                        entry_key: "__id_e_${idx}__".clone(),
+                        marker_id,
+                        label: lbl.clone(),
+                        numbered: true
+                    }
+                    match lbl { .Some(l) => cs.footnote_labels.push((l, idx)), .None => {} }
+                    cs.footnotes.push(note)
+                    cs.footnote_by_span.push((content.span, idx))
+                    scan_footnotes_in_content(body, styles.clone(), mut cs)
+                    .Some((num, idx))
+                }
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn emit_footnote(mut c: NodeConv, content: library.Content, styles: library.Styles, mut cs: ConvState) -> Result<(), library.SourceError> {
+    let _ = styles
+    match ensure_footnote(content.clone(), styles.clone(), mut cs) {
+        .Some((num, idx)) => {
+            let entry_key = cs.footnotes[idx].entry_key.clone()
+            let marker_key = cs.footnotes[idx].marker_id.clone()
+            let href = "#${entry_key}"
+            let a = HtmlElement.new("a")
+                .with_attr("href", href)
+                .with_children([.Text("${num}")])
+            let sup = HtmlElement.new("sup")
+                .with_attr("id", marker_key)
+                .with_attr("role", "doc-noteref")
+                .with_children([.Element(a)])
+            conv_drop_trailing_ws(mut c)
+            conv_push(mut c, .Element(sup))
+        }
+        .None => {}
+    }
+    .Ok(())
+}
+
+priv fn convert_footnote_entries(styles: library.Styles, mut cs: ConvState) -> Result<Vec<HtmlNode>, library.SourceError> {
+    if cs.footnotes.is_empty() {
+        return .Ok([])
+    }
+    let count = cs.footnotes.len()
+    let li_nodes: Vec<HtmlNode> = []
+    let i: u64 = 0
+    while i < count {
+        let note = cs.footnotes[i].clone()
+        let href = "#${note.marker_id}"
+        let sup = HtmlElement.new("sup")
+            .with_attr("role", "doc-backlink")
+            .with_children([
+                .Element(HtmlElement.new("a")
+                    .with_attr("href", href)
+                    .with_children([.Text("${note.num}")]))
+            ])
+        let mut_children: Vec<HtmlNode> = [.Element(sup)]
+        let body_nodes = convert_fragment(note.body.clone(), note.styles.clone(), .InlineFragment, .Normal, mut cs)?
+        for n in move body_nodes {
+            mut_children.push(move n)
+        }
+        let li = HtmlElement.new("li")
+            .with_attr("id", note.entry_key.clone())
+            .with_children(mut_children)
+        li_nodes.push(.Element(li))
+        i += 1
+    }
+    let ol = HtmlElement.new("ol")
+        .with_attr("style", "list-style-type: none")
+        .with_children(li_nodes)
+    let section = HtmlElement.new("section")
+        .with_attr("role", "doc-endnotes")
+        .with_children([.Element(ol)])
+    .Ok([.Element(section)])
+}
+
+priv fn emit_ref(mut c: NodeConv, content: library.Content, styles: library.Styles, mut cs: ConvState) -> Result<(), library.SourceError> {
+    let target: Option<str> = match content.field("target") {
+        .Some(.Label(l)) => .Some(l.name.clone()),
+        _ => .None
+    }
+    match target {
+        .Some(name) => {
+            let found_idx: Option<u64> = .None
+            for pair in cs.footnote_labels {
+                if pair.0 == name {
+                    found_idx = .Some(pair.1)
+                    break
+                }
+            }
+            match found_idx {
+                .Some(idx) => {
+                    let note = cs.footnotes[idx].clone()
+                    let a = HtmlElement.new("a")
+                        .with_attr("href", "#${note.entry_key}")
+                        .with_children([.Text("${note.num}")])
+                    let sup = HtmlElement.new("sup")
+                        .with_attr("role", "doc-noteref")
+                        .with_children([.Element(a)])
+                    conv_drop_trailing_ws(mut c)
+                    conv_push(mut c, .Element(sup))
+                }
+                .None => {
+                    let body = convert_fragment(library.Content.text(name.clone()), styles, .InlineFragment, .Normal, mut cs)?
+                    let a = HtmlElement.new("a").with_attr("href", "#${name}").with_children(body)
+                    conv_push(mut c, .Element(a))
+                }
+            }
+        }
+        .None => {}
     }
     .Ok(())
 }
@@ -1186,6 +1831,7 @@ priv fn convert_html_elem(content: library.Content, styles: library.Styles, whit
 
     let el = HtmlElement.new(tag.clone())
         .with_children(move children)
+        .with_span(content.span)
     for pair in attrs {
         el = el.with_attr(pair.0.clone(), pair.1.clone())
     }
@@ -1348,8 +1994,27 @@ priv fn emit_link(mut c: NodeConv, content: library.Content, styles: library.Sty
         }
         _ => .None
     }
-    let body = content_field(content, "body")
-    let children = convert_fragment(body, styles, .InlineFragment, whitespace, mut cs)?
+    let body_opt = content_field_opt(content.clone(), "body")
+    let children: Vec<HtmlNode> = match body_opt {
+        .Some(body) => convert_fragment(body, styles.clone(), .InlineFragment, whitespace, mut cs)?,
+        .None => {
+            let display = match href.clone() {
+                .Some(h) => {
+                    if h.starts_with("mailto:") {
+                        let sub: view str = h[7..h.len()]
+                        sub.to_owned()
+                    } else if h.starts_with("tel:") {
+                        let sub: view str = h[4..h.len()]
+                        sub.to_owned()
+                    } else {
+                        h.clone()
+                    }
+                }
+                .None => "".clone()
+            }
+            [.Text(display)]
+        }
+    }
     let a = HtmlElement.new("a").with_children(children)
     match href {
         .Some(h) => { a = a.with_attr("href", h) }
@@ -1495,9 +2160,111 @@ priv fn emit_figure(mut c: NodeConv, content: library.Content, styles: library.S
     .Ok(())
 }
 
+priv fn trim_ws_char(cp: u32) -> bool {
+    cp == 0x20u32 || cp == 0x09u32 || cp == 0x0Au32 || cp == 0x0Du32
+}
+
+priv fn trim_str_edges(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end {
+        let d = std.text.decode_char(s, start)
+        let cp: u32 = d.c
+        if trim_ws_char(cp) { start += d.len } else { break }
+    }
+    while end > start {
+        // find last char start before end
+        let k = start
+        let last_start = k
+        while k < end {
+            let d = std.text.decode_char(s, k)
+            let next = k + d.len
+            if next == end {
+                let cp: u32 = d.c
+                if trim_ws_char(cp) { end = k } else { break }
+                // restart loop to continue trimming from new end
+                break
+            }
+            k = next
+        }
+        if k >= end { break }
+        break
+    }
+    if start == 0 && end == s.len() { return s.clone() }
+    let v: view str = s[start..end]
+    v.to_owned()
+}
+
+priv fn trim_quote_body(content: library.Content) -> library.Content {
+    if content.elem == .SequenceElem {
+        let children: Vec<library.Content> = []
+        match content.field("children") {
+            .Some(.Array(items)) => {
+                for item in items {
+                    match item { .Content(c) => children.push(c.clone()), _ => {} }
+                }
+            }
+            _ => {}
+        }
+        let mut_start: u64 = 0
+        let mut_end = children.len()
+        while mut_start < mut_end && is_ws_content(children[mut_start].clone()) { mut_start += 1 }
+        while mut_end > mut_start && is_ws_content(children[mut_end - 1].clone()) { mut_end -= 1 }
+        let out: Vec<library.Content> = []
+        let k = mut_start
+        while k < mut_end {
+            if k == mut_start || k + 1 == mut_end {
+                out.push(trim_ws_content(children[k].clone()))
+            } else {
+                out.push(children[k].clone())
+            }
+            k += 1
+        }
+        return library.Content.sequence(out)
+    }
+    trim_ws_content(content)
+}
+
+priv fn is_ws_content(content: library.Content) -> bool {
+    match content.elem {
+        .SpaceElem => true,
+        .TextElem => {
+            match content.field("text") {
+                .Some(.Str(s)) => trim_str_edges(s.clone()).is_empty(),
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn trim_ws_content(content: library.Content) -> library.Content {
+    if content.elem == .TextElem {
+        match content.field("text") {
+            .Some(.Str(s)) => {
+                let t = trim_str_edges(s.clone())
+                if t.is_empty() {
+                    return library.Content.empty()
+                }
+                if t.len() != s.len() {
+                    return library.Content.text(t)
+                }
+            }
+            _ => {}
+        }
+    }
+    content.clone()
+}
+
 priv fn emit_quote(mut c: NodeConv, content: library.Content, styles: library.Styles, whitespace: Whitespace, mut cs: ConvState) -> Result<(), library.SourceError> {
-    let block = content_field_bool(content, "block", false)
-    let body = content_field(content, "body")
+    let block = match content.field("block") {
+        .Some(.Bool(b)) => b
+        _ => match style_get(styles.clone(), .QuoteElem, "block") {
+            .Some(.Bool(b)) => b
+            _ => false
+        }
+    }
+    let body = content_field(content.clone(), "body")
     let attribution: Option<library.Content> = match content.field("attribution") {
         .Some(.Content(a)) => Option.Some(a),
         .Some(.Label(l)) => Option.Some(library.Content.text(l.name.clone())),
@@ -1508,7 +2275,7 @@ priv fn emit_quote(mut c: NodeConv, content: library.Content, styles: library.St
         _ => .None
     }
     if block {
-        let children = convert_fragment(body, styles.clone(), .BlockFragment, .Normal, mut cs)?
+        let children = convert_fragment(trim_quote_body(body.clone()), styles.clone(), .BlockFragment, .Normal, mut cs)?
         let bq_el = HtmlElement.new("blockquote").with_children(children)
         let bq: HtmlElement = match attribution.clone() {
             .Some(attr) => {
@@ -1548,18 +2315,22 @@ priv fn emit_quote(mut c: NodeConv, content: library.Content, styles: library.St
     } else {
         let should_quote = match quoted_opt { .Some(b) => b, .None => true }
         if should_quote {
-            let depth = content_field_int(content, "depth", 0)
+            let depth = cs.quote_depth
             let double = depth % 2 == 0
             let open = if double { "\u{201C}" } else { "\u{2018}" }
             let close = if double { "\u{201D}" } else { "\u{2019}" }
             conv_push_text(mut c, open)
+            cs.quote_depth += 1
             let children = convert_fragment(body, styles.clone(), .InlineFragment, whitespace, mut cs)?
+            cs.quote_depth -= 1
             for n in move children {
                 conv_push(mut c, move n)
             }
             conv_push_text(mut c, close)
         } else {
+            cs.quote_depth += 1
             let children = convert_fragment(body, styles.clone(), .InlineFragment, whitespace, mut cs)?
+            cs.quote_depth -= 1
             for n in move children {
                 conv_push(mut c, move n)
             }
@@ -1628,8 +2399,16 @@ priv fn emit_raw(mut c: NodeConv, content: library.Content, styles: library.Styl
     .Ok(())
 }
 
+priv fn table_columns(content: library.Content) -> i64 {
+    match content.field("columns") {
+        .Some(.Int(n)) => n
+        .Some(.Array(items)) => items.len().to_i64()
+        _ => 0
+    }
+}
+
 priv fn emit_table(mut c: NodeConv, content: library.Content, styles: library.Styles, mut cs: ConvState) -> Result<(), library.SourceError> {
-    let columns = content_field_int(content, "columns", 0)
+    let columns = table_columns(content.clone())
     let children = content_array_children(content, "children")
     let thead_nodes: Vec<HtmlNode> = []
     let tbody_nodes: Vec<HtmlNode> = []
@@ -1637,25 +2416,46 @@ priv fn emit_table(mut c: NodeConv, content: library.Content, styles: library.St
     let row_cells: Vec<library.Content> = []
     let have_head = false
     let have_foot = false
+    let seen_body = false
 
     for child in children {
-        if child.elem == .TableHeader || child.elem == .TableFooter {
+        if child.elem == .TableFooter {
             flush_rows(mut row_cells, columns, styles, mut thead_nodes, mut tbody_nodes, mut tfoot_nodes, mut cs)?
-            let is_head = child.elem == .TableHeader
-            let is_foot = child.elem == .TableFooter
-            if is_head { have_head = true }
-            if is_foot { have_foot = true }
+            have_foot = true
             let inner = content_array_children(child, "children")
             let cells: Vec<library.Content> = []
             for item in inner {
-                if item.elem == .TableCell || (item.elem != .TableHLine && item.elem != .TableVLine) {
+                if item.elem != .TableHLine && item.elem != .TableVLine {
                     cells.push(item.clone())
                 }
             }
-            flush_cells_into_tables(cells, columns, is_head, is_foot, styles, mut thead_nodes, mut tbody_nodes, mut tfoot_nodes, mut cs)?
+            flush_cells_into_tables(cells, columns, .Foot, styles, mut thead_nodes, mut tbody_nodes, mut tfoot_nodes, mut cs)?
+        } else if child.elem == .TableHeader && !seen_body && row_cells.is_empty() {
+            flush_rows(mut row_cells, columns, styles, mut thead_nodes, mut tbody_nodes, mut tfoot_nodes, mut cs)?
+            have_head = true
+            let inner = content_array_children(child, "children")
+            let cells: Vec<library.Content> = []
+            for item in inner {
+                if item.elem != .TableHLine && item.elem != .TableVLine {
+                    cells.push(item.clone())
+                }
+            }
+            flush_cells_into_tables(cells, columns, .Head, styles, mut thead_nodes, mut tbody_nodes, mut tfoot_nodes, mut cs)?
+        } else if child.elem == .TableHeader {
+            flush_rows(mut row_cells, columns, styles, mut thead_nodes, mut tbody_nodes, mut tfoot_nodes, mut cs)?
+            seen_body = true
+            let inner = content_array_children(child, "children")
+            let cells: Vec<library.Content> = []
+            for item in inner {
+                if item.elem != .TableHLine && item.elem != .TableVLine {
+                    cells.push(item.clone())
+                }
+            }
+            flush_cells_into_tables(cells, columns, .BodyHead, styles, mut thead_nodes, mut tbody_nodes, mut tfoot_nodes, mut cs)?
         } else if child.elem == .TableHLine || child.elem == .TableVLine {
             // Lines are not represented in HTML tables.
         } else {
+            seen_body = true
             row_cells.push(child.clone())
             if columns > 0 && row_cells.len() == columns.to_u64() {
                 flush_rows(mut row_cells, columns, styles, mut thead_nodes, mut tbody_nodes, mut tfoot_nodes, mut cs)?
@@ -1665,24 +2465,106 @@ priv fn emit_table(mut c: NodeConv, content: library.Content, styles: library.St
     flush_rows(mut row_cells, columns, styles, mut thead_nodes, mut tbody_nodes, mut tfoot_nodes, mut cs)?
 
     let table_children: Vec<HtmlNode> = []
-    if have_head && !thead_nodes.is_empty() {
+    if have_head || !thead_nodes.is_empty() {
         table_children.push(.Element(HtmlElement.new("thead").with_children(thead_nodes.clone())))
     }
     if have_head || have_foot {
-        if !tbody_nodes.is_empty() {
-            table_children.push(.Element(HtmlElement.new("tbody").with_children(tbody_nodes.clone())))
-        }
+        table_children.push(.Element(HtmlElement.new("tbody").with_children(tbody_nodes.clone())))
     } else {
         for n in tbody_nodes {
             table_children.push(n.clone())
         }
     }
-    if have_foot && !tfoot_nodes.is_empty() {
+    if have_foot || !tfoot_nodes.is_empty() {
         table_children.push(.Element(HtmlElement.new("tfoot").with_children(tfoot_nodes.clone())))
     }
     conv_push(mut c, .Element(HtmlElement.new("table").with_children(table_children)))
     .Ok(())
 }
+
+@derive(Copy, Eq)
+priv enum TablePlace {
+    Normal
+    Head
+    BodyHead
+    Foot
+}
+
+priv fn apply_table_cell_recipe(cell: library.Content, styles: library.Styles, col: u64) -> Option<library.Content> {
+    for item in styles.items.clone() {
+        match item {
+            .Recipe(rec) => {
+                match rec.selector.clone() {
+                    .Some(.Elem { elem: .TableCell, fields }) => {
+                        let matches = true
+                        for pair in fields.clone() {
+                            if pair.0 == "x" {
+                                let want = match pair.1 {
+                                    .Int(n) => n,
+                                    _ => -999
+                                }
+                                if want != col.to_i64() { matches = false }
+                            }
+                        }
+                        if matches {
+                            match rec.transform.clone() {
+                                .Content(c) => return .Some(c),
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn table_cell_body(cell: library.Content, styles: library.Styles, col: u64) -> library.Content {
+    match apply_table_cell_recipe(cell.clone(), styles.clone(), col) {
+        .Some(c) => c,
+        .None => {
+            if cell.elem == .TableCell { content_field(cell, "body") } else { cell }
+        }
+    }
+}
+
+priv struct GridPlacedCell {
+    pub row: u64
+    pub col: u64
+    pub cell: library.Content
+}
+
+priv fn grid_cell_opts(cell: library.Content) -> (u64, u64, Option<u64>, Option<u64>) {
+    let colspan: u64 = 1
+    let rowspan: u64 = 1
+    let x: Option<u64> = .None
+    let y: Option<u64> = .None
+    if cell.elem == .TableCell {
+        match cell.field("colspan") {
+            .Some(.Int(n)) => { if n > 1 { colspan = n.to_u64() } }
+            _ => {}
+        }
+        match cell.field("rowspan") {
+            .Some(.Int(n)) => { if n > 1 { rowspan = n.to_u64() } }
+            _ => {}
+        }
+        match cell.field("x") {
+            .Some(.Int(n)) => { if n >= 0 { x = .Some(n.to_u64()) } }
+            _ => {}
+        }
+        match cell.field("y") {
+            .Some(.Int(n)) => { if n >= 0 { y = .Some(n.to_u64()) } }
+            _ => {}
+        }
+    }
+    (colspan_value(colspan), rowspan_value(rowspan), x, y)
+}
+
+priv fn colspan_value(v: u64) -> u64 { v }
+priv fn rowspan_value(v: u64) -> u64 { v }
 
 priv fn flush_rows(mut row_cells: Vec<library.Content>, columns: i64, styles: library.Styles, mut thead: Vec<HtmlNode>, mut tbody: Vec<HtmlNode>, mut tfoot: Vec<HtmlNode>, mut cs: ConvState) -> Result<(), library.SourceError> {
     if row_cells.is_empty() {
@@ -1694,40 +2576,129 @@ priv fn flush_rows(mut row_cells: Vec<library.Content>, columns: i64, styles: li
     if col_count == 0 {
         return .Ok(())
     }
-    let current: Vec<HtmlNode> = []
-    let i: u64 = 0
-    while i < cells.len() {
-        let cell = cells[i].clone()
-        let body = if cell.elem == .TableCell { content_field(cell.clone(), "body") } else { cell.clone() }
-        let children = convert_fragment(body, styles.clone(), .BlockFragment, .Normal, mut cs)?
-        let cel = HtmlElement.new("td").with_children(move children)
-        if cell.elem == .TableCell {
-            match cell.field("colspan") {
-                .Some(.Int(n)) => { if n > 1 { cel = cel.with_attr("colspan", "$n") } }
-                _ => {}
+    let max_rows = cells.len() * 2 + 4
+    let max_cols = col_count + 8
+    let occ: Vec<Vec<bool>> = []
+    let r0: u64 = 0
+    while r0 < max_rows {
+        let row: Vec<bool> = []
+        let k: u64 = 0
+        while k < max_cols {
+            row.push(false)
+            k += 1
+        }
+        occ.push(row)
+        r0 += 1
+    }
+    let placed: Vec<GridPlacedCell> = []
+    for cell in cells {
+        let (cspan, rspan, xopt, yopt) = grid_cell_opts(cell.clone())
+        let pr: u64 = 0
+        let pc: u64 = 0
+        let found = false
+        if xopt is .Some(_) || yopt is .Some(_) {
+            let col_start = xopt ?? 0
+            let row_start = yopt ?? 0
+            let r = row_start
+            while r + rspan <= max_rows && !found && col_start + cspan <= max_cols {
+                let ok = grid_fits(occ.clone(), r, col_start, cspan, rspan)
+                if ok {
+                    pr = r
+                    pc = col_start
+                    found = true
+                } else if yopt is .Some(_) {
+                    break
+                } else {
+                    r += 1
+                }
             }
-            match cell.field("rowspan") {
-                .Some(.Int(n)) => { if n > 1 { cel = cel.with_attr("rowspan", "$n") } }
-                _ => {}
+        } else {
+            let r = 0
+            while r + rspan <= max_rows && !found {
+                let col = 0
+                while col + cspan <= col_count && !found {
+                    if grid_fits(occ.clone(), r, col, cspan, rspan) {
+                        pr = r
+                        pc = col
+                        found = true
+                    }
+                    col += 1
+                }
+                r += 1
             }
         }
-        current.push(.Element(cel))
-        if (i + 1) % col_count == 0 {
-            let tr_nodes = current.clone()
-            current.clear()
+        if found {
+            grid_mark(mut occ, pr, pc, cspan, rspan)
+            placed.push(GridPlacedCell { row: pr, col: pc, cell: cell.clone() })
+        }
+    }
+    let used_rows: u64 = 0
+    for pc in placed.clone() {
+        let (_, rspan, _, _) = grid_cell_opts(pc.cell.clone())
+        if pc.row + rspan > used_rows { used_rows = pc.row + rspan }
+    }
+    let r: u64 = 0
+    while r < used_rows {
+        let tr_nodes: Vec<HtmlNode> = []
+        let c: u64 = 0
+        while c < max_cols {
+            for pc in placed.clone() {
+                if pc.row == r && pc.col == c {
+                    let cell = pc.cell.clone()
+                    let body = table_cell_body(cell.clone(), styles.clone(), pc.col)
+                    let children = convert_fragment(body, styles.clone(), .BlockFragment, .Normal, mut cs)?
+                    let cel = HtmlElement.new("td").with_children(move children)
+                    let (cspan, rspan, _, _) = grid_cell_opts(cell.clone())
+                    match cspan {
+                        0 => {}
+                        1 => {}
+                        _ => { cel = cel.with_attr("colspan", "$cspan") }
+                    }
+                    match rspan {
+                        0 => {}
+                        1 => {}
+                        _ => { cel = cel.with_attr("rowspan", "$rspan") }
+                    }
+                    tr_nodes.push(.Element(cel))
+                    break
+                }
+            }
+            c += 1
+        }
+        if !tr_nodes.is_empty() {
             tbody.push(.Element(HtmlElement.new("tr").with_children(tr_nodes)))
         }
-        i += 1
-    }
-    if !current.is_empty() {
-        let tr_nodes = current.clone()
-        current.clear()
-        tbody.push(.Element(HtmlElement.new("tr").with_children(tr_nodes)))
+        r += 1
     }
     .Ok(())
 }
 
-priv fn flush_cells_into_tables(cells: Vec<library.Content>, columns: i64, head_mode: bool, foot_mode: bool, styles: library.Styles, mut thead: Vec<HtmlNode>, mut tbody: Vec<HtmlNode>, mut tfoot: Vec<HtmlNode>, mut cs: ConvState) -> Result<(), library.SourceError> {
+priv fn grid_fits(occ: Vec<Vec<bool>>, r: u64, c: u64, cs: u64, rs: u64) -> bool {
+    let rr = r
+    while rr < r + rs && rr < occ.len() {
+        let cc = c
+        while cc < c + cs && cc < occ[rr].len() {
+            if occ[rr][cc] { return false }
+            cc += 1
+        }
+        rr += 1
+    }
+    true
+}
+
+priv fn grid_mark(mut occ: Vec<Vec<bool>>, r: u64, c: u64, cs: u64, rs: u64) {
+    let rr = r
+    while rr < r + rs && rr < occ.len() {
+        let cc = c
+        while cc < c + cs && cc < occ[rr].len() {
+            occ[rr][cc] = true
+            cc += 1
+        }
+        rr += 1
+    }
+}
+
+priv fn flush_cells_into_tables(cells: Vec<library.Content>, columns: i64, place: TablePlace, styles: library.Styles, mut thead: Vec<HtmlNode>, mut tbody: Vec<HtmlNode>, mut tfoot: Vec<HtmlNode>, mut cs: ConvState) -> Result<(), library.SourceError> {
     if cells.is_empty() {
         return .Ok(())
     }
@@ -1735,12 +2706,14 @@ priv fn flush_cells_into_tables(cells: Vec<library.Content>, columns: i64, head_
     if col_count == 0 {
         return .Ok(())
     }
+    let is_head = place == .Head || place == .BodyHead
+    let is_foot = place == .Foot
     let current: Vec<HtmlNode> = []
     let i: u64 = 0
     while i < cells.len() {
         let cell = cells[i].clone()
-        let tag = if head_mode { "th" } else { "td" }
-        let body = if cell.elem == .TableCell { content_field(cell.clone(), "body") } else { cell.clone() }
+        let tag = if is_head { "th" } else { "td" }
+        let body = table_cell_body(cell.clone(), styles.clone(), i % col_count)
         let children = convert_fragment(body, styles.clone(), .BlockFragment, .Normal, mut cs)?
         let cel = HtmlElement.new(tag).with_children(move children)
         if cell.elem == .TableCell {
@@ -1758,8 +2731,8 @@ priv fn flush_cells_into_tables(cells: Vec<library.Content>, columns: i64, head_
             let tr_nodes = current.clone()
             current.clear()
             let tr: HtmlNode = .Element(HtmlElement.new("tr").with_children(tr_nodes.clone()))
-            if head_mode { thead.push(tr) }
-            else if foot_mode { tfoot.push(tr) }
+            if place == .Head { thead.push(tr) }
+            else if place == .Foot { tfoot.push(tr) }
             else { tbody.push(tr) }
         }
         i += 1
@@ -1767,9 +2740,14 @@ priv fn flush_cells_into_tables(cells: Vec<library.Content>, columns: i64, head_
     if !current.is_empty() {
         let tr_nodes = current.clone()
         current.clear()
+        if is_head {
+            while tr_nodes.len() < col_count {
+                tr_nodes.push(.Element(HtmlElement.new("th")))
+            }
+        }
         let tr: HtmlNode = .Element(HtmlElement.new("tr").with_children(tr_nodes))
-        if head_mode { thead.push(tr) }
-        else if foot_mode { tfoot.push(tr) }
+        if place == .Head { thead.push(tr) }
+        else if place == .Foot { tfoot.push(tr) }
         else { tbody.push(tr) }
     }
     .Ok(())
