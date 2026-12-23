@@ -175,6 +175,7 @@ pub fn realize_with_info(kind: RealizationKind, content: library.Content, styles
         info: DocumentInfo.new()
         warnings: []
         show_depth: 0
+        next_loc: 1
     }
     visit(mut s, content, styles)?
     finish(mut s)?
@@ -342,6 +343,7 @@ struct State {
     info: DocumentInfo
     warnings: Vec<library.SourceDiagnostic>
     show_depth: u64
+    next_loc: u64
 }
 
 pub fn is_prepared(c: library.Content) -> bool {
@@ -461,6 +463,31 @@ priv fn verdict(s: State, content: library.Content, styles: StyleChain) -> Optio
     let map = library.Styles.new()
     let step: Option<ShowStep> = .None
 
+    // Pre-synthesize key selector fields (`heading.level`, `figure.kind`) on a
+    // clone so `show heading.where(level: 1)` / `show figure.where(kind: table)`
+    // match before preparation runs, matching upstream `verdict()`.
+    let match_content = if !prepared && (content.elem == .HeadingElem || content.elem == .FigureElem) {
+        let cloned = content.clone()
+        if cloned.elem == .HeadingElem && !cloned.has("level") {
+            let lvl = resolve_heading_level(cloned, styles.clone())
+            cloned.set_field("level", .Int(lvl))
+        } else if cloned.elem == .FigureElem {
+            match cloned.field("kind") {
+                .Some(.Auto) | .None => {
+                    let detected = match cloned.field("body") {
+                        .Some(.Content(body)) => find_figurable_kind(body) ?? library.ElemId.ImageElem,
+                        _ => library.ElemId.ImageElem
+                    }
+                    cloned.set_field("kind", .Func(.Element(detected)))
+                }
+                _ => {}
+            }
+        }
+        cloned
+    } else {
+        content.clone()
+    }
+
     let recipes_list = styles.recipes()
     let depth = recipes_list.len()
 
@@ -469,7 +496,7 @@ priv fn verdict(s: State, content: library.Content, styles: StyleChain) -> Optio
         let recipe = recipes_list[r].clone()
         let matches = false
         match recipe.selector.clone() {
-            .Some(sel) => matches = selector_matches(sel, content, styles.clone()),
+            .Some(sel) => matches = selector_matches(sel, match_content, styles.clone()),
             .None => {}
         }
         if !matches {
@@ -542,8 +569,14 @@ priv fn visit_show_rules(mut s: State, content: library.Content, styles: StyleCh
     let map = v.map
     let output = content.clone()
 
+    let start_tag: Option<library.Content> = .None
+    let end_tag: Option<library.Content> = .None
     if !v.prepared {
-        output = prepare(output, map.clone(), styles.clone())
+        let prep = prepare(mut s, output, map.clone(), styles.clone())
+        output = prep.0
+        map = prep.1
+        start_tag = prep.2
+        end_tag = prep.3
     }
 
     match v.step {
@@ -556,6 +589,15 @@ priv fn visit_show_rules(mut s: State, content: library.Content, styles: StyleCh
             result = guard_content(move result, guard)
             output = result
         }
+        .None => {
+            if is_empty_native_rule(output.elem) {
+                output = library.Content.empty()
+            }
+        }
+    }
+
+    match start_tag {
+        .Some(tag) => visit(mut s, tag, styles.clone())?,
         .None => {}
     }
 
@@ -570,10 +612,15 @@ priv fn visit_show_rules(mut s: State, content: library.Content, styles: StyleCh
     if s.show_depth > 512 {
         return .Err(library.SourceError.single(library.err_at(content.span, "maximum show rule depth exceeded")))
     }
-    let res = visit_styled(mut s, output, map, styles)
+    let res = visit_styled(mut s, output, map, styles.clone())
     s.outside = prev_outside
     s.show_depth -= 1
     res?
+
+    match end_tag {
+        .Some(tag) => visit(mut s, tag, styles)?,
+        .None => {}
+    }
 
     .Ok(true)
 }
@@ -590,22 +637,47 @@ priv fn apply_recipe(
     }
 }
 
-priv fn prepare(move content: library.Content, map: library.Styles, styles: StyleChain) -> library.Content {
+priv fn prepare(
+    mut s: State,
+    move content: library.Content,
+    move map: library.Styles,
+    styles: StyleChain,
+) -> (library.Content, library.Styles, Option<library.Content>, Option<library.Content>) {
     let out = content
-    let full = styles.chain(map)
-    let descs = library.elem_fields(out.elem)
-    for fd in descs {
-        if fd.internal || fd.external || fd.ghost {
-            continue
-        }
-        if !out.has(fd.name) {
-            match full.resolve_prop(out.elem, fd.name) {
-                .Some(val) => out.set_field(fd.name.clone(), val),
-                .None => {}
-            }
+    let out_map = map
+
+    let introspectable = is_locatable(out.elem) || !(out.label is .None) || !(out.location is .None)
+    let tagged = is_tagged(out.elem)
+    let any_tag = introspectable || tagged
+
+    if out.location is .None && any_tag {
+        let loc = s.next_loc
+        s.next_loc += 1
+        out = out.located(loc)
+    }
+
+    if has_show_set(out.elem) {
+        let ss = show_set_styles(out, styles.clone())
+        if !ss.is_empty() {
+            out_map.apply(ss)
         }
     }
-    mark_prepared(move out)
+
+    let full = styles.chain(out_map.clone())
+    out = materialize_content(move out, full)
+
+    let start_tag: Option<library.Content> = .None
+    let end_tag: Option<library.Content> = .None
+    match out.location {
+        .Some(loc) => {
+            start_tag = .Some(make_tag_start(loc, out.elem, out.span))
+            end_tag = .Some(make_tag_end(loc, out.span))
+        }
+        .None => {}
+    }
+
+    out = mark_prepared(move out)
+    (out, out_map, start_tag, end_tag)
 }
 
 priv fn styles_has_prop(styles: library.Styles, elem: library.ElemId, field: str) -> bool {
@@ -979,7 +1051,8 @@ priv fn finish_innermost_grouping(mut s: State) -> Result<(), library.SourceErro
     }
 }
 
-priv fn finish_grouping(mut s: State, rule: RuleId, start: u64) -> Result<(), library.SourceError> {
+priv fn finish_grouping(mut s: State, rule: RuleId, start_in: u64) -> Result<(), library.SourceError> {
+    let start = start_in
     let len = s.sink.len() - start
     let trimmed_len = len
     while trimmed_len > 0 {
@@ -1003,6 +1076,61 @@ priv fn finish_grouping(mut s: State, rule: RuleId, start: u64) -> Result<(), li
                 }
             }
             let _ = std.mem.replace(mut s.sink, new_sink)
+        }
+
+        // Collect tag locations immediately before, within, and immediately after.
+        let before: Vec<u64> = []
+        let bi = start
+        while bi > 0 {
+            bi -= 1
+            match tag_loc(s.sink[bi].content) {
+                .Some(l) => before.push(l)
+                .None => break
+            }
+        }
+        let within: Vec<u64> = []
+        for wi in start..end {
+            match tag_loc(s.sink[wi].content) {
+                .Some(l) => within.push(l)
+                .None => {}
+            }
+        }
+        let after: Vec<u64> = []
+        let ai = end
+        while ai < s.sink.len() {
+            match tag_loc(s.sink[ai].content) {
+                .Some(l) => after.push(l)
+                .None => break
+            }
+            ai += 1
+        }
+
+        // Include tags at the start that are closed within or after.
+        let k = start
+        while k > 0 {
+            k -= 1
+            match tag_loc(s.sink[k].content) {
+                .Some(l) => {
+                    if within.contains(l) || after.contains(l) {
+                        start = k
+                    }
+                }
+                .None => break
+            }
+        }
+
+        // Include tags at the end that are opened within or before.
+        let ek = end
+        while ek < s.sink.len() {
+            match tag_loc(s.sink[ek].content) {
+                .Some(l) => {
+                    if within.contains(l) || before.contains(l) {
+                        end = ek + 1
+                    }
+                    ek += 1
+                }
+                .None => break
+            }
         }
     }
 
@@ -1355,33 +1483,6 @@ priv fn is_mathy_elem(elem: library.ElemId) -> bool {
         | .ClassElem | .OpElem | .RootElem | .MathUnderlineElem | .MathOverlineElem
         | .UnderbraceElem | .OverbraceElem | .UnderbracketElem | .OverbracketElem
         | .UnderparenElem | .OverparenElem | .UndershellElem | .OvershellElem => true,
-        _ => false
-    }
-}
-
-priv fn needs_prepare(elem: library.ElemId) -> bool {
-    match elem {
-        .DocumentElem | .EquationElem | .HeadingElem | .FigureElem | .FigureCaption
-        | .RawElem | .LinkElem | .DirectLinkElem | .RefElem | .TitleElem
-        | .FootnoteElem | .FootnoteEntry | .FootnoteContainer | .FootnoteMarker
-        | .CiteElem | .CiteGroup | .BibliographyElem | .OutlineElem | .OutlineEntry
-        | .ParElem | .BlockElem | .BoxElem | .InlineElem | .AlignElem | .PadElem
-        | .StackElem | .MoveElem | .RotateElem | .ScaleElem | .SkewElem
-        | .TableElem | .TableHeader | .TableFooter | .TableCell | .GridElem
-        | .GridHeader | .GridFooter | .GridCell | .ListElem | .ListItem
-        | .EnumElem | .EnumItem | .TermsElem | .TermItem | .QuoteElem
-        | .DividerElem | .PageElem | .PagebreakElem | .PlaceElem | .HideElem
-        | .LayoutElem | .RepeatElem | .MetadataElem | .TargetElem | .ContextElem
-        | .CounterUpdateElem | .CounterDisplayElem | .StateUpdateElem | .TagElem
-        | .AssetElem => true,
-        _ => false
-    }
-}
-
-priv fn is_synthesize_elem(elem: library.ElemId) -> bool {
-    match elem {
-        .EquationElem | .HeadingElem | .TitleElem | .LinkElem | .FigureElem
-        | .CiteElem | .HtmlElem | .OutlineElem | .RawElem => true,
         _ => false
     }
 }
