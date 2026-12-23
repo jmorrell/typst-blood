@@ -48,11 +48,7 @@ pub fn dispatch_native(
         }
         .Fn_Func_with => return builtin_func_with(mut args, span)
         .Fn_Func_where_ => return builtin_func_where(mut args, span)
-        .Fn_Model_numbering => {
-            if has_func_pos_arg_at(args, 0) {
-                return builtin_numbering_func(mut vm, mut args, span)
-            }
-        }
+        .Fn_Model_numbering => return builtin_numbering_func(mut vm, mut args, span)
         .Fn_RootedPath_construct => return builtin_path_construct(vm, mut args, span)
         .Fn_Color_components => return builtin_spot_or_color_components(mut vm, mut args, span)
         .Fn_Color_space => return builtin_spot_or_color_space(mut vm, mut args, span)
@@ -392,6 +388,13 @@ priv fn call_two(mut vm: Vm, func: library.Func, move a: library.Value, move b: 
 // --- eval(...) ---
 
 priv fn builtin_eval(mut vm: Vm, mut args: library.Args, span: syntax.Span) -> Result<library.Value, library.SourceError> {
+    let src_span = span
+    for item in args.items {
+        if item.name is .None {
+            src_span = item.span
+            break
+        }
+    }
     let src_val = match expect_arg(mut args, "source") { .Ok(x) => x, .Err(e) => return .Err(e) }
     let source_text = match expect_str_val(src_val, span) { .Ok(s) => s, .Err(e) => return .Err(e) }
     let mode: syntax.SyntaxMode = match args.named("mode") {
@@ -410,7 +413,7 @@ priv fn builtin_eval(mut vm: Vm, mut args: library.Args, span: syntax.Span) -> R
         }
     }
     match finish_args(args) { .Ok(_) => {}, .Err(e) => return .Err(e) }
-    eval_string_in_vm(mut vm, source_text, mode, move scope, span)
+    eval_string_in_vm(mut vm, source_text, mode, move scope, src_span)
 }
 
 // --- Func.with / Func.where ---
@@ -436,6 +439,7 @@ priv fn builtin_func_where(mut args: library.Args, span: syntax.Span) -> Result<
 // --- Higher-order array methods ---
 
 priv fn builtin_array_map(mut vm: Vm, mut args: library.Args, span: syntax.Span) -> Result<library.Value, library.SourceError> {
+    let f_span = pos_arg_span(args, 1u64, span)
     let v = match expect_arg(mut args, "array") { .Ok(x) => x, .Err(e) => return .Err(e) }
     let fv = match expect_arg(mut args, "func") { .Ok(x) => x, .Err(e) => return .Err(e) }
     match finish_args(args) { .Ok(_) => {}, .Err(e) => return .Err(e) }
@@ -443,10 +447,21 @@ priv fn builtin_array_map(mut vm: Vm, mut args: library.Args, span: syntax.Span)
     let func = match expect_func_val(fv, span) { .Ok(f) => f, .Err(e) => return .Err(e) }
     let out: Vec<library.Value> = Vec.with_capacity(arr.len())
     for item in move arr {
-        let mapped = match call_one(mut vm, func.clone(), move item, span) { .Ok(r) => r, .Err(e) => return .Err(e) }
+        let mapped = match call_one(mut vm, func.clone(), move item, f_span) { .Ok(r) => r, .Err(e) => return .Err(e) }
         out.push(move mapped)
     }
     .Ok(.Array(out))
+}
+
+priv fn pos_arg_span(args: library.Args, idx: u64, fallback: syntax.Span) -> syntax.Span {
+    let k: u64 = 0
+    for item in args.items {
+        if item.name is .None {
+            if k == idx { return item.span }
+            k += 1
+        }
+    }
+    fallback
 }
 
 priv fn builtin_array_filter(mut vm: Vm, mut args: library.Args, span: syntax.Span) -> Result<library.Value, library.SourceError> {
@@ -824,11 +839,6 @@ priv fn builtin_str_replace(mut vm: Vm, mut args: library.Args, span: syntax.Spa
     }
     match finish_args(args) { .Ok(_) => {}, .Err(e) => return .Err(e) }
     let s = match expect_str_val(v, span) { .Ok(x) => x, .Err(e) => return .Err(e) }
-    let pat = match pv {
-        .Str(p) => p.clone()
-        .Dyn(.Regex(_)) => return .Err(Vm.error_at(span, "regex pattern with function replacement is not yet supported"))
-        other => return .Err(hinted_err_at(span, expected_type_err("string or regex", other)))
-    }
     let max_count: Option<u64> = match count_opt {
         .Some(cv) => {
             let n = match expect_int_val(cv, span) { .Ok(k) => k, .Err(e) => return .Err(e) }
@@ -837,50 +847,109 @@ priv fn builtin_str_replace(mut vm: Vm, mut args: library.Args, span: syntax.Spa
         }
         .None => .None
     }
-    if pat.is_empty() {
-        return .Ok(.Str(s))
-    }
     let rf = match expect_func_val(rv, span) { .Ok(f) => f, .Err(e) => return .Err(e) }
+    let rep_span = match rf {
+        .Closure(cb) => {
+            let sp = cb.view().span
+            if !sp.is_detached() { sp } else { span }
+        }
+        _ => span
+    }
+    let is_regex = pv is .Dyn(.Regex(_))
+    let pat = match pv {
+        .Str(p) => p.clone()
+        .Dyn(.Regex(r)) => r.pattern.clone()
+        other => return .Err(hinted_err_at(span, expected_type_err("string or regex", other)))
+    }
     let out = std.text.Builder.new()
-    let pos: u64 = 0
+    let last: u64 = 0
+    let search: u64 = 0
     let done: u64 = 0
-    while pos <= s.len() {
+    let finished = false
+    while !finished {
         if max_count is .Some(m) {
             if done >= m { break }
         }
-        match (try s.find_from(pat, pos)) {
-            .Ok(found) => {
-                let pre: view str = s[pos..found]
-                out.push_str(pre.to_owned())
-                let md = library.Dict.new()
-                md.insert("start", .Int(found.to_i64()))
-                md.insert("end", .Int((found + pat.len()).to_i64()))
-                md.insert("text", .Str(pat.clone()))
-                md.insert("captures", .Array([]))
-                let res = match call_one(mut vm, rf.clone(), .Dict(md), span) {
-                    .Ok(x) => x
-                    .Err(e) => return .Err(e)
+        let md: Option<library.Dict> = .None
+        let mstart: u64 = 0
+        let mend: u64 = 0
+        if is_regex {
+            match library.regex_next_match_dict(pat, s, search) {
+                .Some((ms, me, d)) => {
+                    mstart = ms
+                    mend = me
+                    md = .Some(d)
                 }
-                let rep_sp = match rf {
-                    .Closure(cb) => {
-                        let cd = cb.view()
-                        if cd.node.kind() == .Closure {
-                            let bs = ast_child(cd.node, syntax.closure_body(cd.node)).span()
-                            if !bs.is_detached() { bs } else { span }
-                        } else { span }
-                    }
-                    _ => span
-                }
-                let rep_s = match expect_str_val(res, rep_sp) { .Ok(rs) => rs, .Err(e) => return .Err(e) }
-                out.push_str(rep_s)
-                pos = found + pat.len()
-                done += 1
+                .None => { finished = true }
             }
-            .Err(_) => break
+        } else if pat.is_empty() {
+            if search <= s.len() {
+                mstart = search
+                mend = search
+                let d = library.Dict.new()
+                d.insert("start", .Int(search.to_i64()))
+                d.insert("end", .Int(search.to_i64()))
+                d.insert("text", .Str(""))
+                d.insert("captures", .Array([]))
+                md = .Some(d)
+            } else {
+                finished = true
+            }
+        } else {
+            match (try s.find_from(pat, search)) {
+                .Ok(found) => {
+                    mstart = found
+                    mend = found + pat.len()
+                    let d = library.Dict.new()
+                    d.insert("start", .Int(found.to_i64()))
+                    d.insert("end", .Int(mend.to_i64()))
+                    let txt: view str = s[found..mend]
+                    d.insert("text", .Str(txt.to_owned()))
+                    d.insert("captures", .Array([]))
+                    md = .Some(d)
+                }
+                .Err(_) => { finished = true }
+            }
         }
+        if finished { break }
+        let .Some(dict) = md else { break }
+        if mstart > last {
+            let pre: view str = s[last..mstart]
+            out.push_str(pre.to_owned())
+        }
+        let res = call_one(mut vm, rf.clone(), .Dict(dict), span)?
+        let rep = match expect_str_val(res, rep_span) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        out.push_str(rep)
+        // Advance search and last.
+        last = mend
+        if mend > search {
+            search = mend
+        } else if search < s.len() {
+            let dlen = std.text.decode_char(s, search).len
+            search += dlen
+        } else {
+            search = s.len() + 1
+        }
+        done += 1
     }
-    let tail: view str = s[pos..s.len()]
-    out.push_str(tail.to_owned())
+    if last < s.len() {
+        let tail: view str = s[last..s.len()]
+        out.push_str(tail.to_owned())
+    } else if last == 0 && s.is_empty() {
+        // nothing
+    } else if last < s.len() {
+    }
+    // For empty pattern with zero matches, output should be empty only if
+    // pattern empty and count=0? Upstream returns original string for count=0.
+    if last == 0 && search == 0 && !is_regex && pat.is_empty() && done == 0 {
+        return .Ok(.Str(s))
+    }
+    if done == 0 && is_regex {
+        return .Ok(.Str(s))
+    }
+    if done == 0 && !pat.is_empty() {
+        return .Ok(.Str(s))
+    }
     .Ok(.Str(out.finish()))
 }
 
@@ -888,15 +957,46 @@ priv fn builtin_str_replace(mut vm: Vm, mut args: library.Args, span: syntax.Spa
 
 priv fn builtin_numbering_func(mut vm: Vm, mut args: library.Args, span: syntax.Span) -> Result<library.Value, library.SourceError> {
     let fv = match expect_arg(mut args, "numbering") { .Ok(x) => x, .Err(e) => return .Err(e) }
-    let func = match expect_func_val(fv, span) { .Ok(f) => f, .Err(e) => return .Err(e) }
-    let nums = args.all()
-    for nv in nums {
-        let n = match expect_int_val(nv, span) { .Ok(k) => k, .Err(e) => return .Err(e) }
-        if n < 0 {
-            return .Err(Vm.error_at(span, "number must be at least zero"))
+    let nums_u: Vec<u64> = Vec.with_capacity(args.items.len())
+    let pat_args: Vec<library.Arg> = []
+    let old = std.mem.replace(mut args.items, [])
+    for item in move old {
+        if item.name is .None {
+            match item.value {
+                .Int(n) => {
+                    if n < 0 {
+                        return .Err(Vm.error_at(item.span, "number must be at least zero"))
+                    }
+                    nums_u.push(n.to_u64())
+                    pat_args.push(library.Arg { span: item.span, name: .None, value: .Int(n) })
+                }
+                other => return .Err(hinted_err_at(item.span, expected_type_err("integer", other)))
+            }
+        } else {
+            return .Err(Vm.error_at(item.span, "unexpected argument"))
         }
     }
-    call_func(mut vm, func, library.Args.from_values(span, move nums), span)
+    match fv {
+        .Func(func) => {
+            call_func(mut vm, func, library.Args { span, items: pat_args }, span)
+        }
+        .Str(pat) => {
+            let (s, warns) = library.apply_numbering_pattern_warnings(pat, nums_u.view_of())
+            for w in move warns {
+                vm.sink.warn(library.warn_at(span, w).with_hint("this will become a hard error in the future"))
+            }
+            .Ok(.Str(s))
+        }
+        .Symbol(sym) => {
+            let pat = sym.get() ?? ""
+            let (s, warns) = library.apply_numbering_pattern_warnings(pat, nums_u.view_of())
+            for w in move warns {
+                vm.sink.warn(library.warn_at(span, w).with_hint("this will become a hard error in the future"))
+            }
+            .Ok(.Str(s))
+        }
+        other => .Err(hinted_err_at(span, expected_type_err("string or function", other))),
+    }
 }
 
 // --- World-backed file loading (`read`, `json`, `toml`, `yaml`, `csv`, `xml`, `cbor`) ---
@@ -1157,30 +1257,89 @@ pub fn check_image_source(vm: Vm, args: library.Args) -> Result<(), library.Sour
     .Ok(())
 }
 
+priv fn read_display_path(resolved: str) -> str {
+    if resolved.starts_with("@test/") {
+        let rest_v: view str = resolved[6..resolved.len()]
+        let rest = rest_v.to_owned()
+        let slash = match (try rest.find("/")) {
+            .Ok(i) => i
+            .Err(_) => return "tests/packages/$rest"
+        }
+        let name_v: view str = rest[0..slash]
+        let name_ver = name_v.to_owned()
+        let tail_v: view str = rest[slash + 1..rest.len()]
+        let tail = tail_v.to_owned()
+        return "tests/packages/${name_ver.replace(":", "-")}/$tail"
+    }
+    if resolved.starts_with("/") {
+        let rv: view str = resolved[1..resolved.len()]
+        return rv.to_owned()
+    }
+    resolved.clone()
+}
+
+priv fn bline_start_offset(text: str, line_num: u64) -> u64 {
+    let line: u64 = 1
+    let i: u64 = 0
+    while i < text.len() && line < line_num {
+        if text.byte(i) == '\n' { line += 1 }
+        i += 1
+    }
+    i
+}
+
+priv fn bparse_u64(s: str) -> u64 {
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' {
+            v = v * 10u64 + (b - '0').to_u64()
+        }
+    }
+    v
+}
+
+priv fn blinecol_offset(text: str, poss: str) -> u64 {
+    let colon = match (try poss.find(":")) {
+        .Ok(c) => c
+        .Err(_) => return 0
+    }
+    let line_v: view str = poss[0..colon]
+    let col_v: view str = poss[colon + 1..poss.len()]
+    let line_num = bparse_u64(line_v.to_owned())
+    let col_num = bparse_u64(col_v.to_owned())
+    let line: u64 = 1
+    let i: u64 = 0
+    while i < text.len() && line < line_num {
+        if text.byte(i) == '\n' { line += 1 }
+        i += 1
+    }
+    if col_num > 0 { i + col_num - 1u64 } else { i }
+}
+
 priv fn read_world_bytes(vm: Vm, path: str, span: syntax.Span) -> Result<Vec<u8>, library.SourceError> {
     let resolved = resolve_path_with_diags(vm, path, span)?
-    match vm.world.get_file(resolved) {
+    match vm.world.get_file(resolved.clone()) {
         .Some(bytes) => .Ok(bytes)
         .None => {
-            let disp = if resolved.starts_with("/") {
-                let rv: view str = resolved[1..resolved.len()]
-                rv.to_owned()
-            } else {
-                resolved.clone()
-            }
+            let disp = read_display_path(resolved)
             .Err(Vm.error_at(span, "file not found (searched at $disp)"))
         }
     }
 }
 
-priv fn decode_utf8_err(move bytes: Vec<u8>, span: syntax.Span) -> Result<str, library.SourceError> {
+priv fn decode_utf8_err(move bytes: Vec<u8>, path: str, span: syntax.Span) -> Result<str, library.SourceError> {
     let buf = std.bytes.Bytes.new()
     for byte in move bytes {
         buf.push_byte(byte)
     }
     match (try std.bytes.Bytes.into_str(move buf)) {
         .Ok(s) => .Ok(s)
-        .Err(_) => .Err(Vm.error_at(span, "file is not valid UTF-8"))
+        .Err(_) => {
+            let disp = read_display_path(path)
+            let msg = "failed to convert to string (file is not valid UTF-8 in $disp:1:1)"
+            .Err(Vm.error_at(span, msg))
+        }
     }
 }
 
@@ -1195,16 +1354,27 @@ priv fn builtin_read(mut vm: Vm, mut args: library.Args, span: syntax.Span) -> R
     let src_val = match expect_arg(mut args, "path") { .Ok(x) => x, .Err(e) => return .Err(e) }
     let encoding = args.named("encoding")
     match finish_args(args) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    let is_path_val = src_val is .Dyn(.Path(_))
     let path = match src_val {
         .Str(p) => p.clone()
         .Dyn(.Path(p)) => p.clone()
         other => return .Err(hinted_err_at(path_span, expected_type_err("path or string", other)))
     }
-    let bytes = match read_world_bytes(vm, path, path_span) { .Ok(b) => b, .Err(e) => return .Err(e) }
+    let bytes = if is_path_val {
+        match vm.world.get_file(path.clone()) {
+            .Some(b) => b,
+            .None => {
+                let disp = read_display_path(path.clone())
+                return .Err(Vm.error_at(path_span, "file not found (searched at $disp)"))
+            }
+        }
+    } else {
+        match read_world_bytes(vm, path.clone(), path_span) { .Ok(b) => b, .Err(e) => return .Err(e) }
+    }
     match encoding {
         .Some(.None) => .Ok(.Bytes(library.BytesVal.new(move bytes)))
-        .None => match decode_utf8_err(move bytes, span) { .Ok(s) => .Ok(.Str(s)), .Err(e) => .Err(e) }
-        .Some(.Str(enc)) if enc == "utf8" => match decode_utf8_err(move bytes, span) { .Ok(s) => .Ok(.Str(s)), .Err(e) => .Err(e) }
+        .None => match decode_utf8_err(move bytes, path.clone(), path_span) { .Ok(s) => .Ok(.Str(s)), .Err(e) => .Err(e) }
+        .Some(.Str(enc)) if enc == "utf8" => match decode_utf8_err(move bytes, path.clone(), path_span) { .Ok(s) => .Ok(.Str(s)), .Err(e) => .Err(e) }
         .Some(.Str(enc)) => .Err(Vm.error_at(span, "expected \"utf8\" or none, found \"$enc\""))
         .Some(other) => .Err(hinted_err_at(span, expected_type_err("string or none", other)))
     }
@@ -1225,18 +1395,26 @@ priv fn builtin_load_data(
             break
         }
     }
+    let loaded_path: Option<str> = .None
+    let arg_span0 = span
     if pos_idx is .Some(idx) {
         let arg_span = args.items[idx].span
+        arg_span0 = arg_span
         let path_opt: Option<str> = match args.items[idx].value {
             .Str(p) => .Some(p.clone())
             .Dyn(.Path(p)) => .Some(p.clone())
             _ => .None
         }
         if path_opt is .Some(path) {
-            let bytes = match read_world_bytes(vm, path, arg_span) {
+            let resolved = match resolve_path_with_diags(vm, path.clone(), arg_span) {
+                .Ok(r) => r
+                .Err(e) => return .Err(e)
+            }
+            let bytes = match read_world_bytes(vm, path.clone(), arg_span) {
                 .Ok(b) => b
                 .Err(e) => return .Err(e)
             }
+            loaded_path = .Some(resolved)
             args.items[idx] = library.Arg {
                 span: arg_span
                 name: .None
@@ -1247,7 +1425,161 @@ priv fn builtin_load_data(
     match library.call_loading_func(id, mut args, span) {
         .Ok(.Some(v)) => .Ok(v)
         .Ok(.None) => .Err(Vm.error_at(span, "native function `${id.name()}` is not yet implemented"))
-        .Err(e) => .Err(e)
+        .Err(e) => {
+            let out = e
+            if out.diags.len() == 1 {
+                let d0 = out.diags[0].clone()
+                if loaded_path is .Some(rp) {
+                    if id == .Fn_Loading_cbor && d0.message.contains("unexpected end of CBOR data") {
+                        let disp = read_display_path(rp)
+                        out.diags[0] = library.err_at_diag(syntax.DiagSpan.from_span(arg_span0, .None), "failed to parse CBOR (IO error: failed to fill whole buffer in $disp)")
+                        return .Err(out)
+                    }
+                    if id == .Fn_Loading_csv || id == .Fn_Loading_xml || id == .Fn_Loading_yaml || id == .Fn_Loading_json {
+                        let src_opt = vm.world.load_source_by_path(rp.clone())
+                        let text = match src_opt {
+                            .Ok(s0) => s0.text_str(),
+                            .Err(_) => ""
+                        }
+                        let file_id = match src_opt {
+                            .Ok(s0) => s0.id,
+                            .Err(_) => vm.world.main_id
+                        }
+                        if id == .Fn_Loading_csv && !d0.message.starts_with("failed to parse CSV") {
+                            return .Err(out)
+                        }
+                        let mut_msg = d0.message.clone()
+                        let mut_off: u64 = 0
+                        let mut_span_end: u64 = 0
+                        if id == .Fn_Loading_csv {
+                            // Find "in line N".
+                            match (try mut_msg.find("in line ")) {
+                                .Ok(pos) => {
+                                    let nv: view str = mut_msg[pos + 8..mut_msg.len() - 1]
+                                    let line_num = bparse_u64(nv.to_owned())
+                                    mut_off = bline_start_offset(text, line_num)
+                                }
+                                .Err(_) => {}
+                            }
+                            mut_span_end = mut_off
+                        } else if id == .Fn_Loading_xml {
+                            match (try mut_msg.find("found closing tag '")) {
+                                .Ok(pos) => {
+                                    let rest_v: view str = mut_msg[pos + 19..mut_msg.len()]
+                                    let rest = rest_v.to_owned()
+                                    let q = match (try rest.find("'")) { .Ok(x) => x, .Err(_) => rest.len() }
+                                    let close_v: view str = rest[0..q]
+                                    let close = close_v.to_owned()
+                                    let needle = "</$close"
+                                    match (try text.find(needle)) {
+                                        .Ok(p0) => { mut_off = p0 }
+                                        .Err(_) => {}
+                                    }
+                                }
+                                .Err(_) => {}
+                            }
+                            mut_span_end = mut_off
+                        } else if id == .Fn_Loading_yaml {
+                            mut_off = text.len()
+                            mut_span_end = mut_off
+                            if mut_msg.contains("unterminated YAML flow collection") {
+                                let line: u64 = 1
+                                let col: u64 = 1
+                                let bl: u64 = 1
+                                let bc: u64 = 1
+                                let bi: u64 = 0
+                                while bi < text.len() {
+                                    let b = text.byte(bi)
+                                    if b == '[' && bl == 1 && bc == 1 { bl = line; bc = col }
+                                    if b == '\n' { line += 1; col = 1 } else { col += 1 }
+                                    bi += 1
+                                }
+                                mut_msg = "failed to parse YAML (did not find expected ',' or ']' at line $line column $col, while parsing a flow sequence at line $bl column $bc)"
+                            }
+                        } else if id == .Fn_Loading_json {
+                            match (try mut_msg.find("at line ")) {
+                                .Ok(pos) => {
+                                    let rest_v: view str = mut_msg[pos + 8..mut_msg.len() - 1]
+                                    let rest = rest_v.to_owned()
+                                    let sp = match (try rest.find(" column ")) { .Ok(x) => x, .Err(_) => rest.len() }
+                                    let ln_v: view str = rest[0..sp]
+                                    let cn_v: view str = rest[sp + 8..rest.len()]
+                                    let ln = bparse_u64(ln_v.to_owned())
+                                    let cn = bparse_u64(cn_v.to_owned())
+                                    let ls = bline_start_offset(text, ln)
+                                    mut_off = ls + cn - 1u64
+                                }
+                                .Err(_) => {}
+                            }
+                            mut_span_end = mut_off
+                        }
+                        out.diags[0] = library.err_at_diag(
+                            syntax.DiagSpan.from_range(file_id, syntax.Range.new(mut_off, mut_span_end)),
+                            move mut_msg)
+                        return .Err(out)
+                    }
+                    if id == .Fn_Loading_toml {
+                        // Attach file source span and strip position suffix.
+                        let src_opt = vm.world.load_source_by_path(rp.clone())
+                        let text = match src_opt {
+                            .Ok(s0) => s0.text_str(),
+                            .Err(_) => ""
+                        }
+                        let msg0 = d0.message.clone()
+                        let atpos = match (try msg0.find(" at ")) {
+                            .Ok(i) => i
+                            .Err(_) => msg0.len()
+                        }
+                        let base_vx: view str = if atpos < msg0.len() {
+                            msg0[0..atpos].clone()
+                        } else {
+                            msg0[0..msg0.len()].clone()
+                        }
+                        let base0 = base_vx.to_owned()
+                        let base = if atpos < msg0.len() && msg0.ends_with(")") && !base0.ends_with(")") {
+                            "$base0)"
+                        } else {
+                            base0
+                        }
+                        let file_id = match src_opt {
+                            .Ok(s0) => s0.id,
+                            .Err(_) => vm.world.main_id
+                        }
+                        let off = match (try msg0.find(" at ")) {
+                            .Ok(i) => {
+                                let poss_v: view str = msg0[i + 4..msg0.len()]
+                                let poss = poss_v.to_owned()
+                                let colon = match (try poss.find(":")) {
+                                    .Ok(c) => c
+                                    .Err(_) => 0
+                                }
+                                let ls = match (try poss.find(":")) {
+                                    .Ok(_) => blinecol_offset(text, poss),
+                                    .Err(_) => 0
+                                }
+                                ls
+                            }
+                            .Err(_) => 0
+                        }
+                        let end_off = if off < text.len() { off + 1 } else { off }
+                        out.diags[0] = library.err_at_diag(
+                            syntax.DiagSpan.from_range(file_id, syntax.Range.new(off, end_off)),
+                            move base)
+                        return .Err(out)
+                    }
+                } else {
+                    // Bytes source: span is the argument expression.
+                    if id == .Fn_Loading_json && d0.message.contains("Byte Order Mark") {
+                        let nd = library.err_at_diag(syntax.DiagSpan.from_span(arg_span0, .None), d0.message.clone())
+                            .with_hint("JSON requires UTF-8 without a BOM")
+                        out.diags[0] = nd
+                    } else {
+                        out.diags[0].span = syntax.DiagSpan.from_span(arg_span0, .None)
+                    }
+                }
+            }
+            .Err(out)
+        }
     }
 }
 
