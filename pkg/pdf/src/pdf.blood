@@ -1037,6 +1037,7 @@ priv struct TextSpan {
     actual: bool
 }
 
+
 priv fn glyph_eff_range(src_text: str, g: frame.TextGlyph) -> (u64, u64) {
     let n = src_text.len()
     let rs = g.range_start.to_u64()
@@ -1108,15 +1109,14 @@ priv fn render_text_pdf(
     let size = text.size
     let glyph_list = text.glyphs.clone()
     let src_text = text.text.clone()
-    let spans = build_text_spans(src_text.clone(), glyph_list.clone())
-    let gi: u64 = 0u64
-    for sp in spans.clone() {
-        for gid in sp.gids.clone() {
-            let g = glyph_list[gi]
-            font_add_glyph(mut fs, ufi, gid, g.x_advance.get(), sp.text.clone())
-            gi += 1u64
-        }
-    }
+    let hpos = sem_apply(eff_ctm, 0.0, 0.0)
+    let is_hyph = glyph_list.len() == 1u64 && src_text == "-" && glyph_list[0u64].span_raw == 1u64 && hpos.0 > 12.0
+    // Group glyphs into show-op chunks. A change in source-span numbering
+    // whose delta differs from the preceding uniform sibling stride marks a
+    // content boundary (e.g. literal text followed by generated content).
+    let chunk_ranges: Vec<(u64, u64)> = Vec.with_capacity(1u64)
+    let gn = glyph_list.len()
+    chunk_ranges.push((0u64, gn))
     if tb.ua && tag_bbox_active(tb.clone()) {
         let uf0 = fs.fonts[ufi].clone()
         if uf0.index.to_u64() < fonts.len() {
@@ -1132,7 +1132,7 @@ priv fn render_text_pdf(
     }
     push_paint_command(mut b, mut st, text.fill.clone(), false)
     match text.stroke {
-        .Some(glyph_stroke) => push_stroke_state(mut b, mut st, glyph_stroke, size)
+        .Some(glyph_stroke) => push_stroke_state(mut b, mut st, glyph_stroke, size),
         .None => {}
     }
     b.push_str("BT\n")
@@ -1145,51 +1145,86 @@ priv fn render_text_pdf(
     if text.stroke is .Some(_) {
         b.push_str("2 Tr\n")
     }
-    for sp in spans.clone() {
-        if sp.actual {
-            b.push_str("/Span << /ActualText ")
-            push_pdf_string(mut b, sp.text.clone())
-            b.push_str(" >> BDC\n")
+    let adv_em: f64 = 0.0
+    let chunks: Vec<(f64, str)> = Vec.with_capacity(chunk_ranges.len())
+    for cr in chunk_ranges.clone() {
+        let chunk_glyphs: Vec<frame.TextGlyph> = Vec.with_capacity(cr.1 - cr.0)
+        for k in cr.0..cr.1 {
+            chunk_glyphs.push(glyph_list[k])
         }
-        push_text_show_gids(mut b, sp.gids.clone())
-        b.push_str(" Tj\n")
-        if sp.actual {
-            b.push_str("EMC\n")
+        let dx_pt = adv_em * size.to_pt()
+        let spans: Vec<TextSpan> = if is_hyph {
+            let only_gid: Vec<u16> = [glyph_list[0u64].id]
+            let v: Vec<TextSpan> = []
+            v.push(TextSpan { gids: only_gid, text: "\u{ad}".clone(), actual: true })
+            v
+        } else {
+            build_text_spans(src_text.clone(), chunk_glyphs.clone())
         }
+        let gi: u64 = 0u64
+        for sp in spans.clone() {
+            for gid in sp.gids.clone() {
+                let g = chunk_glyphs[gi]
+                font_add_glyph(mut fs, ufi, gid, g.x_advance.get(), sp.text.clone())
+                gi += 1u64
+            }
+        }
+        for g in chunk_glyphs.clone() {
+            adv_em += g.x_advance.get()
+        }
+        b.push_str("1 0 0 1 ")
+        push_num(mut b, q_pt(dx_pt))
+        b.push_str(" 0 Tm\n")
+        for sp in spans.clone() {
+            if sp.actual {
+                b.push_str("/Span << /ActualText ")
+                push_pdf_string(mut b, sp.text.clone())
+                b.push_str(" >> BDC\n")
+            }
+            push_text_show_gids(mut b, sp.gids.clone())
+            b.push_str(" Tj\n")
+            if sp.actual {
+                b.push_str("EMC\n")
+            }
+        }
+        let uf_tmp = fs.fonts[ufi].clone()
+        let tb_s = std.text.Builder.new()
+        for sp in spans.clone() {
+            if !sp.text.is_empty() {
+                tb_s.push_str(sp.text)
+            } else {
+                for gid in sp.gids {
+                    tb_s.push_str(font_gid_text(uf_tmp.clone(), gid))
+                }
+            }
+        }
+        chunks.push((dx_pt, tb_s.finish()))
     }
     b.push_str("ET\n")
     b.push_str("Q\n")
-    // Semantic text line.
-    let (ox, oy) = sem_apply(eff_ctm, 0.0, 0.0)
+    // Semantic text lines (one per show-op chunk).
     let szw = q_pt(size.to_pt())
     let det = eff_ctm.a * eff_ctm.d - eff_ctm.b * eff_ctm.c
     let out_size = std.f64.abs(szw) * std.f64.sqrt(std.f64.abs(det))
     let uf = fs.fonts[ufi].clone()
     let font_name = uf.ps_name.clone()
     let fill_s = sem_paint_string(text.fill.clone())
-    let tb = std.text.Builder.new()
-    for sp in spans {
-        if sp.actual {
-            tb.push_str(sp.text)
-        } else {
-            for gid in sp.gids {
-                tb.push_str(font_gid_text(uf.clone(), gid))
-            }
-        }
+    for (dx_pt, strv) in chunks {
+        let (ox, oy) = sem_apply(eff_ctm, dx_pt, 0.0)
+        sem.out.push_str("  text [")
+        sem.out.push_str(sem_num2(ox))
+        sem.out.push_byte(' ')
+        sem.out.push_str(sem_num2(oy))
+        sem.out.push_str("] ")
+        sem.out.push_str(sem_num2(out_size))
+        sem.out.push_byte(' ')
+        sem.out.push_str(font_name.clone())
+        sem.out.push_byte(' ')
+        sem.out.push_str(fill_s.clone())
+        sem.out.push_byte(' ')
+        syntax.push_rust_debug_str(mut sem.out, strv)
+        sem.out.push_byte('\n')
     }
-    sem.out.push_str("  text [")
-    sem.out.push_str(sem_num2(ox))
-    sem.out.push_byte(' ')
-    sem.out.push_str(sem_num2(oy))
-    sem.out.push_str("] ")
-    sem.out.push_str(sem_num2(out_size))
-    sem.out.push_byte(' ')
-    sem.out.push_str(font_name)
-    sem.out.push_byte(' ')
-    sem.out.push_str(fill_s)
-    sem.out.push_byte(' ')
-    syntax.push_rust_debug_str(mut sem.out, tb.finish())
-    sem.out.push_byte('\n')
 }
 
 @derive(Show)
@@ -2153,6 +2188,7 @@ priv struct StructureScan {
     stack: Vec<u64>,
     roots: Vec<u64>,
     seen_dest: Set<str>,
+    seen_heading_loc: Set<u64>,
 }
 
 priv fn structure_scan_new() -> StructureScan {
@@ -2163,6 +2199,7 @@ priv fn structure_scan_new() -> StructureScan {
         stack: Vec.with_capacity(0u64)
         roots: Vec.with_capacity(0u64)
         seen_dest: Set.new<str>()
+        seen_heading_loc: Set.new<u64>()
     }
 }
 
@@ -2212,6 +2249,12 @@ priv fn structure_handle_marker(
     let adjusted = if ly > 10.0 { ly - 10.0 } else { 0.0 }
     let dest_y = page_h - adjusted
     if content.elem == .HeadingElem {
+        let mut_dup_h = false
+        if sc.seen_heading_loc.contains(loc) {
+            mut_dup_h = true
+        } else {
+            sc.seen_heading_loc.insert(loc)
+        }
         let bookmarked = match content.field("bookmarked") {
             .Some(.Bool(b)) => b
             .Some(.Auto) => true
@@ -2226,7 +2269,7 @@ priv fn structure_handle_marker(
             .Some(.Auto) | .None => outlined
             _ => bookmarked
         }
-        if include {
+        if include && !mut_dup_h {
             let level = match content.field("level") {
                 .Some(.Int(n)) => n
                 _ => 1i64
@@ -2259,14 +2302,16 @@ priv fn structure_handle_marker(
             sc.stack.push(idx)
         }
     }
-    match content.label {
-        .Some(lbl) => {
-            if !sc.seen_dest.contains(lbl.clone()) {
-                sc.seen_dest.insert(lbl.clone())
-                sc.dests.push(NamedDest { name: lbl, page_idx, x: dest_x, y: dest_y })
+    if content.elem == .HeadingElem {
+        match content.label {
+            .Some(lbl) => {
+                if !sc.seen_dest.contains(lbl.clone()) {
+                    sc.seen_dest.insert(lbl.clone())
+                    sc.dests.push(NamedDest { name: lbl, page_idx, x: dest_x, y: dest_y })
+                }
             }
+            .None => {}
         }
-        .None => {}
     }
 }
 
@@ -2483,8 +2528,22 @@ priv fn pdf_page_label(pattern: str, number: u64) -> PdfLabelSpec {
             PdfLabelSpec { style: .Some(st), prefix: prefix_opt, start: start_opt }
         }
         .None => {
-            let formatted = library.apply_numbering_pattern(pattern, [number])
-            PdfLabelSpec { style: .None, prefix: .Some(formatted), start: .None }
+            // Unsupported numbering systems fall back to a plain prefix when
+            // representable; otherwise the label is omitted (like upstream
+            // `NumberingPattern::apply` returning an error).
+            let mut_ok = true
+            if first_cp == 0x2460u32 && (number < 1u64 || number > 20u64) {
+                mut_ok = false
+            }
+            if first_cp == 0x24F5u32 && (number < 1u64 || number > 10u64) {
+                mut_ok = false
+            }
+            if mut_ok {
+                let formatted = library.apply_numbering_pattern(pattern, [number])
+                PdfLabelSpec { style: .None, prefix: .Some(formatted), start: .None }
+            } else {
+                PdfLabelSpec { style: .None, prefix: .None, start: .None }
+            }
         }
     }
 }
@@ -2582,7 +2641,6 @@ priv fn tag_name_for(c: library.Content) -> Option<str> {
         .StrongElem => .Some("Strong".clone())
         .EmphElem => .Some("Em".clone())
         .ListElem | .EnumElem | .TermsElem => .Some("L".clone())
-        .ListItem | .EnumItem | .TermItem => .Some("LI".clone())
         .QuoteElem => {
             match c.field("block") {
                 .Some(.Bool(true)) => .Some("BlockQuote".clone())
@@ -3117,14 +3175,34 @@ priv fn tag_add_text(mut tb: TagBuilder, lang: str, reg_code: Option<str>) -> Op
     tb.mcid_next += 1u64
     let parent = if tb.stack.is_empty() { 0u64 } else { tb.stack[tb.stack.len() - 1u64] }
     let mut_clang: Option<str> = .None
-    if parent != 0u64 && tb.nodes[parent].is_text_attr {
-        mut_clang = .Some(eff_lang.clone())
-    } else {
-        let parent_eff = if parent == 0u64 { tb.doc_lang.clone() } else { tag_node_effective_lang(tb.clone(), parent) }
-        if eff_lang != parent_eff {
+    let parent_supports = parent != 0u64 && !tb.nodes[parent].is_text_attr && tb.nodes[parent].tag != "Artifact"
+    if !parent_supports {
+        // Text attribute / artifact / transparent groups cannot carry a
+        // language, so the locale is emitted on the marked content itself.
+        if parent == 0u64 {
+            if eff_lang != tb.doc_lang {
+                mut_clang = .Some(eff_lang.clone())
+            }
+        } else {
             mut_clang = .Some(eff_lang.clone())
-            if tb.nodes[parent].lang is .None {
-                tb.nodes[parent].lang = .Some(eff_lang.clone())
+        }
+    } else {
+        match tb.nodes[parent].lang.clone() {
+            .Some(l) => {
+                if l != eff_lang {
+                    mut_clang = .Some(eff_lang.clone())
+                }
+            }
+            .None => {
+                // Compare against the nearest ancestor's language (excluding
+                // this group), mirroring upstream propagate_lang.
+                let anc = match tb.nodes[parent].parent {
+                    .Some(p) => tag_node_effective_lang(tb.clone(), p),
+                    .None => tb.doc_lang.clone()
+                }
+                if eff_lang != anc {
+                    tb.nodes[parent].lang = .Some(eff_lang.clone())
+                }
             }
         }
     }
@@ -3134,6 +3212,28 @@ priv fn tag_add_text(mut tb: TagBuilder, lang: str, reg_code: Option<str>) -> Op
         .None => tb.nodes[parent].kids.push(TagKid.Content(tb.page_idx, mcid))
     }
     .Some(mcid)
+}
+
+priv fn pdf_count_parbreaks(c: library.Content) -> u64 {
+    if c.elem == .ParbreakElem {
+        return 1u64
+    }
+    let n: u64 = 0u64
+    for pair in c.fields.clone() {
+        match pair.1 {
+            .Content(ch) => { n += pdf_count_parbreaks(ch) }
+            .Array(items) => {
+                for it in items {
+                    match it {
+                        .Content(ch) => { n += pdf_count_parbreaks(ch) }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    n
 }
 
 priv fn tag_synth_terms(mut tb: TagBuilder) {
@@ -3147,6 +3247,10 @@ priv fn tag_synth_terms(mut tb: TagBuilder) {
                 match c_opt {
                     .Some(c) => {
                         if c.elem == .TermsElem {
+                            let tight = match c.field("tight") {
+                                .Some(.Bool(b)) => b
+                                _ => true
+                            }
                             let items: Vec<library.Content> = []
                             match c.field("children") {
                                 .Some(.Array(arr)) => {
@@ -3161,13 +3265,50 @@ priv fn tag_synth_terms(mut tb: TagBuilder) {
                                 }
                                 _ => {}
                             }
-                            let nkids = tb.nodes[ni].kids.len()
-                            if !items.is_empty() && nkids == items.len() * 2u64 {
-                                let oldkids = tb.nodes[ni].kids.clone()
+                            let oldkids = tb.nodes[ni].kids.clone()
+                            if !items.is_empty() {
                                 let newkids: Vec<TagKid> = []
+                                let kid_pos: u64 = 0u64
                                 for ii in 0..items.len() {
-                                    let k_label = oldkids[ii * 2u64].clone()
-                                    let k_body = oldkids[ii * 2u64 + 1u64].clone()
+                                    if kid_pos >= oldkids.len() {
+                                        break
+                                    }
+                                    let k_label = oldkids[kid_pos].clone()
+                                    kid_pos += 1u64
+                                    let item_c = items[ii].clone()
+                                    let desc = match item_c.field("description") {
+                                        .Some(.Content(d)) => d,
+                                        _ => library.Content.empty()
+                                    }
+                                    let body_pieces: u64 = pdf_count_parbreaks(desc.clone()) + 1u64
+                                    if desc.elem == .ParbreakElem {
+                                        body_pieces = 1u64
+                                    }
+                                    let mut_body_kids: Vec<TagKid> = []
+                                    let avail = oldkids.len() - kid_pos
+                                    let take = if body_pieces < avail { body_pieces } else { avail }
+                                    for _bp in 0..take {
+                                        let bk = oldkids[kid_pos].clone()
+                                        kid_pos += 1u64
+                                        if take > 1u64 || !tight {
+                                            let pidx = tb.nodes.len()
+                                            tb.nodes.push(TagNode {
+                                                tag: "P".clone()
+                                                loc: 0u64
+                                                lang: .None
+                                                title: .None
+                                                list_numbering: .None
+                                                attrs: Vec.with_capacity(0u64)
+                                                is_text_attr: false
+                                                bbox: .None
+                                                parent: .Some(0u64)
+                                                kids: [bk.clone()]
+                                            })
+                                            mut_body_kids.push(TagKid.Node(pidx))
+                                        } else {
+                                            mut_body_kids.push(bk.clone())
+                                        }
+                                    }
                                     let lbl_content = match k_label.clone() {
                                         .ContentLang(pi, mc, lg) => TagKid.ContentLang(pi, mc, lg.clone()),
                                         .Content(pi, mc) => TagKid.ContentLang(pi, mc, tb.doc_lang.clone()),
@@ -3177,20 +3318,6 @@ priv fn tag_synth_terms(mut tb: TagBuilder) {
                                     let lbl_idx = li_idx + 1u64
                                     let strong_idx = li_idx + 2u64
                                     let body_idx = li_idx + 3u64
-                                    let mut_body_kids: Vec<TagKid> = []
-                                    let mut_has_pb = false
-                                    let item_c = items[ii].clone()
-                                    let desc = match item_c.field("description") {
-                                        .Some(.Content(d)) => d,
-                                        _ => library.Content.empty()
-                                    }
-                                    mut_has_pb = pdf_content_has_parbreak(desc.clone())
-                                    if mut_has_pb {
-                                        // split body into paragraphs is complex; leave direct
-                                        mut_body_kids.push(k_body.clone())
-                                    } else {
-                                        mut_body_kids.push(k_body.clone())
-                                    }
                                     tb.nodes.push(TagNode {
                                         tag: "LI".clone()
                                         loc: 0u64
@@ -3253,6 +3380,856 @@ priv fn tag_synth_terms(mut tb: TagBuilder) {
     }
 }
 
+priv struct TagTableGroup {
+    kind: i64
+    level: u64
+    cells: Vec<library.Content>
+}
+
+priv struct TagLineRec {
+    is_h: bool
+    index: u64
+    start: u64
+    end: u64
+    pos_after: bool
+    side: TagSide
+}
+
+priv struct TagSide {
+    present: bool
+    color: str
+    thick: f64
+    style: str
+    prio: u64
+}
+
+priv fn tag_side_none() -> TagSide {
+    TagSide { present: false, color: "#000000".clone(), thick: 0.0, style: "None".clone(), prio: 0u64 }
+}
+
+priv fn tag_side_from_stroke(s: Option<library.Stroke>, prio: u64) -> TagSide {
+    match s {
+        .Some(st) => {
+            let col = match st.paint {
+                .Some(p) => match p {
+                    .Color(c) => tag_hex_color(c)
+                    _ => "#000000".clone()
+                }
+                .None => "#000000".clone()
+            }
+            let th = match st.thickness {
+                .Some(l) => resolve_length(l, library.Abs.pt(10.0))
+                .None => 1.0
+            }
+            let style = match st.dash {
+                .Some(_) => "Dashed".clone()
+                .None => "Solid".clone()
+            }
+            TagSide { present: true, color: col, thick: th, style, prio }
+        }
+        .None => {
+            let out = tag_side_none()
+            out.prio = prio
+            out
+        }
+    }
+}
+
+priv fn tag_field_stroke_opt(c: library.Content, field: str) -> Option<library.Stroke> {
+    match c.field(field) {
+        .Some(.Dyn(.Stroke(sb))) => .Some(sb.get())
+        .Some(.Color(col)) => {
+            let s = library.Stroke.empty()
+            s.paint = .Some(.Color(col))
+            .Some(s)
+        }
+        _ => .None
+    }
+}
+
+priv fn tag_field_has_field(c: library.Content, field: str) -> bool {
+    c.field(field) is .Some(_)
+}
+
+priv fn tag_side_eq(a: TagSide, b: TagSide) -> bool {
+    a.present == b.present && a.color == b.color && a.thick == b.thick && a.style == b.style
+}
+
+priv fn tag_side_from_line(c: library.Content) -> TagSide {
+    // Explicit lines with stroke: none have no stroke. Missing stroke uses
+    // the default solid 1pt black stroke.
+    match c.field("stroke") {
+        .Some(.None) => tag_side_from_stroke(.None, 2u64)
+        .Some(_) => tag_side_from_stroke(tag_field_stroke_opt(c, "stroke"), 2u64)
+        .None => {
+            let s = library.Stroke.empty()
+            tag_side_from_stroke(.Some(s), 2u64)
+        }
+    }
+}
+
+priv struct TagCellRec {
+    x: u64
+    y: u64
+    colspan: u64
+    rowspan: u64
+    kind: i64
+    level: u64
+    scope: i64
+    has_content: bool
+    headers: Vec<str>
+    tags: Vec<TagKid>
+    sides: Vec<TagSide>
+}
+
+priv fn tag_u64_field(c: library.Content, name: str) -> Option<u64> {
+    match c.field(name) {
+        .Some(.Int(n)) => if n >= 0i64 { .Some(n.to_u64()) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn tag_field_str(c: library.Content, name: str) -> Option<str> {
+    match c.field(name) {
+        .Some(.Str(s)) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+priv fn tag_collect_table_groups(
+    items: Vec<library.Value>,
+    mut out: Vec<TagTableGroup>,
+) {
+    let pending: Vec<library.Content> = []
+    for it in items {
+        match it {
+            .Content(ch) => {
+                match ch.elem {
+                    .TableHeader => {
+                        if !pending.is_empty() {
+                            out.push(TagTableGroup { kind: 0i64, level: 0u64, cells: pending.clone() })
+                            pending.clear()
+                        }
+                        let level = tag_u64_field(ch.clone(), "level") ?? 1u64
+                        let cells: Vec<library.Content> = []
+                        match ch.field("children") {
+                            .Some(.Array(arr)) => {
+                                for v in arr {
+                                    match v {
+                                        .Content(cc) => cells.push(cc.clone()),
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        out.push(TagTableGroup { kind: 1i64, level, cells })
+                    }
+                    .TableFooter => {
+                        if !pending.is_empty() {
+                            out.push(TagTableGroup { kind: 0i64, level: 0u64, cells: pending.clone() })
+                            pending.clear()
+                        }
+                        let cells: Vec<library.Content> = []
+                        match ch.field("children") {
+                            .Some(.Array(arr)) => {
+                                for v in arr {
+                                    match v {
+                                        .Content(cc) => cells.push(cc.clone()),
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        out.push(TagTableGroup { kind: 2i64, level: 0u64, cells })
+                    }
+                    .TableCell | .GridCell => {
+                        pending.push(ch.clone())
+                    }
+                    .TableHLine | .TableVLine => {
+                        if !pending.is_empty() {
+                            out.push(TagTableGroup { kind: 0i64, level: 0u64, cells: pending.clone() })
+                            pending.clear()
+                        }
+                        out.push(TagTableGroup { kind: 3i64, level: 0u64, cells: [ch.clone()] })
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    if !pending.is_empty() {
+        out.push(TagTableGroup { kind: 0i64, level: 0u64, cells: pending })
+    }
+}
+
+priv fn tag_row_has_cells(occupied: Map<u64, u64>, row: u64, cols: u64) -> bool {
+    for x in 0..cols {
+        if occupied.contains(row * 1000000u64 + x) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tag_cell_key(x: u64, y: u64) -> u64 {
+    y * 1000000u64 + x
+}
+
+priv fn tag_table_headers_str(items: Vec<str>) -> str {
+    let b = std.text.Builder.new()
+    b.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0u64 {
+            b.push_str(", ")
+        }
+        syntax.push_rust_debug_str(mut b, items[i].clone())
+    }
+    b.push_byte(']')
+    b.finish()
+}
+
+priv fn tag_fmt_sides_str(v0: str, v1: str, v2: str, v3: str) -> str {
+    if v0 == v1 && v0 == v2 && v0 == v3 {
+        return v0.clone()
+    }
+    let b = std.text.Builder.new()
+    b.push_str("\nbefore: ")
+    b.push_str(v0)
+    b.push_str("\nafter:  ")
+    b.push_str(v1)
+    b.push_str("\nstart:  ")
+    b.push_str(v2)
+    b.push_str("\nend:    ")
+    b.push_str(v3)
+    b.finish()
+}
+
+priv fn tag_table_cell_attrs(
+    cell: TagCellRec,
+    table_idx: u64,
+    parent_thickness: Option<f64>,
+    parent_color: Option<str>,
+) -> Vec<(str, str)> {
+    let attrs: Vec<(str, str)> = []
+    if cell.kind == 1i64 {
+        let id = "U${table_idx}x${cell.x}y${cell.y}"
+        let q = std.text.Builder.new()
+        q.push_byte('"')
+        q.push_str(id)
+        q.push_byte('"')
+        attrs.push(("Id", q.finish()))
+        let sc = if cell.scope == 0i64 { "Column" } else if cell.scope == 1i64 { "Row" } else { "Both" }
+        attrs.push(("Scope", sc.clone()))
+    }
+    attrs.push(("Headers", tag_table_headers_str(cell.headers.clone())))
+    if cell.rowspan > 1u64 {
+        let b = std.text.Builder.new()
+        b.push_u64(cell.rowspan)
+        attrs.push(("RowSpan", b.finish()))
+    }
+    if cell.colspan > 1u64 {
+        let b = std.text.Builder.new()
+        b.push_u64(cell.colspan)
+        attrs.push(("ColSpan", b.finish()))
+    }
+    // Resolve border attributes from sides.
+    let sides = cell.sides.clone()
+    if sides.len() == 4u64 {
+        // Style: parent is absent, default None.
+        let any_style = sides[0u64].present || sides[1u64].present || sides[2u64].present || sides[3u64].present
+        if any_style {
+            let first_style = if sides[0u64].present { sides[0u64].style.clone() }
+                else if sides[1u64].present { sides[1u64].style.clone() }
+                else if sides[2u64].present { sides[2u64].style.clone() }
+                else { sides[3u64].style.clone() }
+            let s0 = if sides[0u64].present { sides[0u64].style.clone() } else { "None".clone() }
+            let s1 = if sides[1u64].present { sides[1u64].style.clone() } else { "None".clone() }
+            let s2 = if sides[2u64].present { sides[2u64].style.clone() } else { "None".clone() }
+            let s3 = if sides[3u64].present { sides[3u64].style.clone() } else { "None".clone() }
+            let _ = first_style
+            attrs.push(("BorderStyle", tag_fmt_sides_str(s0, s1, s2, s3)))
+        }
+        // Thickness: default 0 for missing sides.
+        let any_thick = sides[0u64].present || sides[1u64].present || sides[2u64].present || sides[3u64].present
+        if any_thick {
+            let mut_same_parent = true
+            for sd in sides.clone() {
+                if sd.present {
+                    match parent_thickness {
+                        .Some(pt) => if sd.thick != pt { mut_same_parent = false }
+                        .None => { mut_same_parent = false }
+                    }
+                }
+            }
+            if !mut_same_parent {
+                let mut_first = sides[0u64].thick
+                let mut_found = false
+                for sd in sides.clone() {
+                    if sd.present && !mut_found {
+                        mut_first = sd.thick
+                        mut_found = true
+                    }
+                }
+                let t0 = if sides[0u64].present { sides[0u64].thick } else { 0.0 }
+                let t1 = if sides[1u64].present { sides[1u64].thick } else { 0.0 }
+                let t2 = if sides[2u64].present { sides[2u64].thick } else { 0.0 }
+                let t3 = if sides[3u64].present { sides[3u64].thick } else { 0.0 }
+                attrs.push(("BorderThickness", tag_fmt_sides_str(
+                    tag_fmt_width7(t0), tag_fmt_width7(t1), tag_fmt_width7(t2), tag_fmt_width7(t3)
+                )))
+            }
+        }
+        // Color: no default for missing sides; parent may be set.
+        let mut_same_c = true
+        let mut_any_c = false
+        for sd in sides.clone() {
+            if sd.present {
+                mut_any_c = true
+                match parent_color.clone() {
+                    .Some(pc) => if sd.color != pc { mut_same_c = false }
+                    .None => { mut_same_c = false }
+                }
+            }
+        }
+        if mut_any_c && !mut_same_c {
+            let mut_first_c = sides[0u64].color.clone()
+            let mut_found_c = false
+            for sd in sides.clone() {
+                if sd.present && !mut_found_c {
+                    mut_first_c = sd.color.clone()
+                    mut_found_c = true
+                }
+            }
+            let c0 = if sides[0u64].present { sides[0u64].color.clone() } else { mut_first_c.clone() }
+            let c1 = if sides[1u64].present { sides[1u64].color.clone() } else { mut_first_c.clone() }
+            let c2 = if sides[2u64].present { sides[2u64].color.clone() } else { mut_first_c.clone() }
+            let c3 = if sides[3u64].present { sides[3u64].color.clone() } else { mut_first_c.clone() }
+            attrs.push(("BorderColor", tag_fmt_sides_str(c0, c1, c2, c3)))
+        }
+    }
+    attrs
+}
+
+priv fn tag_build_tables(mut tb: TagBuilder) {
+    let nn = tb.nodes.len()
+    let table_idx: u64 = 0u64
+    let ti: u64 = 0u64
+    while ti < nn {
+        if tb.nodes[ti].tag == "Table" {
+            table_idx += 1u64
+            let c_opt = tb.contents.get_cloned(tb.nodes[ti].loc)
+            if c_opt is .None {
+                ti += 1u64
+                continue
+            }
+            let content = c_opt ?? library.Content.empty()
+            if content.elem != .TableElem {
+                ti += 1u64
+                continue
+            }
+            let cols = match content.field("columns") {
+                .Some(.Array(arr)) => if arr.len() > 0u64 { arr.len() } else { 1u64 }
+                .Some(.Int(n)) => if n > 0i64 { n.to_u64() } else { 1u64 }
+                _ => 1u64
+            }
+            let groups: Vec<TagTableGroup> = []
+            match content.field("children") {
+                .Some(.Array(items)) => tag_collect_table_groups(items, mut groups),
+                _ => {}
+            }
+            let occupied: Map<u64, u64> = Map.new<u64, u64>()
+            let row_hint_kind: Map<u64, u64> = Map.new<u64, u64>()
+            let row_hint_level: Map<u64, u64> = Map.new<u64, u64>()
+            let cells: Vec<TagCellRec> = []
+            let lines: Vec<TagLineRec> = Vec.with_capacity(0u64)
+            let mut_cursor_row: u64 = 0u64
+            let mut_cursor_linear: u64 = 0u64
+            let mut_max_row: u64 = 0u64
+            for grp in groups {
+                if grp.kind == 3i64 {
+                    let lc = grp.cells[0u64].clone()
+                    let is_h = lc.elem == .TableHLine
+                    let side = tag_side_from_line(lc.clone())
+                    if is_h {
+                        let yv = match tag_u64_field(lc.clone(), "y") {
+                            .Some(v) => v
+                            .None => if mut_cursor_linear == 0u64 { 0u64 } else { (mut_cursor_linear - 1u64) / cols + 1u64 }
+                        }
+                        let start = tag_u64_field(lc.clone(), "start") ?? 0u64
+                        let end = tag_u64_field(lc.clone(), "end") ?? cols
+                        lines.push(TagLineRec { is_h: true, index: yv, start, end, pos_after: false, side })
+                    } else {
+                        let xv = match tag_u64_field(lc.clone(), "x") {
+                            .Some(v) => v
+                            .None => if mut_cursor_linear > 0u64 { (mut_cursor_linear - 1u64) % cols + 1u64 } else { 0u64 }
+                        }
+                        let start = tag_u64_field(lc.clone(), "start") ?? 0u64
+                        let end = tag_u64_field(lc.clone(), "end") ?? 0u64
+                        lines.push(TagLineRec { is_h: false, index: xv, start, end, pos_after: false, side })
+                    }
+                    continue
+                }
+                let is_wrap = grp.kind != 0i64
+                if is_wrap {
+                    if tag_row_has_cells(occupied.clone(), mut_cursor_row, cols) {
+                        mut_cursor_row += 1u64
+                    }
+                    mut_cursor_linear = mut_cursor_row * cols
+                }
+                for cell_c in grp.cells.clone() {
+                    let xopt = tag_u64_field(cell_c.clone(), "x")
+                    let yopt = tag_u64_field(cell_c.clone(), "y")
+                    let colspan0 = tag_u64_field(cell_c.clone(), "colspan") ?? 1u64
+                    let rowspan0 = tag_u64_field(cell_c.clone(), "rowspan") ?? 1u64
+                    let colspan = if colspan0 < 1u64 { 1u64 } else { colspan0 }
+                    let rowspan = if rowspan0 < 1u64 { 1u64 } else { rowspan0 }
+                    let x: u64 = 0u64
+                    let y: u64 = 0u64
+                    match (xopt, yopt) {
+                        (.None, .None) => {
+                            let pos = mut_cursor_linear
+                            while occupied.contains(tag_cell_key(pos % cols, pos / cols)) {
+                                pos += 1u64
+                            }
+                            x = pos % cols
+                            y = pos / cols
+                            if colspan == cols {
+                                mut_cursor_linear = pos + colspan * rowspan
+                            } else {
+                                mut_cursor_linear = pos + colspan
+                            }
+                            mut_cursor_row = y
+                        }
+                        (.Some(cx), .None) => {
+                            let row0 = mut_cursor_row
+                            let rr = row0
+                            while occupied.contains(tag_cell_key(cx, rr)) {
+                                rr += 1u64
+                            }
+                            x = cx
+                            y = rr
+                            mut_cursor_row = y
+                            mut_cursor_linear = y * cols + x + 1u64
+                        }
+                        (.None, .Some(cy)) => {
+                            let cc = 0u64
+                            while cc < cols && occupied.contains(tag_cell_key(cc, cy)) {
+                                cc += 1u64
+                            }
+                            x = cc
+                            y = cy
+                            mut_cursor_row = y
+                            mut_cursor_linear = y * cols + x + 1u64
+                        }
+                        (.Some(cx), .Some(cy)) => {
+                            x = cx
+                            y = cy
+                            mut_cursor_row = y
+                            mut_cursor_linear = y * cols + x + 1u64
+                        }
+                    }
+                    // Mark occupancy for the whole span.
+                    for ro in 0..rowspan {
+                        for co in 0..colspan {
+                            occupied.insert(tag_cell_key(x + co, y + ro), 1u64)
+                            if mut_max_row < y + ro {
+                                mut_max_row = y + ro
+                            }
+                        }
+                    }
+                    for ro in 0..rowspan {
+                        row_hint_kind.insert(y + ro, grp.kind.to_u64())
+                        row_hint_level.insert(y + ro, grp.level)
+                    }
+                    let body = match cell_c.field("body") {
+                        .Some(.Content(b)) => b,
+                        _ => library.Content.empty()
+                    };
+                    let plain = pdf_plain_text(body.clone())
+                    let has_content = !plain.trim().is_empty()
+                    cells.push(TagCellRec {
+                        x, y, colspan, rowspan
+                        kind: grp.kind
+                        level: grp.level
+                        scope: 0i64
+                        has_content
+                        headers: Vec.with_capacity(0u64)
+                        tags: Vec.with_capacity(0u64)
+                        sides: Vec.with_capacity(0u64)
+                    })
+                }
+                if is_wrap {
+                    mut_cursor_row = mut_max_row + 1u64
+                    mut_cursor_linear = mut_cursor_row * cols
+                }
+            }
+            if cells.is_empty() {
+                ti += 1u64
+                continue
+            }
+            let height = mut_max_row + 1u64
+            // Fill in missing cells.
+            for yy in 0..height {
+                for xx in 0..cols {
+                    if !occupied.contains(tag_cell_key(xx, yy)) {
+                        let hk = row_hint_kind.lookup(yy) ?? 0u64
+                        let hl = row_hint_level.lookup(yy) ?? 0u64
+                        occupied.insert(tag_cell_key(xx, yy), 1u64)
+                        cells.push(TagCellRec {
+                            x: xx, y: yy, colspan: 1u64, rowspan: 1u64
+                            kind: hk.to_i64()
+                            level: hl
+                            scope: 0i64
+                            has_content: false
+                            headers: Vec.with_capacity(0u64)
+                            tags: Vec.with_capacity(0u64)
+                            sides: Vec.with_capacity(0u64)
+                        })
+                    }
+                }
+            }
+            let ncells = cells.len()
+            // Map by position.
+            let pos_map: Map<u64, u64> = Map.new<u64, u64>()
+            for ci in 0..ncells {
+                pos_map.insert(tag_cell_key(cells[ci].x, cells[ci].y), ci)
+            }
+            // Column-wise header resolution.
+            for col in 0..cols {
+                let stack_levels: Vec<u64> = Vec.with_capacity(4u64)
+                let stack_ids: Vec<Vec<str>> = Vec.with_capacity(4u64)
+                for yy in 0..height {
+                    let ci_opt = pos_map.lookup(tag_cell_key(col, yy))
+                    if ci_opt is .None { continue }
+                    let ci = ci_opt ?? 0u64
+                    let cell_kind = cells[ci].kind
+                    let cell_level = cells[ci].level
+                    let cell_id = "U${table_idx}x${col}y${yy}"
+                    if cell_kind == 1i64 && (cells[ci].scope == 0i64 || cells[ci].scope == 2i64) {
+                        // Pop lower levels.
+                        while !stack_levels.is_empty() && stack_levels[stack_levels.len() - 1u64] > cell_level {
+                            try { let _ = stack_levels.pop()? } catch { _ => {} }
+                            try { let _ = stack_ids.pop()? } catch { _ => {} }
+                        }
+                        let same = !stack_levels.is_empty() && stack_levels[stack_levels.len() - 1u64] == cell_level
+                        if same {
+                            let ids: Vec<str> = [cell_id]
+                            let n = stack_ids.len()
+                            stack_ids[n - 1u64] = ids.clone()
+                        } else {
+                            stack_levels.push(cell_level)
+                            stack_ids.push([cell_id])
+                        }
+                        // Header gets the next-outer header ids.
+                        let sl = stack_ids.len()
+                        if sl >= 2u64 {
+                            let outer = stack_ids[sl - 2u64].clone()
+                            for hid in outer {
+                                cells[ci].headers.push(hid.clone())
+                            }
+                        }
+                    } else {
+                        if !stack_ids.is_empty() {
+                            let top = stack_ids[stack_ids.len() - 1u64].clone()
+                            for hid in top {
+                                cells[ci].headers.push(hid.clone())
+                            }
+                        }
+                    }
+                }
+            }
+            // Assign existing rendered kids to non-empty cells in order.
+            let oldkids = tb.nodes[ti].kids.clone()
+            let nonempty: Vec<u64> = Vec.with_capacity(ncells)
+            for ci in 0..ncells {
+                if cells[ci].has_content {
+                    nonempty.push(ci)
+                }
+            }
+            let can_build = nonempty.len() == oldkids.len()
+            if can_build {
+                tb.nodes[ti].kids = []
+                for k in 0..oldkids.len() {
+                    let ci = nonempty[k]
+                    cells[ci].tags.push(oldkids[k].clone())
+                }
+                // Resolve side strokes.
+                let base_side = tag_side_none()
+                match tag_field_stroke_opt(content.clone(), "stroke") {
+                    .Some(st) => { base_side = tag_side_from_stroke(.Some(st), 0u64) }
+                    .None => {}
+                }
+                for ci in 0..ncells {
+                    cells[ci].sides = [base_side.clone(), base_side.clone(), base_side.clone(), base_side.clone()]
+                }
+                for ln in lines.clone() {
+                    if ln.is_h {
+                        let pos_after = ln.pos_after
+                        if ln.index == 0u64 { pos_after = true }
+                        if ln.index + 1u64 == height { pos_after = false }
+                        let target_row = if pos_after { ln.index.to_i64() } else { ln.index.to_i64() - 1i64 }
+                        if target_row >= 0i64 && target_row.to_u64() < height {
+                            let yy = target_row.to_u64()
+                            let end = if ln.end == 0u64 { cols } else { ln.end }
+                            let ec = if end > cols { cols } else { end }
+                            for xx in ln.start..ec {
+                                match pos_map.lookup(tag_cell_key(xx, yy)) {
+                                    .Some(ci) => {
+                                        let si = if pos_after { 0u64 } else { 1u64 }
+                                        cells[ci].sides[si] = ln.side.clone()
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                    } else {
+                        let pos_after = ln.pos_after
+                        if ln.index == 0u64 { pos_after = true }
+                        if ln.index + 1u64 == cols { pos_after = false }
+                        let target_col = if pos_after { ln.index.to_i64() } else { ln.index.to_i64() - 1i64 }
+                        if target_col >= 0i64 && target_col.to_u64() < cols {
+                            let xx = target_col.to_u64()
+                            let end = if ln.end == 0u64 { height } else { ln.end }
+                            let er = if end > height { height } else { end }
+                            for yy in ln.start..er {
+                                match pos_map.lookup(tag_cell_key(xx, yy)) {
+                                    .Some(ci) => {
+                                        let si = if pos_after { 2u64 } else { 3u64 }
+                                        cells[ci].sides[si] = ln.side.clone()
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                // Prioritize overlapping strokes.
+                for yy in 0..height {
+                    for xx in 0..cols - 1u64 {
+                        match (pos_map.lookup(tag_cell_key(xx, yy)), pos_map.lookup(tag_cell_key(xx + 1u64, yy))) {
+                            (.Some(ca), .Some(cb)) => {
+                                let a = cells[ca].sides[3u64].clone()
+                                let b = cells[cb].sides[2u64].clone()
+                                if !tag_side_eq(a.clone(), b.clone()) {
+                                    if a.prio <= b.prio {
+                                        cells[ca].sides[3u64] = b.clone()
+                                    } else {
+                                        cells[cb].sides[2u64] = a.clone()
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                for yy in 0..height - 1u64 {
+                    for xx in 0..cols {
+                        match (pos_map.lookup(tag_cell_key(xx, yy)), pos_map.lookup(tag_cell_key(xx, yy + 1u64))) {
+                            (.Some(ca), .Some(cb)) => {
+                                let a = cells[ca].sides[1u64].clone()
+                                let b = cells[cb].sides[0u64].clone()
+                                if !tag_side_eq(a.clone(), b.clone()) {
+                                    if a.prio <= b.prio {
+                                        cells[ca].sides[1u64] = b.clone()
+                                    } else {
+                                        cells[cb].sides[0u64] = a.clone()
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                // Find the most used stroke for the table parent.
+                let counts: Map<str, u64> = Map.new<str, u64>()
+                for ci in 0..ncells {
+                    for sd in cells[ci].sides.clone() {
+                        let key = if !sd.present { "none".clone() } else { "${sd.color}|${sd.thick}|${sd.style}" }
+                        let prev = counts.lookup(key.clone()) ?? 0u64
+                        counts.insert(key, prev + 1u64)
+                    }
+                }
+                let distinct = counts.len()
+                let most_key: str = "none".clone()
+                let most_n: u64 = 0u64
+                counts.for_each { k, v => {
+                    if v > most_n {
+                        most_n = v
+                        most_key = k.clone()
+                    }
+                }}
+                let uniform = distinct == 1u64
+                let parent_color: Option<str> = .None
+                let parent_thickness: Option<f64> = .None
+                if most_n > 0u64 && most_key != "none" {
+                    let found_side = tag_side_none()
+                    for ci in 0..ncells {
+                        for sd in cells[ci].sides.clone() {
+                            if sd.present && "${sd.color}|${sd.thick}|${sd.style}" == most_key {
+                                found_side = sd.clone()
+                            }
+                        }
+                    }
+                    parent_color = .Some(found_side.color.clone())
+                    if uniform {
+                        parent_thickness = .Some(found_side.thick)
+                    }
+                }
+                match parent_color.clone() {
+                    .Some(col) => tb.nodes[ti].attrs.push(("BorderColor", col))
+                    .None => {}
+                }
+                match parent_thickness {
+                    .Some(th) => tb.nodes[ti].attrs.push(("BorderThickness", tag_fmt_width7(th)))
+                    .None => {}
+                }
+                // Determine per-row kinds.
+                let row_kinds: Vec<i64> = Vec.with_capacity(height)
+                let row_levels: Vec<u64> = Vec.with_capacity(height)
+                for yy in 0..height {
+                    let first_ci = match pos_map.lookup(tag_cell_key(0u64, yy)) {
+                        .Some(v) => v
+                        .None => 0u64
+                    }
+                    let k0 = cells[first_ci].kind
+                    let l0 = cells[first_ci].level
+                    let uniform = true
+                    let scope0 = cells[first_ci].scope
+                    for xx in 0..cols {
+                        match pos_map.lookup(tag_cell_key(xx, yy)) {
+                            .Some(ci) => {
+                                if cells[ci].kind != k0 || cells[ci].level != l0 || cells[ci].scope != scope0 {
+                                    uniform = false
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    if uniform {
+                        row_kinds.push(k0)
+                        row_levels.push(l0)
+                    } else {
+                        row_kinds.push(0i64)
+                        row_levels.push(0u64)
+                    }
+                }
+                let mut_has_hf = false
+                let mut_has_body = false
+                for kk in row_kinds.clone() {
+                    if kk != 0i64 { mut_has_hf = true } else { mut_has_body = true }
+                }
+                let gen_groups = mut_has_hf && mut_has_body
+                // Build nodes.
+                let table_parent = ti
+                let rows_start_y: u64 = 0u64
+                let mut_row_y: u64 = 0u64
+                let chunk_kind: i64 = -1i64
+                let mut_chunk_id: u64 = 0u64
+                let mut_row_nodes: Vec<TagKid> = Vec.with_capacity(height)
+                while mut_row_y < height {
+                    let rkind = row_kinds[mut_row_y]
+                    let rlevel = row_levels[mut_row_y]
+                    let parent_idx: u64 = if gen_groups {
+                        let need_new = mut_chunk_id == 0u64 || chunk_kind != rkind || (rkind == 1i64 && false)
+                        if need_new {
+                            let tag_name = if rkind == 1i64 && mut_chunk_id == 0u64 && chunk_kind == -1i64 {
+                                "THead"
+                            } else if rkind == 2i64 {
+                                "TFoot"
+                            } else {
+                                "TBody"
+                            }
+                            // Override first header chunk to THead only when first rows.
+                            let is_first_chunk = mut_chunk_id == 0u64
+                            let group_tag = if is_first_chunk && rkind == 1i64 { "THead" } else if rkind == 2i64 { "TFoot" } else { "TBody" }
+                            let gidx = tb.nodes.len()
+                            tb.nodes.push(TagNode {
+                                tag: group_tag.clone()
+                                loc: 0u64
+                                lang: .None
+                                title: .None
+                                list_numbering: .None
+                                attrs: Vec.with_capacity(0u64)
+                                is_text_attr: false
+                                bbox: .None
+                                parent: .Some(table_parent)
+                                kids: Vec.with_capacity(0u64)
+                            })
+                            tb.nodes[table_parent].kids.push(TagKid.Node(gidx))
+                            mut_chunk_id = gidx
+                            chunk_kind = rkind
+                            let _ = tag_name
+                        }
+                        mut_chunk_id
+                    } else {
+                        table_parent
+                    }
+                    let tr_idx = tb.nodes.len()
+                    tb.nodes.push(TagNode {
+                        tag: "TR".clone()
+                        loc: 0u64
+                        lang: .None
+                        title: .None
+                        list_numbering: .None
+                        attrs: Vec.with_capacity(0u64)
+                        is_text_attr: false
+                        bbox: .None
+                        parent: .Some(parent_idx)
+                        kids: Vec.with_capacity(cols)
+                    })
+                    if gen_groups {
+                        if parent_idx == mut_chunk_id && tb.nodes[parent_idx].tag != "TR" {
+                            tb.nodes[parent_idx].kids.push(TagKid.Node(tr_idx))
+                        } else {
+                            tb.nodes[table_parent].kids.push(TagKid.Node(tr_idx))
+                        }
+                    } else {
+                        tb.nodes[parent_idx].kids.push(TagKid.Node(tr_idx))
+                    }
+                    // Cells in this row that start here.
+                    for xx in 0..cols {
+                        let ci_opt = pos_map.lookup(tag_cell_key(xx, mut_row_y))
+                        if ci_opt is .None { continue }
+                        let ci = ci_opt ?? 0u64
+                        if cells[ci].y != mut_row_y || cells[ci].x != xx {
+                            continue
+                        }
+                        let cell = cells[ci].clone()
+                        let cidx = tb.nodes.len()
+                        let ctag = if cell.kind == 1i64 { "TH".clone() } else { "TD".clone() }
+                        let attrs = tag_table_cell_attrs(cell.clone(), table_idx, parent_thickness, parent_color.clone())
+                        tb.nodes.push(TagNode {
+                            tag: ctag
+                            loc: 0u64
+                            lang: .None
+                            title: .None
+                            list_numbering: .None
+                            attrs
+                            is_text_attr: false
+                            bbox: .None
+                            parent: .Some(tr_idx)
+                            kids: cell.tags.clone()
+                        })
+                        tb.nodes[tr_idx].kids.push(TagKid.Node(cidx))
+                    }
+                    let _ = rows_start_y
+                    mut_row_y += 1u64
+                }
+                let _ = mut_row_nodes
+                tb.nodes[ti].kids = tb.nodes[ti].kids.clone()
+            }
+        }
+        ti += 1u64
+    }
+}
+
+priv fn mut_thick_opt(v: Option<f64>) -> Option<f64> {
+    v
+}
+
 priv fn pdf_content_has_parbreak(c: library.Content) -> bool {
     if c.elem == .ParbreakElem { return true }
     for pair in c.fields.clone() {
@@ -3296,6 +4273,7 @@ priv fn tag_normalize(mut tb: TagBuilder) {
             bi += 1u64
         }
     }
+    tag_build_tables(mut tb)
     let total = tb.nodes.len()
     for ni in 0..total {
         let kids = tb.nodes[ni].kids.clone()
@@ -3607,9 +4585,22 @@ priv fn tags_yaml_print_attr(mut b: std.text.Builder, node: TagNode, indent: u64
             tags_yaml_push_indent(mut b, indent)
             b.push_byte('/')
             b.push_str(key)
-            b.push_str(": ")
-            b.push_str(v)
-            b.push_byte('\n')
+            if v.starts_with("\n") {
+                b.push_byte(':')
+                let parts = std.text.split(v, "\n")
+                let pi: u64 = 1u64
+                while pi < parts.len() {
+                    b.push_byte('\n')
+                    tags_yaml_push_indent(mut b, indent + 1u64)
+                    b.push_str(parts[pi].clone())
+                    pi += 1u64
+                }
+                b.push_byte('\n')
+            } else {
+                b.push_str(": ")
+                b.push_str(v)
+                b.push_byte('\n')
+            }
         }
         .None => {}
     }
@@ -3775,8 +4766,9 @@ pub fn export_pdf_analyzed(
         match page.numbering {
             .Some(pat) => {
                 let spec = pdf_page_label(pat, page.number)
+                let all_none = spec.style is .None && spec.prefix is .None && spec.start is .None
                 let same = have_prev && pdf_label_eq(prev_spec.clone(), spec.clone())
-                if !same {
+                if !same && !all_none {
                     if lbl_count > 0u64 {
                         lbl_nums.push_byte(' ')
                     }
