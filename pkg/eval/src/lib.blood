@@ -1,0 +1,185 @@
+namespace eval
+
+/// Evaluate a `syntax.Source` against an `EvalWorld`, returning the resulting `Module` and warnings.
+pub fn eval_source(
+    mut world: EvalWorld,
+    source: syntax.Source,
+) -> Result<(library.Module, Vec<library.SourceDiagnostic>), library.SourceError> {
+    let id = source.id
+    let root = source.root
+    let sink = library.Sink.new()
+
+    let (errors, warnings) = root.errors_and_warnings()
+    for w in move warnings {
+        sink.warn(library.from_syntax_diag(move w))
+    }
+    if !errors.is_empty() {
+        let diags: Vec<library.SourceDiagnostic> = Vec.with_capacity(errors.len())
+        for e in move errors {
+            diags.push(library.from_syntax_diag(move e))
+        }
+        return .Err(library.SourceError { diags })
+    }
+
+    let std_scope = library.std_library_scope_with_inputs(world.inputs.clone())
+    let math_scope = library.math_library_scope()
+    let scopes = library.Scopes.new_with_math(.Some(std_scope), .Some(math_scope))
+    let route: Vec<u16> = [id.into_raw()]
+    let vm = Vm.new(world.clone(), scopes, library.Context.empty(), sink, route, 0)
+
+    let output = match eval_markup(mut vm, root) {
+        .Ok(c) => c
+        .Err(e) => {
+            world = vm.world
+            return .Err(e)
+        }
+    }
+    world = vm.world
+
+    if vm.flow is .Some(ev) {
+        return .Err(single_diag_err(ev.forbidden()))
+    }
+
+    let mod_name: Option<str> = match world.id_to_path.lookup(id.into_raw()) {
+        .Some(p) => path_module_name(p)
+        .None => .None
+    }
+    let module = library.Module.new(mod_name, vm.scopes.top)
+        .with_content(move output)
+        .with_file_id(id)
+    .Ok((module, vm.sink.warnings))
+}
+
+/// Evaluate a source file inside an existing `Vm` (used by `import` and `include`).
+pub fn eval_in_vm(mut vm: Vm, source: syntax.Source) -> Result<library.Module, library.SourceError> {
+    let id = source.id
+    let root = source.root
+    if vm.route_contains(id) {
+        return .Err(Vm.error_at(root.span(), "cyclic import"))
+    }
+
+    let (errors, warnings) = root.errors_and_warnings()
+    for w in move warnings {
+        vm.sink.warn(library.from_syntax_diag(move w))
+    }
+    if !errors.is_empty() {
+        let diags: Vec<library.SourceDiagnostic> = Vec.with_capacity(errors.len())
+        for e in move errors {
+            diags.push(library.from_syntax_diag(move e))
+        }
+        return .Err(library.SourceError { diags })
+    }
+
+    let std_scope = library.std_library_scope_with_inputs(vm.world.inputs.clone())
+    let math_scope = library.math_library_scope()
+    let fresh_scopes = library.Scopes.new_with_math(.Some(std_scope), .Some(math_scope))
+    let saved_scopes = std.mem.replace(mut vm.scopes, fresh_scopes)
+    let saved_flow = std.mem.replace(mut vm.flow, .None)
+    vm.push_route(id)
+
+    let eval_res = eval_markup(mut vm, root)
+    let mod_flow = std.mem.replace(mut vm.flow, saved_flow)
+    let mod_scopes = std.mem.replace(mut vm.scopes, saved_scopes)
+    vm.pop_route()
+
+    let output = match eval_res {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    if mod_flow is .Some(ev) {
+        return .Err(single_diag_err(ev.forbidden()))
+    }
+    let mod_name: Option<str> = match vm.world.id_to_path.lookup(id.into_raw()) {
+        .Some(p) => path_module_name(p)
+        .None => .None
+    }
+    .Ok(library.Module.new(mod_name, mod_scopes.top).with_content(move output).with_file_id(id))
+}
+
+/// Convenience helper: evaluate a Typst markup string in a fresh pure world.
+pub fn eval_text(text: str) -> Result<(library.Content, Vec<library.SourceDiagnostic>), library.SourceError> {
+    let id = syntax.FileId.main_default()
+    let source = syntax.Source.new(id, text.clone())
+    let world = EvalWorld.from_main(source.clone())
+    match eval_source(mut world, source) {
+        .Ok((module, warnings)) => .Ok((module.content, warnings))
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Evaluate a string in the given syntax `mode` and extra `scope`.
+pub fn eval_string(
+    mut world: EvalWorld,
+    text: str,
+    mode: syntax.SyntaxMode,
+    move scope: library.Scope,
+) -> Result<library.Value, library.SourceError> {
+    let std_scope = library.std_library_scope_with_inputs(world.inputs.clone())
+    let math_scope = library.math_library_scope()
+    let scopes = library.Scopes.new_with_math(.Some(std_scope), .Some(math_scope))
+    let vm = Vm.new(world.clone(), scopes, library.Context.empty(), library.Sink.new(), [], 0)
+    let res = eval_string_in_vm(mut vm, text, mode, move scope, syntax.Span.detached())
+    world = vm.world
+    res
+}
+
+/// Evaluate a string in the given syntax `mode` inside an active `Vm` (used by `eval(...)`).
+pub fn eval_string_in_vm(
+    mut vm: Vm,
+    text: str,
+    mode: syntax.SyntaxMode,
+    move scope: library.Scope,
+    span: syntax.Span,
+) -> Result<library.Value, library.SourceError> {
+    let root = match mode {
+        .Code => syntax.parse_code(text)
+        .Markup => syntax.parse(text)
+        .Math => syntax.parse_math(text)
+    }
+    let (errors, warnings) = root.errors_and_warnings()
+    for w in move warnings {
+        vm.sink.warn(library.from_syntax_diag(move w))
+    }
+    if !errors.is_empty() {
+        let diags: Vec<library.SourceDiagnostic> = Vec.with_capacity(errors.len())
+        for e in move errors {
+            diags.push(library.from_syntax_diag(move e))
+        }
+        return .Err(library.SourceError { diags })
+    }
+
+    let std_scope = library.std_library_scope_with_inputs(vm.world.inputs.clone())
+    let math_scope = library.math_library_scope()
+    let fresh = library.Scopes.new_with_math(.Some(std_scope), .Some(math_scope))
+    fresh.scopes.push(move scope)
+    let saved_scopes = std.mem.replace(mut vm.scopes, fresh)
+    let saved_flow = std.mem.replace(mut vm.flow, .None)
+
+    let eval_res: Result<library.Value, library.SourceError> = match mode {
+        .Code => eval_code(mut vm, root)
+        .Markup => match eval_markup(mut vm, root) {
+            .Ok(c) => .Ok(.Content(move c))
+            .Err(e) => .Err(e)
+        }
+        .Math => match eval_math(mut vm, root) {
+            .Ok(body) => .Ok(.Content(library.Content.elem(
+                .EquationElem,
+                [("body", .Content(move body)), ("block", .Bool(false))],
+                span,
+            )))
+            .Err(e) => .Err(e)
+        }
+    }
+
+    let inner_flow = std.mem.replace(mut vm.flow, saved_flow)
+    vm.scopes = saved_scopes
+
+    let val = match eval_res {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if inner_flow is .Some(ev) {
+        return .Err(single_diag_err(ev.forbidden()))
+    }
+    .Ok(val)
+}

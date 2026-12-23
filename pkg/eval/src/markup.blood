@@ -1,0 +1,280 @@
+namespace eval
+
+/// Elements that cannot carry a label (matches upstream `Unlabellable` trait).
+priv fn is_unlabellable(elem: library.ElemId) -> bool {
+    match elem {
+        .SpaceElem | .LinebreakElem | .ParbreakElem | .AlignPointElem | .SequenceElem => true
+        _ => false
+    }
+}
+
+/// Evaluate a `Markup` AST node into `Content`.
+pub fn eval_markup(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Content, library.SourceError> {
+    let exprs = syntax.markup_exprs(node)
+    eval_markup_slice(mut vm, node, exprs.view_of(), 0)
+}
+
+/// Evaluate a slice of markup expressions starting at `start_idx`, propagating `set` and `show`
+/// rules over all subsequent siblings in the sequence.
+priv fn eval_markup_slice(
+    mut vm: Vm,
+    parent: syntax.SyntaxNode,
+    exprs: [syntax.NodeLoc],
+    start_idx: u64,
+) -> Result<library.Content, library.SourceError> {
+    let outer_flow = std.mem.replace(mut vm.flow, .None)
+    let seq: Vec<library.Content> = []
+    let i = start_idx
+
+    while i < exprs.len() {
+        let loc = exprs[i]
+        let child = ast_child(parent, loc)
+        let k = child.kind()
+
+        if k == .SetRule {
+            let styles = match eval_set_rule(mut vm, child) {
+                .Ok(s) => s
+                .Err(e) => return .Err(e)
+            }
+            if vm.flow is .Some(_) {
+                break
+            }
+            let tail = match eval_markup_slice(mut vm, parent, exprs, i + 1) {
+                .Ok(c) => c
+                .Err(e) => return .Err(e)
+            }
+            seq.push(library.Content.styled(move tail, move styles))
+            break
+        } else if k == .ShowRule {
+            let recipe = match eval_show_rule(mut vm, child) {
+                .Ok(r) => r
+                .Err(e) => return .Err(e)
+            }
+            if vm.flow is .Some(_) {
+                break
+            }
+            let tail = match eval_markup_slice(mut vm, parent, exprs, i + 1) {
+                .Ok(c) => c
+                .Err(e) => return .Err(e)
+            }
+            seq.push(apply_recipe(move tail, move recipe))
+            break
+        } else {
+            let val = match eval_expr(mut vm, child) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            match move val {
+                .Label(label) => {
+                    let found_idx: Option<u64> = .None
+                    let j = seq.len()
+                    while j > 0 {
+                        j -= 1
+                        if !is_unlabellable(seq[j].elem) {
+                            found_idx = .Some(j)
+                            break
+                        }
+                    }
+                    match found_idx {
+                        .Some(idx) => {
+                            if seq[idx].label is .Some(_) {
+                                let w = library.warn_at(seq[idx].span, "content labelled multiple times")
+                                    .with_hint("only the last label is used, the rest are ignored")
+                                vm.sink.warn(move w)
+                            }
+                            let prev = seq[idx].clone()
+                            seq[idx] = prev.labelled(label.name)
+                        }
+                        .None => {
+                            let lr = label.repr()
+                            vm.sink.warn_at(child.span(), "label `$lr` is not attached to anything")
+                        }
+                    }
+                }
+                other => {
+                    seq.push(other.display().spanned(child.span()))
+                }
+            }
+        }
+
+        if vm.flow is .Some(_) {
+            break
+        }
+        i += 1
+    }
+
+    if outer_flow is .Some(_) {
+        vm.flow = outer_flow
+    }
+    .Ok(library.Content.sequence(move seq))
+}
+
+pub fn eval_text_node(node: syntax.SyntaxNode) -> library.Content {
+    library.Content.text(syntax.text_get(node))
+}
+
+pub fn eval_space(node: syntax.SyntaxNode) -> library.Content {
+    if syntax.space_had_newline(node) {
+        library.Content.elem(.SpaceElem, [("had-newline", .Bool(true))], syntax.Span.detached())
+    } else {
+        library.Content.space()
+    }
+}
+
+pub fn eval_linebreak() -> library.Content {
+    library.Content.linebreak()
+}
+
+pub fn eval_parbreak() -> library.Content {
+    library.Content.parbreak()
+}
+
+pub fn eval_escape(node: syntax.SyntaxNode) -> library.Value {
+    let cp = syntax.escape_char(node)
+    .Symbol(library.Symbol.single(std.text.from_scalar(cp)))
+}
+
+pub fn eval_shorthand(node: syntax.SyntaxNode) -> library.Value {
+    let cp = syntax.shorthand_get(node)
+    .Symbol(library.Symbol.single(std.text.from_scalar(cp)))
+}
+
+pub fn eval_smart_quote(node: syntax.SyntaxNode) -> library.Content {
+    library.Content.elem(
+        .SmartQuoteElem,
+        [("double", .Bool(syntax.smart_quote_double(node)))],
+        syntax.Span.detached(),
+    )
+}
+
+pub fn eval_strong(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Content, library.SourceError> {
+    let body_node = ast_child(node, syntax.strong_body(node))
+    let body = match eval_markup(mut vm, body_node) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    .Ok(library.Content.elem(.StrongElem, [("body", .Content(move body))], syntax.Span.detached()))
+}
+
+pub fn eval_emph(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Content, library.SourceError> {
+    let body_node = ast_child(node, syntax.emph_body(node))
+    let body = match eval_markup(mut vm, body_node) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    .Ok(library.Content.elem(.EmphElem, [("body", .Content(move body))], syntax.Span.detached()))
+}
+
+pub fn eval_raw(node: syntax.SyntaxNode) -> library.Content {
+    let lines = syntax.raw_lines(node)
+    let raw_text_buf = std.text.Builder.new()
+    for i in 0..lines.len() {
+        if i > 0 {
+            raw_text_buf.push_byte('\n')
+        }
+        raw_text_buf.push_str(lines[i])
+    }
+    let fields: Vec<(str, library.Value)> = [
+        ("text", .Str(raw_text_buf.finish())),
+        ("block", .Bool(syntax.raw_block(node))),
+    ]
+    if syntax.raw_lang(node) is .Some(lang_loc) {
+        let lang_node = ast_child(node, lang_loc)
+        let lang = syntax.raw_lang_get(lang_node)
+        fields.push(("lang", .Str(move lang)))
+    }
+    library.Content.elem(.RawElem, move fields, syntax.Span.detached())
+}
+
+/// Basic URL check matching upstream `Url::new`.
+pub fn validate_url(url: str) -> Result<str, str> {
+    if url.is_empty() {
+        return .Err("URL must not be empty")
+    }
+    if !(url.contains(":")) {
+        return .Err("URL is missing a scheme")
+    }
+    .Ok(url.clone())
+}
+
+pub fn eval_link(node: syntax.SyntaxNode) -> Result<library.Content, library.SourceError> {
+    let raw = syntax.link_get(node)
+    let url = match validate_url(raw) {
+        .Ok(u) => u
+        .Err(msg) => return .Err(Vm.error_at(node.span(), move msg))
+    }
+    .Ok(library.Content.elem(.LinkElem, [("dest", .Str(move url))], syntax.Span.detached()))
+}
+
+pub fn eval_label(node: syntax.SyntaxNode) -> library.Value {
+    .Label(library.Label.new(syntax.label_get(node)))
+}
+
+pub fn eval_ref(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Content, library.SourceError> {
+    let target = library.Label.new(syntax.ref_target(node))
+    let fields: Vec<(str, library.Value)> = [("target", .Label(move target))]
+    if syntax.ref_supplement(node) is .Some(supp_loc) {
+        let supp_node = ast_child(node, supp_loc)
+        let supp = match eval_content_block(mut vm, supp_node) {
+            .Ok(c) => c
+            .Err(e) => return .Err(e)
+        }
+        fields.push(("supplement", .Content(move supp)))
+    }
+    .Ok(library.Content.elem(.RefElem, move fields, syntax.Span.detached()))
+}
+
+pub fn eval_heading(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Content, library.SourceError> {
+    let depth = syntax.heading_depth(node)
+    let body_node = ast_child(node, syntax.heading_body(node))
+    let body = match eval_markup(mut vm, body_node) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    .Ok(library.Content.elem(
+        .HeadingElem,
+        [("depth", .Int(depth.to_i64())), ("body", .Content(move body))],
+        syntax.Span.detached(),
+    ))
+}
+
+pub fn eval_list_item(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Content, library.SourceError> {
+    let body_node = ast_child(node, syntax.list_item_body(node))
+    let body = match eval_markup(mut vm, body_node) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    .Ok(library.Content.elem(.ListItem, [("body", .Content(move body))], syntax.Span.detached()))
+}
+
+pub fn eval_enum_item(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Content, library.SourceError> {
+    let body_node = ast_child(node, syntax.enum_item_body(node))
+    let body = match eval_markup(mut vm, body_node) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    let fields: Vec<(str, library.Value)> = []
+    if syntax.enum_item_number(node) is .Some(num) {
+        fields.push(("number", .Int(num.to_i64())))
+    }
+    fields.push(("body", .Content(move body)))
+    .Ok(library.Content.elem(.EnumItem, move fields, syntax.Span.detached()))
+}
+
+pub fn eval_term_item(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Content, library.SourceError> {
+    let term_node = ast_child(node, syntax.term_item_term(node))
+    let desc_node = ast_child(node, syntax.term_item_description(node))
+    let term = match eval_markup(mut vm, term_node) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    let desc = match eval_markup(mut vm, desc_node) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    .Ok(library.Content.elem(
+        .TermItem,
+        [("term", .Content(move term)), ("description", .Content(move desc))],
+        syntax.Span.detached(),
+    ))
+}

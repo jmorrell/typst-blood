@@ -1,0 +1,341 @@
+namespace eval
+
+/// Pure in-memory world for Typst evaluation (zero filesystem capability, Wasm32-ready).
+pub struct EvalWorld {
+    pub sources: Map<u16, syntax.Source>
+    pub files: Map<str, Vec<u8>>
+    pub path_to_id: Map<str, syntax.FileId>
+    pub id_to_path: Map<u16, str>
+    pub main_id: syntax.FileId
+    pub next_id: u16
+    pub features: Vec<str>
+    pub inputs: library.Dict
+    pub root_dir: str
+}
+
+/// Create an `EvalWorld` containing a single main source file.
+pub fn EvalWorld.from_main(source: syntax.Source) -> EvalWorld {
+    let main_id = source.id
+    let raw = main_id.into_raw()
+    let sources: Map<u16, syntax.Source> = Map.new()
+    sources.insert(raw, source.clone())
+    let path_to_id: Map<str, syntax.FileId> = Map.new()
+    path_to_id.insert("/main.typ", main_id)
+    let id_to_path: Map<u16, str> = Map.new()
+    id_to_path.insert(raw, "/main.typ")
+    let next_id: u16 = if raw == 0xFFFFu16 { 0xFFFFu16 } else { raw + 1u16 }
+    EvalWorld {
+        sources
+        files: Map.new()
+        path_to_id
+        id_to_path
+        main_id
+        next_id
+        features: []
+        inputs: library.Dict.new()
+        root_dir: ""
+    }
+}
+
+/// Create an `EvalWorld` from raw main source text at `/main.typ`.
+pub fn EvalWorld.from_text(text: str) -> EvalWorld {
+    let id = syntax.FileId.main_default()
+    let src = syntax.Source.new(id, text.clone())
+    EvalWorld.from_main(src)
+}
+
+/// Create an `EvalWorld` from main source text with a custom virtual path.
+pub fn EvalWorld.from_main_at(path: str, text: str) -> EvalWorld {
+    let id = syntax.FileId.main_default()
+    let norm = normalize_virtual_key(path)
+    let src = syntax.Source.new(id, text.clone())
+    let raw = id.into_raw()
+    let sources: Map<u16, syntax.Source> = Map.new()
+    sources.insert(raw, src)
+    let path_to_id: Map<str, syntax.FileId> = Map.new()
+    path_to_id.insert(norm.clone(), id)
+    let id_to_path: Map<u16, str> = Map.new()
+    id_to_path.insert(raw, norm)
+    EvalWorld {
+        sources
+        files: Map.new()
+        path_to_id
+        id_to_path
+        main_id: id
+        next_id: raw + 1u16
+        features: []
+        inputs: library.Dict.new()
+        root_dir: ""
+    }
+}
+
+/// Normalize a virtual path key (preserving `@ns/name:ver/...` package keys).
+priv fn normalize_virtual_key(path: str) -> str {
+    if path.starts_with("@") {
+        return path.clone()
+    }
+    match syntax.VirtualPath.new(path) {
+        .Ok(vp) => vp.get_with_slash()
+        .Err(_) => {
+            if path.starts_with("/") {
+                path.clone()
+            } else {
+                "/$path"
+            }
+        }
+    }
+}
+
+/// Register or replace a source file inside this world and return its `FileId`.
+pub fn EvalWorld.add_source(mut w: EvalWorld, path: str, text: str) -> syntax.FileId {
+    let key = normalize_virtual_key(path)
+    if w.path_to_id.lookup(key) is .Some(existing) {
+        let src = syntax.Source.new(existing, text.clone())
+        w.sources.insert(existing.into_raw(), src)
+        return existing
+    }
+    let raw = w.next_id
+    w.next_id = raw + 1u16
+    let id = syntax.FileId.from_raw(raw)
+    let src = syntax.Source.new(id, text.clone())
+    w.sources.insert(raw, src)
+    w.path_to_id.insert(key.clone(), id)
+    w.id_to_path.insert(raw, key)
+    id
+}
+
+/// Register a raw binary file inside this world.
+pub fn EvalWorld.add_file(mut w: EvalWorld, path: str, move bytes: Vec<u8>) {
+    let key = normalize_virtual_key(path)
+    w.files.insert(key, move bytes)
+}
+
+/// Look up a parsed `Source` by `FileId`.
+pub fn EvalWorld.get_source(w: EvalWorld, id: syntax.FileId) -> Option<syntax.Source> {
+    w.sources.lookup(id.into_raw())
+}
+
+/// Look up raw bytes by path key (checking `files` first, then `sources`).
+pub fn EvalWorld.get_file(w: EvalWorld, path: str) -> Option<Vec<u8>> {
+    let key = normalize_virtual_key(path)
+    if w.files.lookup(key) is .Some(bytes) {
+        return .Some(bytes)
+    }
+    if w.path_to_id.lookup(key) is .Some(id) {
+        if w.sources.lookup(id.into_raw()) is .Some(src) {
+            let txt = src.text_str()
+            let out: Vec<u8> = Vec.with_capacity(txt.len())
+            for i in 0..txt.len() {
+                out.push(txt.byte(i))
+            }
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+/// Look up a `Source` by resolved path key, parsing lazily from `files` if present.
+pub fn EvalWorld.load_source_by_path(mut w: EvalWorld, path: str) -> Result<syntax.Source, str> {
+    let key = normalize_virtual_key(path)
+    if w.path_to_id.lookup(key) is .Some(id) {
+        if w.sources.lookup(id.into_raw()) is .Some(src) {
+            return .Ok(src)
+        }
+    }
+    if w.files.lookup(key) is .Some(bytes) {
+        let b = std.bytes.Bytes.new()
+        for byte in bytes {
+            b.push_byte(byte)
+        }
+        let text = match (try std.bytes.Bytes.into_str(move b)) {
+            .Ok(s) => s
+            .Err(_) => return .Err("file is not valid UTF-8")
+        }
+        let id = w.add_source(key, text)
+        if w.sources.lookup(id.into_raw()) is .Some(src) {
+            return .Ok(src)
+        }
+    }
+    .Err("file not found (searched at $key)")
+}
+
+/// Resolve an import or include path relative to `from_id`.
+/// Supports relative paths, `/abs` project paths, and `@ns/name:ver` package specs.
+pub fn EvalWorld.resolve_import_path(w: EvalWorld, from_id: syntax.FileId, spec_str: str) -> Result<str, str> {
+    if spec_str.is_empty() {
+        return .Err("path must not be empty")
+    }
+    if spec_str.starts_with("@") {
+        // Validate package spec, allowing `@ns/name:ver/subpath` as well.
+        let slash_count: u64 = 0
+        let pkg_end = spec_str.len()
+        for i in 0..spec_str.len() {
+            if spec_str.byte(i) == '/' {
+                slash_count += 1
+                if slash_count == 2 {
+                    pkg_end = i
+                    break
+                }
+            }
+        }
+        let spec_view: view str = spec_str[0..pkg_end]
+        let spec_only = spec_view.to_owned()
+        let spec = match syntax.PackageSpec.parse(spec_only) {
+            .Ok(s) => s
+            .Err(e) => return .Err(e)
+        }
+        let spec_canonical = spec.show()
+        if pkg_end < spec_str.len() {
+            let sub_view: view str = spec_str[pkg_end..spec_str.len()]
+            let sub = sub_view.to_owned()
+            let vp = match syntax.VirtualPath.new(sub) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e.message())
+            }
+            return .Ok("${spec_canonical}${vp.get_with_slash()}")
+        }
+        return .Ok(spec_canonical)
+    }
+
+    let base_path = w.id_to_path.lookup(from_id.into_raw()) ?? "/main.typ"
+    if base_path.starts_with("@") {
+        // Split `@ns/name:ver` prefix from its internal virtual path.
+        let slash_count: u64 = 0
+        let pkg_end = base_path.len()
+        for i in 0..base_path.len() {
+            if base_path.byte(i) == '/' {
+                slash_count += 1
+                if slash_count == 2 {
+                    pkg_end = i
+                    break
+                }
+            }
+        }
+        let prefix_view: view str = base_path[0..pkg_end]
+        let prefix = prefix_view.to_owned()
+        let rest_str = if pkg_end < base_path.len() {
+            let rest_view: view str = base_path[pkg_end..base_path.len()]
+            rest_view.to_owned()
+        } else {
+            "/main.typ"
+        }
+        let base_vp = match syntax.VirtualPath.new(rest_str) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e.message())
+        }
+        if spec_str.starts_with("/") {
+            let target_vp = match syntax.VirtualPath.new(spec_str) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e.message())
+            }
+            return .Ok("${prefix}${target_vp.get_with_slash()}")
+        }
+        let base_dir = match base_vp.parent() {
+            .Some(d) => d
+            .None => base_vp
+        }
+        let joined = match base_dir.join(spec_str) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e.message())
+        }
+        return .Ok("${prefix}${joined.get_with_slash()}")
+    }
+
+    if spec_str.starts_with("/") {
+        return match syntax.VirtualPath.new(spec_str) {
+            .Ok(v) => .Ok(v.get_with_slash())
+            .Err(e) => .Err(e.message())
+        }
+    }
+
+    let base_vp = match syntax.VirtualPath.new(base_path) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e.message())
+    }
+    let base_dir = match base_vp.parent() {
+        .Some(d) => d
+        .None => base_vp
+    }
+    match base_dir.join(spec_str) {
+        .Ok(v) => .Ok(v.get_with_slash())
+        .Err(e) => .Err(e.message())
+    }
+}
+
+/// Extract the file stem of a virtual or package path for module naming.
+pub fn path_module_name(path: str) -> Option<str> {
+    if path.starts_with("@") {
+        let slash_count: u64 = 0
+        let pkg_end = path.len()
+        for i in 0..path.len() {
+            if path.byte(i) == '/' {
+                slash_count += 1
+                if slash_count == 2 {
+                    pkg_end = i
+                    break
+                }
+            }
+        }
+        if pkg_end < path.len() {
+            let rest_view: view str = path[pkg_end..path.len()]
+            if syntax.VirtualPath.new(rest_view.to_owned()) is .Ok(vp) {
+                return vp.file_stem()
+            }
+        }
+        return .None
+    }
+    if syntax.VirtualPath.new(path) is .Ok(vp) {
+        return vp.file_stem()
+    }
+    .None
+}
+
+/// Extract `name` and `entrypoint` from a `typst.toml` manifest string.
+pub fn parse_package_manifest_toml(toml_text: str) -> Result<(str, str), str> {
+    let in_package = false
+    let name: Option<str> = .None
+    let entrypoint: Option<str> = .None
+    let lines = std.text.lines(toml_text)
+    for raw_line in lines {
+        let line = std.text.trim(raw_line)
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]") {
+            in_package = line == "[package]"
+            continue
+        }
+        if !in_package {
+            continue
+        }
+        let eq_pos = match (try line.find("=")) {
+            .Ok(p) => p
+            .Err(_) => continue
+        }
+        let key_view: view str = line[0..eq_pos]
+        let key = std.text.trim(key_view.to_owned())
+        let val_view: view str = line[eq_pos + 1..line.len()]
+        let val = std.text.trim(val_view.to_owned())
+        let parsed_str: Option<str> = if val.len() >= 2 && val.starts_with("\"") && val.ends_with("\"") {
+            let inner_view: view str = val[1..val.len() - 1]
+            .Some(inner_view.to_owned())
+        } else if val.len() >= 2 && val.starts_with("'") && val.ends_with("'") {
+            let inner_view: view str = val[1..val.len() - 1]
+            .Some(inner_view.to_owned())
+        } else {
+            .None
+        }
+        if key == "name" {
+            name = parsed_str
+        } else if key == "entrypoint" {
+            entrypoint = parsed_str
+        }
+    }
+    let .Some(pkg_name) = name else {
+        return .Err("package manifest is malformed (missing field `name`)")
+    }
+    let .Some(pkg_entry) = entrypoint else {
+        return .Err("package manifest is malformed (missing field `entrypoint`)")
+    }
+    .Ok((pkg_name, pkg_entry))
+}

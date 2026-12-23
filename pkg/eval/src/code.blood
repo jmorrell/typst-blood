@@ -1,0 +1,666 @@
+namespace eval
+
+/// Evaluate a `Code` AST node into a `library.Value`.
+pub fn eval_code(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Value, library.SourceError> {
+    let exprs = syntax.code_exprs(node)
+    eval_code_slice(mut vm, node, exprs.view_of(), 0)
+}
+
+/// Evaluate a slice of code expressions starting at `start_idx`, propagating `set` and `show`
+/// rules over all remaining expressions in the block.
+priv fn eval_code_slice(
+    mut vm: Vm,
+    parent: syntax.SyntaxNode,
+    exprs: [syntax.NodeLoc],
+    start_idx: u64,
+) -> Result<library.Value, library.SourceError> {
+    let outer_flow = std.mem.replace(mut vm.flow, .None)
+    let output = library.Value.None
+    let i = start_idx
+
+    while i < exprs.len() {
+        let loc = exprs[i]
+        let child = ast_child(parent, loc)
+        let k = child.kind()
+        let span = child.span()
+
+        let val: library.Value = if k == .SetRule {
+            let styles = match eval_set_rule(mut vm, child) {
+                .Ok(s) => s
+                .Err(e) => return .Err(e)
+            }
+            if vm.flow is .Some(_) {
+                break
+            }
+            let tail_val = match eval_code_slice(mut vm, parent, exprs, i + 1) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let tail = tail_val.display()
+            output = match library.op_join(move output, .Content(library.Content.styled(move tail, move styles))) {
+                .Ok(v) => v
+                .Err(e) => return .Err(hinted_err_at(span, move e))
+            }
+            break
+        } else if k == .ShowRule {
+            let recipe = match eval_show_rule(mut vm, child) {
+                .Ok(r) => r
+                .Err(e) => return .Err(e)
+            }
+            if vm.flow is .Some(_) {
+                break
+            }
+            let tail_val = match eval_code_slice(mut vm, parent, exprs, i + 1) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let tail = tail_val.display()
+            output = match library.op_join(move output, .Content(apply_recipe(move tail, move recipe))) {
+                .Ok(v) => v
+                .Err(e) => return .Err(hinted_err_at(span, move e))
+            }
+            break
+        } else {
+            match eval_expr(mut vm, child) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+        }
+
+        output = match library.op_join(move output, move val) {
+            .Ok(v) => v
+            .Err(e) => return .Err(hinted_err_at(span, move e))
+        }
+
+        if vm.flow is .Some(_) {
+            warn_for_discarded_content(mut vm, output)
+            break
+        }
+        i += 1
+    }
+
+    if outer_flow is .Some(_) {
+        vm.flow = outer_flow
+    }
+    .Ok(output)
+}
+
+/// Evaluate any AST expression node into a `library.Value`.
+pub fn eval_expr(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Value, library.SourceError> {
+    let span = node.span()
+    let k = node.kind()
+    let res: Result<library.Value, library.SourceError> = match k {
+        .Text => .Ok(.Content(eval_text_node(node)))
+        .SpaceNoNewline | .SpaceWithNewline => .Ok(.Content(eval_space(node)))
+        .Linebreak => .Ok(.Content(eval_linebreak()))
+        .Parbreak => .Ok(.Content(eval_parbreak()))
+        .Escape => .Ok(eval_escape(node))
+        .Shorthand => .Ok(eval_shorthand(node))
+        .SmartQuote => .Ok(.Content(eval_smart_quote(node)))
+        .Strong => match eval_strong(mut vm, node) { .Ok(c) => .Ok(.Content(move c)), .Err(e) => .Err(e) }
+        .Emph => match eval_emph(mut vm, node) { .Ok(c) => .Ok(.Content(move c)), .Err(e) => .Err(e) }
+        .Raw => .Ok(.Content(eval_raw(node)))
+        .Link => match eval_link(node) { .Ok(c) => .Ok(.Content(move c)), .Err(e) => .Err(e) }
+        .Label => .Ok(eval_label(node))
+        .Ref => match eval_ref(mut vm, node) { .Ok(c) => .Ok(.Content(move c)), .Err(e) => .Err(e) }
+        .Heading => match eval_heading(mut vm, node) { .Ok(c) => .Ok(.Content(move c)), .Err(e) => .Err(e) }
+        .ListItem => match eval_list_item(mut vm, node) { .Ok(c) => .Ok(.Content(move c)), .Err(e) => .Err(e) }
+        .EnumItem => match eval_enum_item(mut vm, node) { .Ok(c) => .Ok(.Content(move c)), .Err(e) => .Err(e) }
+        .TermItem => match eval_term_item(mut vm, node) { .Ok(c) => .Ok(.Content(move c)), .Err(e) => .Err(e) }
+        .Equation => match eval_equation(mut vm, node) { .Ok(c) => .Ok(.Content(move c)), .Err(e) => .Err(e) }
+        .Math => match eval_math(mut vm, node) { .Ok(c) => .Ok(.Content(move c)), .Err(e) => .Err(e) }
+        .MathText => .Ok(.Content(eval_math_text(node)))
+        .MathIdent => eval_math_ident(vm, node)
+        .MathFieldAccess => eval_math_field_access(mut vm, node)
+        .MathShorthand => .Ok(eval_math_shorthand(node))
+        .MathAlignPoint => .Ok(.Content(eval_math_align_point()))
+        .MathCall => eval_math_call(mut vm, node)
+        .MathDelimited => match eval_math_delimited(mut vm, node) { .Ok(c) => .Ok(.Content(move c)), .Err(e) => .Err(e) }
+        .MathAttach => match eval_math_attach(mut vm, node) { .Ok(c) => .Ok(.Content(move c)), .Err(e) => .Err(e) }
+        .MathPrimes => .Ok(.Content(eval_math_primes(node)))
+        .MathFrac => match eval_math_frac(mut vm, node) { .Ok(c) => .Ok(.Content(move c)), .Err(e) => .Err(e) }
+        .MathRoot => match eval_math_root(mut vm, node) { .Ok(c) => .Ok(.Content(move c)), .Err(e) => .Err(e) }
+        .Ident => eval_ident(vm, node)
+        .None => .Ok(.None)
+        .Auto => .Ok(.Auto)
+        .Bool => .Ok(.Bool(syntax.bool_get(node)))
+        .Int => eval_int(node)
+        .Float => .Ok(.Float(syntax.float_get(node)))
+        .Numeric => {
+            let (v, u) = syntax.numeric_get(node)
+            .Ok(library.Value.numeric(v, u))
+        }
+        .Str => .Ok(.Str(syntax.str_get(node)))
+        .CodeBlock => eval_code_block(mut vm, node)
+        .ContentBlock => match eval_content_block(mut vm, node) { .Ok(c) => .Ok(.Content(move c)), .Err(e) => .Err(e) }
+        .Array => eval_array(mut vm, node)
+        .Dict => eval_dict(mut vm, node)
+        .Parenthesized => eval_parenthesized(mut vm, node)
+        .FieldAccess => eval_field_access(mut vm, node)
+        .FuncCall => eval_func_call(mut vm, node)
+        .Closure => eval_closure(mut vm, node)
+        .Unary => eval_unary(mut vm, node)
+        .Binary => eval_binary(mut vm, node)
+        .LetBinding => eval_let_binding(mut vm, node)
+        .DestructAssignment => eval_destruct_assignment(mut vm, node)
+        .SetRule => .Err(Vm.error_at(span, "set is only allowed directly in code and content blocks"))
+        .ShowRule => .Err(Vm.error_at(span, "show is only allowed directly in code and content blocks"))
+        .Contextual => match eval_contextual(vm, node) { .Ok(c) => .Ok(.Content(move c)), .Err(e) => .Err(e) }
+        .Conditional => eval_conditional(mut vm, node)
+        .WhileLoop => eval_while_loop(mut vm, node)
+        .ForLoop => eval_for_loop(mut vm, node)
+        .ModuleImport => eval_module_import(mut vm, node)
+        .ModuleInclude => match eval_module_include(mut vm, node) { .Ok(c) => .Ok(.Content(move c)), .Err(e) => .Err(e) }
+        .LoopBreak => eval_loop_break(mut vm, node)
+        .LoopContinue => eval_loop_continue(mut vm, node)
+        .FuncReturn => eval_func_return(mut vm, node)
+        _ => .Err(Vm.error_at(span, "unexpected ${k.name()}"))
+    }
+    match res {
+        .Ok(v) => .Ok(v.spanned(span))
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn eval_ident(vm: Vm, node: syntax.SyntaxNode) -> Result<library.Value, library.SourceError> {
+    let name = syntax.ident_get(node)
+    match vm.scopes.get(name) {
+        .Ok(v) => .Ok(v)
+        .Err(e) => .Err(hinted_err_at(node.span(), move e))
+    }
+}
+
+pub fn eval_int(node: syntax.SyntaxNode) -> Result<library.Value, library.SourceError> {
+    match syntax.int_get(node) {
+        .Ok(n) => .Ok(.Int(n))
+        .Err(err) => .Err(single_diag_err(int_literal_error(node, err)))
+    }
+}
+
+pub fn eval_code_block(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Value, library.SourceError> {
+    let body_node = ast_child(node, syntax.code_block_body(node))
+    vm.scopes.enter()
+    let out = eval_code(mut vm, body_node)
+    vm.scopes.exit()
+    out
+}
+
+pub fn eval_content_block(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Content, library.SourceError> {
+    let body_node = ast_child(node, syntax.content_block_body(node))
+    vm.scopes.enter()
+    let out = eval_markup(mut vm, body_node)
+    vm.scopes.exit()
+    out
+}
+
+pub fn eval_parenthesized(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Value, library.SourceError> {
+    let inner_node = ast_child(node, syntax.parenthesized_expr(node))
+    eval_expr(mut vm, inner_node)
+}
+
+pub fn eval_array(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Value, library.SourceError> {
+    let items = syntax.array_items(node)
+    let out: Vec<library.Value> = Vec.with_capacity(items.len())
+    let all_dict_spreads = true
+    let i: u64 = 0
+
+    while i < items.len() {
+        let item = items[i]
+        match item {
+            .Pos(loc) => {
+                all_dict_spreads = false
+                let expr = ast_child(node, loc)
+                let v = match eval_expr(mut vm, expr) {
+                    .Ok(val) => val
+                    .Err(e) => return .Err(e)
+                }
+                out.push(move v)
+            }
+            .Spread(loc) => {
+                let sp_node = ast_child(node, loc)
+                let sp_expr = ast_child(sp_node, syntax.spread_expr(sp_node))
+                let v = match eval_expr(mut vm, sp_expr) {
+                    .Ok(val) => val
+                    .Err(e) => return .Err(e)
+                }
+                match move v {
+                    .None => {}
+                    .Array(more) => {
+                        all_dict_spreads = false
+                        for m in more {
+                            out.push(m.clone())
+                        }
+                    }
+                    .Dict(_) if all_dict_spreads => {
+                        let rest_all_dicts = true
+                        let j = i + 1
+                        while j < items.len() {
+                            match items[j] {
+                                .Spread(rloc) => {
+                                    let rn = ast_child(node, rloc)
+                                    let re = ast_child(rn, syntax.spread_expr(rn))
+                                    match eval_expr(mut vm, re) {
+                                        .Ok(.Dict(_)) => {}
+                                        _ => {
+                                            rest_all_dicts = false
+                                            break
+                                        }
+                                    }
+                                }
+                                .Pos(_) => {
+                                    rest_all_dicts = false
+                                    break
+                                }
+                            }
+                            j += 1
+                        }
+                        if rest_all_dicts {
+                            let fixed = replace_first_str(node.full_text(), "(", "(: ")
+                            let d = library.err_at(sp_node.span(), "cannot spread dictionary into array")
+                                .with_hint("add a colon to create a dictionary instead: `$fixed`")
+                            return .Err(single_diag_err(move d))
+                        }
+                        return .Err(Vm.error_at(sp_node.span(), "cannot spread dictionary into array"))
+                    }
+                    other => {
+                        let ty_name = library.type_long_name(other.ty())
+                        return .Err(Vm.error_at(sp_node.span(), "cannot spread $ty_name into array"))
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    .Ok(.Array(out))
+}
+
+priv fn replace_first_str(s: str, needle: str, rep: str) -> str {
+    match (try s.find(needle)) {
+        .Ok(pos) => {
+            let head: view str = s[0..pos]
+            let tail: view str = s[pos + needle.len()..s.len()]
+            "${head.to_owned()}$rep${tail.to_owned()}"
+        }
+        .Err(_) => s.clone()
+    }
+}
+
+pub fn eval_dict(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Value, library.SourceError> {
+    let items = syntax.dict_items(node)
+    let dict = library.Dict.new()
+    let invalid_keys: Vec<library.SourceDiagnostic> = []
+
+    for item in items {
+        match item {
+            .Named(loc) => {
+                let nnode = ast_child(node, loc)
+                let name_node = ast_child(nnode, syntax.named_name(nnode))
+                let expr_node = ast_child(nnode, syntax.named_expr(nnode))
+                let val = match eval_expr(mut vm, expr_node) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                dict.insert(syntax.ident_get(name_node), move val)
+            }
+            .Keyed(loc) => {
+                let knode = ast_child(node, loc)
+                let key_node = ast_child(knode, syntax.keyed_key(knode))
+                let expr_node = ast_child(knode, syntax.keyed_expr(knode))
+                let raw_key = match eval_expr(mut vm, key_node) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                let key = match raw_key {
+                    .Str(s) => s
+                    other => {
+                        let got = library.type_long_name(other.ty())
+                        invalid_keys.push(library.err_at(key_node.span(), "expected string, found $got"))
+                        ""
+                    }
+                }
+                let val = match eval_expr(mut vm, expr_node) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                dict.insert(move key, move val)
+            }
+            .Spread(loc) => {
+                let snode = ast_child(node, loc)
+                let expr_node = ast_child(snode, syntax.spread_expr(snode))
+                let val = match eval_expr(mut vm, expr_node) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                match move val {
+                    .None => {}
+                    .Dict(more) => {
+                        for pair in move more.entries {
+                            dict.insert(move pair.0, move pair.1)
+                        }
+                    }
+                    other => {
+                        let got = library.type_long_name(other.ty())
+                        return .Err(Vm.error_at(snode.span(), "cannot spread $got into dictionary"))
+                    }
+                }
+            }
+        }
+    }
+
+    if !invalid_keys.is_empty() {
+        return .Err(library.SourceError { diags: invalid_keys })
+    }
+    .Ok(.Dict(dict))
+}
+
+pub fn eval_field_access(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Value, library.SourceError> {
+    let target_node = ast_child(node, syntax.field_access_target(node))
+    let field_node = ast_child(node, syntax.field_access_field(node))
+    let target = match eval_expr(mut vm, target_node) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let field = syntax.ident_get(field_node)
+    access_field(vm, target, field, field_node.span())
+}
+
+/// Look up a field on a runtime `library.Value` (matches upstream `Value::field`).
+pub fn value_field(target: library.Value, field: str) -> Result<library.Value, library.HintedErr> {
+    match target {
+        .Module(mb) => {
+            let m = mb.view()
+            match m.scope.get_value(field) {
+                .Some(v) => .Ok(v)
+                .None => {
+                    let mname = match m.name {
+                        .Some(n) => " `$n`"
+                        .None => ""
+                    }
+                    .Err(library.HintedErr.new("module$mname does not contain `$field`"))
+                }
+            }
+        }
+        .Type(ty) => {
+            let s = library.type_scope(ty)
+            match s.get_value(field) {
+                .Some(v) => .Ok(v)
+                .None => .Err(library.HintedErr.new("type ${library.type_long_name(ty)} does not contain `$field`"))
+            }
+        }
+        .Func(f) => {
+            if library.func_scope(f) is .Some(s) {
+                if s.get_value(field) is .Some(v) {
+                    return .Ok(v)
+                }
+            }
+            let fname = match f {
+                .Native(id) => " `${id.name()}`"
+                .Element(id) => " `${id.name()}`"
+                _ => ""
+            }
+            .Err(library.HintedErr.new("function$fname does not contain `$field`"))
+        }
+        .Symbol(sym) => {
+            match sym.modified(field) {
+                .Some(next) => .Ok(.Symbol(next))
+                .None => .Err(library.HintedErr.new("symbol does not contain modifier `$field`"))
+            }
+        }
+        .Dict(d) => {
+            match d.get(field) {
+                .Some(v) => .Ok(v)
+                .None => .Err(library.HintedErr.new("dictionary does not contain key ${library.escape_str(field)}"))
+            }
+        }
+        .Args(ab) => {
+            match ab.view().field(field) {
+                .Ok(v) => .Ok(v)
+                .Err(msg) => .Err(library.HintedErr.new(move msg))
+            }
+        }
+        .Content(c) => {
+            match c.field_by_name(field) {
+                .Ok(v) => .Ok(v)
+                .Err(msg) => .Err(library.HintedErr.new(move msg))
+            }
+        }
+        .Length(l) => {
+            if field == "abs" {
+                .Ok(.Length(library.Length.from_abs(l.abs)))
+            } else if field == "em" {
+                .Ok(.Length(library.Length.from_em(l.em)))
+            } else {
+                .Err(library.HintedErr.new("length does not have field `$field`"))
+            }
+        }
+        .Relative(r) => {
+            if field == "ratio" {
+                .Ok(.Ratio(r.rel))
+            } else if field == "length" {
+                .Ok(.Length(r.abs))
+            } else {
+                .Err(library.HintedErr.new("relative length does not have field `$field`"))
+            }
+        }
+        .Dyn(.Alignment(a)) => {
+            if field == "x" {
+                match a.x {
+                    .Some(h) => .Ok(.Dyn(.Alignment(library.Alignment { x: .Some(h), y: .None })))
+                    .None => .Ok(.None)
+                }
+            } else if field == "y" {
+                match a.y {
+                    .Some(v) => .Ok(.Dyn(.Alignment(library.Alignment { x: .None, y: .Some(v) })))
+                    .None => .Ok(.None)
+                }
+            } else {
+                .Err(library.HintedErr.new("alignment does not have field `$field`"))
+            }
+        }
+        .Dyn(.Stroke(sb)) => {
+            let st = sb.view()
+            if field == "paint" {
+                match st.paint {
+                    .Some(.Color(c)) => .Ok(.Color(c))
+                    .Some(.Gradient(g)) => .Ok(.Gradient(Box.new(g.get())))
+                    .Some(.Tiling(t)) => .Ok(.Tiling(Box.new(t.get())))
+                    .None => .Ok(.Auto)
+                }
+            } else if field == "thickness" {
+                match st.thickness {
+                    .Some(l) => .Ok(.Length(l))
+                    .None => .Ok(.Auto)
+                }
+            } else if field == "cap" {
+                match st.cap {
+                    .Some(.Butt) => .Ok(.Str("butt"))
+                    .Some(.Round) => .Ok(.Str("round"))
+                    .Some(.Square) => .Ok(.Str("square"))
+                    .None => .Ok(.Auto)
+                }
+            } else if field == "join" {
+                match st.join {
+                    .Some(.Miter) => .Ok(.Str("miter"))
+                    .Some(.Round) => .Ok(.Str("round"))
+                    .Some(.Bevel) => .Ok(.Str("bevel"))
+                    .None => .Ok(.Auto)
+                }
+            } else if field == "miter-limit" {
+                match st.miter_limit {
+                    .Some(m) => .Ok(.Float(m))
+                    .None => .Ok(.Auto)
+                }
+            } else if field == "dash" {
+                match st.dash {
+                    .None => .Ok(.Auto)
+                    .Some(.None) => .Ok(.None)
+                    .Some(.Some(d)) => {
+                        let arr: Vec<library.Value> = []
+                        for l in d.array {
+                            arr.push(.Length(l))
+                        }
+                        let dict = library.Dict.new()
+                        dict.insert("array", .Array(arr))
+                        dict.insert("phase", .Length(d.phase))
+                        .Ok(.Dict(dict))
+                    }
+                }
+            } else {
+                .Err(library.HintedErr.new("stroke does not have field `$field`"))
+            }
+        }
+        .Version(v) => {
+            match v.component(field) {
+                .Ok(n) => .Ok(.Int(n))
+                .Err(msg) => .Err(library.HintedErr.new(move msg))
+            }
+        }
+        other => {
+            let ty_name = library.type_long_name(other.ty())
+            .Err(library.HintedErr.new("$ty_name does not have fields"))
+        }
+    }
+}
+
+/// Access a field on a target value, emitting a diagnostic at `field_span`.
+pub fn access_field(
+    vm: Vm,
+    target: library.Value,
+    field: str,
+    field_span: syntax.Span,
+) -> Result<library.Value, library.SourceError> {
+    match value_field(target, field) {
+        .Ok(v) => .Ok(v)
+        .Err(err) => {
+            // Check context styles for settable element fields if context is active.
+            if target is .Func(.Element(elem)) && vm.context.styles is .Some(styles) {
+                let i = styles.items.len()
+                while i > 0 {
+                    i -= 1
+                    match styles.items[i] {
+                        .Property { elem: pe, field: pf, value, .. } if pe == elem && pf == field => {
+                            return .Ok(value.clone())
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            .Err(hinted_err_at(field_span, move err))
+        }
+    }
+}
+
+/// Evaluate a `context <expr>` block into a `ContextElem`.
+pub fn eval_contextual(vm: Vm, node: syntax.SyntaxNode) -> Result<library.Content, library.SourceError> {
+    let body_node = ast_child(node, syntax.contextual_body(node))
+    let captured = collect_captures(vm.scopes, body_node, .Context)
+    let cd = library.ClosureData {
+        node: body_node.clone()
+        defaults: []
+        captured
+        num_pos_params: 0
+        name: .None
+        span: body_node.span()
+    }
+    let func = library.Func.Closure(Box.new(move cd))
+    .Ok(library.Content.elem(.ContextElem, [("func", .Func(move func))], body_node.span()))
+}
+
+priv fn warn_for_discarded_content(mut vm: Vm, joined: library.Value) {
+    let .Some(.Return { span, value: .Some(_), conditional: false }) = vm.flow else { return }
+    let .Content(_) = joined else { return }
+    let w = library.warn_at(span, "this return unconditionally discards the content before it")
+        .with_hint("try omitting the `return` to automatically join all values")
+    vm.sink.warn(move w)
+}
+
+/// Construct exact upstream diagnostic for integer literal errors.
+priv fn int_literal_error(node: syntax.SyntaxNode, err: syntax.IntLiteralError) -> library.SourceDiagnostic {
+    let span = node.span()
+    match err {
+        .PosOverflow { base, max_plus_one: _ } => {
+            let d = library.err_at(span, "integer value is too large")
+                .with_hint("value does not fit into a signed 64-bit integer")
+            if base is .None {
+                let raw = node.leaf_text()
+                d.hint("a floating point number could approximately represent this value")
+                d.hint("you can use a floating point number by appending a dot: `$raw.`")
+            }
+            d
+        }
+        .InvalidDigit { base, digits } => {
+            let (start, end, bad) = find_bad_digits(base, digits)
+            let sub = syntax.SubRange.new(start + 2, end + 2)
+            let hint_span = syntax.DiagSpan.from_span(span, sub)
+            let bad_msg = format_bad_digits(bad.view_of())
+            let article = if base == .Octal { "n" } else { "" }
+            let allowed = match base {
+                .Hex => "0-9, a-f, A-F"
+                .Octal => "0-7"
+                .Binary => "0-1"
+            }
+            library.err_at(span, "integer contains digits that are not valid for a$article ${base.name()} number")
+                .with_spanned_hint(move bad_msg, hint_span)
+                .with_hint("${base.name()} numbers only allow digits $allowed")
+        }
+    }
+}
+
+priv fn format_bad_digits(digits: [u8]) -> str {
+    let n = digits.len()
+    if n == 1 {
+        let ch = std.text.from_scalar(digits[0].to_u32())
+        "the digit `$ch` is invalid"
+    } else if n == 2 {
+        let c0 = std.text.from_scalar(digits[0].to_u32())
+        let c1 = std.text.from_scalar(digits[1].to_u32())
+        "the digits `$c0` and `$c1` are invalid"
+    } else if n > 2 {
+        let out = std.text.Builder.new()
+        out.push_str("the digits ")
+        for i in 0..n - 1 {
+            out.push_byte('`')
+            out.push_byte(digits[i])
+            out.push_str("`, ")
+        }
+        out.push_str("and `")
+        out.push_byte(digits[n - 1])
+        out.push_str("` are invalid")
+        out.finish()
+    } else {
+        "invalid digits"
+    }
+}
+
+priv fn is_bad_digit(base: syntax.NonDecimalBase, b: u8) -> bool {
+    match base {
+        .Hex => (b >= 'g' && b <= 'z') || (b >= 'G' && b <= 'Z')
+        .Octal => b >= '8' && b <= '9'
+        .Binary => b >= '2' && b <= '9'
+    }
+}
+
+/// Find the byte span and distinct invalid ASCII digits for a non-decimal integer literal.
+pub fn find_bad_digits(base: syntax.NonDecimalBase, digits: str) -> (u64, u64, Vec<u8>) {
+    let start = digits.len()
+    let end: u64 = 0
+    let bad: Vec<u8> = []
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        if is_bad_digit(base, b) {
+            let seen = false
+            for prev in bad {
+                if prev == b {
+                    seen = true
+                    break
+                }
+            }
+            if !seen {
+                if i < start { start = i }
+                if i + 1 > end { end = i + 1 }
+                bad.push(b)
+            }
+        }
+    }
+    (start, end, bad)
+}

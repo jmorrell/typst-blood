@@ -1,0 +1,194 @@
+namespace eval
+
+/// Maximum function call nesting depth (matches upstream `Route::MAX_CALL_DEPTH`).
+pub const MAX_CALL_DEPTH: u64 = 64
+
+/// A control flow event that occurred during evaluation.
+pub enum FlowEvent {
+    Break(syntax.Span)
+    Continue(syntax.Span)
+    Return { span: syntax.Span, value: Option<library.Value>, conditional: bool }
+}
+
+/// Return an error diagnostic stating that this control flow is forbidden.
+pub fn FlowEvent.forbidden(e: FlowEvent) -> library.SourceDiagnostic {
+    match e {
+        .Break(span) => library.err_at(span, "cannot break outside of loop")
+        .Continue(span) => library.err_at(span, "cannot continue outside of loop")
+        .Return { span, .. } => library.err_at(span, "cannot return outside of function")
+    }
+}
+
+/// The Typst virtual machine state.
+pub struct Vm {
+    pub world: EvalWorld
+    pub scopes: library.Scopes
+    pub flow: Option<FlowEvent>
+    pub sink: library.Sink
+    pub context: library.Context
+    pub route: Vec<u16>
+    pub call_depth: u64
+    pub math_mode: bool
+}
+
+/// Create a new virtual machine for evaluating a source file or snippet.
+pub fn Vm.new(
+    move world: EvalWorld,
+    move scopes: library.Scopes,
+    move context: library.Context,
+    move sink: library.Sink,
+    move route: Vec<u16>,
+    call_depth: u64,
+) -> Vm {
+    Vm {
+        world
+        scopes
+        flow: .None
+        sink
+        context
+        route
+        call_depth
+        math_mode: false
+    }
+}
+
+/// Define a new variable binding in the top-most scope.
+pub fn Vm.define(mut vm: Vm, name: str, span: syntax.Span, move value: library.Value) {
+    vm.bind(name, span, library.Binding.new(move value, span))
+}
+
+/// Insert a binding into the top-most scope, warning if the identifier is `is`.
+pub fn Vm.bind(mut vm: Vm, name: str, span: syntax.Span, move binding: library.Binding) {
+    if name == "is" {
+        let w = library.warn_at(
+            span,
+            "`is` will likely become a keyword in future versions and will not be allowed as an identifier",
+        )
+            .with_hint("rename this variable to avoid future errors")
+            .with_hint("try `is_` instead")
+        vm.sink.warn(move w)
+    }
+    vm.scopes.top.define_binding(name.clone(), move binding)
+}
+
+/// Build a single-diagnostic `SourceError` at `span`.
+pub fn Vm.error_at(span: syntax.Span, move msg: str) -> library.SourceError {
+    library.SourceError.single(library.err_at(span, move msg))
+}
+
+/// Convert a `HintedErr` into a `SourceError` at `span`.
+pub fn hinted_err_at(span: syntax.Span, move err: library.HintedErr) -> library.SourceError {
+    library.SourceError.single(err.into_error_at(span))
+}
+
+/// Convert a single `SourceDiagnostic` into a `SourceError`.
+pub fn single_diag_err(move d: library.SourceDiagnostic) -> library.SourceError {
+    library.SourceError.single(move d)
+}
+
+/// Attach a tracepoint to every diagnostic in a `SourceError`.
+pub fn add_tracepoint(move err: library.SourceError, move tp: library.Tracepoint, span: syntax.Span) -> library.SourceError {
+    let diags: Vec<library.SourceDiagnostic> = Vec.with_capacity(err.diags.len())
+    for d in move err.diags {
+        diags.push(d.with_tracepoint(tp.clone(), span))
+    }
+    library.SourceError { diags }
+}
+
+/// Provide a hint if `callee` is an identifier that shadows a standard library item.
+pub fn hint_if_shadowed_std(vm: Vm, callee: syntax.SyntaxNode, move err: library.HintedErr) -> library.HintedErr {
+    if callee.kind() == .Ident {
+        let ident = syntax.ident_get(callee)
+        let in_std = match vm.scopes.base {
+            .Some(b) => b.contains(ident)
+            .None => false
+        }
+        let in_local = if vm.scopes.top.contains(ident) {
+            true
+        } else {
+            let found = false
+            for sc in vm.scopes.scopes {
+                if sc.contains(ident) {
+                    found = true
+                    break
+                }
+            }
+            found
+        }
+        if in_std && !in_local {
+            return err.with_hint("use `std.$ident` to access the shadowed standard library function")
+        }
+    }
+    err
+}
+
+/// Check if a file id is already on the active evaluation/import route.
+pub fn Vm.route_contains(vm: Vm, id: syntax.FileId) -> bool {
+    let raw = id.into_raw()
+    for r in vm.route {
+        if r == raw {
+            return true
+        }
+    }
+    false
+}
+
+/// Push a file id onto the active route.
+pub fn Vm.push_route(mut vm: Vm, id: syntax.FileId) {
+    vm.route.push(id.into_raw())
+}
+
+/// Pop the top file id from the active route.
+pub fn Vm.pop_route(mut vm: Vm) {
+    let _ = try vm.route.pop()
+}
+
+/// Check whether incrementing the call depth would exceed `MAX_CALL_DEPTH`.
+pub fn Vm.check_call_depth(vm: Vm, span: syntax.Span) -> Result<(), library.SourceError> {
+    if vm.call_depth >= MAX_CALL_DEPTH {
+        return .Err(Vm.error_at(span, "maximum function call depth exceeded"))
+    }
+    .Ok(())
+}
+
+/// Check whether a `library.Value` is a `bool` or return a typst-style type error.
+pub fn expect_bool(v: library.Value, span: syntax.Span) -> Result<bool, library.SourceError> {
+    match v {
+        .Bool(b) => .Ok(b)
+        other => {
+            let got = library.type_long_name(other.ty())
+            .Err(Vm.error_at(span, "expected boolean, found $got"))
+        }
+    }
+}
+
+/// Resolve a `NodeLoc` relative to `parent` into a `SyntaxNode`.
+pub fn ast_child(parent: syntax.SyntaxNode, loc: syntax.NodeLoc) -> syntax.SyntaxNode {
+    syntax.node_at_loc(parent, loc) ?? syntax.SyntaxNode.placeholder(loc.kind)
+}
+
+/// Format a `library.HintedErr` for a type mismatch: `"expected <want>, found <got>"`.
+pub fn expected_type_err(want: str, got: library.Value) -> library.HintedErr {
+    let got_name = library.type_long_name(got.ty())
+    library.HintedErr.new("expected $want, found $got_name")
+}
+
+/// Check whether the current scope stack contains a variable (used by shadowing hints).
+pub fn scopes_check_std_shadowed(scopes: library.Scopes, name: str) -> bool {
+    let in_std = match scopes.base {
+        .Some(b) => b.contains(name)
+        .None => false
+    }
+    if !in_std {
+        return false
+    }
+    if scopes.top.contains(name) {
+        return true
+    }
+    for sc in scopes.scopes {
+        if sc.contains(name) {
+            return true
+        }
+    }
+    false
+}
