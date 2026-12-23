@@ -1,0 +1,309 @@
+namespace runner
+
+/// Number of edits applied to every test body.
+priv const EDITS: u64 = 8
+
+/// Text that is inserted or replaces a range, in the oracle's exact order.
+priv const SNIPPETS: [str; 62] = [
+    "a",
+    "b c",
+    " ",
+    "\n",
+    "\n\n",
+    "\r\n",
+    "#",
+    "#x",
+    "#{",
+    "}",
+    "#[",
+    "[",
+    "]",
+    "{",
+    "(",
+    ")",
+    "\"",
+    "$",
+    "*",
+    "_",
+    "=",
+    "= ",
+    "- ",
+    "+ ",
+    "/ a: ",
+    "//",
+    "/*",
+    "*/",
+    "`",
+    "```",
+    "\\",
+    "<l>",
+    "@r",
+    ";",
+    ",",
+    "let",
+    "#let x = 1",
+    "1.5em",
+    "ä",
+    "😀",
+    "~",
+    ".",
+    ":",
+    "=>",
+    "-",
+    "'",
+    "#f(",
+    "x)",
+    "[]",
+    "#{}",
+    "#[x]",
+    "$ x $",
+    "  ",
+    "\t",
+    "if",
+    "else",
+    "<",
+    ">",
+    "\\[",
+    "http://x.y/",
+    "1.",
+    "\u{200b}",
+]
+
+/// The splitmix64 generator.
+pub struct Rng {
+    pub state: u64
+}
+
+@overflow(wrap)
+pub fn Rng.next(mut r: Rng) -> u64 {
+    r.state = r.state + 0x9E37_79B9_7F4A_7C15
+    let z1 = r.state
+    let z2 = (z1 ^ (z1 >> 30)) * 0xBF58_476D_1CE4_E5B9
+    let z3 = (z2 ^ (z2 >> 27)) * 0x94D0_49BB_1331_11EB
+    z3 ^ (z3 >> 31)
+}
+
+/// A number in `0..n` (`n > 0`).
+pub fn Rng.below(mut r: Rng, n: u64) -> u64 {
+    r.next() % n
+}
+
+/// 64-bit FNV-1a.
+pub struct Fnv {
+    pub h: u64
+}
+
+pub fn Fnv.new() -> Fnv {
+    Fnv { h: 0xCBF2_9CE4_8422_2325 }
+}
+
+@overflow(wrap)
+pub fn Fnv.write(mut f: Fnv, bytes: [u8]) {
+    for b in bytes {
+        f.h = f.h ^ b.to_u64()
+        f.h = f.h * 0x0000_0100_0000_01B3
+    }
+}
+
+@overflow(wrap)
+pub fn Fnv.write_u64(mut f: Fnv, v: u64) {
+    let i: u64 = 0
+    while i < 8 {
+        let b = ((v >> (i * 8)) & 0xFF).to_u8()
+        f.h = f.h ^ b.to_u64()
+        f.h = f.h * 0x0000_0100_0000_01B3
+        i += 1
+    }
+}
+
+priv fn floor_boundary(text: str, start: u64) -> u64 {
+    let i = start
+    while !text.is_char_boundary(i)
+        || (i > 0 && i < text.len() && text.byte(i - 1) == 0x0D && text.byte(i) == 0x0A)
+    {
+        i -= 1
+    }
+    i
+}
+
+priv struct Edit {
+    start: u64
+    end: u64
+    with: str
+    whole: bool
+}
+
+priv fn next_end(mut rng: Rng, text: str, start: u64) -> u64 {
+    let len = text.len()
+    let raw = start + 1 + rng.below(8)
+    let capped = if raw > len { len } else { raw }
+    floor_boundary(text, capped)
+}
+
+priv fn next_edit(mut rng: Rng, text: str) -> Edit {
+    let len = text.len()
+    let kind = rng.below(5)
+    let start = floor_boundary(text, rng.below(len + 1))
+    match kind {
+        0 => {
+            let snip: str = SNIPPETS[rng.below(62)].clone()
+            Edit { start, end: start, with: snip, whole: false }
+        }
+        1 => {
+            let end = next_end(mut rng, text, start)
+            Edit { start, end, with: "", whole: false }
+        }
+        2 => {
+            let end = next_end(mut rng, text, start)
+            let snip: str = SNIPPETS[rng.below(62)].clone()
+            Edit { start, end, with: snip, whole: false }
+        }
+        3 => {
+            let a = floor_boundary(text, rng.below(len + 1))
+            let raw_b = a + rng.below(17)
+            let capped_b = if raw_b > len { len } else { raw_b }
+            let b = floor_boundary(text, capped_b)
+            let sub: view str = text[a..b]
+            let with_s = sub.to_owned()
+            Edit { start, end: start, with: with_s, whole: false }
+        }
+        _ => {
+            let end = next_end(mut rng, text, start)
+            let snip: str = SNIPPETS[rng.below(62)].clone()
+            Edit { start, end, with: snip, whole: true }
+        }
+    }
+}
+
+/// Hash all span numbers of the tree in pre-order.
+priv fn hash_spans(node: syntax.SyntaxNode, mut h: Fnv) {
+    let raw = node.span().into_raw() & ((1u64 << 48) - 1)
+    h.write_u64(raw)
+    match node.data {
+        .Inner(inner) => {
+            for child in inner.children {
+                hash_spans(child, mut h)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The `reparse` stage report, mirroring `oracle/src/reparse.rs`.
+pub fn reparse_report(text: str) -> str {
+    let out = std.text.Builder.new()
+    let seed = Fnv.new()
+    seed.write(text)
+    let rng = Rng { state: seed.h }
+    let src = syntax.Source.detached(text)
+    for i in 0..EDITS {
+        let edit = next_edit(mut rng, src.text())
+        let range = if edit.whole {
+            let new_text = {
+                let old = src.text()
+                let b = std.text.Builder.with_capacity(
+                    old.len() - (edit.end - edit.start) + edit.with.len()
+                )
+                b.push_str_range(old, 0, edit.start)
+                b.push_str(edit.with)
+                let tail = old.len() - edit.end
+                if tail > 0 {
+                    b.push_str_range(old, edit.end, tail)
+                }
+                b.finish()
+            }
+            src.replace(new_text)
+        } else {
+            src.edit(syntax.Range.new(edit.start, edit.end), edit.with)
+        }
+
+        let tree = Fnv.new()
+        let dbg = src.root.debug_fmt()
+        tree.write(dbg)
+        let spans = Fnv.new()
+        hash_spans(src.root, mut spans)
+        let line_hash = Fnv.new()
+        let line_count = src.lines.len_lines()
+        let l: u64 = 0
+        while l < line_count {
+            let b = src.lines.line_to_byte(l) ?? 0
+            line_hash.write_u64(b)
+            let u = src.lines.byte_to_utf16(b) ?? 0
+            line_hash.write_u64(u)
+            l += 1
+        }
+        let full: str = if src.root.spanless_eq(syntax.parse(src.text())) { "same" } else { "differs" }
+        let how: str = if edit.whole { "replace" } else { "edit" }
+        out.push_str("edit ")
+        out.push_u64(i)
+        out.push_byte(' ')
+        out.push_str(how)
+        out.push_byte(' ')
+        out.push_u64(edit.start)
+        out.push_str("..")
+        out.push_u64(edit.end)
+        out.push_byte(' ')
+        syntax.push_rust_debug_str(mut out, edit.with)
+        out.push_str(" -> ")
+        out.push_u64(range.start)
+        out.push_str("..")
+        out.push_u64(range.end)
+        out.push_str(" tree=")
+        out.push_hex(tree.h, 16, std.enc.Case.Lower)
+        out.push_str(" spans=")
+        out.push_hex(spans.h, 16, std.enc.Case.Lower)
+        out.push_str(" lines=")
+        out.push_u64(line_count)
+        out.push_byte(':')
+        out.push_hex(line_hash.h, 16, std.enc.Case.Lower)
+        out.push_str(" full=")
+        out.push_str(full)
+        out.push_byte('\n')
+    }
+
+    out.push_str(src.root.debug_fmt())
+    out.push_byte('\n')
+    let (errors, warnings) = src.root.errors_and_warnings()
+    for diag in errors {
+        write_diag(mut out, src, diag)
+    }
+    for diag in warnings {
+        write_diag(mut out, src, diag)
+    }
+    out.finish()
+}
+
+test "reparse splitmix64 vectors" {
+    let r = Rng { state: 0 }
+    assert r.next() == 0xE220A8397B1DCDAF
+    assert r.next() == 0x6E789E6AA1B965F4
+    assert r.next() == 0x06C45D188009454F
+    assert r.next() == 0xF88BB8A8724C81EC
+    let r2 = Rng { state: 0x123456789ABCDEF0 }
+    assert r2.next() == 0x161922C645CE50E8
+    assert r2.next() == 0xAD760CAFA1697B60
+}
+
+test "reparse fnv1a vectors" {
+    let empty = Fnv.new()
+    assert empty.h == 0xCBF29CE484222325
+    let a = Fnv.new()
+    a.write("a")
+    assert a.h == 0xAF63DC4C8601EC8C
+    let foobar = Fnv.new()
+    foobar.write("foobar")
+    assert foobar.h == 0x85944171F73967E8
+    let u = Fnv.new()
+    u.write_u64(0x0102030405060708)
+    assert u.h == 0x0C6D4496E17859D5
+    let z = Fnv.new()
+    z.write_u64(0)
+    assert z.h == 0xA8C7F832281A39C5
+}
+
+test "reparse floor_boundary avoids char and crlf interiors" {
+    let s = "a\r\näb"
+    assert floor_boundary(s, 2) == 1
+    assert floor_boundary(s, 4) == 3
+    assert floor_boundary(s, 6) == 6
+}
