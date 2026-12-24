@@ -259,36 +259,54 @@ priv fn pg_tiling_styles() -> realize.StyleChain {
     realize.StyleChain.new(library.Styles.new()).chain(st)
 }
 
-priv fn pg_extract_lang_style(styles: library.Styles) -> Option<str> {
-    let found: Option<str> = .None
+priv fn pg_extract_lang_region_style(styles: library.Styles) -> (Option<str>, Option<str>) {
+    let found_l: Option<str> = .None
+    let found_r: Option<str> = .None
     for item in styles.items {
         match item {
             .Property { elem, field, value, span } => {
                 let _ = span
                 if elem == .TextElem && field == "lang" {
                     if value is .Str(l) && !l.is_empty() {
-                        found = .Some(l.clone())
+                        found_l = .Some(l.clone())
+                    }
+                } else if elem == .TextElem && field == "region" {
+                    if value is .Str(rg) && !rg.is_empty() {
+                        found_r = .Some(rg.clone())
+                    } else if value is .None {
+                        found_r = .None
                     }
                 }
             }
             _ => {}
         }
     }
-    found
+    (found_l, found_r)
 }
 
-priv fn pg_extract_doc_lang(c: library.Content, move cur: Option<str>) -> Option<str> {
+priv fn pg_extract_doc_lang_region(
+    c: library.Content,
+    move cur_l: Option<str>,
+    move cur_r: Option<str>,
+) -> (Option<str>, Option<str>) {
     if c.elem == .StyledElem {
-        let next_lang: Option<str> = match c.field("styles") {
-            .Some(.Styles(st)) => match pg_extract_lang_style(st) {
-                .Some(l) => Option.Some(l)
-                .None => cur.clone()
+        let next_l = cur_l.clone()
+        let next_r = cur_r.clone()
+        match c.field("styles") {
+            .Some(.Styles(st)) => {
+                let (fl, fr) = pg_extract_lang_region_style(st)
+                if fl is .Some(l) {
+                    next_l = .Some(l)
+                }
+                if fr is .Some(rg) {
+                    next_r = .Some(rg)
+                }
             }
-            _ => cur.clone()
+            _ => {}
         }
         return match c.field("child") {
-            .Some(.Content(ch)) => pg_extract_doc_lang(ch, move next_lang)
-            _ => next_lang
+            .Some(.Content(ch)) => pg_extract_doc_lang_region(ch, move next_l, move next_r)
+            _ => (next_l, next_r)
         }
     }
     if c.elem == .SequenceElem {
@@ -301,17 +319,76 @@ priv fn pg_extract_doc_lang(c: library.Content, move cur: Option<str>) -> Option
                         }
                         if ch.elem == .StyledElem {
                             if ch.field("child") is .Some(.Content(sub)) && sub.elem == .SequenceElem {
-                                return pg_extract_doc_lang(ch, move cur)
+                                return pg_extract_doc_lang_region(ch, move cur_l, move cur_r)
                             }
                         }
-                        return cur.clone()
+                        return (cur_l.clone(), cur_r.clone())
                     }
                 }
             }
             .None => {}
         }
     }
-    cur.clone()
+    (cur_l.clone(), cur_r.clone())
+}
+
+priv fn pg_has_explicit_page_supplement(c: library.Content) -> bool {
+    match c.elem {
+        .StyledElem => {
+            match c.field("styles") {
+                .Some(.Styles(st)) => {
+                    for item in st.items {
+                        match item {
+                            .Property { elem, field, .. } => {
+                                if elem == .PageElem && field == "supplement" {
+                                    return true
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+            match c.field("child") {
+                .Some(.Content(ch)) => pg_has_explicit_page_supplement(ch)
+                _ => false
+            }
+        }
+        .SequenceElem => {
+            match c.to_sequence_children() {
+                .Some(items) => {
+                    for it in items {
+                        if it is .Content(ch) && pg_has_explicit_page_supplement(ch) {
+                            return true
+                        }
+                    }
+                    false
+                }
+                .None => false
+            }
+        }
+        .DocumentElem => {
+            match c.field("body") {
+                .Some(.Content(ch)) => pg_has_explicit_page_supplement(ch)
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn pg_localized_page_supp(lang: str, reg: Option<str>) -> str {
+    if lang == "zh" {
+        if reg is .Some(rg) && (rg == "TW" || rg == "HK" || rg == "MO" || rg == "tw" || rg == "hk" || rg == "mo") {
+            return "頁"
+        }
+        return layout.localized_page_supplement("zh")
+    }
+    if lang == "uk" {
+        return "c."
+    }
+    layout.localized_page_supplement(lang)
 }
 
 priv fn pg_frame_has_visible(f: frame.Frame) -> bool {
@@ -738,6 +815,7 @@ struct PgEncoder {
     tag_keys: Map<str, u64>,
     tag_key_strs: Map<str, str>,
     seen_cell_pages: Map<str, u64>,
+    seen_tag_locs: Map<str, u64>,
     cur_page: u64,
     tag_intro: Map<str, bool>,
     tag_tagged: Map<str, bool>,
@@ -760,6 +838,7 @@ priv fn PgEncoder.new(world: eval.EvalWorld, main_rel: str, move tstyles: realiz
         tag_keys: Map.new<str, u64>()
         tag_key_strs: Map.new<str, str>()
         seen_cell_pages: Map.new<str, u64>()
+        seen_tag_locs: Map.new<str, u64>()
         cur_page: 0u64
         tag_intro: Map.new<str, bool>()
         tag_tagged: Map.new<str, bool>()
@@ -1788,6 +1867,8 @@ priv fn PgEncoder.frame(mut e: PgEncoder, f: frame.Frame, r: str, fonts_meta: Ve
                         e.tag_intro.insert(loc_str.clone(), iflags)
                         e.tag_tagged.insert(loc_str.clone(), tflags)
                         let (cid, cenc) = e.content_id_with_enc(elem_content.clone())
+                        let is_tiling_frame = r.contains("/fill") || r.contains("/stroke")
+                        let span_raw = elem_content.span.into_raw()
                         let kstr = if found && is_cell_tag {
                             let bare = pg_strip_locs_for_key(cenc)
                             let rep_field = match elem_content.field("__is_repeated") {
@@ -1796,15 +1877,53 @@ priv fn PgEncoder.frame(mut e: PgEncoder, f: frame.Frame, r: str, fonts_meta: Ve
                             }
                             match rep_field {
                                 .Some(.Bool(true)) => "rep:${bare}"
-                                .Some(.Bool(false)) => loc_str.clone()
+                                .Some(.Bool(false)) => "cell:${span_raw}:${bare}"
                                 _ => {
                                     match e.seen_cell_pages.lookup(bare.clone()) {
                                         .Some(prev_pg) if prev_pg < e.cur_page => "rep:${bare}"
-                                        .Some(_) => loc_str.clone()
+                                        .Some(_) => "cell:${span_raw}:${bare}"
                                         .None => {
-                                            e.seen_cell_pages.insert(bare, e.cur_page)
-                                            loc_str.clone()
+                                            e.seen_cell_pages.insert(bare.clone(), e.cur_page)
+                                            "cell:${span_raw}:${bare}"
                                         }
+                                    }
+                                }
+                            }
+                        } else if found {
+                            let bare = pg_strip_locs_for_key(cenc)
+                            let re_cnt: Option<u64> = if !is_tiling_frame {
+                                e.seen_tag_locs.lookup(loc_str.clone())
+                            } else {
+                                .None
+                            }
+                            match re_cnt {
+                                .Some(cnt) => {
+                                    e.seen_tag_locs.insert(loc_str.clone(), cnt + 1u64)
+                                    "re:${loc_str}:${cnt}"
+                                }
+                                .None => {
+                                    if !is_tiling_frame {
+                                        e.seen_tag_locs.insert(loc_str.clone(), 1u64)
+                                    }
+                                    if elem_content.elem is .CounterUpdateElem | .StateUpdateElem {
+                                        match elem_content.field("update") {
+                                            .Some(uv) => {
+                                                let uvr = library.Value.repr(uv)
+                                                "k:${span_raw}:${bare}:${uvr}"
+                                            }
+                                            .None => "k:${span_raw}:${bare}"
+                                        }
+                                    } else if elem_content.elem == .ParElem {
+                                        let body_bare = match (try std.text.find(bare.clone(), "body: ")) {
+                                            .Ok(at) => {
+                                                let bv: view str = bare[at..bare.len()]
+                                                bv.to_owned()
+                                            }
+                                            .Err(_) => bare.clone()
+                                        }
+                                        "par:${span_raw}:${body_bare}"
+                                    } else {
+                                        "k:${span_raw}:${bare}"
                                     }
                                 }
                             }
@@ -1909,7 +2028,31 @@ priv fn pg_diag_lines(
 ) -> str {
     let b = std.text.Builder.new()
     for d in errors {
-        write_source_diag(mut b, world.clone(), main_id, d)
+        let nd = d.clone()
+        if nd.message.starts_with("assertion failed: Assertion failed: ") {
+            let rest: view str = nd.message[18u64..nd.message.len()]
+            nd.message = rest.to_owned()
+        } else if nd.message.starts_with("cell would cause ") {
+            match main_span_range(world.clone(), main_id, nd.span.get()) {
+                .Some(r) => {
+                    if r.1 >= r.0 + 3u64 {
+                        match main_span_text(world.clone(), main_id, nd.span.get()) {
+                            .Some(t) => {
+                                if t.starts_with("[") && t.ends_with("]") {
+                                    nd.span = syntax.DiagSpan.from_span(
+                                        syntax.Span.from_range(main_id, syntax.Range.new(r.0 + 1u64, r.1 - 1u64)),
+                                        .None,
+                                    )
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        write_source_diag(mut b, world.clone(), main_id, nd)
     }
     for d in warnings {
         write_source_diag(mut b, world.clone(), main_id, d)
@@ -2374,47 +2517,30 @@ pub fn paged_report_with(
                             b.finish()
                         },
                     ])
-                    let supp_lang: Option<str> = match pg_extract_doc_lang(module.content.clone(), move Option.None) {
-                        .Some(l) => {
-                            if l == "zh" && info.locale_region is .Some(reg) && reg == "TW" {
-                                .Some("zh-TW")
-                            } else {
-                                .Some(l)
-                            }
-                        }
-                        .None => match info.locale_lang {
-                            .Some(l) if l == "zh" || l == "ja" || l == "zh-TW" => {
-                                if l == "zh" && info.locale_region is .Some(reg) && reg == "TW" {
-                                    .Some("zh-TW")
-                                } else {
-                                    .Some(l)
-                                }
-                            }
-                            _ => .None
-                        }
-                    }
+                    let (start_lang, start_reg) = pg_extract_doc_lang_region(module.content.clone(), move Option.None, move Option.None)
+                    let has_explicit_supp = pg_has_explicit_page_supplement(module.content.clone())
                     let p: u64 = 0u64
                     while p < doc.pages.len() {
                         let page = doc.pages[p].clone()
-                        let supp_content = match supp_lang {
-                            .Some(l) => {
-                                let always_loc = l == "zh" || l == "ja" || l == "zh-TW"
-                                if always_loc || pg_frame_has_visible(page.frame) {
-                                    let is_default_page = page.supplement.elem == .TextElem && match page.supplement.field("text") {
-                                        .Some(.Str(t)) => t == "page"
-                                        _ => false
+                        let supp_content = if !has_explicit_supp && page.supplement.elem == .TextElem {
+                            if p == 0u64 {
+                                match start_lang.clone() {
+                                    .Some(l) => {
+                                        let always_loc = l == "zh" || l == "ja" || l == "zh-TW"
+                                        if always_loc || pg_frame_has_visible(page.frame) {
+                                            let loc_supp = pg_localized_page_supp(l, start_reg.clone())
+                                            library.Content.text(loc_supp)
+                                        } else {
+                                            library.Content.text("page")
+                                        }
                                     }
-                                    let loc_supp = layout.localized_page_supplement(l)
-                                    if is_default_page && loc_supp != "page" {
-                                        library.Content.text(loc_supp)
-                                    } else {
-                                        page.supplement.clone()
-                                    }
-                                } else {
-                                    page.supplement.clone()
+                                    .None => library.Content.text("page")
                                 }
+                            } else {
+                                page.supplement.clone()
                             }
-                            .None => page.supplement.clone()
+                        } else {
+                            page.supplement.clone()
                         }
                         let supplement = enc.content_id(supp_content)
                         let r = "p$p"
