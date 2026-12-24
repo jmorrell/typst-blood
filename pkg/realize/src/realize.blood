@@ -306,6 +306,139 @@ priv fn rz_has_loc_sensitive(c: library.Content, depth: u64) -> bool {
     false
 }
 
+/// Reusable realization session holding world, introspector, caches, and
+/// lazily initialized stdlib/math scopes so repeated calls avoid cloning
+/// `world`/`introspector` and rebuilding the stdlib/math scopes.
+pub struct RealizeSession {
+    pub world: eval.EvalWorld
+    pub introspector: library.Introspector
+    pub measure_cache: Option<Box<Map<str, library.MeasureResult>>>
+    pub std_scope: Option<library.Scope>
+    pub math_scope: Option<library.Scope>
+    pub cit_works_cache: Option<Box<CitWorks>>
+}
+
+pub fn RealizeSession.new(
+    move world: eval.EvalWorld,
+    move introspector: library.Introspector,
+    move measure_cache: Option<Box<Map<str, library.MeasureResult>>>,
+) -> RealizeSession {
+    let w = world
+    w.introspector = .None
+    w.measure_cache = .None
+    RealizeSession {
+        world: w
+        introspector
+        measure_cache
+        std_scope: .None
+        math_scope: .None
+        cit_works_cache: .None
+    }
+}
+
+pub fn RealizeSession.set_introspector(mut sess: RealizeSession, move intr: library.Introspector) {
+    sess.introspector = move intr
+    sess.cit_works_cache = .None
+}
+
+/// Realize content reusing a `RealizeSession` with zero clones of `world`,
+/// `introspector`, `measure_cache`, or stdlib/math scopes.
+pub fn realize_with_session(
+    kind: RealizationKind,
+    content: library.Content,
+    styles: StyleChain,
+    mut sess: RealizeSession,
+) -> (Result<RealizeOutput, library.SourceError>, Vec<library.SourceDiagnostic>, Vec<library.SourceDiagnostic>) {
+    let rules = rules_for(kind)
+    let w = std.mem.replace(mut sess.world, eval.EvalWorld.from_text(""))
+    w.introspector = .None
+    w.measure_cache = .None
+    let intr = std.mem.replace(mut sess.introspector, library.Introspector.empty())
+    let mc = std.mem.replace(mut sess.measure_cache, .None)
+    let std_sc = std.mem.replace(mut sess.std_scope, .None)
+    let math_sc = std.mem.replace(mut sess.math_scope, .None)
+    let cit_cache = std.mem.replace(mut sess.cit_works_cache, .None)
+    let measure_here: Option<u64> = match content.field("__measure_here") {
+        .Some(.Int(n)) if n >= 0 => .Some(n.to_u64())
+        _ => .None
+    }
+    let frag_par_loc: u64 = if (kind == .LayoutFragment || kind == .LayoutPar) && measure_here is .None && !rz_has_marg_loc(content, 0u64) {
+        rz_frag_loc_base(content)
+    } else {
+        0u64
+    }
+    let frag_all_loc = frag_par_loc != 0u64 && !rz_has_loc_sensitive(content, 0u64)
+    let s = State {
+        kind
+        rules
+        sink: []
+        groupings: []
+        outside: kind.is_document()
+        may_attach: false
+        saw_parbreak: false
+        fragment_kind: .Block
+        info: DocumentInfo.new()
+        warnings: []
+        delayed: []
+        show_depth: 0
+        par_depth: 0
+        root_styles: styles.clone()
+        next_loc: 1u64
+        frag_par_loc
+        frag_all_loc
+        next_link_id: 1
+        eq_counter: 0u64
+        world: .Some(w)
+        introspector: intr
+        introspected: false
+        measure_cache: mc
+        measure_misses: []
+        measure_here
+        measure_used_locs: Map.new<u64, bool>()
+        heading_nums: []
+        figure_nums: Map.new<str, u64>()
+        cite_group_idx: 0u64
+        bib_visit_idx: 0u64
+        cached_std_scope: std_sc
+        cached_math_scope: math_sc
+        cached_default_ctx_styles: .None
+        cit_works_cache: cit_cache
+    }
+    let res = visit(mut s, content, styles)
+    if res is .Ok(_) && s.measure_misses.is_empty() {
+        res = finish(mut s)
+    }
+    let warnings = std.mem.replace(mut s.warnings, [])
+    let delayed = std.mem.replace(mut s.delayed, [])
+    let misses = std.mem.replace(mut s.measure_misses, [])
+    match std.mem.replace(mut s.world, .None) {
+        .Some(w_back) => sess.world = move w_back
+        .None => {}
+    }
+    sess.introspector = std.mem.replace(mut s.introspector, library.Introspector.empty())
+    sess.measure_cache = std.mem.replace(mut s.measure_cache, .None)
+    sess.std_scope = std.mem.replace(mut s.cached_std_scope, .None)
+    sess.math_scope = std.mem.replace(mut s.cached_math_scope, .None)
+    sess.cit_works_cache = std.mem.replace(mut s.cit_works_cache, .None)
+    match res {
+        .Ok(_) => {
+            let pairs = std.mem.replace(mut s.sink, [])
+            let info = std.mem.replace(mut s.info, DocumentInfo.new())
+            let out = RealizeOutput {
+                pairs
+                info
+                fragment_kind: s.fragment_kind
+                warnings: warnings.clone()
+                delayed: delayed.clone()
+                introspected: s.introspected
+                measure_misses: misses
+            }
+            (.Ok(out), warnings, delayed)
+        }
+        .Err(e) => (.Err(e), warnings, delayed)
+    }
+}
+
 /// Realize content with an evaluator world, an active `Introspector`, and an optional measure cache.
 pub fn realize_with_world_introspector(
     kind: RealizationKind,
@@ -3489,6 +3622,38 @@ priv fn expr_wrap_terms(content_in: library.Content, full: StyleChain, with_vele
     padded
 }
 
+priv fn rz_is_list_item_block(c: library.Content, depth: u64) -> bool {
+    if depth >= 8u64 {
+        return false
+    }
+    if c.elem == .TagElem || c.elem == .SpaceElem || c.elem == .VElem || c.elem == .ParbreakElem
+        || c.elem == .SymbolElem || c.elem == .MetadataElem || c.elem == .CounterUpdateElem
+        || c.elem == .StateUpdateElem || c.elem == .CiteElem || c.elem == .CiteGroup
+    {
+        return false
+    }
+    if c.elem == .StyledElem {
+        return match c.field("child") {
+            .Some(.Content(ch)) => rz_is_list_item_block(ch, depth + 1u64)
+            _ => false
+        }
+    }
+    if c.elem == .SequenceElem {
+        return match c.to_sequence_children() {
+            .Some(items) => {
+                for it in items {
+                    if it is .Content(ch) && rz_is_list_item_block(ch, depth + 1u64) {
+                        return true
+                    }
+                }
+                false
+            }
+            .None => false
+        }
+    }
+    grouping_effect(.Par, c, true) == .Interrupt
+}
+
 priv fn rz_realize_single_list_item(
     mut s: State,
     item: library.Content,
@@ -3525,31 +3690,45 @@ priv fn rz_realize_single_list_item(
     let final_body = if rbody.elem == .SequenceElem {
         match rbody.to_sequence_children() {
             .Some(parts) if parts.len() > 1u64 => {
-                let separated: Vec<library.Content> = Vec.with_capacity(parts.len() * 2u64)
-                let need_break = false
+                let has_block = false
                 for pt in parts {
-                    match pt {
-                        .Content(pc) => {
-                            if pc.elem == .TagElem || pc.elem == .SpaceElem || pc.elem == .VElem || pc.elem == .ParbreakElem {
-                                if pc.elem == .ParbreakElem {
-                                    need_break = false
-                                }
-                                separated.push(pc.clone())
-                            } else {
-                                if need_break {
-                                    separated.push(library.Content.elem(.VElem, [
-                                        ("amount", .Length(library.Length.zero())),
-                                        ("weak", .Bool(true)),
-                                    ], pc.span))
-                                }
-                                separated.push(pc.clone())
-                                need_break = true
-                            }
-                        }
-                        _ => {}
+                    if pt is .Content(pc) && rz_is_list_item_block(pc, 0u64) {
+                        has_block = true
+                        break
                     }
                 }
-                library.Content.sequence(move separated).spanned(rbody.span)
+                if !has_block {
+                    rbody
+                } else {
+                    let separated: Vec<library.Content> = Vec.with_capacity(parts.len() * 2u64)
+                    let need_break = false
+                    for pt in parts {
+                        match pt {
+                            .Content(pc) => {
+                                if pc.elem == .TagElem || pc.elem == .SpaceElem || pc.elem == .VElem || pc.elem == .ParbreakElem {
+                                    if pc.elem == .ParbreakElem {
+                                        need_break = false
+                                    }
+                                    separated.push(pc.clone())
+                                } else {
+                                    let is_blk = rz_is_list_item_block(pc, 0u64)
+                                    if need_break && is_blk {
+                                        separated.push(library.Content.elem(.VElem, [
+                                            ("amount", .Length(library.Length.zero())),
+                                            ("weak", .Bool(true)),
+                                        ], pc.span))
+                                    }
+                                    separated.push(pc.clone())
+                                    if is_blk {
+                                        need_break = true
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    library.Content.sequence(move separated).spanned(rbody.span)
+                }
             }
             _ => rbody
         }
