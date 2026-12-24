@@ -20,11 +20,11 @@ All numbers below are verified directly against the pinned Rust `typst 0.15.1` o
 | **P4** | `break` — UAX#14/29/9 Bidi + Hypher tries + ICU Thai LSTM | **12,734 / 12,734** | **100.00%** | Complete |
 | **P4** | `shape` — OpenType GDEF/GSUB/GPOS shaping | **4,598 / 4,598** | **100.00%** | Complete |
 | **P4** | `shape-hb` — HarfBuzz conformance shaping suite | **2,250 / 2,250** | **100.00%** | Complete |
-| **P4** | `svg` — byte-identical vector SVG + glyph outline emission | **1,776 / 2,299** | **77.25%** | Active climb (Wave 9) |
-| **P4** | `render` — exact SHA-256 RGBA8 pixmap rasterization | **1,744 / 2,299** | **75.86%** | Active climb (Wave 9) |
-| **P4** | `pdf-semantic` — PDF 1.7 semantic extraction & annotations | **1,779 / 2,299** | **77.38%** | Active climb (Wave 9) |
-| **P4** | `pdftags` — PDF/UA tagged structure trees | **81 / 133** | **60.90%** | Active climb (Wave 9) |
-| **P4** | `paged` — `typst-frame-v1` IEEE-754 bit-exact frame dump | **474 / 2,299** | **20.62%** | Active climb (Wave 9) |
+| **P4** | `svg` — byte-identical vector SVG + glyph outline emission | **1,805 / 2,299** | **78.51%** | Active climb (Wave 10) |
+| **P4** | `render` — exact SHA-256 RGBA8 pixmap rasterization | **1,790 / 2,299** | **77.86%** | Active climb (Wave 10) |
+| **P4** | `pdf-semantic` — PDF 1.7 semantic extraction & annotations | **1,814 / 2,299** | **78.90%** | Active climb (Wave 10) |
+| **P4** | `pdftags` — PDF/UA tagged structure trees | **81 / 133** | **60.90%** | Active climb (Wave 10) |
+| **P4** | `paged` — `typst-frame-v1` IEEE-754 bit-exact frame dump | **482 / 2,299** | **20.97%** | Active climb (Wave 10) |
 
 *\*All 10 remaining `eval` failures are `foundations/plugin.txt` cases requiring an embedded WebAssembly (`wasmi`) plugin VM. **3,782 / 3,782 (100.00%)** of all non-plugin Typst evaluation cases are byte-identical.*
 
