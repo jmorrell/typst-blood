@@ -197,6 +197,86 @@ pub fn realize_with_world_full(
     )
 }
 
+@overflow(wrap)
+priv fn rz_hash_u64(h: u64, v: u64) -> u64 {
+    let x = h ^ v
+    x * 0x100000001b3u64
+}
+
+@overflow(wrap)
+priv fn rz_hash_str(h: u64, s: str) -> u64 {
+    let x = h
+    let n = if s.len() > 64u64 { 64u64 } else { s.len() }
+    for i in 0..n {
+        x = (x ^ s.byte(i).to_u64()) * 0x100000001b3u64
+    }
+    x
+}
+
+@overflow(wrap)
+priv fn rz_frag_loc_hash_content(h: u64, c: library.Content, depth: u64) -> u64 {
+    let x = rz_hash_u64(h, c.elem.name().len())
+    x = rz_hash_str(x, c.elem.name())
+    x = rz_hash_u64(x, syntax.Span.into_raw(c.span))
+    if depth >= 2u64 {
+        return x
+    }
+    for pair in c.fields {
+        if pair.0 == "text" {
+            if pair.1 is .Str(t) {
+                x = rz_hash_str(x, t)
+            }
+        } else if pair.0 == "body" || pair.0 == "child" {
+            if pair.1 is .Content(ch) {
+                x = rz_frag_loc_hash_content(x, ch, depth + 1u64)
+            }
+        } else if pair.0 == "children" {
+            if pair.1 is .Array(items) {
+                let lim = if items.len() > 16u64 { 16u64 } else { items.len() }
+                for i in 0..lim {
+                    if items[i] is .Content(ch) {
+                        x = rz_frag_loc_hash_content(x, ch, depth + 1u64)
+                    }
+                }
+            }
+        }
+    }
+    x
+}
+
+/// Deterministic disjoint location namespace (`[1_000_000_000, 1_921_600_000)`)
+/// for nested `LayoutFragment` / `LayoutPar` realizations so their synthesized
+/// `ParElem`/etc. tags do not collide with `LayoutDocument`'s `1, 2, 3, ...`
+/// sequence inside `flw_discover_frame` (which deduplicates by `loc`).
+priv fn rz_frag_loc_base(content: library.Content) -> u64 {
+    let h = rz_frag_loc_hash_content(0xcbf29ce484222325u64, content, 0u64)
+    1_000_000_000u64 + (h % 900_000u64) * 1024u64
+}
+
+priv fn rz_has_marg_loc(c: library.Content, depth: u64) -> bool {
+    if c.location is .Some(l) && l >= 900_000_000u64 && l < 1_000_000_000u64 {
+        return true
+    }
+    if depth >= 3u64 {
+        return false
+    }
+    for pair in c.fields {
+        if pair.1 is .Content(ch) {
+            if rz_has_marg_loc(ch, depth + 1u64) {
+                return true
+            }
+        } else if pair.1 is .Array(items) {
+            let lim = if items.len() > 16u64 { 16u64 } else { items.len() }
+            for i in 0..lim {
+                if items[i] is .Content(ch) && rz_has_marg_loc(ch, depth + 1u64) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Realize content with an evaluator world, an active `Introspector`, and an optional measure cache.
 pub fn realize_with_world_introspector(
     kind: RealizationKind,
@@ -214,6 +294,11 @@ pub fn realize_with_world_introspector(
         .Some(.Int(n)) if n >= 0 => .Some(n.to_u64())
         _ => .None
     }
+    let frag_par_loc: u64 = if (kind == .LayoutFragment || kind == .LayoutPar) && measure_here is .None && !rz_has_marg_loc(content, 0u64) {
+        rz_frag_loc_base(content)
+    } else {
+        0u64
+    }
     let s = State {
         kind
         rules
@@ -229,7 +314,8 @@ pub fn realize_with_world_introspector(
         show_depth: 0
         par_depth: 0
         root_styles: styles.clone()
-        next_loc: 1
+        next_loc: 1u64
+        frag_par_loc
         next_link_id: 1
         eq_counter: 0u64
         world: .Some(w)
@@ -238,6 +324,7 @@ pub fn realize_with_world_introspector(
         measure_cache: measure_cache.clone()
         measure_misses: []
         measure_here
+        measure_used_locs: Map.new<u64, bool>()
         heading_nums: []
         figure_nums: Map.new<str, u64>()
         cite_group_idx: 0u64
@@ -290,6 +377,11 @@ priv fn realize_inner(
         .Some(w) => w.measure_cache
         .None => .None
     }
+    let frag_par_loc: u64 = if kind == .LayoutFragment || kind == .LayoutPar {
+        rz_frag_loc_base(content)
+    } else {
+        0u64
+    }
     let s = State {
         kind
         rules
@@ -305,7 +397,8 @@ priv fn realize_inner(
         show_depth: 0
         par_depth: 0
         root_styles: styles.clone()
-        next_loc: 1
+        next_loc: 1u64
+        frag_par_loc
         next_link_id: 1
         eq_counter: 0u64
         world: world.clone()
@@ -314,6 +407,7 @@ priv fn realize_inner(
         measure_cache: mc
         measure_misses: []
         measure_here: .None
+        measure_used_locs: Map.new<u64, bool>()
         heading_nums: []
         figure_nums: Map.new<str, u64>()
         cite_group_idx: 0u64
@@ -347,12 +441,32 @@ priv fn realize_inner(
             .None => {}
         }
         if any_diff {
+            // Wrap each item individually so callers expecting leaf inline items
+            // (e.g. `flow.blood`) never see a `SequenceElem` wrapper, while
+            // stamping a shared `link_group` on contiguous `chain_eq` runs so
+            // `visit_styled` preserves the original shared `StyleChain` link
+            // identity across siblings (fixing `coma`, `text-edge`, and
+            // `text-font-variable-custom-soft` without merging distinct links).
+            let group_base = (rz_frag_loc_base(content) & 0xFFFFFFFFu64) << 16u64
+            let group_seq: u64 = 1u64
+            let prev_chain_opt: Option<StyleChain> = .None
             for pi in 0..s.sink.len() {
                 if s.sink[pi].content.elem == .TagElem {
+                    prev_chain_opt = .None
                     continue
                 }
-                let delta = s.sink[pi].styles.suffix(root_depth)
+                let cur_chain = s.sink[pi].styles.clone()
+                let same_run = match prev_chain_opt {
+                    .Some(pc) => chain_eq(pc, cur_chain.clone())
+                    .None => false
+                }
+                if !same_run {
+                    group_seq += 1u64
+                    prev_chain_opt = .Some(cur_chain.clone())
+                }
+                let delta = cur_chain.suffix(root_depth)
                 if !delta.is_empty() {
+                    delta.link_group = group_base | group_seq
                     let wrapped = library.Content.styled(s.sink[pi].content.clone(), move delta)
                     s.sink[pi] = Pair { content: wrapped, styles: s.root_styles.clone() }
                 } else {
@@ -809,6 +923,7 @@ struct State {
     par_depth: u64
     root_styles: StyleChain
     next_loc: u64
+    frag_par_loc: u64
     next_link_id: u64
     eq_counter: u64
     world: Option<eval.EvalWorld>
@@ -817,6 +932,7 @@ struct State {
     measure_cache: Option<Box<Map<str, library.MeasureResult>>>
     measure_misses: Vec<library.MeasureRequest>
     measure_here: Option<u64>
+    measure_used_locs: Map<u64, bool>
     heading_nums: Vec<u64>
     figure_nums: Map<str, u64>
     cite_group_idx: u64
@@ -4273,17 +4389,28 @@ priv fn apply_recipe_with_state(
     }
 }
 
-priv fn rz_find_measure_loc(intr: library.Introspector, here_loc: u64, elem: library.ElemId, span: syntax.Span) -> Option<u64> {
+priv fn rz_find_measure_loc(
+    intr: library.Introspector,
+    here_loc: u64,
+    used: Map<u64, bool>,
+    elem: library.ElemId,
+    span: syntax.Span,
+) -> Option<u64> {
     if intr.is_empty || span.is_detached() {
         return .None
     }
     let here_idx: u64 = intr.loc_to_idx.lookup(here_loc) ?? 0u64
     // Match upstream `Introspector::locator`: minimize cyclic distance after
-    // `here_idx` (first match at `idx >= here_idx`, else first match overall).
+    // `here_idx` (first match at `idx >= here_idx`, else first match overall),
+    // skipping already-claimed locations so repeated `(elem, span)` entries
+    // (e.g. from `show regex:`) resolve to distinct locations in order.
     let first_before: Option<u64> = .None
     for idx in 0..intr.elems.len() {
         let ie = intr.elems[idx]
         if ie.content.elem == elem && ie.content.span == span {
+            if used.lookup(ie.loc) is .Some(_) {
+                continue
+            }
             if idx >= here_idx {
                 return .Some(ie.loc)
             }
@@ -4297,11 +4424,19 @@ priv fn rz_find_measure_loc(intr: library.Introspector, here_loc: u64, elem: lib
 
 priv fn rz_alloc_loc(mut s: State, elem: library.ElemId, span: syntax.Span) -> u64 {
     match s.measure_here {
-        .Some(here_loc) => match rz_find_measure_loc(s.introspector, here_loc, elem, span) {
-            .Some(loc) => return loc
+        .Some(here_loc) => match rz_find_measure_loc(s.introspector, here_loc, s.measure_used_locs, elem, span) {
+            .Some(loc) => {
+                s.measure_used_locs.insert(loc, true)
+                return loc
+            }
             .None => {}
         }
         .None => {}
+    }
+    if elem == .ParElem && s.frag_par_loc != 0u64 {
+        let loc = s.frag_par_loc
+        s.frag_par_loc += 1u64
+        return loc
     }
     let loc = s.next_loc
     s.next_loc += 1
@@ -4339,7 +4474,7 @@ priv fn prepare(
     }
     if out.elem == .RawElem && !out.has("lines") {
         let w_opt = std.mem.replace(mut s.world, .None)
-        out = materialize_content_with_world(move out, full, w_opt.clone())
+        out = materialize_content_with_world(move out, full, w_opt)
         s.world = w_opt
     } else {
         out = materialize_content_with_world(move out, full, .None)
@@ -4628,8 +4763,13 @@ priv fn visit_styled(mut s: State, content: library.Content, local: library.Styl
     }
 
     finish_interrupted(mut s, eff_local)?
-    let lid = s.next_link_id
-    s.next_link_id += 1
+    let lid = if eff_local.link_group != 0u64 {
+        eff_local.link_group
+    } else {
+        let next = s.next_link_id
+        s.next_link_id += 1
+        next
+    }
     let chained = match full_opt {
         .Some(fc) => {
             let links = fc.links
@@ -4655,56 +4795,158 @@ priv fn rz_fold_local_text_size(local: library.Styles, outer: StyleChain) -> Opt
     if styles_has_prop(local, .BlockElem, "sticky") || styles_has_prop(local, .TextElem, "cjk-latin-spacing") {
         return .None
     }
+    let has_local_size = false
+    let local_size_count: u64 = 0u64
     let has_rel = false
-    let size_count: u64 = 0u64
-    for it in local.items {
-        match it {
+    let has_relative_val = false
+    let last_size_idx: u64 = 0u64
+    for i in 0..local.items.len() {
+        match local.items[i] {
             .Property { elem: .TextElem, field: "size", value: .Length(l), .. } => {
-                size_count += 1u64
+                has_local_size = true
+                local_size_count += 1u64
+                last_size_idx = i
                 if !l.em.is_zero() {
                     has_rel = true
                 }
             }
             .Property { elem: .TextElem, field: "size", value: .Relative(_), .. } => {
-                size_count += 1u64
+                has_local_size = true
+                local_size_count += 1u64
+                last_size_idx = i
                 has_rel = true
+                has_relative_val = true
             }
             _ => {}
         }
     }
-    if !has_rel || size_count < 2u64 {
+    if !has_local_size || !has_rel {
         return .None
     }
-    let cur = library.Abs.pt(rl_fold_text_size_pt(outer) ?? 11.0)
+    // Check if `local` + `outer` together contain at least 2 font-size entries
+    // with `em` factors (so inner-to-outer `TextSize::fold` avoids the 1-ULP
+    // difference from outer-to-inner multiplication).
+    let outer_sizes: Vec<library.Length> = []
+    let outer_has_relative = false
+    if !has_relative_val {
+        let li = outer.links.len()
+        while li > 0u64 {
+            li -= 1u64
+            let items = outer.links[li].items
+            for oi in 0..items.len() {
+                match items[oi] {
+                    .Property { elem: .TextElem, field: "size", value: .Length(l), .. } => {
+                        outer_sizes.push(l)
+                    }
+                    .Property { elem: .TextElem, field: "size", value: .Relative(_), .. } => {
+                        outer_has_relative = true
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if !has_relative_val && !outer_has_relative {
+        let all_sizes: Vec<library.Length> = outer_sizes
+        let em_count: u64 = 0u64
+        for sz in all_sizes {
+            if !sz.em.is_zero() {
+                em_count += 1u64
+            }
+        }
+        for i in 0..local.items.len() {
+            match local.items[i] {
+                .Property { elem: .TextElem, field: "size", value: .Length(l), .. } => {
+                    all_sizes.push(l)
+                    if !l.em.is_zero() {
+                        em_count += 1u64
+                    }
+                }
+                _ => {}
+            }
+        }
+        if em_count < 2u64 {
+            return .None
+        }
+        if all_sizes.is_empty() {
+            return .None
+        }
+        // Fold strictly inner-to-outer matching upstream `StyleChain::get_folded`
+        // + `TextSize::fold(self, outer)`:
+        //   em  = self.em * outer.em
+        //   abs = self.em * outer.abs + self.abs
+        let idx = all_sizes.len() - 1u64
+        let acc = all_sizes[idx]
+        while idx > 0u64 {
+            idx -= 1u64
+            let outer_l = all_sizes[idx]
+            acc = library.Length {
+                abs: outer_l.abs.mul(acc.em.get()).add(acc.abs)
+                em: library.Em.new(acc.em.get() * outer_l.em.get())
+            }
+        }
+        let folded_val = if !acc.em.is_zero() {
+            library.Length.from_abs(acc.at(library.Abs.pt(11.0)))
+        } else {
+            acc
+        }
+        let out: Vec<library.Style> = Vec.with_capacity(local.items.len())
+        for i in 0..local.items.len() {
+            match local.items[i] {
+                .Property { elem: .TextElem, field: "size", span, outside, liftable, .. } => {
+                    if i == last_size_idx {
+                        out.push(.Property {
+                            elem: .TextElem
+                            field: "size"
+                            value: .Length(folded_val)
+                            span
+                            outside
+                            liftable
+                        })
+                    }
+                }
+                other => out.push(other.clone())
+            }
+        }
+        return .Some(library.Styles { items: out, link_group: local.link_group })
+    }
+    if local_size_count < 2u64 {
+        return .None
+    }
     let out: Vec<library.Style> = Vec.with_capacity(local.items.len())
-    for it in local.items {
-        match it {
+    let cur = library.Abs.pt(rl_fold_text_size_pt(outer) ?? 11.0)
+    for i in 0..local.items.len() {
+        match local.items[i] {
             .Property { elem: .TextElem, field: "size", value: .Length(l), span, outside, liftable } => {
                 cur = l.at(cur)
-                out.push(.Property {
-                    elem: .TextElem
-                    field: "size"
-                    value: .Length(library.Length.from_abs(cur))
-                    span
-                    outside
-                    liftable
-                })
+                if i == last_size_idx {
+                    out.push(.Property {
+                        elem: .TextElem
+                        field: "size"
+                        value: .Length(library.Length.from_abs(cur))
+                        span
+                        outside
+                        liftable
+                    })
+                }
             }
             .Property { elem: .TextElem, field: "size", value: .Relative(r), span, outside, liftable } => {
                 cur = r.abs.at(cur).add(r.rel.of_abs(cur))
-                out.push(.Property {
-                    elem: .TextElem
-                    field: "size"
-                    value: .Length(library.Length.from_abs(cur))
-                    span
-                    outside
-                    liftable
-                })
+                if i == last_size_idx {
+                    out.push(.Property {
+                        elem: .TextElem
+                        field: "size"
+                        value: .Length(library.Length.from_abs(cur))
+                        span
+                        outside
+                        liftable
+                    })
+                }
             }
             other => out.push(other.clone())
         }
     }
-    .Some(library.Styles { items: out })
+    .Some(library.Styles { items: out, link_group: local.link_group })
 }
 
 priv fn s_last_page_style(local: library.Styles) -> Option<u64> {
