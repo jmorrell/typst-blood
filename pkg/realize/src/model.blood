@@ -479,17 +479,102 @@ priv fn mdl_eval_figure_caption(
     .Ok(library.Content.elem(.BlockElem, [("body", .Content(full_body))], cap.span))
 }
 
+/// Resolve a `FootnoteElem` whose body is a `Label` reference to its target
+/// footnote's declaration location, matching upstream `footnote.rs`.
+priv fn mdl_footnote_decl_loc(
+    s: State,
+    fn_elem: library.Content,
+    mut visited: Vec<u64>,
+) -> Result<u64, str> {
+    match fn_elem.field("body") {
+        .Some(.Label(l)) => {
+            let target = s.introspector.query_label(l.name.clone())?
+            if target.elem != .FootnoteElem {
+                return .Err("referenced element should be a footnote")
+            }
+            if fn_elem.location is .Some(self_loc) {
+                if target.location is .Some(t_loc) {
+                    if self_loc == t_loc {
+                        return .Err("footnote cannot reference itself")
+                    }
+                    if visited.contains(t_loc) {
+                        return .Err("footnote cannot reference itself")
+                    }
+                    visited.push(t_loc)
+                }
+            }
+            mdl_footnote_decl_loc(s, target, mut visited)
+        }
+        _ => match fn_elem.location {
+            .Some(loc) => .Ok(loc)
+            .None => .Err("footnote must have a location")
+        }
+    }
+}
+
+priv fn mdl_eval_footnote_ref(
+    mut s: State,
+    content: library.Content,
+    styles: StyleChain,
+) -> Result<library.Content, library.SourceError> {
+    s.introspected = true
+    let visited: Vec<u64> = []
+    if content.location is .Some(self_loc) {
+        visited.push(self_loc)
+    }
+    let decl_loc = match mdl_footnote_decl_loc(s, content.clone(), mut visited) {
+        .Ok(loc) => loc
+        .Err(msg) => {
+            s.delayed.push(library.err_at(content.span, move msg))
+            return .Ok(library.Content.empty())
+        }
+    }
+    let nv = content.field("numbering") ?? styles.resolve_prop(.FootnoteElem, "numbering") ?? library.Value.Str("1")
+    let key = library.CounterKey.Selector(Box.new(.Elem { elem: .FootnoteElem, fields: [] }))
+    let num_val = mdl_eval_counter_display_value(mut s, key, decl_loc, nv, false, styles, content.span)?
+    let num_c = mdl_strip_num_value(num_val, false, content.span)
+    let dest = library.Value.Str("@@LOC|$decl_loc")
+    let link = library.Content.elem(.LinkElem, [("dest", dest), ("body", .Content(num_c))], content.span)
+    .Ok(library.Content.elem(.SuperElem, [("body", .Content(link))], content.span))
+}
+
 priv fn mdl_default_outline_title(styles: StyleChain) -> library.Content {
-    let lang = resolve_lang(styles)
+    let lang = resolve_lang(styles.clone())
+    let reg = resolve_region(styles)
     let text = match lang {
+        "ar" => "المحتويات"
+        "ca" => "Índex"
+        "cs" => "Obsah"
+        "da" => "Indhold"
         "de" => "Inhaltsverzeichnis"
-        "fr" => "Table des matières"
+        "el" => "Περιεχόμενα"
         "es" => "Índice"
+        "fi" => "Sisällys"
+        "fr" => "Table des matières"
+        "he" => "תוכן עניינים"
+        "hu" => "Tartalomjegyzék"
+        "id" => "Daftar Isi"
         "it" => "Indice"
-        "pt" => "Sumário"
         "ja" => "目次"
-        "zh" => "目录"
+        "ko" => "차 례"
+        "nb" | "no" => "Innhold"
+        "nl" => "Inhoudsopgave"
+        "pl" => "Spis treści"
+        "pt" => match reg {
+            .Some(r) if r == "PT" => "Índice"
+            _ => "Sumário"
+        }
+        "ro" => "Cuprins"
         "ru" => "Содержание"
+        "sk" => "Obsah"
+        "sv" => "Innehåll"
+        "tr" => "İçindekiler"
+        "uk" => "Зміст"
+        "vi" => "Mục lục"
+        "zh" => match reg {
+            .Some(r) if r == "TW" => "目錄"
+            _ => "目录"
+        }
         _ => "Contents"
     }
     library.Content.text(text)
@@ -569,6 +654,89 @@ priv fn mdl_outline_entry_page(
     .Ok(mdl_strip_num_value(num_val, false, span))
 }
 
+priv fn mdl_props_only_styles(styles: StyleChain, entry: library.Content) -> library.Styles {
+    let items: Vec<library.Style> = []
+    let sp = syntax.Span.detached()
+    let li = styles.links.len()
+    while li > 0u64 {
+        li -= 1u64
+        for item in styles.links[li].items {
+            if item is .Property { .. } {
+                items.push(item.clone())
+            }
+        }
+    }
+    // Apply matching outline.entry recipes that affect prefix metrics (strong, emph, style rules).
+    let ri = styles.links.len()
+    while ri > 0u64 {
+        ri -= 1u64
+        for item in styles.links[ri].items {
+            if item is .Recipe(recipe) {
+                let matches = match recipe.selector {
+                    .Some(sel) => selector_matches(sel, entry.clone(), styles.clone())
+                    .None => false
+                }
+                if !matches { continue }
+                match recipe.transform {
+                    .Style(st) => {
+                        for sit in st.items {
+                            if sit is .Property { .. } {
+                                items.push(sit.clone())
+                            }
+                        }
+                    }
+                    .Func(.Element(.StrongElem)) => {
+                        items.push(.Property { elem: .TextElem, field: "weight", value: .Str("bold"), span: sp })
+                    }
+                    .Func(.Element(.EmphElem)) => {
+                        items.push(.Property { elem: .TextElem, field: "style", value: .Str("italic"), span: sp })
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    match rl_fold_text_size_pt(styles.clone()) {
+        .Some(pt) => {
+            items.push(.Property { elem: .TextElem, field: "size", value: .Length(library.Length.pt(pt)), span: sp })
+        }
+        .None => {}
+    }
+    library.Styles { items }
+}
+
+priv fn mdl_measure_prefix_width(
+    mut s: State,
+    pref: library.Content,
+    flat_styles: library.Styles,
+) -> Option<f64> {
+    let .Some(cache_box) = s.measure_cache else {
+        return .None
+    }
+    let key = library.measure_cache_key(pref.clone(), flat_styles.clone(), .Auto, .Auto)
+    match cache_box.view().lookup(key.clone()) {
+        .Some(res) => .Some(res.width.to_pt())
+        .None => {
+            s.measure_misses.push(library.MeasureRequest {
+                key
+                content: pref.clone()
+                styles: flat_styles.clone()
+                width: .Auto
+                height: .Auto
+            })
+            .None
+        }
+    }
+}
+
+priv fn mdl_rel_to_pt(v: library.Value, fs_pt: f64) -> Option<f64> {
+    match v {
+        .Length(l) => .Some(l.abs.to_pt() + l.em.get() * fs_pt)
+        .Relative(r) => .Some(r.abs.abs.to_pt() + r.abs.em.get() * fs_pt)
+        _ => .None
+    }
+}
+
 /// Realize an `OutlineElem` by querying matching elements in `s.introspector`
 /// and building its title heading + `OutlineEntry` sequence.
 priv fn mdl_eval_outline(
@@ -577,10 +745,13 @@ priv fn mdl_eval_outline(
     styles: StyleChain,
 ) -> Result<library.Content, library.SourceError> {
     s.introspected = true
-    let target_val = content.field("target") ?? library.Value.Dyn(.Selector(Box.new(.Elem {
-        elem: .HeadingElem
-        fields: []
-    })))
+    let target_val = match content.field("target") {
+        .Some(v) => v
+        .None => styles.resolve_prop(.OutlineElem, "target") ?? library.Value.Dyn(.Selector(Box.new(.Elem {
+            elem: .HeadingElem
+            fields: []
+        })))
+    }
     let target_sel = match library.selector_from_value(target_val) {
         .Ok(sel) => sel
         .Err(_) => library.Selector.Elem { elem: .HeadingElem, fields: [] }
@@ -603,21 +774,35 @@ priv fn mdl_eval_outline(
     }
     let max_depth: Option<i64> = match content.field("depth") {
         .Some(.Int(d)) => .Some(d)
-        _ => .None
+        .Some(.None) => .None
+        _ => match styles.resolve_prop(.OutlineElem, "depth") {
+            .Some(.Int(d)) => .Some(d)
+            _ => .None
+        }
     }
-    let indent_val = content.field("indent") ?? .Auto
-    let indent_fixed_em: Option<f64> = match indent_val.clone() {
-        .Length(l) => .Some(l.at(library.Abs.pt(10.0)).to_pt() / 10.0)
-        .Auto => .None
+    let fs_pt = rl_fold_text_size_pt(styles.clone()) ?? 10.0
+    let gap_pt = 0.5 * fs_pt
+    let fallback_indent_pt = 1.2 * fs_pt
+    let indent_val = match content.field("indent") {
+        .Some(v) => v
+        .None => styles.resolve_prop(.OutlineElem, "indent") ?? .Auto
+    }
+    let is_auto_indent = indent_val is .Auto
+    let indent_fixed_pt: Option<f64> = match indent_val.clone() {
+        .Length(_) | .Relative(_) => mdl_rel_to_pt(indent_val.clone(), fs_pt)
         _ => .None
     }
     let matched = s.introspector.query(query_sel)
     let parts: Vec<library.Content> = []
-    let title_c: Option<library.Content> = match content.field("title") {
-        .Some(.None) => .None
-        .Some(.Auto) | .None => .Some(mdl_default_outline_title(styles.clone()))
-        .Some(.Content(c)) => .Some(c)
-        .Some(.Str(st)) => .Some(library.Content.text(st))
+    let title_val = match content.field("title") {
+        .Some(v) => v
+        .None => styles.resolve_prop(.OutlineElem, "title") ?? .Auto
+    }
+    let title_c: Option<library.Content> = match title_val {
+        .None => .None
+        .Auto => .Some(mdl_default_outline_title(styles.clone()))
+        .Content(c) => .Some(c)
+        .Str(st) => .Some(library.Content.text(st))
         _ => .Some(mdl_default_outline_title(styles.clone()))
     }
     match title_c {
@@ -638,6 +823,19 @@ priv fn mdl_eval_outline(
         }
         .None => {}
     }
+
+    // Pass 1: collect included entries, prefixes, and measured prefix widths.
+    let entry_lvls: Vec<i64> = []
+    let entry_tes: Vec<library.Content> = []
+    let entry_prefs: Vec<Option<library.Content>> = []
+    let entry_pwidths: Vec<Option<f64>> = []
+    let entry_bodies: Vec<library.Content> = []
+    let entry_pages: Vec<library.Content> = []
+    let entry_bases: Vec<f64> = []
+    let max_insets: Vec<f64> = []
+    let has_insets: Vec<bool> = []
+    let any_measure_miss = false
+
     for te in matched {
         if te.elem != .HeadingElem && te.elem != .FigureElem && te.elem != .EquationElem {
             let msg = "cannot outline ${te.elem.name()}"
@@ -651,39 +849,125 @@ priv fn mdl_eval_outline(
             .Some(d) if lvl > d => continue
             _ => {}
         }
-        let entry_indent_em: f64 = match indent_val.clone() {
-            .Func(f) => {
-                let args = library.Args {
-                    span: content.span
-                    items: [library.Arg { span: content.span, name: .None, value: .Int(lvl - 1) }]
-                }
-                let rv = eval_func_in_realize(mut s, move f, move args, content.location, styles.clone(), content.span)?
-                match rv {
-                    .Length(l) => l.at(library.Abs.pt(10.0)).to_pt() / 10.0
-                    .Relative(r) => r.abs.at(library.Abs.pt(10.0)).to_pt() / 10.0
-                    other => {
-                        let got = library.type_long_name(other.ty())
-                        let msg = "expected relative length, found $got"
-                        return .Err(library.SourceError.single(library.err_at(content.span, move msg)))
+        let base_pt: f64 = if is_auto_indent {
+            0.0
+        } else {
+            match indent_val.clone() {
+                .Func(f) => {
+                    let args = library.Args {
+                        span: content.span
+                        items: [library.Arg { span: content.span, name: .None, value: .Int(lvl - 1) }]
+                    }
+                    let rv = eval_func_in_realize(mut s, move f, move args, content.location, styles.clone(), content.span)?
+                    match mdl_rel_to_pt(rv.clone(), fs_pt) {
+                        .Some(pt) => pt
+                        .None => {
+                            let got = library.type_long_name(rv.ty())
+                            let msg = "expected relative length, found $got"
+                            return .Err(library.SourceError.single(library.err_at(content.span, move msg)))
+                        }
                     }
                 }
-            }
-            _ => match indent_fixed_em {
-                .Some(em) => em * (lvl - 1).to_f64()
-                .None => 1.2 * (lvl - 1).to_f64()
+                _ => match indent_fixed_pt {
+                    .Some(pt) => pt * (lvl - 1).to_f64()
+                    .None => fallback_indent_pt * (lvl - 1).to_f64()
+                }
             }
         }
         let prefix_opt = mdl_outline_entry_prefix(mut s, te.clone(), styles.clone(), content.span)?
         let body = mdl_outline_entry_body(te.clone())
         let page = mdl_outline_entry_page(mut s, te.clone(), styles.clone(), content.span)?
+        let pw_opt: Option<f64> = match prefix_opt.clone() {
+            .Some(pref) if s.measure_cache is .Some(_) => {
+                let dummy_entry = library.Content.elem(.OutlineEntry, [("level", .Int(lvl)), ("element", .Content(te.clone()))], content.span)
+                let flat_st = mdl_props_only_styles(styles.clone(), dummy_entry)
+                let prev_misses = s.measure_misses.len()
+                let w = mdl_measure_prefix_width(mut s, pref, flat_st)
+                if s.measure_misses.len() > prev_misses {
+                    any_measure_miss = true
+                }
+                w
+            }
+            _ => .None
+        }
+        if is_auto_indent {
+            if pw_opt is .Some(pw) {
+                let inset = pw + gap_pt
+                let idx = (lvl - 1).to_u64()
+                while max_insets.len() <= idx {
+                    max_insets.push(0.0)
+                    has_insets.push(false)
+                }
+                if !has_insets[idx] || inset > max_insets[idx] {
+                    max_insets[idx] = inset
+                    has_insets[idx] = true
+                }
+            }
+        }
+        entry_lvls.push(lvl)
+        entry_tes.push(te.clone())
+        entry_prefs.push(prefix_opt)
+        entry_pwidths.push(pw_opt)
+        entry_bodies.push(body)
+        entry_pages.push(page)
+        entry_bases.push(base_pt)
+    }
+
+    if any_measure_miss {
+        return .Ok(library.Content.empty())
+    }
+
+    for i in 0..entry_tes.len() {
+        let lvl = entry_lvls[i]
+        let lvl_idx = (lvl - 1).to_u64()
+        let base_pt: f64 = if is_auto_indent {
+            let sum = 0.0
+            for j in 0..lvl_idx {
+                if j < has_insets.len() && has_insets[j] {
+                    sum += max_insets[j]
+                } else {
+                    sum += fallback_indent_pt
+                }
+            }
+            sum
+        } else {
+            entry_bases[i]
+        }
+        let pw_opt = entry_pwidths[i]
+        let hang_pt_opt: Option<f64> = match pw_opt {
+            .Some(pw) => {
+                let pinset = pw + gap_pt
+                if is_auto_indent {
+                    let lvl_max = if lvl_idx < has_insets.len() && has_insets[lvl_idx] {
+                        max_insets[lvl_idx]
+                    } else {
+                        fallback_indent_pt
+                    }
+                    let h = if pinset > lvl_max { pinset } else { lvl_max }
+                    .Some(h)
+                } else {
+                    .Some(pinset)
+                }
+            }
+            .None => .None
+        }
         let entry_fields: Vec<(str, library.Value)> = [
             ("level", .Int(lvl))
-            ("element", .Content(te.clone()))
-            ("body", .Content(body))
-            ("page", .Content(page))
-            ("__indent_em", .Float(entry_indent_em))
+            ("element", .Content(entry_tes[i].clone()))
+            ("body", .Content(entry_bodies[i].clone()))
+            ("page", .Content(entry_pages[i].clone()))
+            ("__indent_em", .Float(base_pt / fs_pt))
+            ("__base_pt", .Float(base_pt))
         ]
-        match prefix_opt {
+        match hang_pt_opt {
+            .Some(hpt) => entry_fields.push(("__hang_pt", .Float(hpt)))
+            .None => {}
+        }
+        match pw_opt {
+            .Some(pw) => entry_fields.push(("__prefix_w_pt", .Float(pw)))
+            .None => {}
+        }
+        match entry_prefs[i].clone() {
             .Some(pref) => entry_fields.push(("prefix", .Content(pref)))
             .None => {}
         }
@@ -717,34 +1001,78 @@ priv fn mdl_eval_outline_entry(
         }
         _ => {}
     }
-    let indent_pt: f64 = match content.field("__indent_em") {
-        .Some(.Float(em)) => em * 10.0
-        _ => {
-            let lvl = match content.field("level") {
-                .Some(.Int(l)) if l > 0 => l
-                _ => 1
+    let has_base_pt = content.field("__base_pt") is .Some(.Float(_))
+    let base_pt: f64 = match content.field("__base_pt") {
+        .Some(.Float(pt)) => pt
+        _ => match content.field("__indent_em") {
+            .Some(.Float(em)) => em * 10.0
+            _ => {
+                let lvl = match content.field("level") {
+                    .Some(.Int(l)) if l > 0 => l
+                    _ => 1
+                }
+                (lvl - 1).to_f64() * 11.85
             }
-            (lvl - 1).to_f64() * 11.85
         }
     }
-    let row_parts: Vec<library.Content> = []
-    if indent_pt > 0.0 {
-        row_parts.push(library.Content.elem(
-            .HElem
-            [("amount", .Length(library.Length.pt(indent_pt)))]
-            span
-        ))
+    let hang_pt_opt: Option<f64> = match content.field("__hang_pt") {
+        .Some(.Float(pt)) => .Some(pt)
+        _ => .None
     }
-    match content.field("prefix") {
-        .Some(.Content(pref)) => {
-            row_parts.push(pref)
+    let pw_pt_opt: Option<f64> = match content.field("__prefix_w_pt") {
+        .Some(.Float(pt)) => .Some(pt)
+        _ => .None
+    }
+    let row_parts: Vec<library.Content> = []
+    let use_hanging_block = has_base_pt
+    let pref_opt: Option<library.Content> = match content.field("prefix") {
+        .Some(.Content(pref)) => .Some(pref)
+        _ => .None
+    }
+    if use_hanging_block {
+        match (pref_opt, pw_pt_opt, hang_pt_opt) {
+            (.Some(pref), .Some(pw), .Some(hang)) => {
+                row_parts.push(library.Content.elem(
+                    .HElem
+                    [("amount", .Length(library.Length.pt(-hang)))]
+                    span
+                ))
+                row_parts.push(pref)
+                row_parts.push(library.Content.elem(
+                    .HElem
+                    [("amount", .Length(library.Length.pt(hang - pw)))]
+                    span
+                ))
+            }
+            (.Some(pref), _, _) => {
+                row_parts.push(pref)
+                row_parts.push(library.Content.elem(
+                    .HElem
+                    [("amount", .Length(library.Length.from_em(library.Em.new(0.5)))), ("weak", .Bool(true))]
+                    span
+                ))
+            }
+            _ => {}
+        }
+    } else {
+        if base_pt > 0.0 {
             row_parts.push(library.Content.elem(
                 .HElem
-                [("amount", .Length(library.Length.from_em(library.Em.new(0.5)))), ("weak", .Bool(true))]
+                [("amount", .Length(library.Length.pt(base_pt)))]
                 span
             ))
         }
-        _ => {}
+        match pref_opt {
+            .Some(pref) => {
+                row_parts.push(pref)
+                row_parts.push(library.Content.elem(
+                    .HElem
+                    [("amount", .Length(library.Length.from_em(library.Em.new(0.5)))), ("weak", .Bool(true))]
+                    span
+                ))
+            }
+            .None => {}
+        }
     }
     let rtl = expr_styles_rtl(styles.clone())
     if rtl {
@@ -815,7 +1143,17 @@ priv fn mdl_eval_outline_entry(
         }
         _ => row
     }
-    let out = library.Content.elem(.BlockElem, [("body", .Content(linked))], span)
+    let out_fields: Vec<(str, library.Value)> = [("body", .Content(linked))]
+    if use_hanging_block {
+        let total_inset = base_pt + (hang_pt_opt ?? 0.0)
+        if total_inset != 0.0 {
+            let side_key = if rtl { "right" } else { "left" }
+            let inset = library.Dict.new()
+            inset.insert(side_key, .Relative(library.Rel.from_length(library.Length.pt(total_inset))))
+            out_fields.push(("inset", .Dict(inset)))
+        }
+    }
+    let out = library.Content.elem(.BlockElem, out_fields, span)
     match styles.resolve_prop(.BlockElem, "above") {
         .Some(av) => out.set_field("above", av)
         .None => match styles.resolve_prop(.ParElem, "leading") {
@@ -1004,7 +1342,7 @@ priv fn mdl_quote_depth(styles: StyleChain) -> i64 {
 }
 
 /// Realize a `QuoteElem` matching upstream `typst-layout/src/rules.rs::QUOTE_RULE`.
-priv fn mdl_eval_quote(content: library.Content, styles: StyleChain) -> library.Content {
+priv fn mdl_eval_quote(mut s: State, content: library.Content, styles: StyleChain) -> library.Content {
     let span = content.span
     let block = match content.field("block") {
         .Some(.Bool(b)) => b
@@ -1097,11 +1435,20 @@ priv fn mdl_eval_quote(content: library.Content, styles: StyleChain) -> library.
                     [("amount", .Length(library.Length.from_em(library.Em.new(0.9)))), ("weak", .Bool(true))],
                     span
                 )
-                let cite = library.Content.elem(
-                    .CiteElem,
-                    [("key", .Label(lbl)), ("form", .Str("prose"))],
-                    span
-                )
+                let cite: library.Content = if s.world is .Some(_) && !s.introspector.is_empty {
+                    s.introspected = true
+                    library.Content.elem(
+                        .BoxElem,
+                        [("body", .Content(cit_render_single_cite(mut s, lbl.name.clone(), "prose".clone(), styles.clone(), span)))],
+                        span
+                    )
+                } else {
+                    library.Content.elem(
+                        .CiteElem,
+                        [("key", .Label(lbl)), ("form", .Str("prose"))],
+                        span
+                    )
+                }
                 let attr_seq = mdl_join_contents([
                     library.Content.text("—").spanned(span),
                     library.Content.elem(.SpaceElem, [], span),
