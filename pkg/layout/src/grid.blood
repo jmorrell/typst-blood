@@ -315,7 +315,9 @@ priv fn grd_list_spacing(content: library.Content, styles: realize.StyleChain, w
 
 priv fn grd_list_call_func(func: library.Func, args_vals: Vec<library.Value>, span: syntax.Span) -> Option<library.Content> {
     let world = eval.EvalWorld.from_text("")
-    let scopes = library.Scopes.new(.None)
+    let std_scope = library.std_library_scope_with_inputs(world.inputs.clone())
+    let math_scope = library.math_library_scope()
+    let scopes = library.Scopes.new_with_math(.Some(std_scope), .Some(math_scope))
     let ctx = library.Context.empty()
     let vm = eval.Vm.new(move world, move scopes, move ctx, library.Sink.new(), [], 0)
     let args = library.Args.from_values(span, args_vals.clone())
@@ -450,6 +452,90 @@ priv fn list_marker_text(kind: u64, number: u64) -> str {
     }
 }
 
+priv fn grd_wrap_list_item_frame(move comp: frame.Frame) -> frame.Frame {
+    if comp.items.is_empty() {
+        return comp
+    }
+    let has_group = false
+    for it in comp.items {
+        if it.1 is .Group(_) {
+            has_group = true
+            break
+        }
+    }
+    if has_group {
+        return comp
+    }
+    let wrap = frame.Frame.new(comp.size)
+    wrap.baseline = comp.baseline
+    wrap.items.push((frame.Point.zero(), .Group(frame.GroupItem.new(move comp, frame.Transform.identity(), .None))))
+    wrap
+}
+
+priv fn grd_merge_list_body_pieces(
+    pieces: [FlowPiece],
+    start: u64,
+    end: u64,
+    body_w: library.Abs,
+) -> (frame.Frame, library.Abs, library.Abs, u8, bool) {
+    let sub: Vec<FlowPiece> = []
+    let i = start
+    while i < end {
+        sub.push(pieces[i].clone())
+        i += 1u64
+    }
+    if sub.is_empty() {
+        return (frame.Frame.zero(), library.Abs.zero(), library.Abs.zero(), 4u8, false)
+    }
+    let first_before = sub[0u64].before
+    let first_weak = sub[0u64].before_weak
+    let first_exp = sub[0u64].flw_has_before_explicit
+    let items = flw_build_region_items(sub.clone(), false)
+    let total_h = library.Abs.zero()
+    let first_bl: Option<library.Abs> = .None
+    let seen_frame = false
+    for it in items.clone() {
+        match it {
+            .Abs(v, _) => {
+                if seen_frame {
+                    total_h = total_h.add(v)
+                }
+            }
+            .Frame(idx) => {
+                let pf = sub[idx].frame.clone()
+                if !seen_frame {
+                    first_bl = pf.baseline
+                    seen_frame = true
+                }
+                total_h = total_h.add(pf.size.y)
+            }
+            _ => {}
+        }
+    }
+    let merged = frame.Frame.new(frame.Size.new(body_w, total_h))
+    merged.baseline = first_bl
+    let y = library.Abs.zero()
+    let placed_frame = false
+    for it in items {
+        match it {
+            .Abs(v, _) => {
+                if placed_frame {
+                    y = y.add(v)
+                }
+            }
+            .Frame(idx) => {
+                let pf = sub[idx].frame.clone()
+                let ph = pf.size.y
+                merged.push_frame(frame.Point.new(library.Abs.zero(), y), move pf)
+                y = y.add(ph)
+                placed_frame = true
+            }
+            _ => {}
+        }
+    }
+    (merged, first_before, library.Abs.zero(), first_weak, first_exp)
+}
+
 /// Layout a list, enum, or terms container into flow pieces.
 pub fn layout_list_like_elem(
     content: library.Content,
@@ -499,7 +585,8 @@ pub fn layout_list_like_elem(
             if desc_pieces.is_empty() {
                 let comp = frame.Frame.new(frame.Size.new(width, term_f.size.y))
                 comp.push_frame(frame.Point.new(term_x, library.Abs.zero()), move term_f)
-                out.push(FlowPiece.new(move comp, if first_item { library.Abs.zero() } else { item_gap }))
+                let wrapped = grd_wrap_list_item_frame(move comp)
+                out.push(FlowPiece.new(move wrapped, if first_item { library.Abs.zero() } else { item_gap }))
             } else {
                 for i in 0..desc_pieces.len() {
                     let dp = desc_pieces[i].clone()
@@ -518,8 +605,9 @@ pub fn layout_list_like_elem(
                     } else {
                         dp.before
                     }
+                    let wrapped = grd_wrap_list_item_frame(move comp)
                     out.push(FlowPiece {
-                        frame: comp
+                        frame: wrapped
                         before
                         break_before: dp.break_before
                         weak_break: dp.weak_break
@@ -741,7 +829,8 @@ pub fn layout_list_like_elem(
         if body_pieces.is_empty() {
             let comp = frame.Frame.new(frame.Size.new(out_frame_w, mf.size.y))
             comp.push_frame(frame.Point.new(mx, library.Abs.zero()), mf)
-            out.push(FlowPiece.new(move comp, if first_item { grd_resolve_par_spacing(styles) } else { item_gap }))
+            let wrapped = grd_wrap_list_item_frame(move comp)
+            out.push(FlowPiece.new(move wrapped, if first_item { grd_resolve_par_spacing(styles) } else { item_gap }))
         } else {
             let first_frame_idx = 0u64
             let ffi = 0u64
@@ -797,7 +886,123 @@ pub fn layout_list_like_elem(
                 let avail_h = first_region_h.add(body_off_y)
                 if need_h.raw > avail_h.raw { need_h.sub(avail_h) } else { library.Abs.zero() }
             }
+            let last_frame_idx = first_frame_idx
+            let lfi = body_pieces.len()
+            while lfi > 0u64 {
+                lfi -= 1u64
+                if !body_pieces[lfi].spacing && !body_pieces[lfi].flw_tag_only {
+                    last_frame_idx = lfi
+                    break
+                }
+            }
             let (blk_above, blk_above_weak, blk_above_exp) = grd_list_block_spacing(styles, width, "above")
+            let body_unbounded_h = default_region_height(body_styles).to_pt() >= 1.0e8
+            let has_fr_or_break = false
+            for chk_i in first_frame_idx..body_pieces.len() {
+                let cp = body_pieces[chk_i].clone()
+                if cp.fr > 0.0 || cp.break_before || cp.is_colbreak || !(cp.place is .None) || !(cp.page_cfg is .None) || cp.flw_tag_only {
+                    has_fr_or_break = true
+                    break
+                }
+            }
+            if body_unbounded_h && !has_fr_or_break && first_frame_idx < last_frame_idx {
+                let lead_i = 0u64
+                while lead_i < first_frame_idx {
+                    let bp = body_pieces[lead_i].clone()
+                    if bp.spacing {
+                        if lead_i == 0u64 {
+                            let lead_sp = FlowPiece.new(frame.Frame.zero(), if first_item { blk_above } else { item_gap })
+                            lead_sp.spacing = true
+                            lead_sp.before_weak = if first_item { blk_above_weak } else { 4u8 }
+                            lead_sp.flw_has_before_explicit = if first_item { blk_above_exp } else { false }
+                            out.push(move lead_sp)
+                        }
+                        if bp.before_weak < 2u8 {
+                            let sp_fp = FlowPiece.new(frame.Frame.zero(), bp.before)
+                            sp_fp.spacing = true
+                            sp_fp.before_weak = bp.before_weak
+                            sp_fp.flw_has_before_explicit = bp.flw_has_before_explicit
+                            sp_fp.break_before = bp.break_before
+                            sp_fp.weak_break = bp.weak_break
+                            out.push(move sp_fp)
+                        }
+                    }
+                    lead_i += 1u64
+                }
+                let (merged_bf, _, _, _, _) = grd_merge_list_body_pieces(body_pieces.view_of(), first_frame_idx, last_frame_idx + 1u64, body_region_w)
+                let h = merged_bf.size.y.add(body_off_y).add(extra_marker_tail)
+                let comp = frame.Frame.new(frame.Size.new(out_frame_w, h))
+                comp.push_frame(frame.Point.new(mx, marker_off_y), mf.clone())
+                let bf_has_group = false
+                for bi in merged_bf.items {
+                    if bi.1 is .Group(_) {
+                        bf_has_group = true
+                        break
+                    }
+                }
+                if bf_has_group && merged_bf.items.len() > 1u64 {
+                    comp.items.push((frame.Point.new(body_x, body_off_y), .Group(frame.GroupItem.new(move merged_bf, frame.Transform.identity(), .None))))
+                } else {
+                    comp.push_frame(frame.Point.new(body_x, body_off_y), move merged_bf)
+                }
+                let first_bp = body_pieces[first_frame_idx].clone()
+                let before = if first_frame_idx == 0u64 {
+                    if first_item { blk_above } else { item_gap }
+                } else if first_bp.before_weak >= 2u8 {
+                    library.Abs.zero()
+                } else {
+                    first_bp.before
+                }
+                let before_weak = if first_frame_idx == 0u64 {
+                    if first_item { blk_above_weak } else { 4u8 }
+                } else if first_bp.before_weak >= 2u8 {
+                    4u8
+                } else {
+                    first_bp.before_weak
+                }
+                let has_before_exp = if first_frame_idx == 0u64 {
+                    if first_item { blk_above_exp } else { false }
+                } else if first_bp.before_weak >= 2u8 {
+                    false
+                } else {
+                    first_bp.flw_has_before_explicit
+                }
+                let wrapped = grd_wrap_list_item_frame(move comp)
+                out.push(FlowPiece {
+                    frame: wrapped
+                    before
+                    break_before: first_bp.break_before
+                    weak_break: first_bp.weak_break
+                    page_cfg: .None
+                    page_cfg_depth: 0u64
+                    place: .None
+                    before_weak
+                    fr: 0.0
+                    spacing: false
+                    flw_has_before_explicit: has_before_exp
+                    tags_start: []
+                    tags_end: []
+                    is_colbreak: false
+                    fr_box: .None
+                })
+                let tail_i = last_frame_idx + 1u64
+                while tail_i < body_pieces.len() {
+                    let bp = body_pieces[tail_i].clone()
+                    if bp.spacing && bp.before_weak < 2u8 {
+                        let sp_fp = FlowPiece.new(frame.Frame.zero(), bp.before)
+                        sp_fp.spacing = true
+                        sp_fp.before_weak = bp.before_weak
+                        sp_fp.flw_has_before_explicit = bp.flw_has_before_explicit
+                        sp_fp.break_before = bp.break_before
+                        sp_fp.weak_break = bp.weak_break
+                        out.push(move sp_fp)
+                    }
+                    tail_i += 1u64
+                }
+                first_item = false
+                item_idx += 1u64
+                continue
+            }
             for i in 0..body_pieces.len() {
                 let bp = body_pieces[i].clone()
                 if bp.spacing {
@@ -808,13 +1013,15 @@ pub fn layout_list_like_elem(
                         lead_sp.flw_has_before_explicit = if first_item { blk_above_exp } else { false }
                         out.push(move lead_sp)
                     }
-                    let sp_fp = FlowPiece.new(frame.Frame.zero(), bp.before)
-                    sp_fp.spacing = true
-                    sp_fp.before_weak = bp.before_weak
-                    sp_fp.flw_has_before_explicit = bp.flw_has_before_explicit
-                    sp_fp.break_before = bp.break_before
-                    sp_fp.weak_break = bp.weak_break
-                    out.push(move sp_fp)
+                    if !((i < first_frame_idx || i > last_frame_idx) && bp.before_weak >= 2u8) {
+                        let sp_fp = FlowPiece.new(frame.Frame.zero(), bp.before)
+                        sp_fp.spacing = true
+                        sp_fp.before_weak = bp.before_weak
+                        sp_fp.flw_has_before_explicit = bp.flw_has_before_explicit
+                        sp_fp.break_before = bp.break_before
+                        sp_fp.weak_break = bp.weak_break
+                        out.push(move sp_fp)
+                    }
                     continue
                 }
                 let bf = bp.frame.clone()
@@ -831,21 +1038,42 @@ pub fn layout_list_like_elem(
                 comp.push_frame(frame.Point.new(body_x, by), move bf)
                 let before = if i == 0u64 {
                     if first_item { blk_above } else { item_gap }
+                } else if i == first_frame_idx && bp.before_weak >= 2u8 {
+                    library.Abs.zero()
                 } else {
                     bp.before
                 }
+                let before_weak = if i == 0u64 {
+                    if first_item { blk_above_weak } else { 4u8 }
+                } else if i == first_frame_idx && bp.before_weak >= 2u8 {
+                    4u8
+                } else {
+                    bp.before_weak
+                }
+                let has_before_exp = if i == 0u64 {
+                    if first_item { blk_above_exp } else { false }
+                } else if i == first_frame_idx && bp.before_weak >= 2u8 {
+                    false
+                } else {
+                    bp.flw_has_before_explicit
+                }
+                let wrapped = grd_wrap_list_item_frame(move comp)
                 out.push(FlowPiece {
-                    frame: comp
+                    frame: wrapped
                     before
                     break_before: bp.break_before
                     weak_break: bp.weak_break
                     page_cfg: .None
                     page_cfg_depth: 0u64
                     place: .None
-                    before_weak: if i == 0u64 { if first_item { blk_above_weak } else { 4u8 } } else { bp.before_weak }
+                    before_weak
                     fr: 0.0
                     spacing: false
-                    flw_has_before_explicit: if i == 0u64 { if first_item { blk_above_exp } else { false } } else { bp.flw_has_before_explicit }
+                    flw_has_before_explicit: has_before_exp
+                    flw_par_idx: bp.flw_par_idx
+                    flw_par_len: bp.flw_par_len
+                    flw_orphan_cost: bp.flw_orphan_cost
+                    flw_widow_cost: bp.flw_widow_cost
                     tags_start: []
                     tags_end: []
                     is_colbreak: false
@@ -3629,10 +3857,29 @@ priv fn grd_push_inline_pieces(
     let lines = layout_lines(content, styles, width, book)?
     let leading = style_from_chain(styles).leading
     let par_spacing = grd_resolve_par_spacing(styles)
+    let orphan_on = flw_text_cost_enabled(styles.clone(), "orphan")
+    let widow_on = flw_text_cost_enabled(styles.clone(), "widow")
+    let vis_len: u64 = 0u64
     for i in 0..lines.len() {
-        let before = if i == 0u64 { par_spacing } else { leading }
-        let mut_fp = FlowPiece.new(lines[i].clone(), before)
-        mut_fp.before_weak = if i == 0u64 { 4u8 } else { 5u8 }
+        let li = lines[i]
+        if !(li.baseline is .None && li.size.x.is_zero() && li.size.y.is_zero()) {
+            vis_len += 1u64
+        }
+    }
+    let vis_idx: u64 = 0u64
+    for i in 0..lines.len() {
+        let li = lines[i].clone()
+        let pure_tags = li.baseline is .None && li.size.x.is_zero() && li.size.y.is_zero()
+        let before = if vis_idx == 0u64 { par_spacing } else { leading }
+        let mut_fp = FlowPiece.new(move li, before)
+        mut_fp.before_weak = if vis_idx == 0u64 { 4u8 } else { 5u8 }
+        if !pure_tags {
+            mut_fp.flw_par_idx = vis_idx.to_u16()
+            mut_fp.flw_par_len = if vis_len > 65535u64 { 65535u16 } else { vis_len.to_u16() }
+            mut_fp.flw_orphan_cost = orphan_on
+            mut_fp.flw_widow_cost = widow_on
+            vis_idx += 1u64
+        }
         out.push(move mut_fp)
     }
     .Ok(())
@@ -3661,7 +3908,11 @@ priv fn grd_collect_pieces_regions(
     let group: Vec<library.Content> = []
     let group_styles = styles.clone()
     let used_first = false
-    for pair in pairs {
+    let pi: u64 = 0u64
+    let np = pairs.len()
+    while pi < np {
+        let pair = pairs[pi].clone()
+        pi += 1u64
         if pair.content.elem == .PagebreakElem {
             return .Err(library.SourceError.single(library.err_at(pair.content.span, "pagebreaks are not allowed inside of containers")))
         }
@@ -3671,6 +3922,12 @@ priv fn grd_collect_pieces_regions(
                 group_styles = pstyles.clone()
             }
             group.push(pair.content.clone())
+        } else if pair.content.elem == .ParElem && pi < np && is_inline_flow_content(pairs[pi].content.clone(), inherit_par_justify(pairs[pi].styles, styles)) {
+            if group.is_empty() {
+                group_styles = pstyles.clone()
+            }
+            let pb = grd_resolve_opt_content(pair.content.clone(), pstyles, "body") ?? library.Content.empty()
+            group.push(move pb)
         } else {
             if !group.is_empty() {
                 let old = std.mem.replace(mut group, [])
@@ -5949,9 +6206,14 @@ priv fn grd_pager_layout_row(mut p: GrdPager, y: u64, disambiguator: u64) {
                 }
                 let breakable = p.unbreakable_rows_left == 0u64 && !grd_row_in_unbreakable(p.d, y)
                 if p.remaining_h.to_pt() < -0.001 {
-                    grd_pager_push_row(mut p, y, height, true, false, 0.0)
-                    if p.unbreakable_rows_left > 0u64 { p.unbreakable_rows_left -= 1u64 }
-                    return
+                    if p.unbreakable_rows_left == 0u64 && !p.lrows.is_empty() && grd_pager_may_progress_with_repeats(p) {
+                        let r = grd_pager_finish_region(mut p, false)
+                        if r is .Err(_) {}
+                    } else {
+                        grd_pager_push_row(mut p, y, height, true, false, 0.0)
+                        if p.unbreakable_rows_left > 0u64 { p.unbreakable_rows_left -= 1u64 }
+                        return
+                    }
                 }
                 if !breakable {
                     while p.unbreakable_rows_left == 0u64 && height.to_pt() > p.remaining_h.to_pt() + 0.001 && grd_pager_may_progress_with_repeats(p) && !p.lrows.is_empty() {
