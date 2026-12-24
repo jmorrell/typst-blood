@@ -147,3 +147,821 @@ pub fn rcl_line_clip(
     }
     out
 }
+
+// ---------------------------------------------------------------------------
+// Port of tiny-skia 0.12.0 path64 + edge_clipper.rs (quad & cubic clipping).
+// ---------------------------------------------------------------------------
+
+priv const RCL_F64_EPS: f64 = 2.220446049250313e-16
+priv const RCL_F32_EPS: f64 = 1.1920928955078125e-7
+priv const RCL_DBL_EPS_ERR: f64 = 8.881784197001252e-16
+priv const RCL_FLT_EPS_HALF: f64 = 5.960464477539063e-8
+priv const RCL_FLT_EPS_CUBED: f64 = 1.6940658945086007e-21
+priv const RCL_FLT_EPS_INV: f64 = 8388608.0
+priv const RCL_SCALAR_MAX_F32: f32 = 3.402823466e+38f32
+priv const RCL_PI: f64 = 3.141592653589793
+
+priv fn rcl_f64_bound(v: f64, lo: f64, hi: f64) -> f64 {
+    let a = if hi < v { hi } else { v }
+    if a > lo { a } else { lo }
+}
+
+priv fn rcl_f64_between(v: f64, a: f64, b: f64) -> bool {
+    (a - v) * (b - v) <= 0.0
+}
+
+priv fn rcl_approx_zero_or_more(v: f64) -> bool { v > (0.0 - RCL_F64_EPS) }
+priv fn rcl_approx_one_or_less(v: f64) -> bool { v < (1.0 + RCL_F64_EPS) }
+priv fn rcl_approx_zero(v: f64) -> bool { std.f64.abs(v) < RCL_F64_EPS }
+priv fn rcl_approx_zero_inv(v: f64) -> bool { std.f64.abs(v) > RCL_FLT_EPS_INV }
+priv fn rcl_approx_zero_cubed(v: f64) -> bool { std.f64.abs(v) < RCL_FLT_EPS_CUBED }
+priv fn rcl_approx_zero_half(v: f64) -> bool { v < RCL_FLT_EPS_HALF }
+priv fn rcl_approx_zero_cmp(v: f64, other: f64) -> bool {
+    v == 0.0 || std.f64.abs(v) < std.f64.abs(other * RCL_F32_EPS)
+}
+priv fn rcl_approx_eq(a: f64, b: f64) -> bool { rcl_approx_zero(a - b) }
+priv fn rcl_approx_eq_half(a: f64, b: f64) -> bool { rcl_approx_zero_half(a - b) }
+
+@overflow(wrap)
+priv fn rcl_f32_to_2s_comp(x: f32) -> i32 {
+    let bits = x.to_bits().to_i32()
+    if bits < 0i32 {
+        (0x80000000u32.to_i32()) - bits
+    } else {
+        bits
+    }
+}
+
+@overflow(wrap)
+priv fn rcl_f32_almost_dequal_ulps(a: f32, b: f32) -> bool {
+    let ab = rcl_f32_to_2s_comp(a)
+    let bb = rcl_f32_to_2s_comp(b)
+    ab < bb + 16i32 && bb < ab + 16i32
+}
+
+priv fn rcl_almost_dequal_ulps(a: f64, b: f64) -> bool {
+    let sm = RCL_SCALAR_MAX_F32.to_f64()
+    if std.f64.abs(a) < sm && std.f64.abs(b) < sm {
+        rcl_f32_almost_dequal_ulps(a.to_f32(), b.to_f32())
+    } else {
+        let m = std.f64.max(std.f64.abs(a), std.f64.abs(b))
+        std.f64.abs(a - b) / m < (RCL_F32_EPS * 16.0)
+    }
+}
+
+priv fn rcl_acos(x: f64) -> f64 {
+    let s = std.f64.max(0.0, 1.0 - x * x)
+    std.f64.atan2(std.f64.sqrt(s), x)
+}
+
+priv fn rcl_cbrt_halleyd(a: f64, r: f64) -> f64 {
+    let a3 = a * a * a
+    a * (a3 + r + r) / (a3 + a3 + r)
+}
+
+@overflow(wrap)
+priv fn rcl_cube_root(x: f64) -> f64 {
+    if rcl_approx_zero_cubed(x) {
+        return 0.0
+    }
+    let d = std.f64.abs(x)
+    let hi = (d.to_bits() >> 32u64).to_u32() / 3u32 + 715094163u32
+    let a = std.f64.from_bits(hi.to_u64() << 32u64)
+    a = rcl_cbrt_halleyd(a, d)
+    a = rcl_cbrt_halleyd(a, d)
+    let res = rcl_cbrt_halleyd(a, d)
+    if x < 0.0 { 0.0 - res } else { res }
+}
+
+priv fn rcl_interp(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+priv fn rcl_q64_push_valid_ts(s: [f64; 3], real_roots: u64, mut t: Vec<f64>) -> u64 {
+    let found: u64 = 0u64
+    let idx: u64 = 0u64
+    while idx < real_roots {
+        let tv = s[idx]
+        if rcl_approx_zero_or_more(tv) && rcl_approx_one_or_less(tv) {
+            tv = rcl_f64_bound(tv, 0.0, 1.0)
+            let dup = false
+            let j: u64 = 0u64
+            while j < found {
+                if rcl_approx_eq(t[j], tv) {
+                    dup = true
+                    break
+                }
+                j += 1u64
+            }
+            if !dup {
+                t[found] = tv
+                found += 1u64
+            }
+        }
+        idx += 1u64
+    }
+    found
+}
+
+priv fn rcl_q64_handle_zero(b: f64, c: f64, mut s: [f64; 3]) -> u64 {
+    if rcl_approx_zero(b) {
+        s[0] = 0.0
+        if c == 0.0 { 1u64 } else { 0u64 }
+    } else {
+        s[0] = (0.0 - c) / b
+        1u64
+    }
+}
+
+priv fn rcl_q64_roots_real(a: f64, b: f64, c: f64, mut s: [f64; 3]) -> u64 {
+    if a == 0.0 {
+        return rcl_q64_handle_zero(b, c, mut s)
+    }
+    let p = b / (2.0 * a)
+    let q = c / a
+    if rcl_approx_zero(a) && (rcl_approx_zero_inv(p) || rcl_approx_zero_inv(q)) {
+        return rcl_q64_handle_zero(b, c, mut s)
+    }
+    let p2 = p * p
+    if !rcl_almost_dequal_ulps(p2, q) && p2 < q {
+        return 0u64
+    }
+    let sqrt_d = 0.0
+    if p2 > q {
+        sqrt_d = std.f64.sqrt(p2 - q)
+    }
+    s[0] = sqrt_d - p
+    s[1] = (0.0 - sqrt_d) - p
+    if rcl_almost_dequal_ulps(s[0], s[1]) { 1u64 } else { 2u64 }
+}
+
+priv fn rcl_q64_roots_valid_t(a: f64, b: f64, c: f64, mut t: Vec<f64>) -> u64 {
+    let s: [f64; 3] = [0.0, 0.0, 0.0]
+    let n = rcl_q64_roots_real(a, b, c, mut s)
+    rcl_q64_push_valid_ts(s, n, mut t)
+}
+
+@derive(Copy)
+priv struct RPoint64 {
+    x: f64
+    y: f64
+}
+
+priv fn rcl_p64(x: f64, y: f64) -> RPoint64 { RPoint64 { x, y } }
+
+priv fn rcl_c64_pt_at(pts: [RPoint64; 4], t: f64) -> RPoint64 {
+    if t == 0.0 { return pts[0] }
+    if t == 1.0 { return pts[3] }
+    let ot = 1.0 - t
+    let ot2 = ot * ot
+    let a = ot2 * ot
+    let b = 3.0 * ot2 * t
+    let t2 = t * t
+    let c = 3.0 * ot * t2
+    let d = t2 * t
+    rcl_p64(
+        a * pts[0].x + b * pts[1].x + c * pts[2].x + d * pts[3].x,
+        a * pts[0].y + b * pts[1].y + c * pts[2].y + d * pts[3].y,
+    )
+}
+
+priv fn rcl_c64_coeffs(s0: f64, s1: f64, s2: f64, s3: f64) -> (f64, f64, f64, f64) {
+    let a = s3
+    let b = s2 * 3.0
+    let c = s1 * 3.0
+    let d = s0
+    a = a - (d - c + b)
+    b = b + 3.0 * d - 2.0 * c
+    c = c - 3.0 * d
+    (a, b, c, d)
+}
+
+priv fn rcl_c64_roots_real(a: f64, b: f64, c: f64, d: f64, mut s: [f64; 3]) -> u64 {
+    if rcl_approx_zero(a)
+        && rcl_approx_zero_cmp(a, b)
+        && rcl_approx_zero_cmp(a, c)
+        && rcl_approx_zero_cmp(a, d)
+    {
+        return rcl_q64_roots_real(b, c, d, mut s)
+    }
+    if rcl_approx_zero_cmp(d, a)
+        && rcl_approx_zero_cmp(d, b)
+        && rcl_approx_zero_cmp(d, c)
+    {
+        let num = rcl_q64_roots_real(a, b, c, mut s)
+        let i: u64 = 0u64
+        while i < num {
+            if rcl_approx_zero(s[i]) {
+                return num
+            }
+            i += 1u64
+        }
+        s[num] = 0.0
+        return num + 1u64
+    }
+    if rcl_approx_zero(a + b + c + d) {
+        let num = rcl_q64_roots_real(a, a + b, 0.0 - d, mut s)
+        let i: u64 = 0u64
+        while i < num {
+            if rcl_almost_dequal_ulps(s[i], 1.0) {
+                return num
+            }
+            i += 1u64
+        }
+        s[num] = 1.0
+        return num + 1u64
+    }
+    let inv_a = 1.0 / a
+    let ca = b * inv_a
+    let cb = c * inv_a
+    let cc = d * inv_a
+    let a2 = ca * ca
+    let q = (a2 - cb * 3.0) / 9.0
+    let r = (2.0 * a2 * ca - 9.0 * ca * cb + 27.0 * cc) / 54.0
+    let r2 = r * r
+    let q3 = q * q * q
+    let r2mq3 = r2 - q3
+    let adiv3 = ca / 3.0
+    let off: u64 = 0u64
+    if r2mq3 < 0.0 {
+        let theta = rcl_acos(rcl_f64_bound(r / std.f64.sqrt(q3), -1.0, 1.0))
+        let neg2rq = -2.0 * std.f64.sqrt(q)
+        let rr = neg2rq * std.f64.cos(theta / 3.0) - adiv3
+        s[off] = rr
+        off += 1u64
+        rr = neg2rq * std.f64.cos((theta + 2.0 * RCL_PI) / 3.0) - adiv3
+        if !rcl_almost_dequal_ulps(s[0], rr) {
+            s[off] = rr
+            off += 1u64
+        }
+        rr = neg2rq * std.f64.cos((theta - 2.0 * RCL_PI) / 3.0) - adiv3
+        if !rcl_almost_dequal_ulps(s[0], rr) && (off == 1u64 || !rcl_almost_dequal_ulps(s[1], rr)) {
+            s[off] = rr
+            off += 1u64
+        }
+    } else {
+        let sq = std.f64.sqrt(r2mq3)
+        let av = rcl_cube_root(std.f64.abs(r) + sq)
+        if r > 0.0 {
+            av = 0.0 - av
+        }
+        if av != 0.0 {
+            av += q / av
+        }
+        let rv = av - adiv3
+        s[off] = rv
+        off += 1u64
+        if rcl_almost_dequal_ulps(rv, q3) {
+            rv = (0.0 - av) / 2.0 - adiv3
+            if !rcl_almost_dequal_ulps(s[0], rv) {
+                s[off] = rv
+                off += 1u64
+            }
+        }
+    }
+    off
+}
+
+priv fn rcl_c64_roots_valid_t(a: f64, b: f64, c: f64, d: f64, mut t: Vec<f64>) -> u64 {
+    let s: [f64; 3] = [0.0, 0.0, 0.0]
+    let real_roots = rcl_c64_roots_real(a, b, c, d, mut s)
+    let found = rcl_q64_push_valid_ts(s, real_roots, mut t)
+    let idx: u64 = 0u64
+    while idx < real_roots {
+        let tv = s[idx]
+        if !rcl_approx_one_or_less(tv) && rcl_f64_between(tv, 1.0, 1.00005) {
+            let dup = false
+            let j: u64 = 0u64
+            while j < found {
+                if rcl_approx_eq(t[j], 1.0) { dup = true; break }
+                j += 1u64
+            }
+            if !dup && found < 3u64 {
+                t[found] = 1.0
+                found += 1u64
+            }
+        } else if !rcl_approx_zero_or_more(tv) && rcl_f64_between(tv, -0.00005, 0.0) {
+            let dup = false
+            let j: u64 = 0u64
+            while j < found {
+                if rcl_approx_eq(t[j], 0.0) { dup = true; break }
+                j += 1u64
+            }
+            if !dup && found < 3u64 {
+                t[found] = 0.0
+                found += 1u64
+            }
+        }
+        idx += 1u64
+    }
+    found
+}
+
+priv fn rcl_c64_find_extrema(s0: f64, s1: f64, s2: f64, s3: f64, mut tv: Vec<f64>) -> u64 {
+    let a2 = s3 - s0 + 3.0 * (s1 - s2)
+    let b2 = 2.0 * (s0 - s1 - s1 + s2)
+    let c2 = s1 - s0
+    rcl_q64_roots_valid_t(a2, b2, c2, mut tv)
+}
+
+priv fn rcl_c64_find_inflections(pts: [RPoint64; 4], mut tv: Vec<f64>) -> u64 {
+    let ax = pts[1].x - pts[0].x
+    let ay = pts[1].y - pts[0].y
+    let bx = pts[2].x - 2.0 * pts[1].x + pts[0].x
+    let by = pts[2].y - 2.0 * pts[1].y + pts[0].y
+    let cx = pts[3].x + 3.0 * (pts[1].x - pts[2].x) - pts[0].x
+    let cy = pts[3].y + 3.0 * (pts[1].y - pts[2].y) - pts[0].y
+    rcl_q64_roots_valid_t(
+        bx * cy - by * cx,
+        ax * cy - ay * cx,
+        ax * by - ay * bx,
+        mut tv,
+    )
+}
+
+priv fn rcl_c64_axis(p: RPoint64, is_vertical: bool) -> f64 {
+    if is_vertical { p.x } else { p.y }
+}
+
+priv fn rcl_c64_bsearch(pts: [RPoint64; 4], lo: f64, hi: f64, intercept: f64, is_vertical: bool) -> f64 {
+    let t = (lo + hi) / 2.0
+    let step = (t - lo) / 2.0
+    let cur = rcl_c64_pt_at(pts, t)
+    let calc_pos = rcl_c64_axis(cur, is_vertical)
+    let calc_dist = calc_pos - intercept
+    while true {
+        let prior_t = std.f64.max(lo, t - step)
+        let less_pt = rcl_c64_pt_at(pts, prior_t)
+        if rcl_approx_eq_half(less_pt.x, cur.x) && rcl_approx_eq_half(less_pt.y, cur.y) {
+            return -1.0
+        }
+        let less_dist = rcl_c64_axis(less_pt, is_vertical) - intercept
+        let last_step = step
+        step = step / 2.0
+        let ok = if calc_dist > 0.0 { calc_dist > less_dist } else { calc_dist < less_dist }
+        if ok {
+            t = prior_t
+        } else {
+            let next_t = t + last_step
+            if next_t > hi {
+                return -1.0
+            }
+            let more_pt = rcl_c64_pt_at(pts, next_t)
+            if rcl_approx_eq_half(more_pt.x, cur.x) && rcl_approx_eq_half(more_pt.y, cur.y) {
+                return -1.0
+            }
+            let more_dist = rcl_c64_axis(more_pt, is_vertical) - intercept
+            let ok2 = if calc_dist > 0.0 { calc_dist <= more_dist } else { calc_dist >= more_dist }
+            if ok2 {
+                continue
+            }
+            t = next_t
+        }
+        cur = rcl_c64_pt_at(pts, t)
+        calc_pos = rcl_c64_axis(cur, is_vertical)
+        calc_dist = calc_pos - intercept
+        if rcl_approx_eq(calc_pos, intercept) {
+            break
+        }
+    }
+    t
+}
+
+priv fn rcl_c64_search_roots(
+    pts: [RPoint64; 4],
+    extrema_in: u64,
+    intercept: f64,
+    is_vertical: bool,
+    mut extreme_ts: Vec<f64>,
+    mut valid_roots: Vec<f64>,
+) -> u64 {
+    let extrema = extrema_in
+    let inf_buf: Vec<f64> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let inf_n = rcl_c64_find_inflections(pts, mut inf_buf)
+    let k: u64 = 0u64
+    while k < inf_n && extrema < 4u64 {
+        extreme_ts[extrema] = inf_buf[k]
+        extrema += 1u64
+        k += 1u64
+    }
+    extreme_ts[extrema] = 0.0
+    extrema += 1u64
+    extreme_ts[extrema] = 1.0
+    // Insertion sort extreme_ts[0..extrema] (matches tiny-skia's exact slice 0..extrema)
+    let i: u64 = 1u64
+    while i < extrema {
+        let key = extreme_ts[i]
+        let j = i
+        while j > 0u64 && extreme_ts[j - 1u64] > key {
+            extreme_ts[j] = extreme_ts[j - 1u64]
+            j -= 1u64
+        }
+        extreme_ts[j] = key
+        i += 1u64
+    }
+    let valid_count: u64 = 0u64
+    let idx: u64 = 0u64
+    while idx < extrema {
+        let lo = extreme_ts[idx]
+        idx += 1u64
+        let hi = extreme_ts[idx]
+        if lo == hi { continue }
+        let nt = rcl_c64_bsearch(pts, lo, hi, intercept, is_vertical)
+        if nt >= 0.0 {
+            if valid_count >= 3u64 {
+                return 0u64
+            }
+            valid_roots[valid_count] = nt
+            valid_count += 1u64
+        }
+    }
+    valid_count
+}
+
+priv fn rcl_c64_chop_at(pts: [RPoint64; 4], t: f64, mut dst: Vec<RPoint>) {
+    if t == 0.5 {
+        dst[0] = rs_pt(pts[0].x.to_f32(), pts[0].y.to_f32())
+        dst[1] = rs_pt(((pts[0].x + pts[1].x) / 2.0).to_f32(), ((pts[0].y + pts[1].y) / 2.0).to_f32())
+        dst[2] = rs_pt(((pts[0].x + 2.0 * pts[1].x + pts[2].x) / 4.0).to_f32(), ((pts[0].y + 2.0 * pts[1].y + pts[2].y) / 4.0).to_f32())
+        dst[3] = rs_pt(((pts[0].x + 3.0 * (pts[1].x + pts[2].x) + pts[3].x) / 8.0).to_f32(), ((pts[0].y + 3.0 * (pts[1].y + pts[2].y) + pts[3].y) / 8.0).to_f32())
+        dst[4] = rs_pt(((pts[1].x + 2.0 * pts[2].x + pts[3].x) / 4.0).to_f32(), ((pts[1].y + 2.0 * pts[2].y + pts[3].y) / 4.0).to_f32())
+        dst[5] = rs_pt(((pts[2].x + pts[3].x) / 2.0).to_f32(), ((pts[2].y + pts[3].y) / 2.0).to_f32())
+        dst[6] = rs_pt(pts[3].x.to_f32(), pts[3].y.to_f32())
+    } else {
+        let abx = rcl_interp(pts[0].x, pts[1].x, t)
+        let bcx = rcl_interp(pts[1].x, pts[2].x, t)
+        let cdx = rcl_interp(pts[2].x, pts[3].x, t)
+        let abcx = rcl_interp(abx, bcx, t)
+        let bcdx = rcl_interp(bcx, cdx, t)
+        let abcdx = rcl_interp(abcx, bcdx, t)
+        let aby = rcl_interp(pts[0].y, pts[1].y, t)
+        let bcy = rcl_interp(pts[1].y, pts[2].y, t)
+        let cdy = rcl_interp(pts[2].y, pts[3].y, t)
+        let abcy = rcl_interp(aby, bcy, t)
+        let bcdy = rcl_interp(bcy, cdy, t)
+        let abcdy = rcl_interp(abcy, bcdy, t)
+        dst[0] = rs_pt(pts[0].x.to_f32(), pts[0].y.to_f32())
+        dst[1] = rs_pt(abx.to_f32(), aby.to_f32())
+        dst[2] = rs_pt(abcx.to_f32(), abcy.to_f32())
+        dst[3] = rs_pt(abcdx.to_f32(), abcdy.to_f32())
+        dst[4] = rs_pt(bcdx.to_f32(), bcdy.to_f32())
+        dst[5] = rs_pt(cdx.to_f32(), cdy.to_f32())
+        dst[6] = rs_pt(pts[3].x.to_f32(), pts[3].y.to_f32())
+    }
+}
+
+priv fn rcl_cubic_dchop_at_intercept(src: [RPoint; 4], intercept: f32, is_vertical: bool, mut dst: Vec<RPoint>) -> bool {
+    let pts: [RPoint64; 4] = [
+        rcl_p64(src[0].x.to_f64(), src[0].y.to_f64()),
+        rcl_p64(src[1].x.to_f64(), src[1].y.to_f64()),
+        rcl_p64(src[2].x.to_f64(), src[2].y.to_f64()),
+        rcl_p64(src[3].x.to_f64(), src[3].y.to_f64()),
+    ]
+    let ic = intercept.to_f64()
+    let roots: Vec<f64> = [0.0, 0.0, 0.0]
+    let s0 = if is_vertical { pts[0].x } else { pts[0].y }
+    let s1 = if is_vertical { pts[1].x } else { pts[1].y }
+    let s2 = if is_vertical { pts[2].x } else { pts[2].y }
+    let s3 = if is_vertical { pts[3].x } else { pts[3].y }
+    let (a, b, c, d0) = rcl_c64_coeffs(s0, s1, s2, s3)
+    let count = rcl_c64_roots_valid_t(a, b, c, d0 - ic, mut roots)
+    let idx: u64 = 0u64
+    while idx < count {
+        let cp = rcl_c64_pt_at(pts, roots[idx])
+        if !rcl_approx_eq(rcl_c64_axis(cp, is_vertical), ic) {
+            let ext: Vec<f64> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            let extrema = rcl_c64_find_extrema(s0, s1, s2, s3, mut ext)
+            count = rcl_c64_search_roots(pts, extrema, ic, is_vertical, mut ext, mut roots)
+            break
+        }
+        idx += 1u64
+    }
+    if count > 0u64 {
+        rcl_c64_chop_at(pts, roots[0], mut dst)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn rcl_mono_cubic_closest_t(s0: f32, s1: f32, s2: f32, s3: f32, x_in: f32) -> f32 {
+    let t = 0.5f32
+    let last_t = 0.5f32
+    let best_t = 0.5f32
+    let step = 0.25f32
+    let d = s0
+    let a = s3 + 3.0f32 * (s1 - s2) - d
+    let b = 3.0f32 * (s2 - s1 - s1 + d)
+    let c = 3.0f32 * (s1 - d)
+    let x = x_in - d
+    let closest = RCL_SCALAR_MAX_F32
+    while true {
+        let loc = ((a * t + b) * t + c) * t
+        let dist = std.f32.abs(loc - x)
+        if closest > dist {
+            closest = dist
+            best_t = t
+        }
+        last_t = t
+        t += if loc < x { step } else { 0.0f32 - step }
+        step = step * 0.5f32
+        if !(closest > 0.25f32 && last_t != t) {
+            break
+        }
+    }
+    best_t
+}
+
+priv fn rcl_chop_mono_cubic_at_axis(src: [RPoint; 4], intercept: f32, is_vertical: bool, mut dst: Vec<RPoint>) {
+    if rcl_cubic_dchop_at_intercept(src, intercept, is_vertical, mut dst) {
+        return
+    }
+    let t = if is_vertical {
+        rcl_mono_cubic_closest_t(src[0].x, src[1].x, src[2].x, src[3].x, intercept)
+    } else {
+        rcl_mono_cubic_closest_t(src[0].y, src[1].y, src[2].y, src[3].y, intercept)
+    }
+    rs_chop_cubic_at2(src[0], src[1], src[2], src[3], t, mut dst, 0u64)
+}
+
+priv fn rcl_chop_mono_quad_at(c0: f32, c1: f32, c2: f32, target: f32) -> Option<f32> {
+    let a = c0 - c1 - c1 + c2
+    let b = 2.0f32 * (c1 - c0)
+    let c = c0 - target
+    let roots: Vec<f32> = [0.5f32, 0.5f32, 0.5f32]
+    let count = rs_find_unit_quad_roots(a, b, c, mut roots)
+    if count != 0i32 { .Some(roots[0]) } else { .None }
+}
+
+priv fn rcl_pt_finite(p: RPoint) -> bool {
+    std.f32.is_finite(p.x) && std.f32.is_finite(p.y)
+}
+
+priv fn rcl_push_quad_out(mut edges: Vec<REdge>, p0: RPoint, p1: RPoint, p2: RPoint, reverse: bool, shift: i32) {
+    let q0 = if reverse { p2 } else { p0 }
+    let q2 = if reverse { p0 } else { p2 }
+    if !rcl_pt_finite(q0) || !rcl_pt_finite(p1) || !rcl_pt_finite(q2) {
+        return
+    }
+    if rs_edge_new_quadratic(q0, p1, q2, shift) is .Some(e) {
+        edges.push(e)
+    }
+}
+
+priv fn rcl_push_cubic_out(mut edges: Vec<REdge>, p0: RPoint, p1: RPoint, p2: RPoint, p3: RPoint, reverse: bool, shift: i32) {
+    let q0 = if reverse { p3 } else { p0 }
+    let q1 = if reverse { p2 } else { p1 }
+    let q2 = if reverse { p1 } else { p2 }
+    let q3 = if reverse { p0 } else { p3 }
+    if !rcl_pt_finite(q0) || !rcl_pt_finite(q1) || !rcl_pt_finite(q2) || !rcl_pt_finite(q3) {
+        return
+    }
+    if rs_edge_new_cubic(q0, q1, q2, q3, shift) is .Some(e) {
+        edges.push(e)
+    }
+}
+
+priv fn rcl_push_vline_out(mut edges: Vec<REdge>, x: f32, y0_in: f32, y1_in: f32, reverse: bool, shift: i32) {
+    let y0 = if reverse { y1_in } else { y0_in }
+    let y1 = if reverse { y0_in } else { y1_in }
+    let p0 = rs_pt(x, y0)
+    let p1 = rs_pt(x, y1)
+    if rcl_pt_finite(p0) && rcl_pt_finite(p1) {
+        rs_edge_builder_push_line(mut edges, p0, p1, shift)
+    }
+}
+
+priv fn rcl_pts7() -> Vec<RPoint> {
+    let z = rs_pt(0.0f32, 0.0f32)
+    [z, z, z, z, z, z, z]
+}
+
+priv fn rcl_clip_mono_quad(
+    mut edges: Vec<REdge>,
+    src: [RPoint; 3],
+    shift: i32,
+    cl: f32,
+    ct: f32,
+    cr: f32,
+    cb: f32,
+) {
+    let reverse = src[0].y > src[2].y
+    let p0 = if reverse { src[2] } else { src[0] }
+    let p1 = src[1]
+    let p2 = if reverse { src[0] } else { src[2] }
+    if p2.y <= ct || p0.y >= cb {
+        return
+    }
+    let tmp: Vec<RPoint> = [p0, p0, p0, p0, p0]
+    if p0.y < ct {
+        if rcl_chop_mono_quad_at(p0.y, p1.y, p2.y, ct) is .Some(tv) {
+            rs_chop_quad_at(p0, p1, p2, tv, mut tmp)
+            p0 = rs_pt(tmp[2].x, ct)
+            p1 = rs_pt(tmp[3].x, rs_f32_max(tmp[3].y, ct))
+        } else {
+            if p0.y < ct { p0 = rs_pt(p0.x, ct) }
+            if p1.y < ct { p1 = rs_pt(p1.x, ct) }
+            if p2.y < ct { p2 = rs_pt(p2.x, ct) }
+        }
+    }
+    if p2.y > cb {
+        if rcl_chop_mono_quad_at(p0.y, p1.y, p2.y, cb) is .Some(tv) {
+            rs_chop_quad_at(p0, p1, p2, tv, mut tmp)
+            p1 = rs_pt(tmp[1].x, rs_f32_min(tmp[1].y, cb))
+            p2 = rs_pt(tmp[2].x, cb)
+        } else {
+            if p0.y > cb { p0 = rs_pt(p0.x, cb) }
+            if p1.y > cb { p1 = rs_pt(p1.x, cb) }
+            if p2.y > cb { p2 = rs_pt(p2.x, cb) }
+        }
+    }
+    if p0.x > p2.x {
+        let t = p0; p0 = p2; p2 = t
+        reverse = !reverse
+    }
+    if p2.x <= cl {
+        rcl_push_vline_out(mut edges, cl, p0.y, p2.y, reverse, shift)
+        return
+    }
+    if p0.x >= cr {
+        rcl_push_vline_out(mut edges, cr, p0.y, p2.y, reverse, shift)
+        return
+    }
+    if p0.x < cl {
+        if rcl_chop_mono_quad_at(p0.x, p1.x, p2.x, cl) is .Some(tv) {
+            rs_chop_quad_at(p0, p1, p2, tv, mut tmp)
+            rcl_push_vline_out(mut edges, cl, tmp[0].y, tmp[2].y, reverse, shift)
+            p0 = rs_pt(cl, tmp[2].y)
+            p1 = rs_pt(rs_f32_max(tmp[3].x, cl), tmp[3].y)
+        } else {
+            rcl_push_vline_out(mut edges, cl, p0.y, p2.y, reverse, shift)
+            return
+        }
+    }
+    if p2.x > cr {
+        if rcl_chop_mono_quad_at(p0.x, p1.x, p2.x, cr) is .Some(tv) {
+            rs_chop_quad_at(p0, p1, p2, tv, mut tmp)
+            let q1 = rs_pt(rs_f32_min(tmp[1].x, cr), tmp[1].y)
+            let q2 = rs_pt(cr, tmp[2].y)
+            rcl_push_quad_out(mut edges, tmp[0], q1, q2, reverse, shift)
+            rcl_push_vline_out(mut edges, cr, tmp[2].y, tmp[4].y, reverse, shift)
+        } else {
+            p1 = rs_pt(rs_f32_min(p1.x, cr), p1.y)
+            p2 = rs_pt(rs_f32_min(p2.x, cr), p2.y)
+            rcl_push_quad_out(mut edges, p0, p1, p2, reverse, shift)
+        }
+    } else {
+        rcl_push_quad_out(mut edges, p0, p1, p2, reverse, shift)
+    }
+}
+
+pub fn rcl_clip_quad(
+    mut edges: Vec<REdge>,
+    p0: RPoint,
+    p1: RPoint,
+    p2: RPoint,
+    shift: i32,
+    cl: f32,
+    ct: f32,
+    cr: f32,
+    cb: f32,
+) {
+    let min_y = rs_f32_min(p0.y, rs_f32_min(p1.y, p2.y))
+    let max_y = rs_f32_max(p0.y, rs_f32_max(p1.y, p2.y))
+    if min_y >= cb || max_y <= ct {
+        return
+    }
+    let z = rs_pt(0.0f32, 0.0f32)
+    let mono_y: Vec<RPoint> = [z, z, z, z, z]
+    let cy = rs_chop_quad_at_y_extrema([p0, p1, p2], mut mono_y)
+    let yi = 0i32
+    while yi <= cy {
+        let yo = (yi * 2i32).to_u64()
+        let mono_x: Vec<RPoint> = [z, z, z, z, z]
+        let cx = rs_chop_quad_at_x_extrema([mono_y[yo], mono_y[yo + 1u64], mono_y[yo + 2u64]], mut mono_x)
+        let xi = 0i32
+        while xi <= cx {
+            let xo = (xi * 2i32).to_u64()
+            rcl_clip_mono_quad(mut edges, [mono_x[xo], mono_x[xo + 1u64], mono_x[xo + 2u64]], shift, cl, ct, cr, cb)
+            xi += 1i32
+        }
+        yi += 1i32
+    }
+}
+
+priv fn rcl_clip_mono_cubic(
+    mut edges: Vec<REdge>,
+    src: [RPoint; 4],
+    shift: i32,
+    cl: f32,
+    ct: f32,
+    cr: f32,
+    cb: f32,
+) {
+    let reverse = src[0].y > src[3].y
+    let p0 = if reverse { src[3] } else { src[0] }
+    let p1 = if reverse { src[2] } else { src[1] }
+    let p2 = if reverse { src[1] } else { src[2] }
+    let p3 = if reverse { src[0] } else { src[3] }
+    if p3.y <= ct || p0.y >= cb {
+        return
+    }
+    if p0.y < ct {
+        let tmp = rcl_pts7()
+        rcl_chop_mono_cubic_at_axis([p0, p1, p2, p3], ct, false, mut tmp)
+        if tmp[3].y < ct && tmp[4].y < ct && tmp[5].y < ct {
+            let t2: [RPoint; 4] = [tmp[3], tmp[4], tmp[5], tmp[6]]
+            rcl_chop_mono_cubic_at_axis(t2, ct, false, mut tmp)
+        }
+        p0 = rs_pt(tmp[3].x, ct)
+        p1 = rs_pt(tmp[4].x, rs_f32_max(tmp[4].y, ct))
+        p2 = tmp[5]
+    }
+    if p3.y > cb {
+        let tmp = rcl_pts7()
+        rcl_chop_mono_cubic_at_axis([p0, p1, p2, p3], cb, false, mut tmp)
+        p1 = tmp[1]
+        p2 = rs_pt(tmp[2].x, rs_f32_min(tmp[2].y, cb))
+        p3 = rs_pt(tmp[3].x, cb)
+    }
+    if p0.x > p3.x {
+        let t = p0; p0 = p3; p3 = t
+        let t = p1; p1 = p2; p2 = t
+        reverse = !reverse
+    }
+    if p3.x <= cl {
+        rcl_push_vline_out(mut edges, cl, p0.y, p3.y, reverse, shift)
+        return
+    }
+    if p0.x >= cr {
+        rcl_push_vline_out(mut edges, cr, p0.y, p3.y, reverse, shift)
+        return
+    }
+    if p0.x < cl {
+        let tmp = rcl_pts7()
+        rcl_chop_mono_cubic_at_axis([p0, p1, p2, p3], cl, true, mut tmp)
+        rcl_push_vline_out(mut edges, cl, tmp[0].y, tmp[3].y, reverse, shift)
+        p0 = rs_pt(cl, tmp[3].y)
+        p1 = rs_pt(rs_f32_max(tmp[4].x, cl), tmp[4].y)
+        p2 = tmp[5]
+    }
+    if p3.x > cr {
+        let tmp = rcl_pts7()
+        rcl_chop_mono_cubic_at_axis([p0, p1, p2, p3], cr, true, mut tmp)
+        let q2 = rs_pt(rs_f32_min(tmp[2].x, cr), tmp[2].y)
+        let q3 = rs_pt(cr, tmp[3].y)
+        rcl_push_cubic_out(mut edges, tmp[0], tmp[1], q2, q3, reverse, shift)
+        rcl_push_vline_out(mut edges, cr, tmp[3].y, tmp[6].y, reverse, shift)
+    } else {
+        rcl_push_cubic_out(mut edges, p0, p1, p2, p3, reverse, shift)
+    }
+}
+
+pub fn rcl_clip_cubic(
+    mut edges: Vec<REdge>,
+    p0: RPoint,
+    p1: RPoint,
+    p2: RPoint,
+    p3: RPoint,
+    shift: i32,
+    cl: f32,
+    ct: f32,
+    cr: f32,
+    cb: f32,
+) {
+    let min_x = rs_f32_min(rs_f32_min(p0.x, p1.x), rs_f32_min(p2.x, p3.x))
+    let max_x = rs_f32_max(rs_f32_max(p0.x, p1.x), rs_f32_max(p2.x, p3.x))
+    let min_y = rs_f32_min(rs_f32_min(p0.y, p1.y), rs_f32_min(p2.y, p3.y))
+    let max_y = rs_f32_max(rs_f32_max(p0.y, p1.y), rs_f32_max(p2.y, p3.y))
+    if max_y <= ct || min_y >= cb {
+        return
+    }
+    let limit = 4194304.0f32 // 1 << 22
+    if min_x < (0.0f32 - limit) || min_y < (0.0f32 - limit) || max_x > limit || max_y > limit {
+        let pts = rcl_line_clip(p0, p3, cl, ct, cr, cb, false)
+        let i: u64 = 0u64
+        while i + 1u64 < pts.len() {
+            if rcl_pt_finite(pts[i]) && rcl_pt_finite(pts[i + 1u64]) {
+                rs_edge_builder_push_line(mut edges, pts[i], pts[i + 1u64], shift)
+            }
+            i += 1u64
+        }
+        return
+    }
+    let z = rs_pt(0.0f32, 0.0f32)
+    let mono_y: Vec<RPoint> = [z, z, z, z, z, z, z, z, z, z]
+    let cy = rs_chop_cubic_at_y_extrema([p0, p1, p2, p3], mut mono_y)
+    let yi = 0i32
+    while yi <= cy {
+        let yo = (yi * 3i32).to_u64()
+        let mono_x: Vec<RPoint> = [z, z, z, z, z, z, z, z, z, z]
+        let cx = rs_chop_cubic_at_x_extrema([mono_y[yo], mono_y[yo + 1u64], mono_y[yo + 2u64], mono_y[yo + 3u64]], mut mono_x)
+        let xi = 0i32
+        while xi <= cx {
+            let xo = (xi * 3i32).to_u64()
+            rcl_clip_mono_cubic(mut edges, [mono_x[xo], mono_x[xo + 1u64], mono_x[xo + 2u64], mono_x[xo + 3u64]], shift, cl, ct, cr, cb)
+            xi += 1i32
+        }
+        yi += 1i32
+    }
+}
