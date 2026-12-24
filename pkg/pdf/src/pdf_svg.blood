@@ -37,6 +37,10 @@ priv struct SvgStyle {
     fill_rule_evenodd: bool
     font_size: f64
     font_family: str
+    font_weight: u16
+    font_italic: bool
+    underline: bool
+    var_settings: Vec<(u32, f32)>
 }
 
 priv struct SvgPt {
@@ -85,6 +89,10 @@ priv fn psvg_default_style() -> SvgStyle {
         fill_rule_evenodd: false
         font_size: 12.0
         font_family: "".clone()
+        font_weight: 400u16
+        font_italic: false
+        underline: false
+        var_settings: []
     }
 }
 
@@ -434,6 +442,72 @@ priv fn psvg_apply_prop(mut st: SvgStyle, key: str, val: str, ctx: SvgCtx) {
         }
         "font-family" => {
             st.font_family = val.trim()
+        }
+        "font-weight" => {
+            let lv = psvg_lower_ascii(val.trim())
+            if lv == "bold" || lv == "bolder" {
+                st.font_weight = 700u16
+            } else if lv == "normal" {
+                st.font_weight = 400u16
+            } else if lv == "lighter" {
+                st.font_weight = 300u16
+            } else if psvg_parse_f64_at(lv, 0u64) is .Some((wn, _)) {
+                if wn >= 100.0 && wn <= 900.0 {
+                    st.font_weight = wn.to_u16()
+                }
+            }
+        }
+        "font-style" => {
+            let lv = psvg_lower_ascii(val.trim())
+            if lv == "italic" || lv == "oblique" {
+                st.font_italic = true
+            } else if lv == "normal" {
+                st.font_italic = false
+            }
+        }
+        "text-decoration" => {
+            let lv = psvg_lower_ascii(val.trim())
+            if lv == "none" {
+                st.underline = false
+            } else if lv.contains("underline") {
+                st.underline = true
+            }
+        }
+        "font-variation-settings" => {
+            let lv = val.trim()
+            if psvg_lower_ascii(lv) == "normal" {
+                st.var_settings.clear()
+            } else {
+                let parts = std.text.split(lv, ",")
+                for pt in parts {
+                    let s = pt.trim()
+                    if s.len() >= 6u64 {
+                        let q = s.byte(0u64)
+                        if (q == '\'' || q == '"') && s.byte(5u64) == q {
+                            let tag: u32 = (s.byte(1u64).to_u32() << 24u32)
+                                | (s.byte(2u64).to_u32() << 16u32)
+                                | (s.byte(3u64).to_u32() << 8u32)
+                                | s.byte(4u64).to_u32()
+                            let rest: view str = s[6u64..s.len()]
+                            if psvg_parse_f64_at(rest.to_owned().trim(), 0u64) is .Some((fv, _)) {
+                                let updated = false
+                                let vi: u64 = 0u64
+                                while vi < st.var_settings.len() {
+                                    if st.var_settings[vi].0 == tag {
+                                        st.var_settings[vi].1 = fv.to_f32()
+                                        updated = true
+                                        break
+                                    }
+                                    vi += 1u64
+                                }
+                                if !updated {
+                                    st.var_settings.push((tag, fv.to_f32()))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         _ => {}
     }
@@ -909,31 +983,224 @@ priv fn psvg_emit_shape(
     sem.out.push_byte('\n')
 }
 
-priv fn psvg_find_font(fonts: [otf.Face], family: str) -> Option<u32> {
-    let want = psvg_lower_ascii(family.trim())
-    if want.starts_with("'") && want.ends_with("'") && want.len() >= 2u64 {
-        let sv: view str = want[1u64..want.len() - 1u64]
-        want = sv.to_owned()
+priv fn psvg_norm_font_name(s: str) -> str {
+    let b = std.text.Builder.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == ' ' || c == '-' || c == '_' || c == '\'' || c == '"' {
+            continue
+        }
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
     }
-    if !want.is_empty() {
+    b.finish()
+}
+
+priv fn psvg_strip_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2u64 {
+        let first = t.byte(0u64)
+        let last = t.byte(t.len() - 1u64)
+        if (first == '\'' && last == '\'') || (first == '"' && last == '"') {
+            let sv: view str = t[1u64..t.len() - 1u64]
+            return sv.to_owned().trim()
+        }
+    }
+    t
+}
+
+priv fn psvg_face_matches_family(face: otf.Face, idx: u32, want_norm: str) -> bool {
+    if want_norm.is_empty() {
+        return false
+    }
+    if face.name_table() is .Some(nt) {
+        if nt.typographic_family() is .Some(tf) {
+            if psvg_norm_font_name(tf) == want_norm { return true }
+        }
+        if nt.family() is .Some(fm) {
+            if psvg_norm_font_name(fm) == want_norm { return true }
+        }
+        if nt.full_name() is .Some(fnm) {
+            let fn_norm = psvg_norm_font_name(fnm)
+            if fn_norm == want_norm { return true }
+        }
+        if nt.postscript_name() is .Some(ps) {
+            let ps_norm = psvg_norm_font_name(ps)
+            if ps_norm == want_norm || ps_norm.starts_with(want_norm) { return true }
+        }
+    } else {
+        let ps_norm = psvg_norm_font_name(font_ps_name(face, idx))
+        if ps_norm == want_norm || ps_norm.starts_with(want_norm) { return true }
+    }
+    false
+}
+
+priv fn psvg_pick_best_variant(fonts: [otf.Face], cands: [u64], weight: u16, italic: bool) -> Option<u32> {
+    let best_i: Option<u32> = .None
+    let best_score: i64 = 1000000i64
+    for idx in cands {
+        let f = fonts[idx]
+        let fi = f.is_italic()
+        let fw = f.weight_number().to_i64()
+        let wdiff = fw - weight.to_i64()
+        if wdiff < 0i64 { wdiff = 0i64 - wdiff }
+        let style_pen: i64 = if fi == italic { 0i64 } else { 10000i64 }
+        // Prefer regular over oblique/italic if only one mismatch, and match exact weight.
+        let score = style_pen + wdiff
+        if score < best_score {
+            best_score = score
+            best_i = .Some(idx.to_u32())
+        }
+    }
+    best_i
+}
+
+priv fn psvg_find_font_for_char(
+    fonts: [otf.Face],
+    family_list: str,
+    weight: u16,
+    italic: bool,
+    cp: u32,
+) -> Option<u32> {
+    let parts = std.text.split(family_list, ",")
+    for raw_part in parts {
+        let fam = psvg_strip_quotes(raw_part)
+        if fam.is_empty() {
+            continue
+        }
+        let want_norm = psvg_norm_font_name(fam)
+        if want_norm.is_empty() {
+            continue
+        }
+        let cands: Vec<u64> = []
         let i: u64 = 0u64
         while i < fonts.len() {
-            let ps = psvg_lower_ascii(font_ps_name(fonts[i], i.to_u32()))
-            if ps.contains(want) {
-                return .Some(i.to_u32())
+            if psvg_face_matches_family(fonts[i], i.to_u32(), want_norm) {
+                if cp == 0u32 || (fonts[i].glyph_index(cp) is .Some(g) && g != 0u16) {
+                    cands.push(i)
+                }
             }
             i += 1u64
         }
+        if !cands.is_empty() {
+            return psvg_pick_best_variant(fonts, cands.view_of(), weight, italic)
+        }
     }
-    // Fallback to LibertinusSerif-Regular (or font 0).
+    // Fallback to LibertinusSerif family matching requested weight/italic (if it covers cp).
+    let def_cands: Vec<u64> = []
     let j: u64 = 0u64
     while j < fonts.len() {
-        if font_ps_name(fonts[j], j.to_u32()) == "LibertinusSerif-Regular" {
-            return .Some(j.to_u32())
+        if psvg_face_matches_family(fonts[j], j.to_u32(), "libertinusserif") {
+            if cp == 0u32 || (fonts[j].glyph_index(cp) is .Some(g) && g != 0u16) {
+                def_cands.push(j)
+            }
         }
         j += 1u64
     }
+    if !def_cands.is_empty() {
+        return psvg_pick_best_variant(fonts, def_cands.view_of(), weight, italic)
+    }
+    // If requested family matched faces even without covering cp, prefer that family over unrelated fonts.
+    for raw_part in parts {
+        let fam = psvg_strip_quotes(raw_part)
+        let want_norm = psvg_norm_font_name(fam)
+        if want_norm.is_empty() { continue }
+        let cands: Vec<u64> = []
+        let i: u64 = 0u64
+        while i < fonts.len() {
+            if psvg_face_matches_family(fonts[i], i.to_u32(), want_norm) {
+                cands.push(i)
+            }
+            i += 1u64
+        }
+        if !cands.is_empty() {
+            return psvg_pick_best_variant(fonts, cands.view_of(), weight, italic)
+        }
+    }
+    // Final fallback to LibertinusSerif-Regular (or font 0).
+    let k: u64 = 0u64
+    while k < fonts.len() {
+        if font_ps_name(fonts[k], k.to_u32()) == "LibertinusSerif-Regular" {
+            return .Some(k.to_u32())
+        }
+        k += 1u64
+    }
     if fonts.len() > 0u64 { .Some(0u32) } else { .None }
+}
+
+priv fn psvg_find_font(fonts: [otf.Face], family: str) -> Option<u32> {
+    psvg_find_font_for_char(fonts, family, 400u16, false, 0u32)
+}
+
+priv fn psvg_decode_xml_entities(s: str) -> str {
+    if !s.contains("&") {
+        return s.clone()
+    }
+    let out = std.text.Builder.new()
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let c = s.byte(i)
+        if c == '&' {
+            let semi_res = try s.find_from(";", i + 1u64)
+            match semi_res {
+                .Ok(semi) if semi - i <= 12u64 => {
+                    let ent_v: view str = s[i + 1u64..semi]
+                    let ent = ent_v.to_owned()
+                    if ent == "lt" { out.push_byte('<'); i = semi + 1u64; continue }
+                    if ent == "gt" { out.push_byte('>'); i = semi + 1u64; continue }
+                    if ent == "amp" { out.push_byte('&'); i = semi + 1u64; continue }
+                    if ent == "quot" { out.push_byte('"'); i = semi + 1u64; continue }
+                    if ent == "apos" { out.push_byte('\''); i = semi + 1u64; continue }
+                    if ent.starts_with("#x") || ent.starts_with("#X") {
+                        let hv: view str = ent[2u64..ent.len()]
+                        let hs = hv.to_owned()
+                        let acc: u32 = 0u32
+                        let ok = !hs.is_empty()
+                        for hi in 0..hs.len() {
+                            let hc = hs.byte(hi)
+                            let d: u32 = if hc >= '0' && hc <= '9' { (hc - '0').to_u32() }
+                                else if hc >= 'a' && hc <= 'f' { (hc - 'a' + 10u8).to_u32() }
+                                else if hc >= 'A' && hc <= 'F' { (hc - 'A' + 10u8).to_u32() }
+                                else { ok = false; 0u32 }
+                            acc = acc * 16u32 + d
+                        }
+                        if ok && acc <= 0x10FFFFu32 && !(acc >= 0xD800u32 && acc <= 0xDFFFu32) {
+                            out.push_scalar(acc)
+                            i = semi + 1u64
+                            continue
+                        }
+                    } else if ent.starts_with("#") {
+                        let dv: view str = ent[1u64..ent.len()]
+                        let ds = dv.to_owned()
+                        let acc: u32 = 0u32
+                        let ok = !ds.is_empty()
+                        for di in 0..ds.len() {
+                            let dc = ds.byte(di)
+                            if dc >= '0' && dc <= '9' {
+                                acc = acc * 10u32 + (dc - '0').to_u32()
+                            } else {
+                                ok = false
+                                break
+                            }
+                        }
+                        if ok && acc <= 0x10FFFFu32 && !(acc >= 0xD800u32 && acc <= 0xDFFFu32) {
+                            out.push_scalar(acc)
+                            i = semi + 1u64
+                            continue
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    out.finish()
 }
 
 priv fn psvg_u16(d: [u8], off: u64) -> Option<u16> {
@@ -1105,6 +1372,23 @@ priv fn psvg_gpos_kern(face: otf.Face, left: u16, right: u16) -> i16 {
     0i16
 }
 
+priv fn psvg_is_combining_mark(cp: u32) -> bool {
+    (cp >= 0x0300u32 && cp <= 0x036Fu32)
+        || (cp >= 0x0483u32 && cp <= 0x0489u32)
+        || (cp >= 0x0591u32 && cp <= 0x05BDu32)
+        || (cp >= 0x0610u32 && cp <= 0x061Au32)
+        || (cp >= 0x064Bu32 && cp <= 0x065Fu32)
+        || cp == 0x0670u32
+        || (cp >= 0x06D6u32 && cp <= 0x06DCu32)
+        || (cp >= 0x06DFu32 && cp <= 0x06E4u32)
+        || (cp >= 0x06E7u32 && cp <= 0x06E8u32)
+        || (cp >= 0x06EAu32 && cp <= 0x06EDu32)
+        || (cp >= 0x1AB0u32 && cp <= 0x1AFFu32)
+        || (cp >= 0x1DC0u32 && cp <= 0x1DFFu32)
+        || (cp >= 0x20D0u32 && cp <= 0x20FFu32)
+        || (cp >= 0xFE20u32 && cp <= 0xFE2Fu32)
+}
+
 priv fn psvg_emit_text(
     mut b: std.bytes.Bytes,
     mut st: PdfPageState,
@@ -1117,37 +1401,65 @@ priv fn psvg_emit_text(
     ctm: SemMat,
     style: SvgStyle,
 ) {
-    let txt = text_raw.trim()
+    let decoded = psvg_decode_xml_entities(text_raw)
+    let txt = decoded.trim()
     if txt.is_empty() || !style.has_fill || style.fill.kind == 0u8 {
         return
     }
-    let .Some(font_index) = psvg_find_font(fonts, style.font_family) else {
-        return
-    }
-    let .Some(ufi) = font_ensure(mut fs, fonts, font_index) else {
-        return
-    }
-    let face = fonts[font_index.to_u64()]
-    let upem = face.units_per_em().to_f64()
-    if upem <= 0.0 {
-        return
-    }
-    let det = ctm.a * ctm.d - ctm.b * ctm.c
-    let out_size = style.font_size * std.f64.sqrt(std.f64.abs(det))
-    let paint_s = psvg_paint_sem(style.fill, style.fill_opacity * style.opacity)
-    let ps = fs.fonts[ufi].ps_name.clone()
-    let kern_opt = face.kern_table()
+    // Collect per-glyph layout so underline can be emitted before text
+    // and clusters containing .notdef clear ToUnicode text (matching krilla).
+    let glyph_entries: Vec<(u32, u64, u16, f64, f64, str, u32)> = []
     let prev_gid: Option<u16> = .None
+    let prev_fi: Option<u32> = .None
     let cur_x = x
+    let first_fi: Option<u32> = .None
+    let var_fi: Option<u32> = .None
+    let var_face_opt: Option<otf.VarFace> = .None
+    let var_cache_opt: Option<otf.VarCache> = .None
     let pos: u64 = 0u64
     while pos < txt.len() {
         let dec = std.text.decode_char(txt, pos)
         let cp: u32 = dec.c
         let ch_s = std.text.from_scalar(cp)
+        let .Some(font_index) = psvg_find_font_for_char(fonts, style.font_family, style.font_weight, style.font_italic, cp) else {
+            pos += dec.len
+            continue
+        }
+        let .Some(ufi) = font_ensure(mut fs, fonts, font_index) else {
+            pos += dec.len
+            continue
+        }
+        let face = fonts[font_index.to_u64()]
+        let upem = face.units_per_em().to_f64()
+        if upem <= 0.0 {
+            pos += dec.len
+            continue
+        }
+        if !style.var_settings.is_empty() && !(var_fi is .Some(vfi) && vfi == font_index) {
+            var_fi = .Some(font_index)
+            var_face_opt = .None
+            var_cache_opt = .None
+            if otf.VarFace.parse(face.data, face.face_index) is .Some(vf) {
+                let any_set = false
+                for vs in style.var_settings {
+                    if vf.set_variation(vs.0, vs.1) {
+                        any_set = true
+                    }
+                }
+                if any_set {
+                    let vc = otf.VarCache.load(vf)
+                    var_cache_opt = .Some(vc)
+                    var_face_opt = .Some(vf)
+                }
+            }
+        }
+        if first_fi is .None {
+            first_fi = .Some(font_index)
+        }
         let gid = face.glyph_index(cp) ?? 0u16
-        if prev_gid is .Some(pg) {
+        if prev_gid is .Some(pg) && prev_fi is .Some(pfi) && pfi == font_index {
             let applied_kern = false
-            if kern_opt is .Some(kt) {
+            if face.kern_table() is .Some(kt) {
                 for sub in kt.subtables {
                     if sub.kerning(pg, gid) is .Some(kv) {
                         cur_x += kv.to_f64() / upem * style.font_size
@@ -1164,10 +1476,71 @@ priv fn psvg_emit_text(
             }
         }
         prev_gid = .Some(gid)
-        let adv_u = face.glyph_hor_advance(gid) ?? 0u16
+        prev_fi = .Some(font_index)
+        let adv_u: u16 = match (var_cache_opt.clone(), var_face_opt.clone()) {
+            (.Some(vc), .Some(vf)) => vc.hor_advance(vf, gid) ?? (face.glyph_hor_advance(gid) ?? 0u16)
+            _ => face.glyph_hor_advance(gid) ?? 0u16
+        }
         let adv = adv_u.to_f64() / upem
-        font_add_glyph(mut fs, ufi, gid, adv, ch_s.clone())
-        let (ox, oy) = sem_apply(ctm, cur_x, y)
+        let emit_ch = if gid == 0u16 { "".clone() } else { ch_s }
+        glyph_entries.push((font_index, ufi, gid, cur_x, adv, emit_ch, cp))
+        cur_x += adv * style.font_size
+        pos += dec.len
+    }
+    if glyph_entries.is_empty() {
+        return
+    }
+    // Clear ToUnicode text for any cluster where a combining mark shaped to .notdef.
+    let ci: u64 = 0u64
+    while ci < glyph_entries.len() {
+        if glyph_entries[ci].2 == 0u16 && psvg_is_combining_mark(glyph_entries[ci].6) {
+            let bk = ci
+            while bk > 0u64 {
+                bk -= 1u64
+                glyph_entries[bk].5 = "".clone()
+                if !psvg_is_combining_mark(glyph_entries[bk].6) {
+                    break
+                }
+            }
+        }
+        ci += 1u64
+    }
+    for ge_r in glyph_entries {
+        font_add_glyph(mut fs, ge_r.1, ge_r.2, ge_r.4, ge_r.5.clone())
+    }
+    // Emit underline decoration rect before glyphs (matching resvg/krilla order).
+    if style.underline && cur_x > x {
+        if first_fi is .Some(ufi_face) {
+            let uf_face = fonts[ufi_face.to_u64()]
+            let upem = uf_face.units_per_em().to_f64()
+            if upem > 0.0 {
+                let (upos, uthick) = match uf_face.underline_metrics() {
+                    .Some(lm) => (lm.position.to_f64() / upem * style.font_size, lm.thickness.to_f64() / upem * style.font_size)
+                    .None => (0.0 - 0.1 * style.font_size, 0.05 * style.font_size)
+                }
+                if uthick > 0.0 {
+                    // In SVG Y-down coordinates, baseline is y and underline sits below at y - upos.
+                    let uy = y - upos - uthick * 0.5
+                    let cmds: Vec<SvgPathCmd> = []
+                    psvg_rect_cmds(x, uy, cur_x - x, uthick, mut cmds)
+                    let ustyle = psvg_default_style()
+                    ustyle.has_fill = true
+                    ustyle.fill = style.fill.clone()
+                    ustyle.fill_opacity = style.fill_opacity
+                    ustyle.opacity = style.opacity
+                    ustyle.has_stroke = false
+                    psvg_emit_shape(mut b, mut st, mut sem, cmds.view_of(), ctm, ustyle)
+                }
+            }
+        }
+    }
+    let det = ctm.a * ctm.d - ctm.b * ctm.c
+    let out_size = style.font_size * std.f64.sqrt(std.f64.abs(det))
+    let paint_s = psvg_paint_sem(style.fill, style.fill_opacity * style.opacity)
+    for ge in glyph_entries {
+        let (_fi, ufi, gid, gx, _adv, ch_s, _cp) = ge
+        let ps = fs.fonts[ufi].ps_name.clone()
+        let (ox, oy) = sem_apply(ctm, gx, y)
         b.push_str("q\n")
         psvg_emit_paint_pdf(mut b, mut st, style.fill, style.fill_opacity * style.opacity, false)
         b.push_str("BT\n/F")
@@ -1188,14 +1561,12 @@ priv fn psvg_emit_text(
         sem.out.push_str("] ")
         sem.out.push_str(sem_num2(out_size))
         sem.out.push_byte(' ')
-        sem.out.push_str(ps.clone())
+        sem.out.push_str(ps)
         sem.out.push_byte(' ')
         sem.out.push_str(paint_s.clone())
         sem.out.push_byte(' ')
         syntax.push_rust_debug_str(mut sem.out, ch_s)
         sem.out.push_byte('\n')
-        cur_x += adv * style.font_size
-        pos += dec.len
     }
 }
 
@@ -1753,9 +2124,51 @@ priv fn psvg_render_svg_pdf(
     }
     let ctx = SvgCtx { css: [], defs: [] }
     psvg_collect_meta(xml, body_start, xml.len(), mut ctx)
-    let scx = sx / vb_w
-    let scy = sy / vb_h
-    let vb_to_box = SemMat { a: scx, b: 0.0, c: 0.0, d: scy, e: (0.0 - vb_x) * scx, f: (0.0 - vb_y) * scy }
+    // Two-stage SVG viewBox -> intrinsic viewport (preserveAspectRatio) -> image box (sx x sy).
+    // Preserves Typst fit: "stretch" when sx/sy differs from intrinsic svg_w/svg_h,
+    // while honoring viewBox aspect ratio (e.g. chinese.svg 250x24 viewBox 0 0 250 22).
+    let svg_w = match psvg_attr(root_attrs.view_of(), "width") { .Some(v) => psvg_parse_len(v, vb_w) ?? vb_w, .None => vb_w }
+    let svg_h = match psvg_attr(root_attrs.view_of(), "height") { .Some(v) => psvg_parse_len(v, vb_h) ?? vb_h, .None => vb_h }
+    if svg_w <= 0.0 { svg_w = vb_w }
+    if svg_h <= 0.0 { svg_h = vb_h }
+    let vp_scx = svg_w / vb_w
+    let vp_scy = svg_h / vb_h
+    let vp_off_x = (0.0 - vb_x) * vp_scx
+    let vp_off_y = (0.0 - vb_y) * vp_scy
+    let par_raw = psvg_attr(root_attrs.view_of(), "preserveaspectratio") ?? "xMidYMid meet".clone()
+    let par_parts = std.text.split(par_raw.trim(), " ")
+    let align_tok = "xmidymid".clone()
+    let is_slice = false
+    for pt in par_parts {
+        let lp = psvg_lower_ascii(pt.trim())
+        if lp.is_empty() || lp == "defer" { continue }
+        if lp == "none" { align_tok = "none".clone(); break }
+        if lp == "slice" { is_slice = true }
+        else if lp == "meet" { is_slice = false }
+        else { align_tok = lp }
+    }
+    if align_tok != "none" {
+        let sc = if is_slice {
+            if vp_scx > vp_scy { vp_scx } else { vp_scy }
+        } else {
+            if vp_scx < vp_scy { vp_scx } else { vp_scy }
+        }
+        vp_scx = sc
+        vp_scy = sc
+        let extra_x = svg_w - vb_w * sc
+        let extra_y = svg_h - vb_h * sc
+        let ax = if align_tok.starts_with("xmin") { 0.0 }
+            else if align_tok.starts_with("xmax") { extra_x }
+            else { extra_x * 0.5 }
+        let ay = if align_tok.ends_with("ymin") { 0.0 }
+            else if align_tok.ends_with("ymax") { extra_y }
+            else { extra_y * 0.5 }
+        vp_off_x = ax - vb_x * sc
+        vp_off_y = ay - vb_y * sc
+    }
+    let kx = sx / svg_w
+    let ky = sy / svg_h
+    let vb_to_box = SemMat { a: vp_scx * kx, b: 0.0, c: 0.0, d: vp_scy * ky, e: vp_off_x * kx, f: vp_off_y * ky }
     let root_ctm = sem_mul(vb_to_box, eff_ctm)
     let root_style = psvg_resolve_elem_style(psvg_default_style(), root_attrs.view_of(), ctx)
     let _ = psvg_walk_render(xml, body_start, xml.len(), root_style, root_ctm, ctx, mut b, mut st, mut fs, mut sem, fonts, false)
