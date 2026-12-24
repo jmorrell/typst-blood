@@ -2,7 +2,7 @@
 
 A full, ownership-checked, zero-GC rewrite of the **[Typst](https://github.com/typst/typst)** typesetting engine (`v0.15.1`, pinned at [`e58a63af0`](UPSTREAM_PIN.txt)) in the **[Blood](https://github.com/anomalyco/blood)** programming language (`v0.0.19`), validated against a Rust differential oracle across **15 compiler, font, shaping, text-breaking, HTML/MathML, layout, SVG, raster render, PDF, PDF/UA tags, and frame stages** (**48,479** test cases).
 
-> **247,034 LoC of pure Blood (`221` files)** · **18 workspace packages** · **261 / 261 unit tests passing** · **Zero-import freestanding `wasm32-unknown-unknown` WebAssembly binary (`9.57 MiB` raw / `3.54 MiB` gzip-9 — smaller than both Rust WASM and MoonBit WasmGC)** · See **[REPORT.md](REPORT.md)** for full Round 3 engineering report and 3-way benchmarks.
+> **276,095 LoC of pure Blood (`226` files)** · **18 workspace packages** · **268 / 268 unit tests passing** · **9 differential stages at 100.00% (including `pdftags` 133/133 and `math` 403/403)** · **Zero-import freestanding `wasm32-unknown-unknown` WebAssembly binary (`10.66 MiB` raw / `3.95 MiB` gzip-9 — 1.94× smaller gzip than Rust WASM and 1.28× smaller than MoonBit WasmGC)** · See **[REPORT.md](REPORT.md)** for full Round 4 engineering report and 3-way benchmarks.
 
 ## Live Differential Scoreboard
 
@@ -10,31 +10,31 @@ All numbers below are verified directly against the pinned Rust `typst 0.15.1` o
 
 | Phase | Stage | Byte-Identical Pass | Pass Rate | Wall Time | Status |
 | :--- | :--- | ---: | ---: | ---: | :--- |
-| **P1** | `syntax` — lexer, parser, green/red tree, spans, diagnostics | **3,792 / 3,792** | **100.00%** | 1.60s | Complete |
-| **P1** | `ast` — typed AST + `Lines` byte/UTF-16/line conversions | **3,792 / 3,792** | **100.00%** | 1.82s | Complete |
-| **P1** | `reparse` — incremental `Source::edit` / `replace` (30,336 edits) | **3,792 / 3,792** | **100.00%** | 2.38s | Complete |
-| **P2** | `eval` — VM, closures, modules, stdlib, CMYK ICC | **3,782 / 3,792** | **99.74%** | 12.94s | **100% non-plugin**\* |
-| **P3** | `realize` — show/set rules, regex rules, grid validation, raw highlight | **3,785 / 3,792** | **99.82%** | 16.06s | Near-complete |
-| **P3** | `html` — HTML5 + MathML + BibTeX/CSL + frames + base64 images | **508 / 508** | **100.00%** | 2.06s | Complete |
-| **P4** | `font` — OpenType SFNT/glyf/CFF/CFF2/gvar/fvar/HVAR/MVAR/COLRv1 (85 faces) | **86 / 86** | **100.00%** | 13.82s | Complete |
-| **P4** | `break` — UAX#14/29/9 Bidi + Hypher tries + ICU Thai LSTM | **12,734 / 12,734** | **100.00%** | 5.04s | Complete |
+| **P1** | `syntax` — lexer, parser, green/red tree, spans, diagnostics | **3,792 / 3,792** | **100.00%** | 1.91s | Complete |
+| **P1** | `ast` — typed AST + `Lines` byte/UTF-16/line conversions | **3,792 / 3,792** | **100.00%** | 2.40s | Complete |
+| **P1** | `reparse` — incremental `Source::edit` / `replace` (30,336 edits) | **3,792 / 3,792** | **100.00%** | 2.45s | Complete |
+| **P2** | `eval` — VM, closures, modules, stdlib, CMYK ICC | **3,782 / 3,792** | **99.74%** | 12.53s | **100% non-plugin**\* |
+| **P3** | `realize` — show/set rules, regex rules, grid validation, raw highlight | **3,785 / 3,792** | **99.82%** | 14.94s | Near-complete |
+| **P3** | `html` — HTML5 + MathML + BibTeX/CSL + frames + base64 images | **508 / 508** | **100.00%** | 2.22s | Complete |
+| **P4** | `font` — OpenType SFNT/glyf/CFF/CFF2/gvar/fvar/HVAR/MVAR/COLRv1 (85 faces) | **86 / 86** | **100.00%** | 13.68s | Complete |
+| **P4** | `break` — UAX#14/29/9 Bidi + Hypher tries + ICU Thai LSTM | **12,734 / 12,734** | **100.00%** | 4.93s | Complete |
 | **P4** | `shape` — OpenType GDEF/GSUB/GPOS shaping | **4,598 / 4,598** | **100.00%** | 0.60s | Complete |
-| **P4** | `shape-hb` — HarfBuzz conformance shaping suite | **2,250 / 2,250** | **100.00%** | 0.36s | Complete |
-| **P4** | `render` — exact SHA-256 RGBA8 pixmap rasterization (incl. COLR/SVGinOT) | **2,231 / 2,299** | **97.04%** | — | Round 4 (Wave 24) |
-| **P4** | `pdf-semantic` — PDF 1.7 semantic extraction, vector SVG, annotations | **2,230 / 2,299** | **97.00%** | — | Round 4 (Wave 24) |
-| **P4** | `svg` — byte-identical vector SVG + glyph outline emission | **2,228 / 2,299** | **96.91%** | — | Round 4 (Wave 24) |
-| **P4** | `pdftags` — PDF/UA tagged structure trees | **131 / 133** | **98.50%** | — | Round 4 (Wave 24) |
-| **P4** | `paged` — `typst-frame-v1` IEEE-754 bit-exact frame dump | **1,160 / 2,299** | **50.46%** | — | Round 4 (Wave 24) |
-| **Total** | **All 15 Differential Stages** | **47,099 / 48,479** | **97.15%** | — | 0 crashes |
+| **P4** | `shape-hb` — HarfBuzz conformance shaping suite | **2,250 / 2,250** | **100.00%** | 0.21s | Complete |
+| **P4** | `pdftags` — PDF/UA tagged structure trees | **133 / 133** | **100.00%** | 1.75s | **Complete** |
+| **P4** | `pdf-semantic` — PDF 1.7 semantic extraction, vector SVG, annotations | **2,248 / 2,299** | **97.78%** | 19.79s | Round 4 (Wave 25) |
+| **P4** | `render` — exact SHA-256 RGBA8 pixmap rasterization (incl. COLR/SVGinOT/WebP) | **2,243 / 2,299** | **97.56%** | 41.00s | Round 4 (Wave 25) |
+| **P4** | `svg` — byte-identical vector SVG + glyph outline emission | **2,242 / 2,299** | **97.52%** | 28.64s | Round 4 (Wave 25) |
+| **P4** | `paged` — `typst-frame-v1` IEEE-754 bit-exact frame dump | **1,200 / 2,299** | **52.20%** | 19.63s | Round 4 (Wave 25) |
+| **Total** | **All 15 Differential Stages** | **47,185 / 48,479** | **97.33%** | **166.68s** | 0 crashes |
 
 *\*All 10 remaining `eval` failures are `foundations/plugin.txt` cases requiring an embedded WebAssembly (`wasmi`) plugin VM. **3,782 / 3,782 (100.00%)** of all non-plugin Typst evaluation cases are byte-identical.*
 
-SVG highlights by category: `math` **95.3%** (384/403), `visualize` **90.2%** (211/234), `foundations` **91.9%** (34/37), `layout` **83.9%** (678/808), `text/deco` **100%** (12/12), `model/divider` **100%** (6/6), `text/lang` **100%** (7/7).
+Visual stage highlights by upstream directory: `math` **100.0%** (403/403 across `svg`, `render`, and `pdf-semantic`), `syntax` **100.0%** (13/13), `pdf` **100.0%** (11/11), `visualize` **98.3%** (230/234 — 100% of all non-PDF images, 70/70 gradients), `text` **99.4%** `render` (163/164) / **98.2%** `svg` & `pdf-semantic` (161/164), `styling` **98.9%** `render` & `pdf-semantic` (92/93), `layout` **97.5%** `pdf-semantic` (788/808 — 51/51 `page`, 45/45 `container`, 14/14 `bidi`, 16/16 `inline/text`), `model` **97.0%** `svg` (290/299 — 55/55 `list`, 100% `numbering`/`quote`/`ref`/`bibliography`/`link`), `pdftags` **100.0%** structure trees (133/133) & **96.6%** `pdf-semantic` visual cases (114/118).
 
 ### Native CLI & Freestanding WebAssembly (`wasm32-unknown-unknown`)
 
-- **Native CLI (`_build/typst-blood`):** Compiles real multi-page `.typ` documents to **`.svg`**, **`.html`**, **`.pdf` (v1.7)**, and **`.png` (RGBA8)** in a **10.09 MiB** native arm64 binary (e.g., 11-page `01-magazine-essay` PDF in **`1.99s`** with `19ms` PDF export; 42-page `03-magpie-anthology` PDF in `25.9s` with `53ms` PDF export).
-- **Freestanding WebAssembly (`_build/typst_blood.opt.wasm`):** `--target wasm32-unknown-unknown --emit cdylib` + `wasm-opt -Oz --enable-simd` produces **`9.57 MiB` raw / `3.54 MiB` gzip-9** with **`0` host imports** (`Imports: []`, `4.8 ms` V8 instantiation) — **2.17× smaller gzip than Rust WASM (7.67 MiB)** and **1.43× smaller gzip than MoonBit WasmGC (5.06 MiB)**. Verified live in Node.js v26/V8 compiling all 4 real multi-page corpus documents to byte-identical PDF & SVG outputs against the native arm64 CLI (`01-magazine-essay` PDF in `2.10s` warm, `1.06×` native speed).
+- **Native CLI (`_build/typst-blood`):** Compiles real multi-page `.typ` documents to **`.svg`**, **`.html`**, **`.pdf` (v1.7)**, and **`.png` (RGBA8)** in an **11.23 MiB** native arm64 binary — matching upstream Typst's exact page counts on `02-academic-paper` (11p), `03-magpie-anthology` (41p), and `04-stress-tables-math` (20p) with **`22–108 ms`** PDF export.
+- **Freestanding WebAssembly (`_build/typst_blood.opt.wasm`):** `--target wasm32-unknown-unknown --emit cdylib` + `wasm-opt -Oz --enable-simd` produces **`10.66 MiB` raw / `3.95 MiB` gzip-9** with **`0` host imports** (`Imports: []`, **`5.4 ms`** V8 instantiation) — **1.94× smaller gzip than Rust WASM (7.67 MiB)** and **1.28× smaller gzip than MoonBit WasmGC (5.06 MiB)**. Verified live in Node.js v26/V8 compiling all 4 real multi-page corpus documents to **100% byte-identical** PDF & SVG outputs against the native arm64 CLI at **`1.03×–1.17×`** native speed.
 
 ## Quickstart
 
@@ -80,39 +80,39 @@ blood build runner.main -o _build/runner
 ./_build/runner break
 ./_build/runner shape
 ./_build/runner shape-hb
+./_build/runner pdftags
 ./_build/runner svg && python3 tools/classify.py svg 25
 ./_build/runner render && python3 tools/classify.py render 25
 ./_build/runner pdf-semantic && python3 tools/classify.py pdf-semantic 25
-./_build/runner pdftags && python3 tools/classify.py pdftags 25
 ./_build/runner paged && python3 tools/classify.py paged 25
 ```
 
-## Workspace Architecture (`247,034 LoC` across `221` files, 18 packages)
+## Workspace Architecture (`276,095 LoC` across `226` files, 18 packages)
 
 | Package | Files | Blood LoC | Responsibility |
 | :--- | ---: | ---: | :--- |
-| `pkg/layout` | 10 | 44,819 | Multi-page flow, balanced columns, floats, footnotes, grids/tables, inline shaping/wrapping, font book, full OpenType `MATH` layout, shapes/gradients/transforms |
-| `pkg/library` | 25 | 42,211 | Standard library (144 elements, 301 functions, 39 types, codex symbols, CMYK ICC A2B0 LUT, `calc`, `str`, `array`/`dict`, `color`/`gradient`/`tiling`, JSON/TOML/YAML/CSV/XML/CBOR, 114 typed HTML tags) |
+| `pkg/layout` | 10 | 55,920 | Multi-page flow, balanced columns, floats, footnotes, grids/tables, inline shaping/wrapping, font book, full OpenType `MATH` layout (403/403), shapes/gradients/transforms |
+| `pkg/library` | 25 | 42,291 | Standard library (144 elements, 301 functions, 39 types, codex symbols, CMYK ICC A2B0 LUT, `calc`, `str`, `array`/`dict`, `color`/`gradient`/`tiling`, JSON/TOML/YAML/CSV/XML/CBOR, 114 typed HTML tags) |
 | `pkg/shape` | 32 | 28,216 | 100% HarfBuzz-conformant OpenType GDEF/GSUB/GPOS shaping (Latin, Arabic, Indic, Hangul, Khmer, Myanmar, USE, Hebrew, Thai) + Unicode normalization |
-| `pkg/render` | 19 | 18,639 | Exact tiny-skia-compatible RGBA8 Bezier/hairline/gradient/tiling/glyph rasterizer, PNG/JPEG/GIF/SVG/COLR/SVGinOT decoders & DEFLATE/PNG encoder |
-| `pkg/pdf` | 5 | 15,116 | Fast multi-page PDF 1.7 exporter, PDF/UA tagged structure trees, outlines/destinations/links, raster & pure-Blood vector SVG-to-PDF rendering |
+| `pkg/render` | 21 | 23,750 | Exact tiny-skia-compatible RGBA8 Bezier/hairline/gradient/tiling/glyph rasterizer, pure-Blood PNG/JPEG/GIF/WebP/SVG/COLR/SVGinOT decoders & DEFLATE/PNG encoder |
+| `pkg/pdf` | 6 | 20,682 | Fast multi-page PDF 1.7 exporter, **100% byte-identical PDF/UA tagged structure trees (133/133)**, outlines/destinations/links, indexed PNG/GIF/WebP & vector SVG-to-PDF rendering |
+| `pkg/realize` | 13 | 16,584 | Show/set realization, regex/text show rules with revocation chains, grid validation, outlines, citations, footnotes, cross-wrapper space collapse, Typst raw highlighting |
 | `pkg/html` | 12 | 14,967 | 100% byte-identical HTML5 DOM/encoder, full MathML IR, footnotes, tables, BibTeX/CSL citations, base64 images, inline SVG frames |
-| `pkg/realize` | 13 | 14,068 | Show/set realization, regex/text show rules with revocation chains, grid validation, outlines, citations, footnotes, Typst raw highlighting |
-| `tools/runner` | 16 | 13,069 | Native Blood 15-stage differential test runner + test prelude |
+| `tools/runner` | 16 | 13,622 | Native Blood 15-stage differential test runner + test prelude & asset preloader |
 | `pkg/textbreak` | 14 | 12,828 | 100% byte-identical UAX#14 line breaking, UAX#9 BiDi, UAX#29 word breaking, Hypher hyphenation tries, ICU4X Thai LSTM segmenter |
 | `pkg/syntax` | 17 | 12,792 | 100% byte-identical lexer, parser, green/red syntax tree, spans, `Lines`, typed AST, incremental reparser, highlighter |
-| `pkg/otf` | 20 | 12,414 | 100% byte-identical SFNT, `cmap`, `glyf`, `CFF`, `CFF2`, `fvar`/`avar`/`gvar`/`HVAR`/`VVAR`/`MVAR`, `COLR` v0/v1, `MATH`, bitmap & SVGinOT fonts |
-| `pkg/eval` | 16 | 9,039 | 100% non-plugin VM, scopes, closures, modules/imports, rules, context & introspection builtins, math evaluation |
-| `pkg/svg` | 5 | 3,462 | Byte-identical SVG path, paint/gradient/tiling, O(1) `<defs>` glyph outline deduplication & fast merged-page export |
+| `pkg/otf` | 20 | 12,487 | 100% byte-identical SFNT, `cmap`, `glyf`, `CFF`, `CFF2`, `fvar`/`avar`/`gvar`/`HVAR`/`VVAR`/`MVAR`, `COLR` v0/v1, `MATH`, bitmap & SVGinOT fonts |
+| `pkg/eval` | 16 | 9,091 | 100% non-plugin VM, scopes, closures, modules/imports, rules, context & introspection builtins, math evaluation |
+| `pkg/svg` | 7 | 7,457 | Byte-identical SVG path, paint/gradient/tiling, pure-Blood `usvg`/`kurbo` SVG-in-OT normalizer, O(1) `<defs>` glyph outline deduplication & fast merged-page export |
 | `pkg/unicode` | 4 | 2,452 | Generated Unicode property tables & full UAX#29 grapheme segmentation |
 | `pkg/utils` | 6 | 1,213 | Scalar math, rounding, SipHash-1-3, bitsets, formatting |
 | `cli` | 2 | 742 | `typst-blood` CLI (`compile`, `parse`, `eval`, `--ppi`, `--root`, `--font-path`, `--version`) |
-| `pkg/frame` | 2 | 628 | `Frame`, `FrameItem`, `PagedDocument`, `Transform`, `Curve`, `Shape`, `TextItem` |
+| `pkg/frame` | 2 | 642 | `Frame`, `FrameItem`, `PagedDocument`, `Transform`, `Curve`, `Shape`, `TextItem` |
 | `pkg/wasm` | 2 | 356 | Freestanding `wasm32-unknown-unknown` `@export` entrypoints (with packed fonts & assets) |
 
 ## Documentation
 
-- [REPORT.md](REPORT.md) — Detailed Round 3 engineering report, wave-by-wave progression, 3-way Rust vs MoonBit vs Blood Workers/Wasm32 benchmarks, and remaining roadmap
+- [REPORT.md](REPORT.md) — Detailed Round 4 engineering report, wave-by-wave progression (Waves 1–25), 3-way Rust vs MoonBit vs Blood Workers/Wasm32 benchmarks, and remaining roadmap
 - [BLOOD_CHEATSHEET.md](BLOOD_CHEATSHEET.md) — Battle-tested Blood `v0.0.19` syntax & ownership guide
 - [COMPILER_NOTES.md](COMPILER_NOTES.md) — Blood `v0.0.19` compiler, ownership-checker, clone-elimination, and `wasm32-unknown-unknown` notes
 - [UPSTREAM_PIN.txt](UPSTREAM_PIN.txt) — Exact pinned upstream `typst/typst` revision (`e58a63af09032a486b12241d08ebd04131483221`)
