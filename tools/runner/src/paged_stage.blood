@@ -259,6 +259,76 @@ priv fn pg_tiling_styles() -> realize.StyleChain {
     realize.StyleChain.new(library.Styles.new()).chain(st)
 }
 
+priv fn pg_extract_lang_style(styles: library.Styles) -> Option<str> {
+    let found: Option<str> = .None
+    for item in styles.items {
+        match item {
+            .Property { elem, field, value, span } => {
+                let _ = span
+                if elem == .TextElem && field == "lang" {
+                    if value is .Str(l) && !l.is_empty() {
+                        found = .Some(l.clone())
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+priv fn pg_extract_doc_lang(c: library.Content, move cur: Option<str>) -> Option<str> {
+    if c.elem == .StyledElem {
+        let next_lang: Option<str> = match c.field("styles") {
+            .Some(.Styles(st)) => match pg_extract_lang_style(st) {
+                .Some(l) => Option.Some(l)
+                .None => cur.clone()
+            }
+            _ => cur.clone()
+        }
+        return match c.field("child") {
+            .Some(.Content(ch)) => pg_extract_doc_lang(ch, move next_lang)
+            _ => next_lang
+        }
+    }
+    if c.elem == .SequenceElem {
+        match c.to_sequence_children() {
+            .Some(items) => {
+                for it in items {
+                    if it is .Content(ch) {
+                        if ch.elem == .SpaceElem || ch.elem == .ParbreakElem || ch.elem == .TagElem {
+                            continue
+                        }
+                        if ch.elem == .StyledElem {
+                            if ch.field("child") is .Some(.Content(sub)) && sub.elem == .SequenceElem {
+                                return pg_extract_doc_lang(ch, move cur)
+                            }
+                        }
+                        return cur.clone()
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    cur.clone()
+}
+
+priv fn pg_frame_has_visible(f: frame.Frame) -> bool {
+    for entry in f.items {
+        match entry.1 {
+            .Text(_) | .Shape(_) | .Image(_) => return true
+            .Group(g) => {
+                if pg_frame_has_visible(g.frame) {
+                    return true
+                }
+            }
+            .Link(_, _) => {}
+        }
+    }
+    false
+}
+
 priv fn pg_frame_has_text(f: frame.Frame) -> bool {
     for entry in f.items {
         match entry.1 {
@@ -740,6 +810,44 @@ priv fn pg_is_inline_styled_elem(elem: library.ElemId) -> bool {
         || elem == .SmallcapsElem || elem == .SubElem || elem == .SuperElem
 }
 
+priv fn pg_is_detached_raw_folded_size(item: library.Style) -> bool {
+    match item {
+        .Property { elem, field, value, span } => {
+            elem == .TextElem && field == "size" && span.into_raw() == 1u64 && value is .Length(_)
+        }
+        _ => false
+    }
+}
+
+priv fn pg_is_cjk_latin_spacing(item: library.Style) -> bool {
+    match item {
+        .Property { elem, field, value, span } => {
+            let _ = value
+            let _ = span
+            elem == .TextElem && field == "cjk-latin-spacing"
+        }
+        _ => false
+    }
+}
+
+priv fn pg_strip_raw_folded_size(move items: Vec<library.Style>) -> Vec<library.Style> {
+    let seen_cjk = false
+    let out: Vec<library.Style> = Vec.with_capacity(items.len())
+    for it in move items {
+        if pg_is_cjk_latin_spacing(it.clone()) {
+            seen_cjk = true
+            out.push(move it)
+        } else if seen_cjk && pg_is_detached_raw_folded_size(it.clone()) {
+            // Strip synthetic `text.size=<pt>pt` added by `realize/raw.blood:917`
+            // for SVG leading parity (not present in upstream Typst Content).
+            seen_cjk = false
+        } else {
+            out.push(move it)
+        }
+    }
+    out
+}
+
 priv fn pg_norm_par_node(c: library.Content, hoist_single: bool, move acc_styles: Vec<library.Style>) -> library.Content {
     if c.elem == .SequenceElem {
         match c.to_sequence_children() {
@@ -757,10 +865,11 @@ priv fn pg_norm_par_node(c: library.Content, hoist_single: bool, move acc_styles
                 }
                 let out = c.clone()
                 out.set_field("children", .Array(out_items))
-                return if acc_styles.is_empty() {
+                let cleaned = pg_strip_raw_folded_size(move acc_styles)
+                return if cleaned.is_empty() {
                     out
                 } else {
-                    library.Content.styled(out, library.Styles { items: acc_styles })
+                    library.Content.styled(out, library.Styles { items: cleaned })
                 }
             }
             .None => return c.clone()
@@ -787,10 +896,11 @@ priv fn pg_norm_par_node(c: library.Content, hoist_single: bool, move acc_styles
         }
         if !is_block {
             let inl = library.Content.elem(.InlineElem, [], c.span)
-            return if acc_styles.is_empty() {
+            let cleaned = pg_strip_raw_folded_size(move acc_styles)
+            return if cleaned.is_empty() {
                 inl
             } else {
-                library.Content.styled(inl, library.Styles { items: acc_styles })
+                library.Content.styled(inl, library.Styles { items: cleaned })
             }
         }
     }
@@ -805,10 +915,11 @@ priv fn pg_norm_par_node(c: library.Content, hoist_single: bool, move acc_styles
         }
         return pg_norm_par_node(body, false, move acc_styles)
     }
-    if acc_styles.is_empty() {
+    let cleaned = pg_strip_raw_folded_size(move acc_styles)
+    if cleaned.is_empty() {
         c.clone()
     } else {
-        library.Content.styled(c.clone(), library.Styles { items: acc_styles })
+        library.Content.styled(c.clone(), library.Styles { items: cleaned })
     }
 }
 
@@ -2117,30 +2228,42 @@ pub fn paged_report_with(
                             b.finish()
                         },
                     ])
-                    let supp_lang: Option<str> = match info.locale_lang {
+                    let supp_lang: Option<str> = match pg_extract_doc_lang(module.content.clone(), move Option.None) {
                         .Some(l) => {
                             if l == "zh" && info.locale_region is .Some(reg) && reg == "TW" {
                                 .Some("zh-TW")
-                            } else if l == "zh" || l == "ja" || l == "zh-TW" {
-                                .Some(l)
                             } else {
-                                .None
+                                .Some(l)
                             }
                         }
-                        .None => .None
+                        .None => match info.locale_lang {
+                            .Some(l) if l == "zh" || l == "ja" || l == "zh-TW" => {
+                                if l == "zh" && info.locale_region is .Some(reg) && reg == "TW" {
+                                    .Some("zh-TW")
+                                } else {
+                                    .Some(l)
+                                }
+                            }
+                            _ => .None
+                        }
                     }
                     let p: u64 = 0u64
                     while p < doc.pages.len() {
                         let page = doc.pages[p].clone()
                         let supp_content = match supp_lang {
                             .Some(l) => {
-                                let is_default_page = page.supplement.elem == .TextElem && match page.supplement.field("text") {
-                                    .Some(.Str(t)) => t == "page"
-                                    _ => false
-                                }
-                                let loc_supp = layout.localized_page_supplement(l)
-                                if is_default_page && loc_supp != "page" {
-                                    library.Content.text(loc_supp)
+                                let always_loc = l == "zh" || l == "ja" || l == "zh-TW"
+                                if always_loc || pg_frame_has_visible(page.frame) {
+                                    let is_default_page = page.supplement.elem == .TextElem && match page.supplement.field("text") {
+                                        .Some(.Str(t)) => t == "page"
+                                        _ => false
+                                    }
+                                    let loc_supp = layout.localized_page_supplement(l)
+                                    if is_default_page && loc_supp != "page" {
+                                        library.Content.text(loc_supp)
+                                    } else {
+                                        page.supplement.clone()
+                                    }
                                 } else {
                                     page.supplement.clone()
                                 }
