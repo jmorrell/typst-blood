@@ -71,6 +71,11 @@ priv struct RsvgCtx {
     clips: Vec<RsvgClip>
     xml: str
     fonts: [otf.Face]
+    font_families: Vec<str>
+    linked_assets: Vec<(str, Vec<u8>)>
+    vp_w: f64
+    vp_h: f64
+    depth: u8
     usvg_snap: bool
 }
 
@@ -1684,36 +1689,73 @@ priv fn rsvg_face_fam_sub(face: otf.Face) -> (str, str) {
     }
 }
 
-priv fn rsvg_find_font(fonts: [otf.Face], family: str, bold: bool, italic: bool) -> Option<u64> {
+priv fn rsvg_is_generic_family(want: str) -> bool {
+    want == "serif" || want == "sans-serif" || want == "monospace" || want == "cursive" || want == "fantasy"
+}
+
+priv fn rsvg_match_family(fonts: [otf.Face], raw_want: str, bold: bool, italic: bool) -> Option<u64> {
+    let want = rsvg_lower_ascii(raw_want.trim())
+    if (want.starts_with("'") && want.ends_with("'") && want.len() >= 2u64)
+        || (want.starts_with("\"") && want.ends_with("\"") && want.len() >= 2u64)
+    {
+        let sv: view str = want[1u64..want.len() - 1u64]
+        want = sv.to_owned().trim()
+    }
+    if want.is_empty() {
+        return .None
+    }
+    let best_exact: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < fonts.len() {
+        let (fam, sub) = rsvg_face_fam_sub(fonts[i])
+        if fam == want {
+            let is_b = sub.contains("bold")
+            let is_i = sub.contains("italic") || sub.contains("oblique")
+            if is_b == bold && is_i == italic {
+                return .Some(i)
+            }
+            if best_exact is .None {
+                best_exact = .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    if best_exact is .Some(_) {
+        return best_exact
+    }
+    if rsvg_is_generic_family(want) {
+        return .None
+    }
+    let best: Option<u64> = .None
+    let k: u64 = 0u64
+    while k < fonts.len() {
+        let (fam, sub) = rsvg_face_fam_sub(fonts[k])
+        if fam.contains(want) {
+            let is_b = sub.contains("bold")
+            let is_i = sub.contains("italic") || sub.contains("oblique")
+            if is_b == bold && is_i == italic {
+                return .Some(k)
+            }
+            if best is .None {
+                best = .Some(k)
+            }
+        }
+        k += 1u64
+    }
+    best
+}
+
+priv fn rsvg_find_font(fonts: [otf.Face], family: str, doc_families: [str], bold: bool, italic: bool) -> Option<u64> {
     if !family.trim().is_empty() {
         for raw_part in std.text.split(family, ",") {
-            let want = rsvg_lower_ascii(raw_part.trim())
-            if (want.starts_with("'") && want.ends_with("'") && want.len() >= 2u64)
-                || (want.starts_with("\"") && want.ends_with("\"") && want.len() >= 2u64)
-            {
-                let sv: view str = want[1u64..want.len() - 1u64]
-                want = sv.to_owned().trim()
+            if rsvg_match_family(fonts, raw_part, bold, italic) is .Some(fi) {
+                return .Some(fi)
             }
-            if want.is_empty() { continue }
-            let best: Option<u64> = .None
-            let i: u64 = 0u64
-            while i < fonts.len() {
-                let (fam, sub) = rsvg_face_fam_sub(fonts[i])
-                if fam.contains(want) {
-                    let is_b = sub.contains("bold")
-                    let is_i = sub.contains("italic") || sub.contains("oblique")
-                    if is_b == bold && is_i == italic {
-                        return .Some(i)
-                    }
-                    if best is .None {
-                        best = .Some(i)
-                    }
-                }
-                i += 1u64
-            }
-            if best is .Some(_) {
-                return best
-            }
+        }
+    }
+    for dfam in doc_families {
+        if rsvg_match_family(fonts, dfam, bold, italic) is .Some(fi) {
+            return .Some(fi)
         }
     }
     let fb_best: Option<u64> = .None
@@ -1982,7 +2024,31 @@ priv fn rsvg_is_combining_mark(cp: u32) -> bool {
         || (cp >= 0xFE20u32 && cp <= 0xFE2Fu32)
 }
 
-priv fn rsvg_fallback_font(fonts: [otf.Face], cp: u32, bold: bool, italic: bool) -> Option<u64> {
+priv fn rsvg_fallback_font(fonts: [otf.Face], doc_families: [str], cp: u32, bold: bool, italic: bool) -> Option<u64> {
+    for raw_fam in doc_families {
+        let want = rsvg_lower_ascii(raw_fam.trim())
+        if want.is_empty() { continue }
+        let fam_any: Option<u64> = .None
+        let k: u64 = 0u64
+        while k < fonts.len() {
+            let f = fonts[k]
+            let (fam, sub) = rsvg_face_fam_sub(f)
+            if fam == want && f.glyph_index(cp) is .Some(_) {
+                let is_b = sub.contains("bold")
+                let is_i = sub.contains("italic") || sub.contains("oblique")
+                if is_b == bold && is_i == italic {
+                    return .Some(k)
+                }
+                if fam_any is .None {
+                    fam_any = .Some(k)
+                }
+            }
+            k += 1u64
+        }
+        if fam_any is .Some(_) {
+            return fam_any
+        }
+    }
     let any_match: Option<u64> = .None
     let i: u64 = 0u64
     while i < fonts.len() {
@@ -2017,7 +2083,7 @@ priv fn rsvg_emit_text(
     if txt.is_empty() || !style.has_fill || style.fill.kind != 1u8 {
         return
     }
-    let .Some(fi) = rsvg_find_font(ctx.fonts, style.font_family, style.font_weight_bold, style.font_italic) else {
+    let .Some(fi) = rsvg_find_font(ctx.fonts, style.font_family, ctx.font_families.view_of(), style.font_weight_bold, style.font_italic) else {
         return
     }
     let face = ctx.fonts[fi]
@@ -2103,7 +2169,7 @@ priv fn rsvg_emit_text(
         if face.glyph_index(cp) is .Some(primary_gid) {
             g_gid = primary_gid
             has_gid = true
-        } else if rsvg_fallback_font(ctx.fonts, cp, style.font_weight_bold, style.font_italic) is .Some(fb_fi) {
+        } else if rsvg_fallback_font(ctx.fonts, ctx.font_families.view_of(), cp, style.font_weight_bold, style.font_italic) is .Some(fb_fi) {
             if ctx.fonts[fb_fi].glyph_index(cp) is .Some(fb_gid) {
                 g_fi = fb_fi
                 g_gid = fb_gid
@@ -2160,30 +2226,56 @@ priv fn rsvg_emit_text(
         }
         if outline_opt is .Some(outline) {
             let scf = g_scale.to_f32()
-            let g_ts = rr_pre_concat(ctm, rr_from_row(scf, 0.0f32, 0.0f32, 0.0f32 - scf, cur_x.to_f32(), cur_y))
+            let g_local_ts = rr_from_row(scf, 0.0f32, 0.0f32, 0.0f32 - scf, cur_x.to_f32(), cur_y)
+            let local_pb = rs_builder_new()
             for cmd in outline.path {
                 match cmd {
                     .MoveTo { x: px, y: py } => {
-                        let q = rs_map_point(g_ts, rs_pt(px, py))
-                        rs_b_move_to(mut merged, q.x, q.y)
+                        let q = rs_map_point(g_local_ts, rs_pt(px, py))
+                        rs_b_move_to(mut local_pb, q.x, q.y)
                         any_glyph = true
                     }
                     .LineTo { x: px, y: py } => {
-                        let q = rs_map_point(g_ts, rs_pt(px, py))
-                        rs_b_line_to(mut merged, q.x, q.y)
+                        let q = rs_map_point(g_local_ts, rs_pt(px, py))
+                        rs_b_line_to(mut local_pb, q.x, q.y)
                     }
                     .QuadTo { x1, y1, x: px, y: py } => {
-                        let q1 = rs_map_point(g_ts, rs_pt(x1, y1))
-                        let q = rs_map_point(g_ts, rs_pt(px, py))
-                        rs_b_quad_to(mut merged, q1.x, q1.y, q.x, q.y)
+                        let q1 = rs_map_point(g_local_ts, rs_pt(x1, y1))
+                        let q = rs_map_point(g_local_ts, rs_pt(px, py))
+                        rs_b_quad_to(mut local_pb, q1.x, q1.y, q.x, q.y)
                     }
                     .CurveTo { x1, y1, x2, y2, x: px, y: py } => {
-                        let q1 = rs_map_point(g_ts, rs_pt(x1, y1))
-                        let q2 = rs_map_point(g_ts, rs_pt(x2, y2))
-                        let q = rs_map_point(g_ts, rs_pt(px, py))
-                        rs_b_cubic_to(mut merged, q1.x, q1.y, q2.x, q2.y, q.x, q.y)
+                        let q1 = rs_map_point(g_local_ts, rs_pt(x1, y1))
+                        let q2 = rs_map_point(g_local_ts, rs_pt(x2, y2))
+                        let q = rs_map_point(g_local_ts, rs_pt(px, py))
+                        rs_b_cubic_to(mut local_pb, q1.x, q1.y, q2.x, q2.y, q.x, q.y)
                     }
-                    .Close => rs_b_close(mut merged)
+                    .Close => rs_b_close(mut local_pb)
+                }
+            }
+            if rs_b_finish(local_pb) is .Some(lp) {
+                if rs_path_transform(lp, ctm) is .Some(tp) {
+                    let ti: u64 = 0u64
+                    let tpi: u64 = 0u64
+                    while ti < tp.verbs.len() {
+                        let v = tp.verbs[ti]
+                        ti += 1u64
+                        if v == 0u8 {
+                            let q = tp.points[tpi]; tpi += 1u64
+                            rs_b_move_to(mut merged, q.x, q.y)
+                        } else if v == 1u8 {
+                            let q = tp.points[tpi]; tpi += 1u64
+                            rs_b_line_to(mut merged, q.x, q.y)
+                        } else if v == 2u8 {
+                            let q1 = tp.points[tpi]; let q = tp.points[tpi + 1u64]; tpi += 2u64
+                            rs_b_quad_to(mut merged, q1.x, q1.y, q.x, q.y)
+                        } else if v == 3u8 {
+                            let q1 = tp.points[tpi]; let q2 = tp.points[tpi + 1u64]; let q = tp.points[tpi + 2u64]; tpi += 3u64
+                            rs_b_cubic_to(mut merged, q1.x, q1.y, q2.x, q2.y, q.x, q.y)
+                        } else {
+                            rs_b_close(mut merged)
+                        }
+                    }
                 }
             }
         }
@@ -2230,6 +2322,293 @@ priv fn rsvg_emit_text(
             rs_fill_path_solid(mut rc, gp, .NonZero, col, true, mask)
         }
     }
+}
+
+priv fn rsvg_strip_rel_prefix(raw: str) -> str {
+    let s = raw.clone()
+    while true {
+        if s.starts_with("./") {
+            let v: view str = s[2u64..s.len()]
+            s = v.to_owned()
+        } else if s.starts_with("../") {
+            let v: view str = s[3u64..s.len()]
+            s = v.to_owned()
+        } else {
+            break
+        }
+    }
+    s
+}
+
+priv fn rsvg_find_linked_asset(assets: [(str, Vec<u8>)], href_raw: str) -> Option<u64> {
+    let norm = href_raw.trim()
+    if norm.is_empty() {
+        return .None
+    }
+    if norm.starts_with("file://") {
+        let v: view str = norm[7u64..norm.len()]
+        norm = v.to_owned()
+    }
+    let i: u64 = 0u64
+    while i < assets.len() {
+        if assets[i].0 == norm {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    let tail = rsvg_strip_rel_prefix(norm)
+    if tail.is_empty() {
+        return .None
+    }
+    let slash_tail = std.text.Builder.new()
+    slash_tail.push_byte('/')
+    slash_tail.push_str(tail)
+    let stail = slash_tail.finish()
+    let j: u64 = 0u64
+    while j < assets.len() {
+        let key = assets[j].0
+        let knorm = if key.starts_with("/") {
+            let v: view str = key[1u64..key.len()]
+            v.to_owned()
+        } else {
+            key.clone()
+        }
+        if key == tail || knorm == tail || key.ends_with(stail) {
+            return .Some(j)
+        }
+        j += 1u64
+    }
+    .None
+}
+
+priv fn rsvg_detect_linked_kind(name: str, data: [u8]) -> u8 {
+    // 0 = png, 1 = jpeg, 2 = gif, 3 = svg, 255 = unknown
+    if data.len() >= 8u64
+        && data[0u64] == 0x89u8 && data[1u64] == 'P' && data[2u64] == 'N' && data[3u64] == 'G'
+        && data[4u64] == 0x0Du8 && data[5u64] == 0x0Au8 && data[6u64] == 0x1Au8 && data[7u64] == 0x0Au8
+    {
+        return 0u8
+    }
+    if data.len() >= 3u64 && data[0u64] == 0xFFu8 && data[1u64] == 0xD8u8 && data[2u64] == 0xFFu8 {
+        return 1u8
+    }
+    if data.len() >= 6u64
+        && data[0u64] == 'G' && data[1u64] == 'I' && data[2u64] == 'F'
+        && data[3u64] == '8' && (data[4u64] == '7' || data[4u64] == '9') && data[5u64] == 'a'
+    {
+        return 2u8
+    }
+    let low_name = rsvg_lower_ascii(name)
+    if low_name.ends_with(".svg") {
+        return 3u8
+    }
+    let k: u64 = 0u64
+    while k < data.len() && rsvg_is_ws(data[k]) {
+        k += 1u64
+    }
+    if k < data.len() && data[k] == '<' {
+        return 3u8
+    }
+    255u8
+}
+
+priv fn rsvg_parse_preserve_aspect(raw: str) -> (bool, f64, f64, bool) {
+    let s = rsvg_lower_ascii(raw.trim())
+    if s.starts_with("defer") {
+        let rest_v: view str = s[5u64..s.len()]
+        s = rest_v.to_owned().trim()
+    }
+    if s.is_empty() {
+        return (false, 0.5, 0.5, false)
+    }
+    if s.starts_with("none") {
+        return (true, 0.0, 0.0, false)
+    }
+    let ax: f64 = 0.5
+    let ay: f64 = 0.5
+    let is_slice = false
+    let first = true
+    for part in std.text.split(s, " ") {
+        let tok = part.trim()
+        if tok.is_empty() { continue }
+        if first {
+            first = false
+            if tok.contains("xmin") { ax = 0.0 }
+            else if tok.contains("xmax") { ax = 1.0 }
+            else { ax = 0.5 }
+            if tok.contains("ymin") { ay = 0.0 }
+            else if tok.contains("ymax") { ay = 1.0 }
+            else { ay = 0.5 }
+        } else if tok == "slice" {
+            is_slice = true
+        }
+    }
+    (false, ax, ay, is_slice)
+}
+
+priv fn rsvg_rimage_to_canvas(img: RImage) -> RCanvas {
+    let w = img.width
+    let h = img.height
+    let cv = rr_canvas_new(w, h)
+    let n = w.to_u64() * h.to_u64()
+    let i: u64 = 0u64
+    while i < n && i * 4u64 + 3u64 < img.rgba.len() {
+        let bi = i * 4u64
+        cv.px[i] = rimg_premul_pack(img.rgba[bi], img.rgba[bi + 1u64], img.rgba[bi + 2u64], img.rgba[bi + 3u64])
+        i += 1u64
+    }
+    cv
+}
+
+priv fn rsvg_draw_linked_image(
+    mut rc: RCanvas,
+    attrs: [(str, str)],
+    ctm: RTransform,
+    mask: Option<Vec<u8>>,
+    style: RsvgStyle,
+    ctx: RsvgCtx,
+) -> bool {
+    let href = match rsvg_attr(attrs, "href") {
+        .Some(h) => h
+        .None => match rsvg_attr(attrs, "xlink:href") {
+            .Some(h) => h
+            .None => return false
+        }
+    }
+    let .Some(ai) = rsvg_find_linked_asset(ctx.linked_assets.view_of(), href) else {
+        return false
+    }
+    let asset_name = ctx.linked_assets[ai].0
+    let data = ctx.linked_assets[ai].1.view_of()
+    let kind = rsvg_detect_linked_kind(asset_name, data)
+    let iw: f64 = 0.0
+    let ih: f64 = 0.0
+    let decoded_raster: Option<RImage> = .None
+    if kind == 0u8 {
+        let .Some(im) = decode_png(data) else { return false }
+        iw = im.width.to_f64()
+        ih = im.height.to_f64()
+        decoded_raster = .Some(im)
+    } else if kind == 1u8 {
+        let .Some(im) = decode_jpeg(data) else { return false }
+        iw = im.width.to_f64()
+        ih = im.height.to_f64()
+        decoded_raster = .Some(im)
+    } else if kind == 2u8 {
+        let .Some(im) = decode_gif(data) else { return false }
+        iw = im.width.to_f64()
+        ih = im.height.to_f64()
+        decoded_raster = .Some(im)
+    } else if kind == 3u8 {
+        if ctx.depth >= 8u8 {
+            return false
+        }
+        let .Some((sw, sh)) = svg_intrinsic_size(data) else { return false }
+        iw = sw.to_f64()
+        ih = sh.to_f64()
+    } else {
+        return false
+    }
+    if iw <= 0.0 || ih <= 0.0 {
+        return false
+    }
+    let ref_w = if ctx.vp_w > 0.0 { ctx.vp_w } else { 100.0 }
+    let ref_h = if ctx.vp_h > 0.0 { ctx.vp_h } else { 100.0 }
+    let x = match rsvg_attr(attrs, "x") { .Some(v) => rsvg_parse_len(v, ref_w) ?? 0.0, .None => 0.0 }
+    let y = match rsvg_attr(attrs, "y") { .Some(v) => rsvg_parse_len(v, ref_h) ?? 0.0, .None => 0.0 }
+    let w_opt: Option<f64> = match rsvg_attr(attrs, "width") { .Some(v) => rsvg_parse_len(v, ref_w), .None => .None }
+    let h_opt: Option<f64> = match rsvg_attr(attrs, "height") { .Some(v) => rsvg_parse_len(v, ref_h), .None => .None }
+    let dw: f64 = iw
+    let dh: f64 = ih
+    match (w_opt, h_opt) {
+        (.Some(wv), .Some(hv)) => {
+            dw = wv
+            dh = hv
+        }
+        (.Some(wv), .None) => {
+            dw = wv
+            dh = wv * ih / iw
+        }
+        (.None, .Some(hv)) => {
+            dh = hv
+            dw = hv * iw / ih
+        }
+        (.None, .None) => {}
+    }
+    if dw <= 0.0 || dh <= 0.0 {
+        return false
+    }
+    let par_s = rsvg_attr(attrs, "preserveaspectratio") ?? "".clone()
+    let (is_none, ax, ay, is_slice) = rsvg_parse_preserve_aspect(par_s)
+    let ox = x
+    let oy = y
+    let rw = dw
+    let rh = dh
+    let do_clip = false
+    if !is_none {
+        let sx_r = dw / iw
+        let sy_r = dh / ih
+        let fit = if is_slice { std.f64.max(sx_r, sy_r) } else { std.f64.min(sx_r, sy_r) }
+        rw = iw * fit
+        rh = ih * fit
+        ox = x + (dw - rw) * ax
+        oy = y + (dh - rh) * ay
+        do_clip = is_slice
+    }
+    let img_cv_opt: Option<RCanvas> = if kind == 3u8 {
+        let scx = std.f64.sqrt(ctm.sx.to_f64() * ctm.sx.to_f64() + ctm.ky.to_f64() * ctm.ky.to_f64())
+        let scy = std.f64.sqrt(ctm.kx.to_f64() * ctm.kx.to_f64() + ctm.sy.to_f64() * ctm.sy.to_f64())
+        let tw_f = std.f64.ceil(rw * (if scx > 0.0 { scx } else { 1.0 }))
+        let th_f = std.f64.ceil(rh * (if scy > 0.0 { scy } else { 1.0 }))
+        let tw = if tw_f < 1.0 { 1u32 } else { std.f32.to_i32_sat(tw_f.to_f32()).to_u32() }
+        let th = if th_f < 1.0 { 1u32 } else { std.f32.to_i32_sat(th_f.to_f32()).to_u32() }
+        render_svg_to_canvas_depth(
+            data,
+            tw,
+            th,
+            ctx.fonts,
+            ctx.font_families.view_of(),
+            ctx.linked_assets.view_of(),
+            ctx.depth + 1u8,
+        )
+    } else {
+        match decoded_raster {
+            .Some(im) => .Some(rsvg_rimage_to_canvas(im))
+            .None => .None
+        }
+    }
+    let .Some(img_cv) = img_cv_opt else { return false }
+    if img_cv.w == 0u32 || img_cv.h == 0u32 {
+        return false
+    }
+    let psx = (rw / img_cv.w.to_f64()).to_f32()
+    let psy = (rh / img_cv.h.to_f64()).to_f32()
+    let local_ts = rr_from_row(psx, 0.0f32, 0.0f32, psy, ox.to_f32(), oy.to_f32())
+    let final_ts = rr_pre_concat(ctm, local_ts)
+    let sh = rrp_shader_pattern_quality(move img_cv.px, img_cv.w, img_cv.h, false, 2u8, final_ts)
+    if !sh.valid {
+        return false
+    }
+    if style.opacity < 0.9999 {
+        sh = rrp_shader_with_opacity(sh, style.opacity.to_f32())
+    }
+    let fx = (if do_clip { x } else { ox }).to_f32()
+    let fy = (if do_clip { y } else { oy }).to_f32()
+    let fw = (if do_clip { dw } else { rw }).to_f32()
+    let fh = (if do_clip { dh } else { rh }).to_f32()
+    let pb = rs_builder_new()
+    rs_b_move_to(mut pb, fx, fy)
+    rs_b_line_to(mut pb, fx + fw, fy)
+    rs_b_line_to(mut pb, fx + fw, fy + fh)
+    rs_b_line_to(mut pb, fx, fy + fh)
+    rs_b_close(mut pb)
+    if rs_b_finish(pb) is .Some(raw) {
+        if rs_path_transform(raw, ctm) is .Some(tp) {
+            rs_fill_path_shader(mut rc, tp, .NonZero, sh, true, mask)
+            return true
+        }
+    }
+    false
 }
 
 priv fn rsvg_composite_over(mut dst: RCanvas, src: RCanvas, opacity: f32) {
@@ -2431,6 +2810,11 @@ priv fn rsvg_walk_render(
                 }
             }
             p = if sc { next } else { rsvg_skip_element(xml, next, nm) }
+        } else if nm == "image" {
+            if rsvg_draw_linked_image(mut rc, attrs.view_of(), elem_ctm, parent_mask.clone(), elem_style, ctx) {
+                rendered_any = true
+            }
+            p = if sc { next } else { rsvg_skip_element(xml, next, nm) }
         } else if nm == "text" {
             if !sc {
                 let close_pos = rsvg_find_end_tag(xml, next, "text")
@@ -2490,7 +2874,26 @@ priv fn rsvg_walk_render(
     rendered_any
 }
 
-priv fn render_svg_to_canvas(data: [u8], w: u32, h: u32, fonts: [otf.Face]) -> Option<RCanvas> {
+priv fn render_svg_to_canvas(
+    data: [u8],
+    w: u32,
+    h: u32,
+    fonts: [otf.Face],
+    font_families: [str],
+    linked_assets: [(str, Vec<u8>)],
+) -> Option<RCanvas> {
+    render_svg_to_canvas_depth(data, w, h, fonts, font_families, linked_assets, 0u8)
+}
+
+priv fn render_svg_to_canvas_depth(
+    data: [u8],
+    w: u32,
+    h: u32,
+    fonts: [otf.Face],
+    font_families: [str],
+    linked_assets: [(str, Vec<u8>)],
+    depth: u8,
+) -> Option<RCanvas> {
     if w == 0u32 || h == 0u32 {
         return .None
     }
@@ -2550,7 +2953,28 @@ priv fn render_svg_to_canvas(data: [u8], w: u32, h: u32, fonts: [otf.Face]) -> O
     if !has_vb || tree_w <= 0.0 || tree_h <= 0.0 {
         return .None
     }
-    let ctx = RsvgCtx { css: [], grads: [], pats: [], clips: [], xml: xml.clone(), fonts, usvg_snap: false }
+    let ff_vec: Vec<str> = Vec.with_capacity(font_families.len())
+    for fam in font_families {
+        ff_vec.push(fam.clone())
+    }
+    let la_vec: Vec<(str, Vec<u8>)> = Vec.with_capacity(linked_assets.len())
+    for la in linked_assets {
+        la_vec.push((la.0.clone(), la.1.clone()))
+    }
+    let ctx = RsvgCtx {
+        css: []
+        grads: []
+        pats: []
+        clips: []
+        xml: xml.clone()
+        fonts
+        font_families: ff_vec
+        linked_assets: la_vec
+        vp_w: tree_w
+        vp_h: tree_h
+        depth
+        usvg_snap: false
+    }
     rsvg_collect_meta(xml, body_start, xml.len(), mut ctx)
     let par_none = match rsvg_attr(root_attrs.view_of(), "preserveaspectratio") {
         .Some(pa) => rsvg_lower_ascii(pa.trim()).starts_with("none")
@@ -2958,7 +3382,20 @@ priv fn rsvg_render_glyph_texture(
     let tex_sx = tw.to_f32() / bw
     let tex_sy = th.to_f32() / bh
     let root_ctm = rr_from_row(tex_sx, 0.0f32, 0.0f32, tex_sy, (0.0f32 - bb.min_x.to_f32()) * tex_sx, (0.0f32 - bb.min_y.to_f32()) * tex_sy)
-    let ctx = RsvgCtx { css: [], grads: [], pats: [], clips: [], xml: xml.clone(), fonts, usvg_snap: true }
+    let ctx = RsvgCtx {
+        css: []
+        grads: []
+        pats: []
+        clips: []
+        xml: xml.clone()
+        fonts
+        font_families: []
+        linked_assets: []
+        vp_w: 0.0
+        vp_h: 0.0
+        depth: 0u8
+        usvg_snap: true
+    }
     rsvg_collect_meta(xml, body_start, xml.len(), mut ctx)
     let root_style = rsvg_resolve_style(rsvg_default_style(), root_attrs.view_of(), ctx)
     let tex = rr_canvas_new(tw, th)
@@ -3012,7 +3449,20 @@ priv fn rsvg_render_glyph_onto(
     if !found_svg {
         return false
     }
-    let ctx = RsvgCtx { css: [], grads: [], pats: [], clips: [], xml: xml.clone(), fonts, usvg_snap: false }
+    let ctx = RsvgCtx {
+        css: []
+        grads: []
+        pats: []
+        clips: []
+        xml: xml.clone()
+        fonts
+        font_families: []
+        linked_assets: []
+        vp_w: 0.0
+        vp_h: 0.0
+        depth: 0u8
+        usvg_snap: false
+    }
     rsvg_collect_meta(xml, body_start, xml.len(), mut ctx)
     let root_style = rsvg_resolve_style(rsvg_default_style(), root_attrs.view_of(), ctx)
     rsvg_walk_render(mut rc, xml, body_start, xml.len(), root_style, root_ctm, mask, ctx, false)
