@@ -810,7 +810,11 @@ pub fn layout_list_like_elem(
         total_body_indent
     }
     let body_w = width.sub(total_body_indent)
-    let unbounded_w = width.to_pt() >= 1.0e8
+    let page_width_auto = match grd_sv(styles, .PageElem, "width") {
+        .Some(.Auto) => true
+        _ => false
+    }
+    let unbounded_w = width.to_pt() >= 1.0e8 || page_width_auto
     let body_region_w = if unbounded_w {
         let measured_body_w = library.Abs.zero()
         let mi_idx = 0u64
@@ -855,7 +859,7 @@ pub fn layout_list_like_elem(
             body_styles = chain_prop(body_styles, .EnumElem, "parents", .Array(move next_parents))
         }
         let body_h = default_region_height(body_styles)
-        let body_pieces = grd_collect_pieces_regions_ext(body, body_styles, body_region_w, body_h, body_h, book, false, true)?
+        let body_pieces = grd_collect_pieces_regions_ext(body, body_styles, body_region_w, body_h, body_h, book, false, true, 0u64)?
         let mf = if item_idx < marker_frames.len() {
             marker_frames[item_idx].clone()
         } else {
@@ -1460,6 +1464,23 @@ priv fn measure_natural_width(
                 .None => {}
             }
         }
+    }
+    if content.elem == .ImageElem {
+        let rgn = Regions.new(
+            frame.Size.new(available, library.Abs.pt(1.0e9)),
+            frame.Size.new(available, library.Abs.pt(1.0e9)),
+            false,
+            false,
+        )
+        let f = match layout_image_elem(content, styles, rgn) {
+            .Ok(fr) => fr
+            .Err(_) => frame.Frame.zero()
+        }
+        return f.size.x
+    }
+    if content.elem == .LinkElem || content.elem == .DirectLinkElem {
+        let body = grd_resolve_opt_content(content, styles, "body") ?? library.Content.empty()
+        return measure_natural_width(body, styles, available, book)
     }
     grd_measure_pieces_width(content, styles, available, book)
 }
@@ -2157,6 +2178,9 @@ priv fn grd_collect_grid_stroke(c: library.Content, styles: realize.StyleChain) 
                 _ => {}
             }
         }
+    }
+    if c.elem == .TableElem && specs.is_empty() {
+        specs.push(.Dyn(.Stroke(Box.new(library.Stroke.empty()))))
     }
     (false, specs)
 }
@@ -4015,7 +4039,29 @@ priv fn grd_collect_pieces_regions(
     height: library.Abs,
     book: FontBook,
 ) -> Result<Vec<FlowPiece>, library.SourceError> {
-    grd_collect_pieces_regions_ext(content, styles, width, first_height, height, book, false, false)
+    grd_collect_pieces_regions_ext(content, styles, width, first_height, height, book, false, false, 0u64)
+}
+
+@overflow(wrap)
+priv fn grd_remap_inner_tag_loc(cell_loc: u64, inner_loc: u64) -> u64 {
+    if cell_loc == 0u64 {
+        return inner_loc
+    }
+    let h = grd_hash_mix(grd_hash_mix(0xcbf29ce484222325u64, cell_loc), inner_loc)
+    0x2000000000000000u64 | (h & 0x1FFFFFFFFFFFFFFFu64)
+}
+
+priv fn grd_cell_tag_allowed(c: library.Content) -> bool {
+    match c.elem {
+        .LinkElem | .DirectLinkElem => match c.field("dest") {
+            .Some(.Str(s)) => !s.starts_with("#__id_cite_")
+            _ => true
+        }
+        .CounterUpdateElem | .StateUpdateElem
+        | .MetadataElem | .CiteElem | .HeadingElem | .FootnoteElem | .PlaceElem
+        | .RefElem => true
+        _ => false
+    }
 }
 
 priv fn grd_collect_pieces_regions_ext(
@@ -4027,12 +4073,14 @@ priv fn grd_collect_pieces_regions_ext(
     book: FontBook,
     emit_tags: bool,
     suppress_first_par_indent: bool,
+    tag_ns: u64,
 ) -> Result<Vec<FlowPiece>, library.SourceError> {
     let pairs = realize.realize_content(.LayoutFragment, content.clone(), styles)?
     let out: Vec<FlowPiece> = []
     let group: Vec<library.Content> = []
     let group_open_tags: Vec<u64> = []
     let open_tags: Map<str, TagItem> = Map.new<str, TagItem>()
+    let allowed_locs: Map<str, bool> = Map.new<str, bool>()
     let pending_starts: Vec<TagItem> = []
     let group_styles = styles.clone()
     let in_first_par = suppress_first_par_indent
@@ -4048,7 +4096,31 @@ priv fn grd_collect_pieces_regions_ext(
         let pstyles = inherit_par_justify(pair.styles, styles)
         if emit_tags && pair.content.elem == .TagElem {
             let t_kind = tag_kind(pair.content.clone())
-            let t_loc = realize.tag_loc(pair.content.clone()) ?? 0u64
+            let raw_loc = realize.tag_loc(pair.content.clone()) ?? 0u64
+            let t_loc = if tag_ns != 0u64 { grd_remap_inner_tag_loc(tag_ns, raw_loc) } else { raw_loc }
+            let loc_key = "$t_loc"
+            let la = pi
+            while la < np && pairs[la].content.elem == .TagElem {
+                la += 1u64
+            }
+            if t_kind == "start" {
+                let real_content = match realize.tag_content(pair.content.clone()) {
+                    .Some(c) => c
+                    .None => if la < np { pairs[la].content.clone() } else { library.Content.empty() }
+                }
+                if !grd_cell_tag_allowed(real_content) {
+                    continue
+                }
+                allowed_locs.insert(loc_key.clone(), true)
+            } else {
+                if !(allowed_locs.remove(loc_key.clone()) is .Some(_)) {
+                    continue
+                }
+            }
+            let tag_c = pair.content.clone()
+            if tag_ns != 0u64 {
+                tag_c.set_field("loc", .Int(t_loc.to_i64()))
+            }
             let found_idx: Option<u64> = .None
             if t_kind != "start" && !group_open_tags.is_empty() {
                 let oi = group_open_tags.len()
@@ -4068,12 +4140,8 @@ priv fn grd_collect_pieces_regions_ext(
                     ki += 1u64
                 }
                 let _ = try group_open_tags.pop()
-                group.push(pair.content.clone())
+                group.push(tag_c)
                 continue
-            }
-            let la = pi
-            while la < np && pairs[la].content.elem == .TagElem {
-                la += 1u64
             }
             let la_inline = la < np && is_inline_flow_content(pairs[la].content.clone(), inherit_par_justify(pairs[la].styles.clone(), styles.clone()))
             if la_inline {
@@ -4083,7 +4151,7 @@ priv fn grd_collect_pieces_regions_ext(
                 if t_kind == "start" {
                     group_open_tags.push(t_loc)
                 }
-                group.push(pair.content.clone())
+                group.push(tag_c)
                 continue
             }
             if !group.is_empty() {
@@ -4098,7 +4166,6 @@ priv fn grd_collect_pieces_regions_ext(
                 }
                 grd_push_inline_pieces(mut out, gc, gs, width, book)?
             }
-            let loc_key = "$t_loc"
             if t_kind == "start" {
                 let real_content = match realize.tag_content(pair.content.clone()) {
                     .Some(c) => c
@@ -4154,6 +4221,10 @@ priv fn grd_collect_pieces_regions_ext(
             if pair.content.elem != .TagElem {
                 in_first_par = false
             }
+            if !pending_starts.is_empty() {
+                let old_starts = std.mem.replace(mut pending_starts, [])
+                out.push(flw_tag_only_piece(move old_starts, []))
+            }
             if (pair.content.elem == .TableElem || pair.content.elem == .GridElem) && !used_first
                 && first_height.to_pt() != height.to_pt() {
                 used_first = true
@@ -4183,6 +4254,10 @@ priv fn grd_collect_pieces_regions_ext(
                 collect_into(mut out, pc_use, ps_use, width, height, book)?
             }
         }
+    }
+    if !pending_starts.is_empty() {
+        let old_starts = std.mem.replace(mut pending_starts, [])
+        out.push(flw_tag_only_piece(move old_starts, []))
     }
     if !group.is_empty() {
         let old = std.mem.replace(mut group, [])
@@ -4312,8 +4387,9 @@ priv fn grd_layout_cell_frame(
     final_h: Option<library.Abs>,
     align_x: library.HAlign,
     book: FontBook,
+    tag_ns: u64,
 ) -> Result<frame.Frame, library.SourceError> {
-    let r = grd_layout_cell_frame_pieces(content, styles, width, height, final_h, align_x, book)?
+    let r = grd_layout_cell_frame_pieces(content, styles, width, height, final_h, align_x, book, tag_ns)?
     .Ok(r.0)
 }
 
@@ -4325,8 +4401,13 @@ priv fn grd_layout_cell_frame_pieces(
     final_h: Option<library.Abs>,
     align_x: library.HAlign,
     book: FontBook,
+    tag_ns: u64,
 ) -> Result<(frame.Frame, Vec<FlowPiece>), library.SourceError> {
-    let pieces = grd_collect_pieces_h(content, styles, width, height, book)?
+    let pieces = if tag_ns != 0u64 {
+        grd_collect_pieces_regions_ext(content, styles, width, height, height, book, true, false, tag_ns)?
+    } else {
+        grd_collect_pieces_h(content, styles, width, height, book)?
+    }
     let items = flw_build_region_items(pieces.clone(), false)
     let used_no_fr = library.Abs.zero()
     let fr_sum = 0.0
@@ -4517,6 +4598,7 @@ priv fn grd_wrap_cell_frame(
     tag_loc: u64,
     emit_tags: bool,
     is_single_region: bool,
+    is_repeated: bool,
 ) -> frame.Frame {
     let cell_frame = frame.Frame.new(frame.Size.new(m.span_w, span_h))
     let inner_h = abs_sub_clamp(span_h, m.inset.vertical())
@@ -4560,6 +4642,7 @@ priv fn grd_wrap_frag_tags(
     move fr: frame.Frame,
     tag_loc: u64,
     is_first: bool,
+    is_repeated: bool,
 ) -> frame.Frame {
     let out = frame.Frame.new(fr.size)
     out.baseline = fr.baseline
@@ -5409,7 +5492,7 @@ priv struct GrdPodMeasure {
 }
 
 priv fn grd_cursor_for_meta(m: GrdCellMeta, book: FontBook) -> GrdFragCursor {
-    let pieces0 = match grd_collect_pieces_h(m.body.clone(), m.styles, m.inner_w, library.Abs.pt(1.0e9), book) {
+    let pieces0 = match grd_collect_pieces_regions_ext(m.body.clone(), m.styles, m.inner_w, library.Abs.pt(1.0e9), library.Abs.pt(1.0e9), book, true, false, m.tag_loc) {
         .Ok(v) => v
         .Err(_) => []
     }
@@ -6418,7 +6501,7 @@ priv fn grd_pager_finish_region(mut p: GrdPager, last: bool) -> Result<(), libra
                         let new_cells = old_cells
                         let span_dis = if span.is_being_repeated { 1u64 + reg_idx } else { 0u64 }
                         let span_loc = grd_cell_tag_loc(syntax.Span.into_raw(p.d.table_content.span), syntax.Span.into_raw(cell.content.span), cell.col, cell.row, span_dis, p.d.is_table)
-                        let wrapped_fr = grd_wrap_frag_tags(m.clone(), move fr, span_loc, k == 0u64)
+                        let wrapped_fr = grd_wrap_frag_tags(m.clone(), move fr, span_loc, k == 0u64, span.is_being_repeated)
                         new_cells.push(.Span(frame.Point.new(cx, top_extra), wrapped_fr))
                         p.regions[reg_idx].cells = new_cells
                         cur = new_cur
@@ -6444,7 +6527,7 @@ priv fn grd_pager_finish_region(mut p: GrdPager, last: bool) -> Result<(), libra
                     let top_extra = if k == 0u64 { span.dy } else { p.regions[reg_idx].repeated_height }
                     let span_dis = if span.is_being_repeated { 1u64 + reg_idx } else { 0u64 }
                     let span_loc = grd_cell_tag_loc(syntax.Span.into_raw(p.d.table_content.span), syntax.Span.into_raw(cell.content.span), cell.col, cell.row, span_dis, p.d.is_table)
-                    let cell_frame = grd_wrap_cell_frame(m.clone(), span_h, move fr, span_loc, k == 0u64, nheights == 1u64)
+                    let cell_frame = grd_wrap_cell_frame(m.clone(), span_h, move fr, span_loc, k == 0u64, nheights == 1u64, span.is_being_repeated)
                     // Append to target region cells.
                     let idx_r = reg_idx
                     let old_cells = p.regions[idx_r].cells.clone()
@@ -6480,7 +6563,7 @@ priv fn grd_pager_finish_region(mut p: GrdPager, last: bool) -> Result<(), libra
                     if is_first_frag {
                         p.emitted_split_locs.push(row_loc)
                     }
-                    let wrapped_fr = grd_wrap_frag_tags(m.clone(), move fr, row_loc, is_first_frag)
+                    let wrapped_fr = grd_wrap_frag_tags(m.clone(), move fr, row_loc, is_first_frag, row.is_being_repeated)
                     grd_push_frame_keep_sign(mut row_frame, frame.Point.new(cx, library.Abs.zero()), move wrapped_fr)
                     row_cell_count += 1u64
                 }
@@ -6497,7 +6580,7 @@ priv fn grd_pager_finish_region(mut p: GrdPager, last: bool) -> Result<(), libra
                     }
                     let row_dis = if row.is_being_repeated { 1u64 + current_region } else { 0u64 }
                     let row_loc = grd_cell_tag_loc(syntax.Span.into_raw(p.d.table_content.span), syntax.Span.into_raw(cell.content.span), cell.col, cell.row, row_dis, p.d.is_table)
-                    let cell_frame = grd_wrap_cell_frame(m, height, move fr, row_loc, true, true)
+                    let cell_frame = grd_wrap_cell_frame(m, height, move fr, row_loc, true, true, row.is_being_repeated)
                     grd_push_frame_keep_sign(mut row_frame, frame.Point.new(cell_x, library.Abs.zero()), move cell_frame)
                     row_cell_count += 1u64
                 }
@@ -7054,7 +7137,7 @@ priv fn grd_pager_run(mut p: GrdPager) -> Result<Vec<FlowPiece>, library.SourceE
                 }
                 let span_dis = if span.is_being_repeated { 1u64 + reg_idx } else { 0u64 }
                 let span_loc = grd_cell_tag_loc(syntax.Span.into_raw(p.d.table_content.span), syntax.Span.into_raw(cell.content.span), cell.col, cell.row, span_dis, p.d.is_table)
-                let wrapped_fr = grd_wrap_frag_tags(m.clone(), move preview.0, span_loc, k == 0u64)
+                let wrapped_fr = grd_wrap_frag_tags(m.clone(), move preview.0, span_loc, k == 0u64, span.is_being_repeated)
                 p.regions[reg_idx].cells.push(.Span(frame.Point.new(cx, top_extra), wrapped_fr))
                 cur = preview.1
                 if all_done && need.to_pt() <= avail.to_pt() + 0.001 {
@@ -7072,7 +7155,7 @@ priv fn grd_pager_run(mut p: GrdPager) -> Result<Vec<FlowPiece>, library.SourceE
         }
         let span_dis = if span.is_being_repeated { 1u64 + span.first_region } else { 0u64 }
         let span_loc = grd_cell_tag_loc(syntax.Span.into_raw(p.d.table_content.span), syntax.Span.into_raw(cell.content.span), cell.col, cell.row, span_dis, p.d.is_table)
-        let cell_frame = grd_wrap_cell_frame(m, h0, move fr, span_loc, true, true)
+        let cell_frame = grd_wrap_cell_frame(m, h0, move fr, span_loc, true, true, span.is_being_repeated)
         if span.first_region < p.regions.len() {
             p.regions[span.first_region].cells.push(.Span(frame.Point.new(cell_x, span.dy), cell_frame))
         }
@@ -7532,7 +7615,7 @@ priv fn grd_layout_grid_regions(
             let hh1 = default_region_height(styles).sub(inset.vertical())
             if hh1.to_pt() < 0.0 { library.Abs.zero() } else { hh1 }
         }
-        let built0 = grd_layout_cell_frame_pieces(body.clone(), layout_styles, inner_w, measure_h, .None, align_x, book)?
+        let built0 = grd_layout_cell_frame_pieces(body.clone(), layout_styles, inner_w, measure_h, .None, align_x, book, tag_loc)?
         let frame0 = built0.0
         let pieces0 = built0.1
         let height_natural = frame0.size.y.add(inset.vertical())
@@ -7676,7 +7759,7 @@ priv fn grd_layout_grid_regions(
         let f2 = if full_h.to_pt() == m.measure_h.to_pt() {
             m.frame.clone()
         } else {
-            grd_layout_cell_frame(m.body.clone(), m.styles, m.inner_w, full_h, .None, m.align_x, book)?
+            grd_layout_cell_frame(m.body.clone(), m.styles, m.inner_w, full_h, .None, m.align_x, book, m.tag_loc)?
         }
         final_frames.push(f2)
     }
@@ -7907,7 +7990,7 @@ priv fn grd_layout_grid_regions(
                 } else {
                     col_xs[ucol]
                 }
-                let cell_frame = grd_wrap_cell_frame(m.clone(), span_h, move fr, m.tag_loc, true, true)
+                let cell_frame = grd_wrap_cell_frame(m.clone(), span_h, move fr, m.tag_loc, true, true, false)
                 grd_push_frame_keep_sign(mut cells_frame, frame.Point.new(cell_x, row_ys[puy]), move cell_frame)
             }
         }
@@ -7931,7 +8014,7 @@ priv fn grd_layout_grid_regions(
                                     } else {
                                         col_xs[xu]
                                     }
-                                    let cell_frame = grd_wrap_cell_frame(m.clone(), span_h, move fr, m.tag_loc, true, true)
+                                    let cell_frame = grd_wrap_cell_frame(m.clone(), span_h, move fr, m.tag_loc, true, true, false)
                                     grd_push_frame_keep_sign(mut row_frame, frame.Point.new(cell_x, library.Abs.zero()), move cell_frame)
                                     row_cell_count += 1u64
                                 }
@@ -9173,6 +9256,26 @@ priv fn grd_figure_body_frame(pieces: Vec<FlowPiece>) -> (frame.Frame, bool) {
     (out, placed)
 }
 
+priv fn grd_body_has_table_or_grid(c: library.Content) -> bool {
+    if c.elem == .TableElem || c.elem == .GridElem {
+        return true
+    }
+    if c.elem == .SequenceElem {
+        match c.field("children") {
+            .Some(.Array(items)) => {
+                for it in items {
+                    match it {
+                        .Content(ch) => if grd_body_has_table_or_grid(ch) { return true }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Layout a figure element with optional caption.
 pub fn layout_figure_elem(
     content: library.Content,
@@ -9182,12 +9285,16 @@ pub fn layout_figure_elem(
 ) -> Result<Vec<FlowPiece>, library.SourceError> {
     let fs = grd_resolve_font_size(styles)
     let body = grd_resolve_opt_content(content, styles, "body") ?? library.Content.empty()
-    let body_styles = chain_prop(
-        styles,
-        .AlignElem,
-        "alignment",
-        .Dyn(.Alignment(library.Alignment.start())),
-    )
+    let body_styles = if grd_body_has_table_or_grid(body.clone()) {
+        styles
+    } else {
+        chain_prop(
+            styles,
+            .AlignElem,
+            "alignment",
+            .Dyn(.Alignment(library.Alignment.start())),
+        )
+    }
     let body_pieces = collect_pieces(body, body_styles, width, book)?
     let caption_opt = grd_resolve_opt_content(content, styles, "caption")
     let gap = match grd_cv(content, styles, "gap") {
