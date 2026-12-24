@@ -1363,6 +1363,10 @@ priv fn render_text_pdf(
         build_text_spans(text.text, text.glyphs.view_of())
     }
     let gi: u64 = 0u64
+    let fi_u = fs.fonts[ufi].index.to_u64()
+    let has_face = fi_u < fonts.len()
+    let upem_f: f64 = if has_face { fonts[fi_u].units_per_em().to_f64() } else { 0.0 }
+    let glyph_pos: Vec<(f64, f64, f64)> = Vec.with_capacity(gn)
     let spans_eff: Vec<TextSpan> = Vec.with_capacity(spans.len())
     for sp in spans {
         let sp_actual = sp.actual
@@ -1390,7 +1394,20 @@ priv fn render_text_pdf(
         let remapped_gids: Vec<u16> = Vec.with_capacity(sp.gids.len())
         for gid in sp.gids {
             let g = text.glyphs[gi]
-            let cid = font_add_glyph(mut fs, ufi, gid, g.x_advance.get(), sp.text)
+            let adv_em = g.x_advance.get()
+            let ox_em = g.x_offset.get()
+            // Store the font's un-tracked hmtx advance in /W so tracked/kerned first occurrences
+            // do not poison glyph widths across the document; emit per-glyph TJ adjustments below.
+            let raw_w: f64 = if has_face && upem_f > 0.0 {
+                match fonts[fi_u].glyph_hor_advance(gid) {
+                    .Some(hw) => hw.to_f64() / upem_f
+                    .None => adv_em
+                }
+            } else {
+                adv_em
+            }
+            glyph_pos.push((raw_w, adv_em, ox_em))
+            let cid = font_add_glyph(mut fs, ufi, gid, raw_w, sp.text)
             remapped_gids.push(cid)
             gi += 1u64
         }
@@ -1403,17 +1420,74 @@ priv fn render_text_pdf(
         g0_oy = text.glyphs[0u64].y_offset.at(size).to_pt()
     }
     let g0_dy: f64 = 0.0 - g0_oy
-    b.push_str("1 0 0 1 0 ")
+    // Page CTM flips Y (1 0 0 -1 0 root_h cm); negate Tm's Y scale so Y-up font glyphs render right-side-up.
+    b.push_str("1 0 0 -1 0 ")
     push_num(mut b, g0_dy)
     b.push_str(" Tm\n")
+    let cur_pdf_x: f64 = 0.0
+    let cur_typst_pen: f64 = 0.0
+    let gi_emit: u64 = 0u64
     for sp in spans_eff {
         if sp.actual {
             b.push_str("/Span << /ActualText ")
             push_pdf_string(mut b, sp.text)
             b.push_str(" >> BDC\n")
         }
-        push_text_show_gids(mut b, sp.gids.view_of())
-        b.push_str(" Tj\n")
+        let needs_tj = false
+        let sim_pdf_x = cur_pdf_x
+        let sim_pen = cur_typst_pen
+        let sp_k: u64 = 0u64
+        while sp_k < sp.gids.len() {
+            let (raw_w, adv_em, ox_em) = glyph_pos[gi_emit + sp_k]
+            let want_x = sim_pen + ox_em
+            let shift = want_x - sim_pdf_x
+            let adj_i = std.f64.round((0.0 - shift) * 1000.0).to_i64()
+            if adj_i != 0i64 {
+                needs_tj = true
+                sim_pdf_x -= adj_i.to_f64() / 1000.0
+            }
+            sim_pdf_x += raw_w
+            sim_pen += adv_em
+            sp_k += 1u64
+        }
+        if !needs_tj {
+            push_text_show_gids(mut b, sp.gids.view_of())
+            b.push_str(" Tj\n")
+            for sp_k2 in 0..sp.gids.len() {
+                let (raw_w, adv_em, _) = glyph_pos[gi_emit + sp_k2]
+                cur_pdf_x += raw_w
+                cur_typst_pen += adv_em
+            }
+        } else {
+            b.push_byte('[')
+            let run_open = false
+            for sp_k2 in 0..sp.gids.len() {
+                let (raw_w, adv_em, ox_em) = glyph_pos[gi_emit + sp_k2]
+                let want_x = cur_typst_pen + ox_em
+                let shift = want_x - cur_pdf_x
+                let adj_i = std.f64.round((0.0 - shift) * 1000.0).to_i64()
+                if adj_i != 0i64 {
+                    if run_open {
+                        b.push_byte('>')
+                        run_open = false
+                    }
+                    b.push_i64(adj_i)
+                    cur_pdf_x -= adj_i.to_f64() / 1000.0
+                }
+                if !run_open {
+                    b.push_byte('<')
+                    run_open = true
+                }
+                push_hex4(mut b, sp.gids[sp_k2])
+                cur_pdf_x += raw_w
+                cur_typst_pen += adv_em
+            }
+            if run_open {
+                b.push_byte('>')
+            }
+            b.push_str("] TJ\n")
+        }
+        gi_emit += sp.gids.len()
         if sp.actual {
             b.push_str("EMC\n")
         }
@@ -3278,7 +3352,15 @@ priv fn structure_handle_marker(
                     }
                 }
             }
-            let title: str = if !num_str.is_empty() { "${num_str} ${raw_title}" } else { raw_title.clone() }
+            let clean_title = raw_title.clone()
+            if !num_str.is_empty() && clean_title.starts_with(num_str) && clean_title.len() > num_str.len() {
+                let nb = clean_title.byte(num_str.len())
+                if nb != '.' && (nb < '0' || nb > '9') {
+                    let rest_v: view str = clean_title[num_str.len()..clean_title.len()]
+                    clean_title = rest_v.to_owned().trim_start()
+                }
+            }
+            let title: str = if !num_str.is_empty() { "${num_str} ${clean_title}" } else { clean_title.clone() }
             let ab = std.text.Builder.new()
             if !num_str.is_empty() {
                 ab.push_str(num_str)
@@ -3410,6 +3492,77 @@ priv fn structure_scan_frame(
     }
 }
 
+priv fn parse_outline_num_prefix(title: str) -> Option<Vec<u64>> {
+    let sp = (try title.find(" ")).ok() ?? title.len()
+    let tok_v: view str = title[0u64..sp]
+    if tok_v.is_empty() { return .None }
+    let tok = tok_v.to_owned()
+    let end_i = tok.len()
+    while end_i > 0u64 && tok.byte(end_i - 1u64) == '.' {
+        end_i -= 1u64
+    }
+    if end_i == 0u64 { return .None }
+    let trimmed_v: view str = tok[0u64..end_i]
+    let parts = std.text.split(trimmed_v.to_owned(), ".")
+    if parts.is_empty() { return .None }
+    let nums: Vec<u64> = []
+    for p in parts {
+        if p.is_empty() { return .None }
+        let v: u64 = 0u64
+        for i in 0..p.len() {
+            let c = p.byte(i)
+            if c < '0' || c > '9' { return .None }
+            v = v * 10u64 + (c - '0').to_u64()
+        }
+        nums.push(v)
+    }
+    .Some(nums)
+}
+
+priv fn outline_nums_lt(a: [u64], b: [u64]) -> bool {
+    let m = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..m {
+        if a[i] != b[i] {
+            return a[i] < b[i]
+        }
+    }
+    a.len() < b.len()
+}
+
+priv fn structure_sort_outline_ids(headings: [OutlineHeading], mut ids: Vec<u64>) {
+    if ids.len() < 2u64 { return }
+    let keys: Vec<Vec<u64>> = Vec.with_capacity(ids.len())
+    for id in ids {
+        match parse_outline_num_prefix(headings[id].title) {
+            .Some(k) => keys.push(k)
+            .None => return
+        }
+    }
+    let out_of_order = false
+    for i in 1..keys.len() {
+        if outline_nums_lt(keys[i].view_of(), keys[i - 1u64].view_of()) {
+            out_of_order = true
+            break
+        }
+    }
+    if !out_of_order { return }
+    // Stable insertion sort keeps equal keys in their original traversal order.
+    let i: u64 = 1u64
+    while i < ids.len() {
+        let cur_id = ids[i]
+        let cur_key = keys[i].clone()
+        let j = i
+        while j > 0u64 && outline_nums_lt(cur_key.view_of(), keys[j - 1u64].view_of()) {
+            ids[j] = ids[j - 1u64]
+            keys[j] = keys[j - 1u64].clone()
+            j -= 1u64
+        }
+        ids[j] = cur_id
+        keys[j] = cur_key
+        i += 1u64
+    }
+}
+
 priv fn scan_document_structure(doc: frame.PagedDocument) -> DocStructure {
     let sc = structure_scan_new()
     let n = doc.pages.len()
@@ -3422,6 +3575,14 @@ priv fn scan_document_structure(doc: frame.PagedDocument) -> DocStructure {
         structure_collect_contents(pg.frame, mut sc)
         structure_scan_frame(mut sc, init_xf, pg.frame, i, total_h, pg.numbering.clone(), pg.number)
         i += 1u64
+    }
+    structure_sort_outline_ids(sc.headings.view_of(), mut sc.roots)
+    let hi: u64 = 0u64
+    while hi < sc.headings.len() {
+        let kids = sc.headings[hi].children.clone()
+        structure_sort_outline_ids(sc.headings.view_of(), mut kids)
+        sc.headings[hi].children = kids
+        hi += 1u64
     }
     DocStructure { headings: sc.headings, roots: sc.roots, dests: sc.dests, all_dests: sc.all_dests, loc_dests: sc.loc_dests }
 }
@@ -13612,6 +13773,9 @@ pub fn export_pdf_analyzed(
                 if tag_find_link_alt(tb, lk.uri) is .Some(alt) {
                     out_contents = alt
                 }
+            }
+            if out_contents.starts_with("@@LOC|") {
+                out_contents = "".clone()
             }
             sem.out.push_str("  annot Link [")
             sem.out.push_str(sem_num2(lk.x0))
