@@ -402,15 +402,20 @@ pub fn layout_line_elem(
         .None => {}
     }
     if !has_end {
-        let length = match cv(content.clone(), styles.clone(), "length") {
-            .Some(v) => val_abs(v, rw, fs) ?? library.Abs.pt(30.0)
-            .None => library.Abs.pt(30.0)
-        }
+        let len_v = cv(content.clone(), styles.clone(), "length")
         let angle = match cv(content.clone(), styles.clone(), "angle") {
             .Some(v) => parse_angle(v, library.Angle.zero())
             .None => library.Angle.zero()
         }
-        delta = frame.Point.new(library.Abs.pt(angle.cos() * length.to_pt()), library.Abs.pt(angle.sin() * length.to_pt()))
+        let lx = match len_v.clone() {
+            .Some(v) => val_abs(v, rw, fs) ?? library.Abs.pt(30.0)
+            .None => library.Abs.pt(30.0)
+        }
+        let ly = match len_v {
+            .Some(v) => val_abs(v, rh, fs) ?? library.Abs.pt(30.0)
+            .None => library.Abs.pt(30.0)
+        }
+        delta = frame.Point.new(library.Abs.pt(angle.cos() * lx.to_pt()), library.Abs.pt(angle.sin() * ly.to_pt()))
     }
     let endp = start.add(delta)
     let wf = std.f64.max(start.x.to_pt(), endp.x.to_pt())
@@ -2856,6 +2861,7 @@ pub fn layout_block_elem(
     let inset = resolve_sides_val(cv(content.clone(), styles.clone(), "inset"), rw, rh, fs, library.Abs.zero())
     let is_auto_rw = forced_w is .None && rw.to_pt() >= 1.0e8
     let inner_w = abs_sub_clamp(forced_w ?? rw, inset.horizontal())
+    let inner_h = if rh.to_pt() < 1.0e8 { abs_sub_clamp(rh, inset.vertical()) } else { rh }
     let body = resolve_opt_content(content.clone(), styles.clone(), "body")
     let final_inner_h: Option<library.Abs> = match forced_h {
         .Some(h) => Option.Some(abs_sub_clamp(h, inset.vertical()))
@@ -2863,9 +2869,9 @@ pub fn layout_block_elem(
     }
     let inner = match body {
         .Some(b) => if is_auto_rw && final_inner_h is .None {
-            layout_content_frame_natural_h(b, styles.clone(), inner_w, rh, book)?
+            layout_content_frame_natural_h(b, styles.clone(), inner_w, inner_h, book)?
         } else {
-            layout_content_frame_hf(b, styles.clone(), inner_w, rh, final_inner_h, book)?
+            layout_content_frame_hf(b, styles.clone(), inner_w, inner_h, final_inner_h, book)?
         }
         .None => frame.Frame.new(frame.Size.new(if is_auto_rw { library.Abs.zero() } else { inner_w }, library.Abs.zero()))
     }
@@ -2946,6 +2952,54 @@ priv fn shp_contains_equation(c: library.Content) -> bool {
     false
 }
 
+priv fn shp_side_ratio(v: Option<library.Value>) -> f64 {
+    match v {
+        .Some(.Ratio(r)) => r.get()
+        .Some(.Relative(rel)) => rel.rel.get()
+        _ => 0.0
+    }
+}
+
+priv fn shp_side_abs_only(v: Option<library.Value>, fs: library.Abs) -> library.Abs {
+    match v {
+        .Some(.Length(l)) => l.at(fs)
+        .Some(.Relative(rel)) => rel.abs.at(fs)
+        _ => library.Abs.zero()
+    }
+}
+
+/// Resolve side lengths for an auto-sized container when container width is infinite,
+/// returning `(abs_sides, horiz_ratio_sum)` so percentage insets solve `w = (bw + abs) / (1 - r)`.
+priv fn shp_split_auto_inset(v: Option<library.Value>, rel_h: library.Abs, fs: library.Abs) -> (SidesAbs, f64) {
+    let .Some(val) = v else { return (SidesAbs.splat(library.Abs.zero()), 0.0) }
+    match val {
+        .None | .Auto => (SidesAbs.splat(library.Abs.zero()), 0.0)
+        .Dict(d) => {
+            let rest = d.get("rest")
+            let xv = match d.get("x") { .Some(v) => Option.Some(v), .None => rest.clone() }
+            let yv = match d.get("y") { .Some(v) => Option.Some(v), .None => rest.clone() }
+            let left_v = match d.get("left") { .Some(v) => Option.Some(v), .None => xv.clone() }
+            let right_v = match d.get("right") { .Some(v) => Option.Some(v), .None => xv.clone() }
+            let top_v = match d.get("top") { .Some(v) => Option.Some(v), .None => yv.clone() }
+            let bottom_v = match d.get("bottom") { .Some(v) => Option.Some(v), .None => yv.clone() }
+            let r_sum = shp_side_ratio(left_v.clone()) + shp_side_ratio(right_v.clone())
+            let sides = SidesAbs {
+                left: shp_side_abs_only(left_v, fs)
+                right: shp_side_abs_only(right_v, fs)
+                top: side_abs(top_v, rel_h, fs, library.Abs.zero())
+                bottom: side_abs(bottom_v, rel_h, fs, library.Abs.zero())
+            }
+            (sides, r_sum)
+        }
+        other => {
+            let r = shp_side_ratio(.Some(other.clone()))
+            let a = shp_side_abs_only(.Some(other.clone()), fs)
+            let tv = side_abs(.Some(other.clone()), rel_h, fs, library.Abs.zero())
+            (SidesAbs { left: a, right: a, top: tv, bottom: tv }, r * 2.0)
+        }
+    }
+}
+
 /// Layout an inline/block box element with an explicit container height for relative sizing.
 pub fn layout_box_elem_h(
     content: library.Content,
@@ -2973,7 +3027,13 @@ pub fn layout_box_elem_h(
         }
         .None => .None
     }
-    let inset = resolve_sides_val(cv(content.clone(), styles.clone(), "inset"), width, rel_h, fs, library.Abs.zero())
+    let inset_v = cv(content.clone(), styles.clone(), "inset")
+    let is_auto_inf_w = forced_w is .None && width.to_pt() >= 1.0e8
+    let (inset, auto_inset_rx): (SidesAbs, f64) = if is_auto_inf_w {
+        shp_split_auto_inset(inset_v.clone(), rel_h, fs)
+    } else {
+        (resolve_sides_val(inset_v.clone(), width, rel_h, fs, library.Abs.zero()), 0.0)
+    }
     let body = resolve_opt_content(content.clone(), styles.clone(), "body")
     let final_inner_h: Option<library.Abs> = match forced_h {
         .Some(h) => Option.Some(abs_sub_clamp(h, inset.vertical()))
@@ -3013,7 +3073,17 @@ pub fn layout_box_elem_h(
             .None => frame.Frame.new(frame.Size.new(library.Abs.zero(), library.Abs.zero()))
         }
     }
-    let total_w = forced_w ?? inner.size.x.add(inset.horizontal())
+    let total_w = match forced_w {
+        .Some(w) => w
+        .None => if is_auto_inf_w && auto_inset_rx > 0.0 && auto_inset_rx < 1.0 {
+            let base_w = inner.size.x.add(inset.horizontal())
+            let solved = library.Abs.from_raw(base_w.to_raw() / (1.0 - auto_inset_rx))
+            inset = resolve_sides_val(inset_v, solved, rel_h, fs, library.Abs.zero())
+            solved
+        } else {
+            inner.size.x.add(inset.horizontal())
+        }
+    }
     let total_h = forced_h ?? inner.size.y.add(inset.vertical())
     let out = frame.Frame.new(frame.Size.new(total_w, total_h))
     out.baseline = match inner.baseline {
@@ -3335,12 +3405,17 @@ pub fn layout_scale_elem_h(
     }
     let sxf = if sx == 0.0 { 1.0 } else { sx }
     let syf = if sy == 0.0 { 1.0 } else { sy }
-    let use_body = if reflow && (sxf != 1.0 || syf != 1.0) {
+    let use_body = if reflow {
         let pod_w = if width.to_pt() < 1.0e8 { library.Abs.pt(std.f64.abs(width.to_pt() / sxf)) } else { width }
         let pod_h = if height.to_pt() < 1.0e8 { library.Abs.pt(std.f64.abs(height.to_pt() / syf)) } else { height }
-        layout_content_frame_natural_h(body, styles.clone(), pod_w, pod_h, book)?
+        let measured = layout_content_frame_natural_h(body.clone(), styles.clone(), pod_w, pod_h, book.clone())?
+        if measured.size.x.to_pt() < 1.0e8 && measured.size.y.to_pt() < 1.0e8 {
+            layout_content_frame_hf(body, styles.clone(), measured.size.x, measured.size.y, .Some(measured.size.y), book)?
+        } else {
+            measured
+        }
     } else {
-        body_f
+        layout_content_frame_natural_h(body, styles.clone(), width, height, book)?
     }
     let rtl = is_rtl_styles(styles)
     .Ok(shp_apply_transform(move use_body, frame.Transform.scale(sxf, syf), align, reflow, syf >= 0.0, rtl))
@@ -3379,7 +3454,12 @@ pub fn layout_rotate_elem_h(
     } else {
         (width, height)
     }
-    let body_f = layout_content_frame_natural_h(body, styles.clone(), pod_w, pod_h, book)?
+    let measured = layout_content_frame_natural_h(body.clone(), styles.clone(), pod_w, pod_h, book.clone())?
+    let body_f = if reflow && measured.size.x.to_pt() < 1.0e8 && measured.size.y.to_pt() < 1.0e8 {
+        layout_content_frame_hf(body, styles.clone(), measured.size.x, measured.size.y, .Some(measured.size.y), book)?
+    } else {
+        measured
+    }
     let rtl = is_rtl_styles(styles)
     .Ok(shp_apply_transform(move body_f, frame.Transform.rotate(angle), align, reflow, false, rtl))
 }
@@ -3415,7 +3495,18 @@ pub fn layout_skew_elem_h(
         .Some(v) => alignment_from_value(v) ?? library.Alignment.both(.Center, .Horizon)
         .None => library.Alignment.both(.Center, .Horizon)
     }
-    let body_f = layout_content_frame_natural_h(body, styles.clone(), width, height, book)?
+    let (pod_w, pod_h) = if reflow && width.to_pt() < 1.0e8 && height.to_pt() < 1.0e8 {
+        let bb = shp_compute_bbox(frame.Size.new(width, height), frame.Transform.skew(ax, ay)).1
+        (bb.x, bb.y)
+    } else {
+        (width, height)
+    }
+    let measured = layout_content_frame_natural_h(body.clone(), styles.clone(), pod_w, pod_h, book.clone())?
+    let body_f = if reflow && measured.size.x.to_pt() < 1.0e8 && measured.size.y.to_pt() < 1.0e8 {
+        layout_content_frame_hf(body, styles.clone(), measured.size.x, measured.size.y, .Some(measured.size.y), book)?
+    } else {
+        measured
+    }
     let rtl = is_rtl_styles(styles)
     .Ok(shp_apply_transform(move body_f, frame.Transform.skew(ax, ay), align, reflow, true, rtl))
 }
@@ -3763,8 +3854,10 @@ pub fn layout_place_overlay(
         }
     }
     let body = resolve_opt_content(content.clone(), styles.clone(), "body") ?? library.Content.empty()
-    let body_f = layout_content_frame_natural_h(body, styles.clone(), width, height, book)?
     let rtl = is_rtl_styles(styles.clone())
+    let base_align = if rtl { library.Alignment.right() } else { library.Alignment.left() }
+    let body_styles = chain_prop(styles.clone(), .AlignElem, "alignment", .Dyn(.Alignment(base_align)))
+    let body_f = layout_content_frame_natural_h(body, body_styles, width, height, book)?
     let align_x: library.HAlign = match mut_align.x {
         .Some(.Start) => if rtl { .Right } else { .Left }
         .Some(.End) => if rtl { .Left } else { .Right }
