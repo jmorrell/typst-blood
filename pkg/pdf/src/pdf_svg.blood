@@ -58,6 +58,9 @@ priv enum SvgPathCmd {
 priv struct SvgCtx {
     css: Vec<SvgCssRule>
     defs: Vec<SvgDefEntry>
+    fallback_families: str
+    linked_assets: Vec<(str, Vec<u8>)>
+    depth: u64
 }
 
 priv fn psvg_paint_none() -> SvgPaint {
@@ -1061,6 +1064,7 @@ priv fn psvg_pick_best_variant(fonts: [otf.Face], cands: [u64], weight: u16, ita
 priv fn psvg_find_font_for_char(
     fonts: [otf.Face],
     family_list: str,
+    fallback_families: str,
     weight: u16,
     italic: bool,
     cp: u32,
@@ -1087,6 +1091,33 @@ priv fn psvg_find_font_for_char(
         }
         if !cands.is_empty() {
             return psvg_pick_best_variant(fonts, cands.view_of(), weight, italic)
+        }
+    }
+    // Fallback to document/element font families passed on ImageItem.font_families.
+    if !fallback_families.is_empty() {
+        let fparts = std.text.split(fallback_families, ",")
+        for raw_part in fparts {
+            let fam = psvg_strip_quotes(raw_part)
+            if fam.is_empty() {
+                continue
+            }
+            let want_norm = psvg_norm_font_name(fam)
+            if want_norm.is_empty() {
+                continue
+            }
+            let cands: Vec<u64> = []
+            let i: u64 = 0u64
+            while i < fonts.len() {
+                if psvg_face_matches_family(fonts[i], i.to_u32(), want_norm) {
+                    if cp == 0u32 || (fonts[i].glyph_index(cp) is .Some(g) && g != 0u16) {
+                        cands.push(i)
+                    }
+                }
+                i += 1u64
+            }
+            if !cands.is_empty() {
+                return psvg_pick_best_variant(fonts, cands.view_of(), weight, italic)
+            }
         }
     }
     // Fallback to LibertinusSerif family matching requested weight/italic (if it covers cp).
@@ -1132,7 +1163,7 @@ priv fn psvg_find_font_for_char(
 }
 
 priv fn psvg_find_font(fonts: [otf.Face], family: str) -> Option<u32> {
-    psvg_find_font_for_char(fonts, family, 400u16, false, 0u32)
+    psvg_find_font_for_char(fonts, family, "".clone(), 400u16, false, 0u32)
 }
 
 priv fn psvg_decode_xml_entities(s: str) -> str {
@@ -1400,6 +1431,7 @@ priv fn psvg_emit_text(
     y: f64,
     ctm: SemMat,
     style: SvgStyle,
+    fallback_families: str,
 ) {
     let decoded = psvg_decode_xml_entities(text_raw)
     let txt = decoded.trim()
@@ -1421,7 +1453,7 @@ priv fn psvg_emit_text(
         let dec = std.text.decode_char(txt, pos)
         let cp: u32 = dec.c
         let ch_s = std.text.from_scalar(cp)
-        let .Some(font_index) = psvg_find_font_for_char(fonts, style.font_family, style.font_weight, style.font_italic, cp) else {
+        let .Some(font_index) = psvg_find_font_for_char(fonts, style.font_family, fallback_families, style.font_weight, style.font_italic, cp) else {
             pos += dec.len
             continue
         }
@@ -1777,6 +1809,193 @@ priv fn psvg_resolve_elem_style(parent: SvgStyle, attrs: [(str, str)], ctx: SvgC
     st
 }
 
+priv fn psvg_sniff_image_format(data: [u8]) -> Option<u8> {
+    let n = data.len()
+    if n >= 8u64 && data[0u64] == 0x89u8 && data[1u64] == 'P' && data[2u64] == 'N' && data[3u64] == 'G' {
+        return .Some(0u8)
+    }
+    if n >= 3u64 && data[0u64] == 0xFFu8 && data[1u64] == 0xD8u8 && data[2u64] == 0xFFu8 {
+        return .Some(1u8)
+    }
+    if n >= 4u64 {
+        let limit = if n < 512u64 { n } else { 512u64 }
+        let sb = std.bytes.Bytes.new()
+        let i: u64 = 0u64
+        while i < limit {
+            sb.push_byte(data[i])
+            i += 1u64
+        }
+        if (try sb.into_str()).ok() is .Some(head) {
+            let hl = psvg_lower_ascii(head)
+            if hl.contains("<svg") {
+                return .Some(4u8)
+            }
+        }
+    }
+    .None
+}
+
+priv fn psvg_find_linked_asset(assets: [(str, Vec<u8>)], href: str) -> Option<Vec<u8>> {
+    let trimmed = href.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    for entry in assets {
+        if entry.0 == trimmed {
+            return .Some(entry.1.clone())
+        }
+    }
+    let stripped = if trimmed.starts_with("file://") {
+        let sv: view str = trimmed[7u64..trimmed.len()]
+        sv.to_owned()
+    } else {
+        trimmed.clone()
+    }
+    if stripped != trimmed {
+        for entry in assets {
+            if entry.0 == stripped {
+                return .Some(entry.1.clone())
+            }
+        }
+    }
+    // Also match when asset key has or lacks a leading "file://".
+    for entry in assets {
+        let ek = if entry.0.starts_with("file://") {
+            let ev: view str = entry.0[7u64..entry.0.len()]
+            ev.to_owned()
+        } else {
+            entry.0.clone()
+        }
+        if ek == stripped {
+            return .Some(entry.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn psvg_emit_linked_image(
+    attrs: [(str, str)],
+    elem_ctm: SemMat,
+    ctx: SvgCtx,
+    mut b: std.bytes.Bytes,
+    mut st: PdfPageState,
+    mut pool: PdfResourcePool,
+    mut fs: FontStore,
+    mut sem: SemBuilder,
+    fonts: [otf.Face],
+) -> bool {
+    if ctx.depth >= 8u64 || ctx.linked_assets.is_empty() {
+        return false
+    }
+    let href_opt: Option<str> = match psvg_attr(attrs, "href") {
+        .Some(h) => .Some(h)
+        .None => psvg_attr(attrs, "xlink:href")
+    }
+    let .Some(href) = href_opt else { return false }
+    let .Some(asset_bytes) = psvg_find_linked_asset(ctx.linked_assets.view_of(), href) else {
+        return false
+    }
+    let .Some(fmt) = psvg_sniff_image_format(asset_bytes.view_of()) else {
+        return false
+    }
+    let ix = match psvg_attr(attrs, "x") { .Some(v) => psvg_parse_len(v, 100.0) ?? 0.0, .None => 0.0 }
+    let iy = match psvg_attr(attrs, "y") { .Some(v) => psvg_parse_len(v, 100.0) ?? 0.0, .None => 0.0 }
+    let w_attr: Option<f64> = match psvg_attr(attrs, "width") { .Some(v) => psvg_parse_len(v, 100.0), .None => .None }
+    let h_attr: Option<f64> = match psvg_attr(attrs, "height") { .Some(v) => psvg_parse_len(v, 100.0), .None => .None }
+    if fmt == 4u8 {
+        let xb = std.bytes.Bytes.new()
+        xb.push_bytes(asset_bytes.view_of())
+        let sub_xml = match (try xb.into_str()) {
+            .Ok(s) => s
+            .Err(_) => return false
+        }
+        let sub_w = w_attr ?? 0.0
+        let sub_h = h_attr ?? 0.0
+        let box_ctm = sem_mul(SemMat { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: ix, f: iy }, elem_ctm)
+        psvg_render_svg_xml(
+            sub_xml,
+            sub_w,
+            sub_h,
+            box_ctm,
+            ctx.fallback_families.clone(),
+            ctx.linked_assets.clone(),
+            ctx.depth + 1u64,
+            mut b,
+            mut st,
+            mut pool,
+            mut fs,
+            mut sem,
+            fonts,
+        )
+        return true
+    }
+    let fake_img = frame.ImageItem.new(
+        asset_bytes,
+        if fmt == 1u8 { "image/jpeg" } else { "image/png" },
+        frame.Size.zero(),
+        0u8,
+        fmt,
+        .None,
+    )
+    let .Some((name, iw, ih, cs_short, has_smask, is_jpeg, orient)) = pimg_ensure_image(mut pool, fake_img) else {
+        return false
+    }
+    let found = false
+    for nm in st.image_names.clone() {
+        if nm == name { found = true; break }
+    }
+    if !found {
+        st.image_names.push(name.clone())
+    }
+    let nat_w = iw.to_f64()
+    let nat_h = ih.to_f64()
+    let dw = match w_attr { .Some(v) if v > 0.0 => v, _ => nat_w }
+    let dh = match h_attr { .Some(v) if v > 0.0 => v, _ => nat_h }
+    if dw <= 0.0 || dh <= 0.0 {
+        return false
+    }
+    let (exif_m, nw, nh) = if is_jpeg {
+        pimg_exif_matrix(orient, dw, dh)
+    } else {
+        (sem_identity(), dw, dh)
+    }
+    // Map PDF Image XObject unit square [0,0]..[1,1] (Y-up) into SVG rect [ix,ix+nw]x[iy,iy+nh] (Y-down).
+    let unit_to_svg = SemMat { a: nw, b: 0.0, c: 0.0, d: 0.0 - nh, e: ix, f: iy + nh }
+    let img_ctm = sem_mul(sem_mul(unit_to_svg, exif_m), elem_ctm)
+    b.push_str("q\n")
+    pimg_push_semmat_cm(mut b, img_ctm)
+    b.push_byte('/')
+    b.push_str(name)
+    b.push_str(" Do\nQ\n")
+    sem.out.push_str("  image ")
+    sem.out.push_u64(iw.to_u64())
+    sem.out.push_byte('x')
+    sem.out.push_u64(ih.to_u64())
+    sem.out.push_byte(' ')
+    sem.out.push_str(cs_short)
+    sem.out.push_str(" bpc=8")
+    if has_smask {
+        sem.out.push_str(" smask")
+    }
+    if is_jpeg {
+        sem.out.push_str(" jpeg")
+    }
+    sem.out.push_str(" [")
+    sem.out.push_str(sem_num2(img_ctm.a))
+    sem.out.push_byte(' ')
+    sem.out.push_str(sem_num2(img_ctm.b))
+    sem.out.push_byte(' ')
+    sem.out.push_str(sem_num2(img_ctm.c))
+    sem.out.push_byte(' ')
+    sem.out.push_str(sem_num2(img_ctm.d))
+    sem.out.push_byte(' ')
+    sem.out.push_str(sem_num2(img_ctm.e))
+    sem.out.push_byte(' ')
+    sem.out.push_str(sem_num2(img_ctm.f))
+    sem.out.push_str("]\n")
+    true
+}
+
 priv fn psvg_walk_render(
     xml: str,
     start: u64,
@@ -1786,6 +2005,7 @@ priv fn psvg_walk_render(
     ctx: SvgCtx,
     mut b: std.bytes.Bytes,
     mut pst: PdfPageState,
+    mut pool: PdfResourcePool,
     mut fs: FontStore,
     mut sem: SemBuilder,
     fonts: [otf.Face],
@@ -1828,7 +2048,7 @@ priv fn psvg_walk_render(
         if nm == "g" || nm == "svg" {
             if !sc {
                 let close_pos = psvg_skip_element(xml, next, nm)
-                let _ = psvg_walk_render(xml, next, close_pos, elem_style, elem_ctm, ctx, mut b, mut pst, mut fs, mut sem, fonts, false)
+                let _ = psvg_walk_render(xml, next, close_pos, elem_style, elem_ctm, ctx, mut b, mut pst, mut pool, mut fs, mut sem, fonts, false)
                 p = close_pos
             } else {
                 p = next
@@ -1837,7 +2057,7 @@ priv fn psvg_walk_render(
         } else if nm == "switch" {
             if !sc {
                 let close_pos = psvg_skip_element(xml, next, nm)
-                let _ = psvg_walk_render(xml, next, close_pos, elem_style, elem_ctm, ctx, mut b, mut pst, mut fs, mut sem, fonts, true)
+                let _ = psvg_walk_render(xml, next, close_pos, elem_style, elem_ctm, ctx, mut b, mut pst, mut pool, mut fs, mut sem, fonts, true)
                 p = close_pos
             } else {
                 p = next
@@ -1915,6 +2135,11 @@ priv fn psvg_walk_render(
                 rendered_any = true
             }
             p = if sc { next } else { psvg_skip_element(xml, next, nm) }
+        } else if nm == "image" {
+            if psvg_emit_linked_image(attrs.view_of(), elem_ctm, ctx, mut b, mut pst, mut pool, mut fs, mut sem, fonts) {
+                rendered_any = true
+            }
+            p = if sc { next } else { psvg_skip_element(xml, next, nm) }
         } else if nm == "text" {
             if !sc {
                 let close_pos = psvg_find_end_tag(xml, next, "text")
@@ -1930,13 +2155,13 @@ priv fn psvg_walk_render(
                             .Ok(idx) => idx
                             .Err(_) => {
                                 let rem_v: view str = body_s[tp..body_s.len()]
-                                psvg_emit_text(mut b, mut pst, mut fs, mut sem, fonts, rem_v.to_owned(), tx, ty, elem_ctm, elem_style)
+                                psvg_emit_text(mut b, mut pst, mut fs, mut sem, fonts, rem_v.to_owned(), tx, ty, elem_ctm, elem_style, ctx.fallback_families)
                                 break
                             }
                         }
                         if tlt > tp {
                             let pre_v: view str = body_s[tp..tlt]
-                            psvg_emit_text(mut b, mut pst, mut fs, mut sem, fonts, pre_v.to_owned(), tx, ty, elem_ctm, elem_style)
+                            psvg_emit_text(mut b, mut pst, mut fs, mut sem, fonts, pre_v.to_owned(), tx, ty, elem_ctm, elem_style, ctx.fallback_families)
                         }
                         if psvg_parse_open_tag(body_s, tlt) is .Some((snm, sattrs, ssc, snext)) {
                             if snm == "tspan" && !ssc {
@@ -1945,7 +2170,7 @@ priv fn psvg_walk_render(
                                 let stx = match psvg_attr(sattrs.view_of(), "x") { .Some(v) => psvg_parse_len(v, 100.0) ?? tx, .None => tx }
                                 let sty = match psvg_attr(sattrs.view_of(), "y") { .Some(v) => psvg_parse_len(v, 100.0) ?? ty, .None => ty }
                                 let sstyle = psvg_resolve_elem_style(elem_style, sattrs.view_of(), ctx)
-                                psvg_emit_text(mut b, mut pst, mut fs, mut sem, fonts, sb_v.to_owned(), stx, sty, elem_ctm, sstyle)
+                                psvg_emit_text(mut b, mut pst, mut fs, mut sem, fonts, sb_v.to_owned(), stx, sty, elem_ctm, sstyle, ctx.fallback_families)
                                 let sgt = body_s.find_from(">", sclose) ?? body_s.len()
                                 tp = sgt + 1u64
                             } else {
@@ -1956,7 +2181,7 @@ priv fn psvg_walk_render(
                         }
                     }
                 } else {
-                    psvg_emit_text(mut b, mut pst, mut fs, mut sem, fonts, body_s, tx, ty, elem_ctm, elem_style)
+                    psvg_emit_text(mut b, mut pst, mut fs, mut sem, fonts, body_s, tx, ty, elem_ctm, elem_style, ctx.fallback_families)
                 }
                 rendered_any = true
                 let gt = xml.find_from(">", close_pos) ?? end
@@ -1974,9 +2199,136 @@ priv fn psvg_walk_render(
     rendered_any
 }
 
+priv fn psvg_render_svg_xml(
+    xml: str,
+    sx_in: f64,
+    sy_in: f64,
+    eff_ctm: SemMat,
+    fallback_families: str,
+    linked_assets: Vec<(str, Vec<u8>)>,
+    depth: u64,
+    mut b: std.bytes.Bytes,
+    mut st: PdfPageState,
+    mut pool: PdfResourcePool,
+    mut fs: FontStore,
+    mut sem: SemBuilder,
+    fonts: [otf.Face],
+) {
+    let found_svg = false
+    let root_attrs: Vec<(str, str)> = []
+    let body_start: u64 = 0u64
+    let p: u64 = 0u64
+    while p < xml.len() {
+        let lt = xml.find_from("<", p) ?? break
+        if std.text.matches_at(xml, lt, "<!--") {
+            let ce = xml.find_from("-->", lt + 4u64) ?? break
+            p = ce + 3u64
+            continue
+        }
+        if lt + 1u64 < xml.len() && (xml.byte(lt + 1u64) == '?' || xml.byte(lt + 1u64) == '!') {
+            let gt = xml.find_from(">", lt + 1u64) ?? break
+            p = gt + 1u64
+            continue
+        }
+        if psvg_parse_open_tag(xml, lt) is .Some((nm, attrs, sc, next)) {
+            if nm == "svg" {
+                root_attrs = attrs
+                body_start = next
+                found_svg = !sc
+                break
+            }
+            p = next
+        } else {
+            p = lt + 1u64
+        }
+    }
+    if !found_svg {
+        return
+    }
+    let vb_x = 0.0
+    let vb_y = 0.0
+    let vb_w = 0.0
+    let vb_h = 0.0
+    let has_vb = false
+    if psvg_attr(root_attrs.view_of(), "viewbox") is .Some(vb_s) {
+        let ns = psvg_parse_nums(vb_s)
+        if ns.len() >= 4u64 && ns[2u64] > 0.0 && ns[3u64] > 0.0 {
+            vb_x = ns[0u64]
+            vb_y = ns[1u64]
+            vb_w = ns[2u64]
+            vb_h = ns[3u64]
+            has_vb = true
+        }
+    }
+    let sx = sx_in
+    let sy = sy_in
+    if !has_vb {
+        let w = match psvg_attr(root_attrs.view_of(), "width") { .Some(v) => psvg_parse_len(v, if sx > 0.0 { sx } else { 100.0 }) ?? sx, .None => sx }
+        let h = match psvg_attr(root_attrs.view_of(), "height") { .Some(v) => psvg_parse_len(v, if sy > 0.0 { sy } else { 100.0 }) ?? sy, .None => sy }
+        if w > 0.0 && h > 0.0 {
+            vb_w = w
+            vb_h = h
+            has_vb = true
+        }
+    }
+    if !has_vb {
+        return
+    }
+    if sx <= 0.0 { sx = vb_w }
+    if sy <= 0.0 { sy = vb_h }
+    let ctx = SvgCtx { css: [], defs: [], fallback_families: fallback_families.clone(), linked_assets: linked_assets.clone(), depth }
+    psvg_collect_meta(xml, body_start, xml.len(), mut ctx)
+    let svg_w = match psvg_attr(root_attrs.view_of(), "width") { .Some(v) => psvg_parse_len(v, vb_w) ?? vb_w, .None => vb_w }
+    let svg_h = match psvg_attr(root_attrs.view_of(), "height") { .Some(v) => psvg_parse_len(v, vb_h) ?? vb_h, .None => vb_h }
+    if svg_w <= 0.0 { svg_w = vb_w }
+    if svg_h <= 0.0 { svg_h = vb_h }
+    let vp_scx = svg_w / vb_w
+    let vp_scy = svg_h / vb_h
+    let vp_off_x = (0.0 - vb_x) * vp_scx
+    let vp_off_y = (0.0 - vb_y) * vp_scy
+    let par_raw = psvg_attr(root_attrs.view_of(), "preserveaspectratio") ?? "xMidYMid meet".clone()
+    let par_parts = std.text.split(par_raw.trim(), " ")
+    let align_tok = "xmidymid".clone()
+    let is_slice = false
+    for pt in par_parts {
+        let lp = psvg_lower_ascii(pt.trim())
+        if lp.is_empty() || lp == "defer" { continue }
+        if lp == "none" { align_tok = "none".clone(); break }
+        if lp == "slice" { is_slice = true }
+        else if lp == "meet" { is_slice = false }
+        else { align_tok = lp }
+    }
+    if align_tok != "none" {
+        let sc = if is_slice {
+            if vp_scx > vp_scy { vp_scx } else { vp_scy }
+        } else {
+            if vp_scx < vp_scy { vp_scx } else { vp_scy }
+        }
+        vp_scx = sc
+        vp_scy = sc
+        let extra_x = svg_w - vb_w * sc
+        let extra_y = svg_h - vb_h * sc
+        let ax = if align_tok.starts_with("xmin") { 0.0 }
+            else if align_tok.starts_with("xmax") { extra_x }
+            else { extra_x * 0.5 }
+        let ay = if align_tok.ends_with("ymin") { 0.0 }
+            else if align_tok.ends_with("ymax") { extra_y }
+            else { extra_y * 0.5 }
+        vp_off_x = ax - vb_x * sc
+        vp_off_y = ay - vb_y * sc
+    }
+    let kx = sx / svg_w
+    let ky = sy / svg_h
+    let vb_to_box = SemMat { a: vp_scx * kx, b: 0.0, c: 0.0, d: vp_scy * ky, e: vp_off_x * kx, f: vp_off_y * ky }
+    let root_ctm = sem_mul(vb_to_box, eff_ctm)
+    let root_style = psvg_resolve_elem_style(psvg_default_style(), root_attrs.view_of(), ctx)
+    let _ = psvg_walk_render(xml, body_start, xml.len(), root_style, root_ctm, ctx, mut b, mut st, mut pool, mut fs, mut sem, fonts, false)
+}
+
 priv fn psvg_render_svg_pdf(
     mut b: std.bytes.Bytes,
     mut st: PdfPageState,
+    mut pool: PdfResourcePool,
     mut fs: FontStore,
     mut tb: TagBuilder,
     mut sem: SemBuilder,
@@ -1996,68 +2348,6 @@ priv fn psvg_render_svg_pdf(
     let xml = match (try xb.into_str()) {
         .Ok(s) => s
         .Err(_) => return
-    }
-    // Locate root <svg ...> tag.
-    let svg_start: u64 = 0u64
-    let found_svg = false
-    let root_attrs: Vec<(str, str)> = []
-    let body_start: u64 = 0u64
-    let p: u64 = 0u64
-    while p < xml.len() {
-        let lt = xml.find_from("<", p) ?? break
-        if std.text.matches_at(xml, lt, "<!--") {
-            let ce = xml.find_from("-->", lt + 4u64) ?? break
-            p = ce + 3u64
-            continue
-        }
-        if lt + 1u64 < xml.len() && (xml.byte(lt + 1u64) == '?' || xml.byte(lt + 1u64) == '!') {
-            let gt = xml.find_from(">", lt + 1u64) ?? break
-            p = gt + 1u64
-            continue
-        }
-        if psvg_parse_open_tag(xml, lt) is .Some((nm, attrs, sc, next)) {
-            if nm == "svg" {
-                svg_start = lt
-                root_attrs = attrs
-                body_start = next
-                found_svg = !sc
-                break
-            }
-            p = next
-        } else {
-            p = lt + 1u64
-        }
-    }
-    let _ = svg_start
-    if !found_svg {
-        return
-    }
-    let vb_x = 0.0
-    let vb_y = 0.0
-    let vb_w = 0.0
-    let vb_h = 0.0
-    let has_vb = false
-    if psvg_attr(root_attrs.view_of(), "viewbox") is .Some(vb_s) {
-        let ns = psvg_parse_nums(vb_s)
-        if ns.len() >= 4u64 && ns[2u64] > 0.0 && ns[3u64] > 0.0 {
-            vb_x = ns[0u64]
-            vb_y = ns[1u64]
-            vb_w = ns[2u64]
-            vb_h = ns[3u64]
-            has_vb = true
-        }
-    }
-    if !has_vb {
-        let w = match psvg_attr(root_attrs.view_of(), "width") { .Some(v) => psvg_parse_len(v, sx) ?? sx, .None => sx }
-        let h = match psvg_attr(root_attrs.view_of(), "height") { .Some(v) => psvg_parse_len(v, sy) ?? sy, .None => sy }
-        if w > 0.0 && h > 0.0 {
-            vb_w = w
-            vb_h = h
-            has_vb = true
-        }
-    }
-    if !has_vb {
-        return
     }
     let _ = state
     let img_pb = bbox_transform_rect((0.0, 0.0, sx, sy), bbox_ctm)
@@ -2124,56 +2414,29 @@ priv fn psvg_render_svg_pdf(
         }
         .None => {}
     }
-    let ctx = SvgCtx { css: [], defs: [] }
-    psvg_collect_meta(xml, body_start, xml.len(), mut ctx)
-    // Two-stage SVG viewBox -> intrinsic viewport (preserveAspectRatio) -> image box (sx x sy).
-    // Preserves Typst fit: "stretch" when sx/sy differs from intrinsic svg_w/svg_h,
-    // while honoring viewBox aspect ratio (e.g. chinese.svg 250x24 viewBox 0 0 250 22).
-    let svg_w = match psvg_attr(root_attrs.view_of(), "width") { .Some(v) => psvg_parse_len(v, vb_w) ?? vb_w, .None => vb_w }
-    let svg_h = match psvg_attr(root_attrs.view_of(), "height") { .Some(v) => psvg_parse_len(v, vb_h) ?? vb_h, .None => vb_h }
-    if svg_w <= 0.0 { svg_w = vb_w }
-    if svg_h <= 0.0 { svg_h = vb_h }
-    let vp_scx = svg_w / vb_w
-    let vp_scy = svg_h / vb_h
-    let vp_off_x = (0.0 - vb_x) * vp_scx
-    let vp_off_y = (0.0 - vb_y) * vp_scy
-    let par_raw = psvg_attr(root_attrs.view_of(), "preserveaspectratio") ?? "xMidYMid meet".clone()
-    let par_parts = std.text.split(par_raw.trim(), " ")
-    let align_tok = "xmidymid".clone()
-    let is_slice = false
-    for pt in par_parts {
-        let lp = psvg_lower_ascii(pt.trim())
-        if lp.is_empty() || lp == "defer" { continue }
-        if lp == "none" { align_tok = "none".clone(); break }
-        if lp == "slice" { is_slice = true }
-        else if lp == "meet" { is_slice = false }
-        else { align_tok = lp }
+    let fb = std.text.Builder.new()
+    let ffirst = true
+    for fam in img.font_families.clone() {
+        if !ffirst { fb.push_str(", ") }
+        fb.push_str(fam)
+        ffirst = false
     }
-    if align_tok != "none" {
-        let sc = if is_slice {
-            if vp_scx > vp_scy { vp_scx } else { vp_scy }
-        } else {
-            if vp_scx < vp_scy { vp_scx } else { vp_scy }
-        }
-        vp_scx = sc
-        vp_scy = sc
-        let extra_x = svg_w - vb_w * sc
-        let extra_y = svg_h - vb_h * sc
-        let ax = if align_tok.starts_with("xmin") { 0.0 }
-            else if align_tok.starts_with("xmax") { extra_x }
-            else { extra_x * 0.5 }
-        let ay = if align_tok.ends_with("ymin") { 0.0 }
-            else if align_tok.ends_with("ymax") { extra_y }
-            else { extra_y * 0.5 }
-        vp_off_x = ax - vb_x * sc
-        vp_off_y = ay - vb_y * sc
-    }
-    let kx = sx / svg_w
-    let ky = sy / svg_h
-    let vb_to_box = SemMat { a: vp_scx * kx, b: 0.0, c: 0.0, d: vp_scy * ky, e: vp_off_x * kx, f: vp_off_y * ky }
-    let root_ctm = sem_mul(vb_to_box, eff_ctm)
-    let root_style = psvg_resolve_elem_style(psvg_default_style(), root_attrs.view_of(), ctx)
-    let _ = psvg_walk_render(xml, body_start, xml.len(), root_style, root_ctm, ctx, mut b, mut st, mut fs, mut sem, fonts, false)
+    let fallback_families = fb.finish()
+    psvg_render_svg_xml(
+        xml,
+        sx,
+        sy,
+        eff_ctm,
+        fallback_families,
+        img.linked_assets.clone(),
+        0u64,
+        mut b,
+        mut st,
+        mut pool,
+        mut fs,
+        mut sem,
+        fonts,
+    )
     match leaf_opt {
         .Some(_) => b.push_str("EMC\n")
         .None => {}

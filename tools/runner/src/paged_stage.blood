@@ -736,6 +736,9 @@ struct PgEncoder {
     world: eval.EvalWorld,
     main_rel: str,
     tag_keys: Map<str, u64>,
+    tag_key_strs: Map<str, str>,
+    seen_cell_pages: Map<str, u64>,
+    cur_page: u64,
     tag_intro: Map<str, bool>,
     tag_tagged: Map<str, bool>,
     next_tag_key: u64,
@@ -755,11 +758,58 @@ priv fn PgEncoder.new(world: eval.EvalWorld, main_rel: str, move tstyles: realiz
         world: world.clone()
         main_rel: main_rel.clone()
         tag_keys: Map.new<str, u64>()
+        tag_key_strs: Map.new<str, str>()
+        seen_cell_pages: Map.new<str, u64>()
+        cur_page: 0u64
         tag_intro: Map.new<str, bool>()
         tag_tagged: Map.new<str, bool>()
         next_tag_key: 0u64
         tstyles: tstyles
     }
+}
+
+priv fn pg_strip_locs_for_key(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let n = s.len()
+    let i: u64 = 0u64
+    let in_str = false
+    while i < n {
+        let ch = s.byte(i)
+        if in_str {
+            b.push_byte(ch)
+            if ch == '\\' && i + 1u64 < n {
+                i += 1u64
+                b.push_byte(s.byte(i))
+            } else if ch == '"' {
+                in_str = false
+            }
+            i += 1u64
+            continue
+        }
+        if ch == '"' {
+            in_str = true
+            b.push_byte(ch)
+            i += 1u64
+            continue
+        }
+        if ch == ' ' && i + 2u64 < n && s.byte(i + 1u64) == '#' && s.byte(i + 2u64) >= '0' && s.byte(i + 2u64) <= '9' {
+            i += 2u64
+            while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' {
+                i += 1u64
+            }
+            continue
+        }
+        if ch == '#' && i + 1u64 < n && s.byte(i + 1u64) >= '0' && s.byte(i + 1u64) <= '9' {
+            i += 1u64
+            while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' {
+                i += 1u64
+            }
+            continue
+        }
+        b.push_byte(ch)
+        i += 1u64
+    }
+    b.into_str() ?? s.clone()
 }
 
 priv fn pg_dumper_loc_id(mut d: realize.Dumper, loc: u64) -> u64 {
@@ -976,10 +1026,10 @@ priv fn pg_normalize_par_content(content: library.Content) -> library.Content {
     out
 }
 
-priv fn PgEncoder.content_id(mut e: PgEncoder, content: library.Content) -> u64 {
+priv fn PgEncoder.content_id_with_enc(mut e: PgEncoder, content: library.Content) -> (u64, str) {
     let encoded = e.dumper.content(pg_normalize_par_content(content.clone()))
     match e.contents.get_cloned(encoded.clone()) {
-        .Some(id_v) => return id_v
+        .Some(id_v) => return (id_v, encoded)
         .None => {}
     }
     let id = e.next_content
@@ -992,9 +1042,13 @@ priv fn PgEncoder.content_id(mut e: PgEncoder, content: library.Content) -> u64 
             b.push_u64(id)
             b.finish()
         },
-        pg_json_str(encoded),
+        pg_json_str(encoded.clone()),
     ])
-    id
+    (id, encoded)
+}
+
+priv fn PgEncoder.content_id(mut e: PgEncoder, content: library.Content) -> u64 {
+    e.content_id_with_enc(content).0
 }
 
 priv fn pg_tag_str(tag: u32) -> str {
@@ -1531,7 +1585,19 @@ priv fn PgEncoder.frame(mut e: PgEncoder, f: frame.Frame, r: str, fonts_meta: Ve
                     .None => "null".clone()
                 }
                 fields.push(label_s)
-                fields.push("null")
+                let parent_s = match g.parent_loc {
+                    .Some(ploc) => {
+                        let l = pg_dumper_loc_id(mut e.dumper, ploc)
+                        let l_s = {
+                            let b = std.text.Builder.new()
+                            b.push_u64(l)
+                            b.finish()
+                        }
+                        pg_array([l_s, if g.parent_inherit { "true" } else { "false" }])
+                    }
+                    .None => "null".clone()
+                }
+                fields.push(parent_s)
                 e.record(fields)
                 e.frame(g.frame, child, fonts_meta.clone(), child_hard, book.clone())
             }
@@ -1669,7 +1735,27 @@ priv fn PgEncoder.frame(mut e: PgEncoder, f: frame.Frame, r: str, fonts_meta: Ve
                         }
                         e.tag_intro.insert(loc_str.clone(), iflags)
                         e.tag_tagged.insert(loc_str.clone(), tflags)
-                        let cid = e.content_id(elem_content.clone())
+                        let (cid, cenc) = e.content_id_with_enc(elem_content.clone())
+                        let kstr = if found && is_cell_tag {
+                            let bare = pg_strip_locs_for_key(cenc)
+                            match elem_content.field("is_repeated") {
+                                .Some(.Bool(true)) => "rep:${bare}"
+                                .Some(.Bool(false)) => loc_str.clone()
+                                _ => {
+                                    match e.seen_cell_pages.lookup(bare.clone()) {
+                                        .Some(prev_pg) if prev_pg < e.cur_page => "rep:${bare}"
+                                        .Some(_) => loc_str.clone()
+                                        .None => {
+                                            e.seen_cell_pages.insert(bare, e.cur_page)
+                                            loc_str.clone()
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            loc_str.clone()
+                        }
+                        e.tag_key_strs.insert(loc_str.clone(), kstr)
                         let cid_s = {
                             let b = std.text.Builder.new()
                             b.push_u64(cid)
@@ -1693,12 +1779,16 @@ priv fn PgEncoder.frame(mut e: PgEncoder, f: frame.Frame, r: str, fonts_meta: Ve
                     } else {
                         let loc_u = pg_parse_u64(loc_str.clone())
                         let l = pg_dumper_loc_id(mut e.dumper, loc_u)
-                        let k = match e.tag_keys.get_cloned(loc_str.clone()) {
+                        let kstr = match e.tag_key_strs.get_cloned(loc_str.clone()) {
+                            .Some(s) => s
+                            .None => loc_str.clone()
+                        }
+                        let k = match e.tag_keys.get_cloned(kstr.clone()) {
                             .Some(v) => v
                             .None => {
                                 let kv = e.next_tag_key
                                 e.next_tag_key += 1u64
-                                e.tag_keys.insert(loc_str.clone(), kv)
+                                e.tag_keys.insert(kstr, kv)
                                 kv
                             }
                         }
@@ -2198,7 +2288,7 @@ pub fn paged_report_with(
                     let all_delayed = deduplicate(delayed_warnings)
                     let delayed_errs: Vec<library.SourceDiagnostic> = []
                     for dd in move all_delayed {
-                        if !dd.message.contains("not yet implemented") && !dd.message.contains("can only be used when context is known") && !dd.message.contains("Assertion failed") {
+                        if !dd.message.contains("not yet implemented") && !dd.message.contains("can only be used when context is known") {
                             delayed_errs.push(move dd)
                         }
                     }
@@ -2312,6 +2402,7 @@ pub fn paged_report_with(
                             },
                         ])
                         enc.emit_frames(page_deferred, fonts_meta.clone(), tbook.clone())
+                        enc.cur_page = p
                         enc.frame(page.frame, r, fonts_meta.clone(), true, tbook.clone())
                         p += 1u64
                     }
