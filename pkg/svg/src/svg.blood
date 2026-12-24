@@ -55,11 +55,18 @@ priv struct TilingRefDef {
     transform: frame.Transform
 }
 
+@derive(Copy, Eq, Hash)
+priv struct GlyphKey {
+    font_index: u32
+    gid: u16
+    scale_bits: u64
+}
+
 priv struct Renderer {
     fonts: [otf.Face]
     font_hashes: Vec<utils.Hash128>
     glyphs: Vec<GlyphDef>
-    glyph_map: Map<str, str>
+    glyph_map: Map<GlyphKey, u64>
     clips: Vec<ClipDef>
     clip_set: Set<str>
     grads: Vec<GradDef>
@@ -83,7 +90,7 @@ priv fn Renderer.new(fonts: [otf.Face]) -> Renderer {
         fonts
         font_hashes: fh
         glyphs: Vec.with_capacity(0u64)
-        glyph_map: Map.new<str, str>()
+        glyph_map: Map.new<GlyphKey, u64>()
         clips: Vec.with_capacity(0u64)
         clip_set: Set.new<str>()
         grads: Vec.with_capacity(0u64)
@@ -99,11 +106,89 @@ priv fn Renderer.new(fonts: [otf.Face]) -> Renderer {
     }
 }
 
+@derive(Copy)
+priv struct SvgSip13 {
+    v0: u64
+    v1: u64
+    v2: u64
+    v3: u64
+    tail: u64
+    ntail: u64
+    length: u64
+}
+
+@overflow(wrap)
+priv fn svg_sip_round(mut h: SvgSip13) {
+    h.v0 = h.v0 + h.v1
+    h.v1 = std.u64.rotate_left(h.v1, 13u64)
+    h.v1 ^= h.v0
+    h.v0 = std.u64.rotate_left(h.v0, 32u64)
+    h.v2 = h.v2 + h.v3
+    h.v3 = std.u64.rotate_left(h.v3, 16u64)
+    h.v3 ^= h.v2
+    h.v0 = h.v0 + h.v3
+    h.v3 = std.u64.rotate_left(h.v3, 21u64)
+    h.v3 ^= h.v0
+    h.v2 = h.v2 + h.v1
+    h.v1 = std.u64.rotate_left(h.v1, 17u64)
+    h.v1 ^= h.v2
+    h.v2 = std.u64.rotate_left(h.v2, 32u64)
+}
+
+@overflow(wrap)
+priv fn svg_sip_compress(mut h: SvgSip13, m: u64) {
+    h.v3 ^= m
+    svg_sip_round(mut h)
+    h.v0 ^= m
+}
+
+@overflow(wrap)
 priv fn font_data_hash(face: otf.Face) -> utils.Hash128 {
-    let h = utils.SipHasher13.new()
-    utils.SipHasher13.write_usize(mut h, face.data.len())
-    utils.SipHasher13.write_bytes(mut h, face.data)
-    utils.SipHasher13.finish128(h)
+    let bytes = face.data
+    let n = bytes.len()
+    let h = SvgSip13 {
+        v0: 0x736f_6d65_7073_6575u64
+        v1: 0x646f_7261_6e64_6f83u64
+        v2: 0x6c79_6765_6e65_7261u64
+        v3: 0x7465_6462_7974_6573u64
+        tail: 0u64
+        ntail: 0u64
+        length: 8u64 + n
+    }
+    svg_sip_compress(mut h, n)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let m = bytes[i].to_u64()
+            | (bytes[i + 1u64].to_u64() << 8u64)
+            | (bytes[i + 2u64].to_u64() << 16u64)
+            | (bytes[i + 3u64].to_u64() << 24u64)
+            | (bytes[i + 4u64].to_u64() << 32u64)
+            | (bytes[i + 5u64].to_u64() << 40u64)
+            | (bytes[i + 6u64].to_u64() << 48u64)
+            | (bytes[i + 7u64].to_u64() << 56u64)
+        svg_sip_compress(mut h, m)
+        i += 8u64
+    }
+    let tail: u64 = 0u64
+    let shift: u64 = 0u64
+    while i < n {
+        tail |= bytes[i].to_u64() << shift
+        shift += 8u64
+        i += 1u64
+    }
+    let b: u64 = ((h.length & 0xffu64) << 56u64) | tail
+    svg_sip_compress(mut h, b)
+    h.v2 ^= 0xeeu64
+    svg_sip_round(mut h)
+    svg_sip_round(mut h)
+    svg_sip_round(mut h)
+    let h1 = h.v0 ^ h.v1 ^ h.v2 ^ h.v3
+    h.v1 ^= 0xddu64
+    svg_sip_round(mut h)
+    svg_sip_round(mut h)
+    svg_sip_round(mut h)
+    let h2 = h.v0 ^ h.v1 ^ h.v2 ^ h.v3
+    utils.Hash128 { lo: h1, hi: h2 }
 }
 
 priv struct State {
@@ -451,32 +536,26 @@ priv fn intern_glyph(
     font_index: u32,
     gid: u16,
     scale: f64,
-) -> Option<str> {
-    let kb = std.text.Builder.new()
-    kb.push_hex(font_index.to_u64(), 0u64, .Lower)
-    kb.push_byte(':')
-    kb.push_hex(gid.to_u64(), 0u64, .Lower)
-    kb.push_byte(':')
-    kb.push_hex(std.f64.to_bits(scale), 16u64, .Lower)
-    let key = kb.finish()
-    if r.glyph_map.lookup(key.clone()) is .Some(id) {
-        return .Some(id)
+) -> Option<u64> {
+    let key = GlyphKey { font_index, gid, scale_bits: std.f64.to_bits(scale) }
+    if r.glyph_map.lookup(key) is .Some(idx) {
+        return .Some(idx)
     }
     let fi = font_index.to_u64()
     if fi >= r.fonts.len() {
         return .None
     }
-    let face = r.fonts[fi]
-    let path = outline_to_path(face, gid, scale)?
+    let path = outline_to_path(r.fonts[fi], gid, scale)?
     if r.font_hashes[fi].lo == 0u64 && r.font_hashes[fi].hi == 0u64 {
-        let computed = font_data_hash(r.fonts[fi].clone())
+        let computed = font_data_hash(r.fonts[fi])
         r.font_hashes[fi] = computed
     }
     let fh = r.font_hashes[fi]
     let id = hex_id("g", hash_glyph_key(fh, r.fonts[fi].face_index, gid, scale))
-    r.glyph_map.insert(key, id.clone())
-    r.glyphs.push(GlyphDef { id: id.clone(), path, font_index, gid, scale })
-    .Some(id)
+    let idx = r.glyphs.len()
+    r.glyph_map.insert(key, idx)
+    r.glyphs.push(GlyphDef { id, path, font_index, gid, scale })
+    .Some(idx)
 }
 
 priv fn intern_clip(mut r: Renderer, curve: frame.Curve, offset: frame.Point, path: str) -> str {
@@ -1083,30 +1162,25 @@ priv fn paint_attrs_fill(
         .Gradient(g) => {
             let gv = g.get()
             let id = push_gradient(mut r, gv, aspect, ts)
-            let out = std.text.Builder.new()
-            out.push_str("url(#")
-            out.push_str(id)
-            out.push_byte(')')
-            let url = out.finish()
-            d.attr("fill", url)
+            d.out.push_str(" fill=\"url(#")
+            d.out.push_str(id)
+            d.out.push_str(")\"")
         }
         .Tiling(_) => {
             match tiling_frame {
                 .Some(tf) => {
                     let id = svg_push_tiling(mut r, tf.get(), ts)
-                    let out = std.text.Builder.new()
-                    out.push_str("url(#")
-                    out.push_str(id)
-                    out.push_byte(')')
-                    d.attr("fill", out.finish())
+                    d.out.push_str(" fill=\"url(#")
+                    d.out.push_str(id)
+                    d.out.push_str(")\"")
                 }
-                .None => d.attr("fill", "#000000")
+                .None => d.out.push_str(" fill=\"#000000\"")
             }
         }
     }
     match fill_rule {
-        .NonZero => d.attr("fill-rule", "nonzero")
-        .EvenOdd => d.attr("fill-rule", "evenodd")
+        .NonZero => d.out.push_str(" fill-rule=\"nonzero\"")
+        .EvenOdd => d.out.push_str(" fill-rule=\"evenodd\"")
     }
 }
 
@@ -1776,42 +1850,59 @@ priv fn aspect_of(size: frame.Size) -> f64 {
 
 priv fn render_shape(mut r: Renderer, mut d: Doc, state: State, shape: frame.Shape) {
     d.open("path")
-    let fill_size = match shape.fill {
-        .Some(fill) => shape_fill_size(state, fill, shape)
-        .None => frame.Size.splat(library.Abs.pt(1.0))
-    }
     match shape.fill {
         .Some(fill) => {
-            let ts = match fill {
-                .Tiling(_) => match shape.tiling_fill.clone() {
-                    .Some(tf) => svg_tiling_rel_transform(state, tf.get(), false)
-                    .None => frame.Transform.identity()
+            match fill {
+                .Color(c) => {
+                    d.attr("fill", color_hex(c))
+                    match shape.fill_rule {
+                        .NonZero => d.out.push_str(" fill-rule=\"nonzero\"")
+                        .EvenOdd => d.out.push_str(" fill-rule=\"evenodd\"")
+                    }
                 }
-                _ => shape_paint_transform(state, fill, shape, false)
+                .Tiling(_) => {
+                    let ts = match shape.tiling_fill.clone() {
+                        .Some(tf) => svg_tiling_rel_transform(state, tf.get(), false)
+                        .None => frame.Transform.identity()
+                    }
+                    paint_attrs_fill(mut r, mut d, fill, shape.fill_rule, 1.0, ts, shape.tiling_fill.clone())
+                }
+                .Gradient(_) => {
+                    let fill_size = shape_fill_size(state, fill, shape)
+                    let ts = shape_paint_transform(state, fill, shape, false)
+                    paint_attrs_fill(mut r, mut d, fill, shape.fill_rule, aspect_of(fill_size), ts, shape.tiling_fill.clone())
+                }
             }
-            paint_attrs_fill(mut r, mut d, fill, shape.fill_rule, aspect_of(fill_size), ts, shape.tiling_fill.clone())
         }
         .None => {
-            d.attr("fill", "none")
+            d.out.push_str(" fill=\"none\"")
         }
     }
     match shape.stroke {
         .Some(stroke) => {
             let sp = stroke_paint(stroke)
-            let stroke_size = shape_fill_size(state, sp, shape)
-            let ts = match sp {
-                .Tiling(_) => match shape.tiling_stroke.clone() {
-                    .Some(tf) => svg_tiling_rel_transform(state, tf.get(), false)
-                    .None => frame.Transform.identity()
+            match sp {
+                .Color(_) => {
+                    write_stroke_attrs(mut r, mut d, stroke, 1.0, frame.Transform.identity(), library.Abs.zero(), .None)
                 }
-                _ => shape_paint_transform(state, sp, shape, true)
+                .Tiling(_) => {
+                    let ts = match shape.tiling_stroke.clone() {
+                        .Some(tf) => svg_tiling_rel_transform(state, tf.get(), false)
+                        .None => frame.Transform.identity()
+                    }
+                    write_stroke_attrs(mut r, mut d, stroke, 1.0, ts, library.Abs.zero(), shape.tiling_stroke.clone())
+                }
+                .Gradient(_) => {
+                    let stroke_size = shape_fill_size(state, sp, shape)
+                    let ts = shape_paint_transform(state, sp, shape, true)
+                    write_stroke_attrs(mut r, mut d, stroke, aspect_of(stroke_size), ts, library.Abs.zero(), shape.tiling_stroke.clone())
+                }
             }
-            write_stroke_attrs(mut r, mut d, stroke, aspect_of(stroke_size), ts, library.Abs.zero(), shape.tiling_stroke.clone())
         }
         .None => {}
     }
     if !state.transform.is_identity() {
-        d.attr("transform", transform_str(state.transform))
+        d.attr_transform("transform", state.transform)
     }
     let path = convert_geometry(shape.geometry)
     d.attr("d", path)
@@ -1837,16 +1928,26 @@ priv fn text_paint_transform(state: State, paint: library.Paint) -> frame.Transf
 priv fn render_text(mut r: Renderer, mut d: Doc, state: State, text: frame.TextItem) {
     d.open("g")
     let text_state = state.pre_concat(frame.Transform.scale(1.0, -1.0))
-    d.attr("transform", transform_str(text_state.transform))
+    d.attr_transform("transform", text_state.transform)
     let emitted = false
     let x = library.Abs.zero()
     let y = library.Abs.zero()
     let font_index = text.font_index
     let size = text.size
-    let fill = text.fill.clone()
-    let stroke = text.stroke.clone()
-    let units: f64 = if font_index.to_u64() < r.fonts.len() {
-        r.fonts[font_index.to_u64()].units_per_em().to_f64()
+    let fill_is_color = match text.fill { .Color(_) => true, _ => false }
+    let fill_is_grad = match text.fill { .Gradient(_) => true, _ => false }
+    let fill_color_hex: str = match text.fill {
+        .Color(c) => color_hex(c)
+        _ => ""
+    }
+    let stroke_is_grad = match text.stroke {
+        .Some(st) => match stroke_paint(st) { .Gradient(_) => true, _ => false }
+        .None => false
+    }
+    let need_aspect = fill_is_grad || stroke_is_grad
+    let fi = font_index.to_u64()
+    let units: f64 = if fi < r.fonts.len() {
+        r.fonts[fi].units_per_em().to_f64()
     } else {
         0.0
     }
@@ -1855,30 +1956,31 @@ priv fn render_text(mut r: Renderer, mut d: Doc, state: State, text: frame.TextI
         for g in text.glyphs {
             let x_off = x.add(g.x_offset.at(size))
             let y_off = y.add(g.y_offset.at(size))
-            if intern_glyph(mut r, font_index, g.id, scale) is .Some(id) {
+            if intern_glyph(mut r, font_index, g.id, scale) is .Some(gi) {
                 if !emitted {
                     d.end_open()
                     emitted = true
                 }
-                let glyph_state = text_state.pre_concat(frame.Transform.translate(x_off, y_off))
                 d.open("use")
-                let href = std.text.Builder.new()
-                href.push_byte('#')
-                href.push_str(id)
-                let hs = href.finish()
-                d.attr("xlink:href", hs)
-                d.attr_num("x", x_off.to_pt())
-                d.attr_num("y", y_off.to_pt())
-                let paint_ts = match fill {
-                    .Tiling(_) => match text.tiling_fill.clone() {
-                        .Some(tf) => svg_tiling_rel_transform(glyph_state, tf.get(), true)
-                        .None => frame.Transform.identity()
-                    }
-                    _ => text_paint_transform(glyph_state, fill)
+                d.out.push_str(" xlink:href=\"#")
+                d.out.push_str(r.glyphs[gi].id)
+                d.out.push_str("\" x=\"")
+                push_num(mut d.out, x_off.to_pt())
+                d.out.push_str("\" y=\"")
+                push_num(mut d.out, y_off.to_pt())
+                d.out.push_byte('"')
+                if fill_is_color {
+                    d.out.push_str(" fill=\"")
+                    d.out.push_str(fill_color_hex)
+                    d.out.push_str("\" fill-rule=\"nonzero\"")
                 }
-                // Approximate the glyph aspect ratio for gradient sizing.
-                let aspect: f64 = if font_index.to_u64() < r.fonts.len() {
-                    match r.fonts[font_index.to_u64()].glyph_bbox(g.id) {
+                let glyph_state = if !fill_is_color || text.stroke is .Some(_) {
+                    text_state.pre_concat(frame.Transform.translate(x_off, y_off))
+                } else {
+                    text_state
+                }
+                let aspect: f64 = if need_aspect && fi < r.fonts.len() {
+                    match r.fonts[fi].glyph_bbox(g.id) {
                         .Some(bb) => {
                             let w = bb.width().to_f64()
                             let h = bb.height().to_f64()
@@ -1889,16 +1991,25 @@ priv fn render_text(mut r: Renderer, mut d: Doc, state: State, text: frame.TextI
                 } else {
                     1.0
                 }
-                paint_attrs_fill(
-                    mut r,
-                    mut d,
-                    fill.clone(),
-                    .NonZero,
-                    aspect,
-                    paint_ts,
-                    text.tiling_fill.clone(),
-                )
-                match stroke {
+                if !fill_is_color {
+                    let paint_ts = match text.fill {
+                        .Tiling(_) => match text.tiling_fill.clone() {
+                            .Some(tf) => svg_tiling_rel_transform(glyph_state, tf.get(), true)
+                            .None => frame.Transform.identity()
+                        }
+                        _ => text_paint_transform(glyph_state, text.fill)
+                    }
+                    paint_attrs_fill(
+                        mut r,
+                        mut d,
+                        text.fill.clone(),
+                        .NonZero,
+                        aspect,
+                        paint_ts,
+                        text.tiling_fill.clone(),
+                    )
+                }
+                match text.stroke {
                     .Some(st) => {
                         let st_p = stroke_paint(st)
                         let st_ts = match st_p {
@@ -1932,44 +2043,47 @@ priv fn render_text(mut r: Renderer, mut d: Doc, state: State, text: frame.TextI
     }
 }
 
-priv fn render_frame(mut r: Renderer, mut d: Doc, state: State, frame: frame.Frame) {
-    let items = frame.items.clone()
-    for entry in move items {
-        let pos = entry.0
-        let st = state.pre_translate(pos)
-        match entry.1 {
-            .Group(group) => render_group(mut r, mut d, st, group)
-            .Text(text) => render_text(mut r, mut d, st, text)
-            .Shape(shape) => render_shape(mut r, mut d, st, shape)
-            .Image(img) => {
-                svg_render_image_elem(mut d, st.transform, img.mime, img.data.view_of(), img.size, img.scaling)
-            }
-            .Link(size, dest) => {
-                if dest.starts_with("@@TG") {
-                    continue
-                }
+priv fn render_frame_item(mut r: Renderer, mut d: Doc, st: State, item: frame.FrameItem) {
+    match item {
+        .Group(group) => render_group(mut r, mut d, st, group)
+        .Text(text) => render_text(mut r, mut d, st, text)
+        .Shape(shape) => render_shape(mut r, mut d, st, shape)
+        .Image(img) => {
+            svg_render_image_elem(mut d, st.transform, img.mime, img.data.view_of(), img.size, img.scaling)
+        }
+        .Link(size, dest) => {
+            if !dest.starts_with("@@TG") {
                 d.open("a")
                 if !st.transform.is_identity() {
-                    d.attr("transform", transform_str(st.transform))
+                    d.attr_transform("transform", st.transform)
                 }
                 let is_internal = dest.is_empty()
                     || dest.starts_with("#")
                     || dest.starts_with("@@LOC|")
                     || dest.starts_with("@@POS|")
                 if !is_internal {
-                    d.attr("href", dest.clone())
+                    d.attr("href", dest)
                     d.attr("xlink:href", dest)
                 }
                 d.end_open()
                 d.open("rect")
                 d.attr_num("width", size.x.to_pt())
                 d.attr_num("height", size.y.to_pt())
-                d.attr("fill", "transparent")
-                d.attr("stroke", "none")
+                d.out.push_str(" fill=\"transparent\" stroke=\"none\"")
                 d.end_empty()
                 d.close("a")
             }
         }
+    }
+}
+
+priv fn render_frame(mut r: Renderer, mut d: Doc, state: State, f: frame.Frame) {
+    let i: u64 = 0u64
+    while i < f.items.len() {
+        let pos = f.items[i].0
+        let st = state.pre_translate(pos)
+        render_frame_item(mut r, mut d, st, f.items[i].1)
+        i += 1u64
     }
 }
 
@@ -1984,20 +2098,18 @@ priv fn render_group(mut r: Renderer, mut d: Doc, state: State, group: frame.Gro
         d.open("g")
         let transform = state.transform.pre_concat(group.transform)
         if !transform.is_identity() {
-            d.attr("transform", transform_str(transform))
+            d.attr_transform("transform", transform)
         }
         let inner_state = State { transform: frame.Transform.identity(), size: group.frame.size }
         if !empty_clip_marker {
             match group.clip {
                 .Some(curve) => {
                     let offset = frame.Point.zero()
-                    let path = convert_curve(offset, curve.clone())
+                    let path = convert_curve(offset, curve)
                     let id = intern_clip(mut r, curve, offset, path)
-                    let out = std.text.Builder.new()
-                    out.push_str("url(#")
-                    out.push_str(id)
-                    out.push_byte(')')
-                    d.attr("clip-path", out.finish())
+                    d.out.push_str(" clip-path=\"url(#")
+                    d.out.push_str(id)
+                    d.out.push_str(")\"")
                 }
                 .None => {}
             }
@@ -2017,14 +2129,11 @@ priv fn render_group(mut r: Renderer, mut d: Doc, state: State, group: frame.Gro
         .Some(curve) => {
             d.open("g")
             let offset = frame.Point.new(combined.tx, combined.ty)
-            let path = convert_curve(offset, curve.clone())
+            let path = convert_curve(offset, curve)
             let id = intern_clip(mut r, curve, offset, path)
-            let out = std.text.Builder.new()
-            out.push_str("url(#")
-            out.push_str(id)
-            out.push_byte(')')
-            let url = out.finish()
-            d.attr("clip-path", url)
+            d.out.push_str(" clip-path=\"url(#")
+            d.out.push_str(id)
+            d.out.push_str(")\"")
             d.end_open()
             render_frame(mut r, mut d, child_state, group.frame)
             d.close("g")
@@ -2045,7 +2154,7 @@ priv fn render_page_inner(
     let wrapped = !ts.is_identity()
     if wrapped {
         d.open("g")
-        d.attr("transform", transform_str(ts))
+        d.attr_transform("transform", ts)
         d.end_open()
     }
     let fill_paint: Option<library.Paint> = if page.fill_none {
@@ -2090,13 +2199,12 @@ priv fn write_defs(mut r: Renderer, mut d: Doc) {
         d.end_open()
         let i: u64 = 0u64
         while i < r.glyphs.len() {
-            let g = r.glyphs[i]
             d.open("symbol")
-            d.attr("id", g.id.clone())
-            d.attr("overflow", "visible")
+            d.attr("id", r.glyphs[i].id)
+            d.out.push_str(" overflow=\"visible\"")
             d.end_open()
             d.open("path")
-            d.attr("d", g.path.clone())
+            d.attr("d", r.glyphs[i].path)
             d.end_empty()
             d.close("symbol")
             i += 1u64
@@ -2420,10 +2528,9 @@ pub fn export_svg_merged(
     let y = 0.0
     let i: u64 = 0u64
     while i < n {
-        let page = doc.pages[i].clone()
-        let ps = page.frame.size
+        let ps = doc.pages[i].frame.size
         let state = State.new(ps)
-        render_page_inner(mut r, mut d, state, frame.Transform.translate(library.Abs.zero(), library.Abs.pt(y)), page)
+        render_page_inner(mut r, mut d, state, frame.Transform.translate(library.Abs.zero(), library.Abs.pt(y)), doc.pages[i])
         y += ps.y.to_pt() + padding.to_pt()
         i += 1u64
     }
