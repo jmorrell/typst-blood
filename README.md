@@ -2,7 +2,7 @@
 
 A full, ownership-checked, zero-GC rewrite of the **[Typst](https://github.com/typst/typst)** typesetting engine (`v0.15.1`, pinned at [`e58a63af0`](UPSTREAM_PIN.txt)) in the **[Blood](https://github.com/anomalyco/blood)** programming language (`v0.0.19`), driven by a Rust differential oracle across **15 compiler, font, shaping, text-breaking, HTML/MathML, layout, SVG, raster render, PDF, and frame stages**.
 
-> **Pure Blood engine** · **18 workspace packages** · **259 / 259 unit tests passing** · **Zero-import freestanding `wasm32-unknown-unknown` WebAssembly binary** · See **[REPORT.md](REPORT.md)** for full engineering analysis and benchmarks.
+> **Pure Blood engine** · **18 workspace packages** · **260 / 260 unit tests passing** · **Zero-import freestanding `wasm32-unknown-unknown` WebAssembly binary** · See **[REPORT.md](REPORT.md)** for full engineering analysis and benchmarks.
 
 ## Live Differential Scoreboard
 
@@ -20,11 +20,11 @@ All numbers below are verified directly against the pinned Rust `typst 0.15.1` o
 | **P4** | `break` — UAX#14/29/9 Bidi + Hypher tries + ICU Thai LSTM | **12,734 / 12,734** | **100.00%** | Complete |
 | **P4** | `shape` — OpenType GDEF/GSUB/GPOS shaping | **4,598 / 4,598** | **100.00%** | Complete |
 | **P4** | `shape-hb` — HarfBuzz conformance shaping suite | **2,250 / 2,250** | **100.00%** | Complete |
-| **P4** | `svg` — byte-identical vector SVG + glyph outline emission | **1,673 / 2,299** | **72.77%** | Active climb (Wave 8) |
-| **P4** | `render` — exact SHA-256 RGBA8 pixmap rasterization | **1,667 / 2,299** | **72.51%** | Active climb (Wave 8) |
-| **P4** | `pdf-semantic` — PDF 1.7 semantic extraction & annotations | **1,594 / 2,299** | **69.33%** | Active climb (Wave 8) |
-| **P4** | `pdftags` — PDF/UA tagged structure trees | **71 / 133** | **53.38%** | Active climb (Wave 8) |
-| **P4** | `paged` — `typst-frame-v1` IEEE-754 bit-exact frame dump | **359 / 2,299** | **15.62%** | Active climb (Wave 8) |
+| **P4** | `svg` — byte-identical vector SVG + glyph outline emission | **1,776 / 2,299** | **77.25%** | Active climb (Wave 9) |
+| **P4** | `render` — exact SHA-256 RGBA8 pixmap rasterization | **1,744 / 2,299** | **75.86%** | Active climb (Wave 9) |
+| **P4** | `pdf-semantic` — PDF 1.7 semantic extraction & annotations | **1,779 / 2,299** | **77.38%** | Active climb (Wave 9) |
+| **P4** | `pdftags` — PDF/UA tagged structure trees | **81 / 133** | **60.90%** | Active climb (Wave 9) |
+| **P4** | `paged` — `typst-frame-v1` IEEE-754 bit-exact frame dump | **474 / 2,299** | **20.62%** | Active climb (Wave 9) |
 
 *\*All 10 remaining `eval` failures are `foundations/plugin.txt` cases requiring an embedded WebAssembly (`wasmi`) plugin VM. **3,782 / 3,782 (100.00%)** of all non-plugin Typst evaluation cases are byte-identical.*
 
