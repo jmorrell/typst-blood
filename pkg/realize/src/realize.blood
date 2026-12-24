@@ -235,6 +235,8 @@ pub fn realize_with_world_introspector(
         measure_misses: []
         heading_nums: []
         figure_nums: Map.new<str, u64>()
+        cite_group_idx: 0u64
+        bib_visit_idx: 0u64
         cached_std_scope: .None
         cached_math_scope: .None
         cached_default_ctx_styles: .None
@@ -308,6 +310,8 @@ priv fn realize_inner(
         measure_misses: []
         heading_nums: []
         figure_nums: Map.new<str, u64>()
+        cite_group_idx: 0u64
+        bib_visit_idx: 0u64
         cached_std_scope: .None
         cached_math_scope: .None
         cached_default_ctx_styles: .None
@@ -568,6 +572,8 @@ struct State {
     measure_misses: Vec<library.MeasureRequest>
     heading_nums: Vec<u64>
     figure_nums: Map<str, u64>
+    cite_group_idx: u64
+    bib_visit_idx: u64
     cached_std_scope: Option<library.Scope>
     cached_math_scope: Option<library.Scope>
     cached_default_ctx_styles: Option<Vec<library.Style>>
@@ -1127,12 +1133,18 @@ priv fn verdict(s: State, content: library.Content, styles: StyleChain) -> Optio
     }
     let in_layout = (s.measure_cache is .Some(_) || !s.introspector.is_empty) && s.kind != .HtmlDocument && s.kind != .HtmlFragment
     let list_layout = in_layout || (s.world is .None && s.kind == .LayoutFragment)
-    if step is .None && content.elem == .ContextElem && s.world is .Some(_) {
+    if step is .None && in_layout && content.elem == .StrongElem && (match content.field("body") { .Some(.Content(b)) => b.elem == .OutlineEntry || b.elem == .BlockElem, _ => false }) {
+        step = .Some(ShowStep.BuiltinStrong)
+    } else if step is .None && in_layout && content.elem == .EmphElem && (match content.field("body") { .Some(.Content(b)) => b.elem == .OutlineEntry || b.elem == .BlockElem, _ => false }) {
+        step = .Some(ShowStep.BuiltinEmph)
+    } else if step is .None && content.elem == .ContextElem && s.world is .Some(_) {
         step = .Some(ShowStep.BuiltinContext)
     } else if step is .None && content.elem == .CounterDisplayElem && s.world is .Some(_) && !s.introspector.is_empty {
         step = .Some(ShowStep.BuiltinCounterDisplay)
     } else if step is .None && content.elem == .RefElem && s.world is .Some(_) && !s.introspector.is_empty {
         step = .Some(ShowStep.BuiltinRef)
+    } else if step is .None && content.elem == .FootnoteElem && s.world is .Some(_) && in_layout && (content.field("body") is .Some(.Label(_))) {
+        step = .Some(ShowStep.BuiltinFootnote)
     } else if step is .None && heading_has_num && s.world is .Some(_) && in_layout {
         step = .Some(ShowStep.BuiltinHeading)
     } else if step is .None && content.elem == .RawElem && s.world is .Some(_) && in_layout {
@@ -1183,9 +1195,12 @@ priv struct Verdict {
 
 priv enum ShowStep {
     Recipe(library.Recipe, u64)
+    BuiltinStrong
+    BuiltinEmph
     BuiltinContext
     BuiltinCounterDisplay
     BuiltinRef
+    BuiltinFootnote
     BuiltinHeading
     BuiltinRaw
     BuiltinRawLine
@@ -1209,6 +1224,7 @@ priv fn expr_apply_caption_rule(
     orig_cap_body: library.Content,
     plain_body: library.Content,
     chained: StyleChain,
+    fallback_loc: Option<u64>,
 ) -> Result<library.Content, library.SourceError> {
     let matched: Option<library.Recipe> = .None
     for link in chained.links {
@@ -1253,7 +1269,11 @@ priv fn expr_apply_caption_rule(
                         span: recipe.span
                         items: [library.Arg { span: cap.span, name: .None, value: .Content(cap_arg) }]
                     }
-                    let val = eval_func_in_realize(mut s, func, move args, cap.location, chained, recipe.span)?
+                    let eval_loc: Option<u64> = match cap.location {
+                        .Some(l) => .Some(l)
+                        .None => fallback_loc
+                    }
+                    let val = eval_func_in_realize(mut s, func, move args, eval_loc, chained, recipe.span)?
                     .Ok(val.display().spanned(recipe.span))
                 }
             }
@@ -1285,7 +1305,7 @@ priv fn expr_eval_figure_layout(
                 .Some(b) => b,
                 .None => plain_body.clone()
             }
-            let realized_cap = expr_apply_caption_rule(mut s, cap.clone(), orig_body, plain_body, styles.clone())?
+            let realized_cap = expr_apply_caption_rule(mut s, cap.clone(), orig_body, plain_body, styles.clone(), content.location)?
             numbered.set_field("caption", .Content(realized_cap))
             .Ok(numbered)
         }
@@ -1932,6 +1952,11 @@ priv fn visit_show_rules(mut s: State, content: library.Content, styles: StyleCh
             let res = mdl_eval_ref(mut s, output.clone(), chained)
             output = delay_result(mut s, move res)
         }
+        .Some(.BuiltinFootnote) => {
+            let chained = styles.chain(map.clone())
+            let res = mdl_eval_footnote_ref(mut s, output.clone(), chained)
+            output = delay_result(mut s, move res)
+        }
         .Some(.BuiltinHeading) => {
             let chained = styles.chain(map.clone())
             let res = mdl_eval_heading_with_numbering(mut s, output.clone(), chained)
@@ -1944,9 +1969,27 @@ priv fn visit_show_rules(mut s: State, content: library.Content, styles: StyleCh
         .Some(.BuiltinRawLine) => {
             output = rl_eval_raw_line(output.clone())
         }
+        .Some(.BuiltinStrong) => {
+            let body = match output.field("body") {
+                .Some(.Content(b)) => b
+                _ => library.Content.empty()
+            }
+            let st = library.Styles.new()
+            st.push(.Property { elem: .TextElem, field: "weight", value: .Str("bold"), span: output.span })
+            output = library.Content.styled(body, st)
+        }
+        .Some(.BuiltinEmph) => {
+            let body = match output.field("body") {
+                .Some(.Content(b)) => b
+                _ => library.Content.empty()
+            }
+            let st = library.Styles.new()
+            st.push(.Property { elem: .TextElem, field: "style", value: .Str("italic"), span: output.span })
+            output = library.Content.styled(body, st)
+        }
         .Some(.BuiltinQuote) => {
             let chained = styles.chain(map.clone())
-            output = mdl_eval_quote(output.clone(), chained)
+            output = mdl_eval_quote(mut s, output.clone(), chained)
         }
         .Some(.BuiltinFigure) => {
             let chained = styles.chain(map.clone())
