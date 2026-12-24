@@ -719,6 +719,7 @@ priv fn rz_is_container_elem(elem: library.ElemId) -> bool {
     elem == .BlockElem || elem == .BoxElem || elem == .RectElem || elem == .PadElem
         || elem == .AlignElem || elem == .StackElem || elem == .SquareElem
         || elem == .EllipseElem || elem == .CircleElem || elem == .HideElem
+        || elem == .TableElem
 }
 
 priv fn rz_has_realizable_descendant(c: library.Content, depth: u64) -> bool {
@@ -1056,6 +1057,45 @@ priv fn rz_realize_container_body(
             .None => {}
         }
     }
+    if out.elem == .TableElem {
+        match out.field("children") {
+            .Some(.Array(items)) => {
+                let any = false
+                for it in items {
+                    if it is .Content(ch) && ch.elem == .TableCell {
+                        if ch.field("body") is .Some(.Content(cb)) && cb.elem == .ParElem {
+                            any = true
+                            break
+                        }
+                    }
+                }
+                if !any {
+                    return .Ok(out)
+                }
+                out.set_field("__inner_realized", .Bool(true))
+                let new_items: Vec<library.Value> = Vec.with_capacity(items.len())
+                for it in items {
+                    match it.clone() {
+                        .Content(ch) if ch.elem == .TableCell => {
+                            match ch.field("body") {
+                                .Some(.Content(cb)) if cb.elem == .ParElem => {
+                                    let rbody = rz_realize_subcontent_ex(mut s, cb, inner_styles.clone(), .LayoutFragment, false, true)?
+                                    let nch = ch.clone()
+                                    nch.set_field("body", .Content(rbody))
+                                    new_items.push(.Content(nch))
+                                }
+                                _ => new_items.push(.Content(ch))
+                            }
+                        }
+                        other => new_items.push(other)
+                    }
+                }
+                out.set_field("children", .Array(new_items))
+                return .Ok(out)
+            }
+            _ => return .Ok(out)
+        }
+    }
     if out.elem == .StackElem {
         match out.field("children") {
             .Some(.Array(items)) => {
@@ -1097,18 +1137,79 @@ priv fn rz_realize_container_body(
     }
 }
 
-priv fn transform_math_context(mut s: State, content: library.Content, styles: StyleChain) -> Result<library.Content, library.SourceError> {
-    if content.elem == .ContextElem && s.world is .Some(_) {
-        let res = apply_context_elem(mut s, content.clone(), styles)?;
-        return transform_math_context(mut s, res, styles)
+priv fn rz_math_script_styles(styles: StyleChain, base_pt: f64, depth: u64) -> StyleChain {
+    let scale = if depth == 0u64 {
+        return styles.clone()
+    } else if depth == 1u64 {
+        0.7
+    } else {
+        0.5
     }
+    let st = library.Styles.new()
+    st.push(.Property {
+        elem: .TextElem
+        field: "size"
+        value: .Length(library.Length.pt(base_pt * scale))
+        span: syntax.Span.detached()
+    })
+    st.push(.Property {
+        elem: .TextElem
+        field: "__unscaled_size"
+        value: .Length(library.Length.pt(base_pt))
+        span: syntax.Span.detached()
+    })
+    styles.chain(st)
+}
+
+priv fn transform_math_context(mut s: State, content: library.Content, styles: StyleChain) -> Result<library.Content, library.SourceError> {
+    let base_pt = rl_fold_text_size_pt(styles.clone()) ?? 11.0
+    rz_transform_math_context_d(mut s, content, styles, base_pt, 0u64)
+}
+
+priv fn rz_transform_math_context_d(
+    mut s: State,
+    content: library.Content,
+    styles: StyleChain,
+    base_pt: f64,
+    script_depth: u64,
+) -> Result<library.Content, library.SourceError> {
+    if content.elem == .ContextElem && s.world is .Some(_) {
+        let ctx_c = if content.location is .None {
+            let loc = s.next_loc
+            s.next_loc += 1
+            content.clone().located(loc)
+        } else {
+            content.clone()
+        }
+        let prev_misses = s.measure_misses.len()
+        let res = apply_context_elem(mut s, ctx_c, styles)
+        let resolved = delay_result(mut s, move res)
+        if s.measure_misses.len() > prev_misses {
+            return .Ok(content.clone())
+        }
+        return rz_transform_math_context_d(mut s, resolved, styles, base_pt, script_depth)
+    }
+    let is_attach = content.elem == .MathAttachElem
     let fields = content.fields.clone()
     let out_fields: Vec<(str, library.Value)> = []
     for pair in fields {
         let name = pair.0.clone()
+        let is_script_field = is_attach && (
+            name == "t" || name == "b" || name == "tl" || name == "tr" || name == "bl" || name == "br"
+        )
+        let child_depth = if is_script_field {
+            if script_depth < 2u64 { script_depth + 1u64 } else { 2u64 }
+        } else {
+            script_depth
+        }
+        let child_styles = if is_script_field {
+            rz_math_script_styles(styles.clone(), base_pt, child_depth)
+        } else {
+            styles.clone()
+        }
         match pair.1.clone() {
             .Content(ch) => {
-                let nc = transform_math_context(mut s, ch.clone(), styles.clone())?
+                let nc = rz_transform_math_context_d(mut s, ch.clone(), child_styles, base_pt, child_depth)?
                 out_fields.push((name, .Content(nc)))
             }
             .Array(items) => {
@@ -1116,7 +1217,7 @@ priv fn transform_math_context(mut s: State, content: library.Content, styles: S
                 for it in items {
                     match it.clone() {
                         .Content(ch) => {
-                            let nc = transform_math_context(mut s, ch.clone(), styles.clone())?
+                            let nc = rz_transform_math_context_d(mut s, ch.clone(), child_styles.clone(), base_pt, child_depth)?
                             out_items.push(.Content(nc))
                         }
                         other => out_items.push(other.clone())
