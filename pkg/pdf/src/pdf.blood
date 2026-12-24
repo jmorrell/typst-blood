@@ -1873,6 +1873,42 @@ priv fn tag_link_annot_contents(node: TagNode, uri: str) -> str {
     }
 }
 
+priv fn tag_image_lang_for_parent(tb: TagBuilder, parent: u64, img: frame.ImageItem) -> Option<str> {
+    match img.lang.clone() {
+        .Some(l) if !l.is_empty() => {
+            let eff = match img.region_code.clone() {
+                .Some(reg) if !reg.is_empty() => "${l}-${pdf_upper_ascii(reg)}",
+                _ => l
+            }
+            let anc = tag_node_effective_lang(tb, parent)
+            if eff != anc { .Some(eff) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn tag_apply_image_lang_to_parent(mut tb: TagBuilder, parent: u64, img: frame.ImageItem) {
+    if parent == 0u64 || tb.nodes[parent].tag != "Figure" || tb.nodes[parent].lang is .Some(_) {
+        return
+    }
+    let anc = match tb.nodes[parent].parent {
+        .Some(p) => tag_node_effective_lang(tb, p),
+        .None => tb.doc_lang.clone()
+    }
+    match img.lang.clone() {
+        .Some(l) if !l.is_empty() => {
+            let eff = match img.region_code.clone() {
+                .Some(reg) if !reg.is_empty() => "${l}-${pdf_upper_ascii(reg)}",
+                _ => l
+            }
+            if eff != anc {
+                tb.nodes[parent].lang = .Some(eff)
+            }
+        }
+        _ => {}
+    }
+}
+
 priv fn tag_add_annotation(mut tb: TagBuilder, uri: str) {
     if !tb.enabled {
         return
@@ -1905,16 +1941,7 @@ priv fn tag_add_annotation(mut tb: TagBuilder, uri: str) {
         let node = tb.nodes[target].clone()
         let out_uri = tag_link_annot_uri(node.clone(), uri.clone())
         let contents = tag_link_annot_contents(node.clone(), uri.clone())
-        let mut_has = false
-        for kid in node.kids.clone() {
-            match kid {
-                .Annotation(_, _, _) => { mut_has = true }
-                _ => {}
-            }
-        }
-        if !mut_has {
-            tb.nodes[target].kids.push(TagKid.Annotation(tb.page_idx, out_uri, contents))
-        }
+        tb.nodes[target].kids.push(TagKid.Annotation(tb.page_idx, out_uri, contents))
     }
 }
 
@@ -2104,22 +2131,46 @@ priv struct PageContent {
     states: PdfPageState
 }
 
+priv fn pdf_page_has_bleed(page: frame.Page) -> bool {
+    page.bleed_left_raw != 0.0 || page.bleed_top_raw != 0.0 || page.bleed_right_raw != 0.0 || page.bleed_bottom_raw != 0.0
+}
+
+priv fn pdf_page_bleed_abs(page: frame.Page) -> (library.Abs, library.Abs, library.Abs, library.Abs) {
+    (
+        library.Abs.from_raw(page.bleed_left_raw),
+        library.Abs.from_raw(page.bleed_top_raw),
+        library.Abs.from_raw(page.bleed_right_raw),
+        library.Abs.from_raw(page.bleed_bottom_raw),
+    )
+}
+
+priv fn pdf_page_total_size_pt(page: frame.Page) -> (f64, f64) {
+    let (bl, bt, br, bb) = pdf_page_bleed_abs(page)
+    let pw0 = q_f32(page.frame.size.x.to_pt() + bl.to_pt() + br.to_pt())
+    let ph0 = q_f32(page.frame.size.y.to_pt() + bt.to_pt() + bb.to_pt())
+    (if pw0 < 3.0 { 3.0 } else { pw0 }, if ph0 < 3.0 { 3.0 } else { ph0 })
+}
+
 priv fn make_page_content(page: frame.Page, fonts: [otf.Face], mut pool: PdfResourcePool, mut fs: FontStore, mut tb: TagBuilder, mut sem: SemBuilder, page_idx: u64) -> PageContent {
     let b = std.bytes.Bytes.new()
     let pst = PdfPageState.new()
-    let h = page.frame.size.y.to_pt()
-    let hf = q_f32(h)
-    let root_h = if hf < 3.0 { 3.0 } else { hf }
+    let (bl, bt, br, bb) = pdf_page_bleed_abs(page)
+    let has_bleed = pdf_page_has_bleed(page)
+    let (_, root_h) = pdf_page_total_size_pt(page)
     sem.page_h = root_h
     b.push_str("q\n1 0 0 -1 0 ")
     push_num(mut b, root_h)
     b.push_str(" cm\n")
     let flip = sem_krilla_ctm(frame.Transform.identity(), root_h)
+    let total_sz = frame.Size.new(
+        page.frame.size.x.add(bl).add(br),
+        page.frame.size.y.add(bt).add(bb),
+    )
     match page.fill.clone() {
         .Some(fill_paint) => {
             if !page.fill_none {
                 let bg = frame.Shape {
-                    geometry: .Rect(page.frame.size)
+                    geometry: .Rect(total_sz)
                     fill: .Some(fill_paint)
                     fill_rule: .NonZero
                     stroke: .None
@@ -2132,8 +2183,16 @@ priv fn make_page_content(page: frame.Page, fonts: [otf.Face], mut pool: PdfReso
         }
         .None => {}
     }
+    let content_xf = if has_bleed { frame.Transform.translate(bl, bt) } else { frame.Transform.identity() }
+    if has_bleed {
+        b.push_str("q\n")
+        push_cm(mut b, content_xf)
+    }
     tag_start_page(mut tb, page_idx)
-    render_frame_pdf(mut b, mut pst, mut pool, mut fs, mut tb, mut sem, frame.Transform.identity(), frame.Transform.identity(), page.frame, fonts, root_h, root_h)
+    render_frame_pdf(mut b, mut pst, mut pool, mut fs, mut tb, mut sem, frame.Transform.identity(), content_xf, page.frame, fonts, root_h, root_h)
+    if has_bleed {
+        b.push_str("Q\n")
+    }
     b.push_str("Q\n")
     PageContent { data: b.into_vec(), states: pst }
 }
@@ -2754,6 +2813,15 @@ priv fn structure_heading_number_prefix(
         if !body_trim.is_empty() && (body_trim.starts_with(tt) || body_trim == tt) {
             break
         }
+        if !body_trim.is_empty() && tt.len() > body_trim.len() && tt.ends_with(body_trim) {
+            let pv: view str = tt[0u64..(tt.len() - body_trim.len())]
+            let p_trim = pv.trim_end()
+            if !p_trim.is_empty() {
+                acc.push_str(p_trim)
+                got_any = true
+            }
+            break
+        }
         acc.push_str(t)
         got_any = true
     }
@@ -2977,8 +3045,12 @@ priv fn scan_document_structure(doc: frame.PagedDocument) -> DocStructure {
     let n = doc.pages.len()
     let i: u64 = 0u64
     while i < n {
-        structure_collect_contents(doc.pages[i].frame, mut sc)
-        structure_scan_frame(mut sc, frame.Transform.identity(), doc.pages[i].frame, i, doc.pages[i].frame.size.y.to_pt())
+        let pg = doc.pages[i]
+        let (bl, bt, _, bb) = pdf_page_bleed_abs(pg)
+        let init_xf = if pdf_page_has_bleed(pg) { frame.Transform.translate(bl, bt) } else { frame.Transform.identity() }
+        let total_h = pg.frame.size.y.to_pt() + bt.to_pt() + bb.to_pt()
+        structure_collect_contents(pg.frame, mut sc)
+        structure_scan_frame(mut sc, init_xf, pg.frame, i, total_h)
         i += 1u64
     }
     DocStructure { headings: sc.headings, roots: sc.roots, dests: sc.dests, all_dests: sc.all_dests, loc_dests: sc.loc_dests }
@@ -3756,43 +3828,72 @@ priv fn tag_fix_link_annotations(mut tb: TagBuilder) {
                 }
             }
             if has_annot && mut_has_content {
+                // Move any annotations that precede the first content item to
+                // immediately after it. In PDF/UA mode consecutive split link
+                // rects on the same page are merged into one annotation;
+                // otherwise collapse only consecutive duplicate annotations
+                // while preserving separate annotations split by content.
+                let leading: Vec<TagKid> = []
                 let out: Vec<TagKid> = []
-                let placed = false
                 let seen_content = false
+                let seen_ua_pages: Vec<(u64, str, str)> = []
                 for k in kids.clone() {
                     match k.clone() {
-                        .Annotation(_, _, _) => {}
+                        .Annotation(pi, u, c) if !seen_content => {
+                            let dup = if tb.ua {
+                                let hit = false
+                                for sp in seen_ua_pages.clone() {
+                                    if sp.0 == pi && sp.1 == u && sp.2 == c { hit = true; break }
+                                }
+                                hit
+                            } else if !leading.is_empty() {
+                                match leading[leading.len() - 1u64] {
+                                    .Annotation(p2, u2, c2) => p2 == pi && u2 == u && c2 == c
+                                    _ => false
+                                }
+                            } else {
+                                false
+                            }
+                            if !dup {
+                                leading.push(k.clone())
+                                if tb.ua { seen_ua_pages.push((pi, u, c)) }
+                            }
+                        }
+                        .Annotation(pi, u, c) => {
+                            let dup = if tb.ua {
+                                let hit = false
+                                for sp in seen_ua_pages.clone() {
+                                    if sp.0 == pi && sp.1 == u && sp.2 == c { hit = true; break }
+                                }
+                                hit
+                            } else if !out.is_empty() {
+                                match out[out.len() - 1u64] {
+                                    .Annotation(p2, u2, c2) => p2 == pi && u2 == u && c2 == c
+                                    _ => false
+                                }
+                            } else {
+                                false
+                            }
+                            if !dup {
+                                out.push(k.clone())
+                                if tb.ua { seen_ua_pages.push((pi, u, c)) }
+                            }
+                        }
                         .Content(_, _) | .ContentLang(_, _, _) | .ContentAlt(_, _, _) => {
                             out.push(k.clone())
-                            if !seen_content && !placed {
-                                for k2 in kids.clone() {
-                                    match k2 {
-                                        .Annotation(_, _, _) => {
-                                            if !placed {
-                                                out.push(k2.clone())
-                                                placed = true
-                                            }
-                                        }
-                                        _ => {}
-                                    }
+                            if !seen_content {
+                                for lk in leading.clone() {
+                                    out.push(lk.clone())
                                 }
+                                seen_content = true
                             }
-                            seen_content = true
                         }
                         _ => out.push(k.clone()),
                     }
                 }
-                if !placed {
-                    for k2 in kids.clone() {
-                        match k2 {
-                            .Annotation(_, _, _) => {
-                                if !placed {
-                                    out.push(k2.clone())
-                                    placed = true
-                                }
-                            }
-                            _ => {}
-                        }
+                if !seen_content {
+                    for lk in leading {
+                        out.push(lk.clone())
                     }
                 }
                 tb.nodes[i].kids = out
@@ -10426,8 +10527,8 @@ priv fn pdf_resolve_special_links(
 ) -> (Map<u64, SpecialLinkResolved>, Vec<FnGroupResolved>) {
     let recs: Vec<SpecialLinkRec> = []
     let page0_h = if doc.pages.len() > 0u64 {
-        let h = q_f32(doc.pages[0u64].frame.size.y.to_pt())
-        if h < 3.0 { 3.0 } else { h }
+        let (_, h) = pdf_page_total_size_pt(doc.pages[0u64])
+        h
     } else {
         0.0
     }
@@ -10436,15 +10537,17 @@ priv fn pdf_resolve_special_links(
     let page_texts: Vec<Vec<SpecialLinkText>> = Vec.with_capacity(doc.pages.len())
     let p: u64 = 0u64
     while p < doc.pages.len() {
-        let ph0 = q_f32(doc.pages[p].frame.size.y.to_pt())
-        let root_h = if ph0 < 3.0 { 3.0 } else { ph0 }
+        let pg = doc.pages[p]
+        let (bl, bt, _, _) = pdf_page_bleed_abs(pg)
+        let init_xf = if pdf_page_has_bleed(pg) { frame.Transform.translate(bl, bt) } else { frame.Transform.identity() }
+        let (_, root_h) = pdf_page_total_size_pt(pg)
         page_hs.push(root_h)
-        let (pmx, has_pmx) = pdf_collect_page_min_x(doc.pages[p].frame, frame.Transform.identity(), root_h, 999999.0, false)
+        let (pmx, has_pmx) = pdf_collect_page_min_x(pg.frame, init_xf, root_h, 999999.0, false)
         page_min_xs.push(if has_pmx { pmx } else { 999999.0 })
         let texts: Vec<SpecialLinkText> = []
-        pdf_collect_sl_texts(doc.pages[p].frame, frame.Transform.identity(), root_h, fonts, mut texts)
+        pdf_collect_sl_texts(pg.frame, init_xf, root_h, fonts, mut texts)
         let link_idx: u64 = 0u64
-        pdf_collect_sl_links(doc.pages[p].frame, frame.Transform.identity(), root_h, p, 999999.0, mut link_idx, texts.view_of(), mut recs)
+        pdf_collect_sl_links(pg.frame, init_xf, root_h, p, 999999.0, mut link_idx, texts.view_of(), mut recs)
         page_texts.push(texts)
         p += 1u64
     }
@@ -10470,6 +10573,57 @@ priv fn pdf_resolve_special_links(
                 } else {
                     fn_order.push(mk.clone())
                     fn_groups.insert(mk, [i])
+                }
+            } else {
+                // Empty-numbered footnote call (e.g. numbering: _ => ""):
+                // locate the first footnote body line strictly below this call
+                // after the footnote separator line on the same page.
+                let r = recs[i]
+                let pg = doc.pages[r.page_idx]
+                let root_h = page_hs[r.page_idx]
+                let sep_y: Option<f64> = .None
+                for it in pg.frame.items {
+                    if it.1 is .Shape(sh) {
+                        if sh.geometry is .Line(lp) && lp.x.to_pt() > 0.0 && std.f64.abs(lp.y.to_pt()) < 0.01 {
+                            let ly = root_h - it.0.y.to_pt()
+                            if ly < r.y0 {
+                                sep_y = .Some(ly)
+                            }
+                        }
+                    }
+                }
+                if sep_y is .Some(sy) {
+                    let best: Option<SpecialLinkText> = .None
+                    for tt in page_texts[r.page_idx] {
+                        if !tt.text.trim().is_empty() && tt.baseline_y < sy {
+                            match best {
+                                .None => { best = .Some(tt.clone()) }
+                                .Some(cur) => {
+                                    if tt.baseline_y > cur.baseline_y + 0.5
+                                        || (std.f64.abs(tt.baseline_y - cur.baseline_y) <= 0.5 && tt.x0 < cur.x0) {
+                                        best = .Some(tt.clone())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if best is .Some(bt_text) {
+                        let pmx = page_min_xs[r.page_idx]
+                        let ex = if pmx < 999990.0 && bt_text.x0 > pmx && bt_text.x0 - pmx <= 12.0 {
+                            pmx
+                        } else {
+                            bt_text.x0
+                        }
+                        let ey = bt_text.baseline_y + bt_text.cap_h + 10.0
+                        if ey > root_h { ey = root_h }
+                        out.insert(
+                            pdf_special_link_key(r.page_idx, r.link_idx),
+                            SpecialLinkResolved {
+                                target: .Some((r.page_idx, ex, ey))
+                                contents: .Some("Footnote ")
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -10950,8 +11104,8 @@ pub fn export_pdf_analyzed(
     let page_hs: Vec<f64> = Vec.with_capacity(n)
     let phi: u64 = 0u64
     while phi < n {
-        let ph0 = q_f32(doc.pages[phi].frame.size.y.to_pt())
-        page_hs.push(if ph0 < 3.0 { 3.0 } else { ph0 })
+        let (_, ph_t) = pdf_page_total_size_pt(doc.pages[phi])
+        page_hs.push(ph_t)
         phi += 1u64
     }
     let fs = FontStore.new()
@@ -10960,17 +11114,33 @@ pub fn export_pdf_analyzed(
     let p: u64 = 0u64
     while p < n {
         let page = doc.pages[p].clone()
+        let (bl, bt, br, bb) = pdf_page_bleed_abs(page)
+        let (mw_raw, mh_raw) = pdf_page_total_size_pt(page)
+        let mw = f32_dec(mw_raw)
+        let mh = f32_dec(mh_raw)
         sem.out.push_str("page ")
         sem.out.push_u64(p)
         sem.out.push_str(" media [0.00 0.00 ")
-        let mw0 = f32_dec(q_f32(page.frame.size.x.to_pt()))
-        let mh0 = f32_dec(q_f32(page.frame.size.y.to_pt()))
-        let mw = if mw0 < 3.0 { 3.0 } else { mw0 }
-        let mh = if mh0 < 3.0 { 3.0 } else { mh0 }
         sem.out.push_str(sem_num2(mw))
         sem.out.push_byte(' ')
         sem.out.push_str(sem_num2(mh))
-        sem.out.push_str("]\n")
+        sem.out.push_byte(']')
+        if pdf_page_has_bleed(page) {
+            let tx0 = f32_dec(q_f32(bl.to_pt()))
+            let ty0 = f32_dec(q_f32(bb.to_pt()))
+            let tx1 = f32_dec(q_f32(bl.to_pt() + page.frame.size.x.to_pt()))
+            let ty1 = f32_dec(q_f32(bb.to_pt() + page.frame.size.y.to_pt()))
+            sem.out.push_str(" trim [")
+            sem.out.push_str(sem_num2(tx0))
+            sem.out.push_byte(' ')
+            sem.out.push_str(sem_num2(ty0))
+            sem.out.push_byte(' ')
+            sem.out.push_str(sem_num2(tx1))
+            sem.out.push_byte(' ')
+            sem.out.push_str(sem_num2(ty1))
+            sem.out.push_byte(']')
+        }
+        sem.out.push_byte('\n')
         let pc_new = make_page_content(page, fonts, mut pool, mut fs, mut tb, mut sem, p)
         let li_idx: u64 = 0u64
         while li_idx < pc_new.states.links.len() {
@@ -11250,15 +11420,29 @@ pub fn export_pdf_analyzed(
         let page_dict = std.bytes.Bytes.new()
         page_dict.push_str("<< /Type /Page /Parent ")
         page_dict.push_u64(pages_obj)
-        let pw0 = q_f32(page.frame.size.x.to_pt())
-        let ph0 = q_f32(page.frame.size.y.to_pt())
-        let pw = if pw0 < 3.0 { 3.0 } else { pw0 }
-        let ph = if ph0 < 3.0 { 3.0 } else { ph0 }
+        let (bl, _, _, bb) = pdf_page_bleed_abs(page)
+        let (pw, ph) = pdf_page_total_size_pt(page)
         page_dict.push_str(" 0 R /MediaBox [0 0 ")
         push_num(mut page_dict, pw)
         push_space(mut page_dict)
         push_num(mut page_dict, ph)
-        page_dict.push_str("] /Resources << /Font <<")
+        page_dict.push_byte(']')
+        if pdf_page_has_bleed(page) {
+            let tx0 = q_f32(bl.to_pt())
+            let ty0 = q_f32(bb.to_pt())
+            let tx1 = q_f32(bl.to_pt() + page.frame.size.x.to_pt())
+            let ty1 = q_f32(bb.to_pt() + page.frame.size.y.to_pt())
+            page_dict.push_str(" /TrimBox [")
+            push_num(mut page_dict, tx0)
+            push_space(mut page_dict)
+            push_num(mut page_dict, ty0)
+            push_space(mut page_dict)
+            push_num(mut page_dict, tx1)
+            push_space(mut page_dict)
+            push_num(mut page_dict, ty1)
+            page_dict.push_byte(']')
+        }
+        page_dict.push_str(" /Resources << /Font <<")
         let fi: u64 = 0u64
         while fi < font_objs.len() {
             page_dict.push_str(" /F")
