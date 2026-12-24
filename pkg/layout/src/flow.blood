@@ -113,6 +113,10 @@ pub struct FlwBreakableBlock {
     pub clip: bool
     pub span_raw: u64
     pub is_empty_body: bool
+    pub label: Option<str>
+    pub shp_radius: ShpCorners
+    pub shp_outset: ShpSides
+    pub shp_stroke: ShpSidesStroke
 }
 
 /// Source specification for lazily re-laying out top-level grids/tables with remaining page height.
@@ -169,6 +173,7 @@ pub struct FlowPiece {
     pub flw_fli_all: bool = true
     pub flw_footnotes: Vec<library.Content> = []
     pub flw_fn_styles: Option<realize.StyleChain> = .None
+    pub flw_page_cfg_keep_outer: bool = false
     pub flw_cols_enter: Option<FlwColsSpec> = .None
     pub flw_cols_exit: bool = false
     pub flw_grid_src: Option<FlwGridSrc> = .None
@@ -462,7 +467,7 @@ priv fn flw_split_block_chunk(
                 }
                 let cf = frame.Frame.new(frame.Size.new(blk.total_w, take_h))
                 draw_shape_frame(mut cf, blk.total_w, take_h, blk.outset, blk.fill.clone(), blk.stroke.clone(), false, blk.radius, blk.span_raw)
-                let wrapped = align_block_frame(wrap_hard_frame(move cf), blk.styles.clone(), blk.width)
+                let wrapped = align_block_frame(shp_wrap_hard_frame_labeled(move cf, blk.label.clone()), blk.styles.clone(), blk.width)
                 let next_used = used_h_acc.add(take_h)
                 let done = next_used.to_pt() >= fh.to_pt() - 1.0e-12
                 return (.Some(move wrapped), n, next_used, done)
@@ -471,14 +476,15 @@ priv fn flw_split_block_chunk(
                 let take_h = blk.inset.vertical()
                 let cf = frame.Frame.new(frame.Size.new(blk.total_w, take_h))
                 draw_shape_frame(mut cf, blk.total_w, take_h, blk.outset, blk.fill.clone(), blk.stroke.clone(), false, blk.radius, blk.span_raw)
-                let wrapped = align_block_frame(wrap_hard_frame(move cf), blk.styles.clone(), blk.width)
+                let wrapped = align_block_frame(shp_wrap_hard_frame_labeled(move cf, blk.label.clone()), blk.styles.clone(), blk.width)
                 return (.Some(move wrapped), n, used_h_acc.add(take_h), true)
             }
         }
     }
-    let top_pad = if is_first { blk.inset.top } else { library.Abs.zero() }
+    let top_pad = blk.inset.top
+    let bot_pad_res = blk.inset.bottom
     let chunk_items: Vec<FlowPiece> = []
-    let used = top_pad
+    let used = top_pad.add(bot_pad_res)
     let real_count: u64 = 0u64
     let hit_break = false
     while idx < n {
@@ -586,7 +592,7 @@ priv fn flw_split_block_chunk(
         }
     }
     let is_last = idx >= n
-    let bot_pad = if is_last { blk.inset.bottom } else { library.Abs.zero() }
+    let bot_pad = blk.inset.bottom
     let content_h = library.Abs.zero()
     let first_item = true
     let ch_prev_sp = false
@@ -701,16 +707,14 @@ priv fn flw_split_block_chunk(
     }
     cf.baseline = first_bl
     if blk.clip {
-        let half_sw = match blk.stroke.clone() {
-            .Some(st) => match st.thickness {
-                .Some(tl) => tl.at(resolve_font_size(blk.styles.clone())).to_pt() * 0.5
-                .None => 0.5
-            }
-            .None => 0.0
-        }
-        let clip = flw_rect_clip_curve(blk.total_w, chunk_h, blk.outset, half_sw)
+        let clip = shp_build_clip_curve(cf.size, blk.shp_radius, blk.shp_outset, blk.shp_stroke.clone())
         draw_shape_frame(mut cf, blk.total_w, chunk_h, blk.outset, blk.fill.clone(), blk.stroke.clone(), false, blk.radius, blk.span_raw)
-        cf.items.push((frame.Point.zero(), .Group(frame.GroupItem.hard_clipped(move inner_f, frame.Transform.identity(), move clip))))
+        let non_empty = !inner_f.items.is_empty()
+        let cg = frame.GroupItem.hard_clipped(move inner_f, frame.Transform.identity(), move clip)
+        if non_empty && blk.label is .Some(lbl) {
+            cg.label = .Some(lbl.clone())
+        }
+        cf.items.push((frame.Point.zero(), .Group(move cg)))
         let aligned_clip = align_block_frame(move cf, blk.styles.clone(), blk.width)
         return (.Some(move aligned_clip), idx, used_h_acc.add(chunk_h), done)
     } else {
@@ -721,7 +725,7 @@ priv fn flw_split_block_chunk(
             cf.items.push(ie)
         }
         draw_shape_frame(mut cf, blk.total_w, chunk_h, blk.outset, blk.fill.clone(), blk.stroke.clone(), false, blk.radius, blk.span_raw)
-        let wrapped = align_block_frame(wrap_hard_frame(move cf), blk.styles.clone(), blk.width)
+        let wrapped = align_block_frame(shp_wrap_hard_frame_labeled(move cf, blk.label.clone()), blk.styles.clone(), blk.width)
         return (.Some(move wrapped), idx, used_h_acc.add(chunk_h), done)
     }
 }
@@ -1140,7 +1144,74 @@ priv fn flw_wrap_col_with_floats(
     out
 }
 
-priv fn flw_i64_to_str(n: i64) -> str {
+priv fn flw_wrap_col_with_floats_fn(
+    inner: frame.Frame,
+    col_w: library.Abs,
+    body_avail_h: library.Abs,
+    col_top: Vec<FlwFloatItem>,
+    col_bot: Vec<FlwFloatItem>,
+    col_top_res: library.Abs,
+    col_bot_res: library.Abs,
+    col_fn_opt: Option<(frame.Frame, library.Abs)>,
+    col_fn_res: library.Abs,
+    height_auto: bool,
+) -> frame.Frame {
+    let .Some((fn_frame, fn_clr)) = col_fn_opt else {
+        return flw_wrap_col_with_floats(inner, col_w, body_avail_h, col_top, col_bot, col_top_res, col_bot_res, height_auto)
+    }
+    let fn_h = fn_frame.size.y
+    let total_h = if height_auto {
+        col_top_res.add(inner.size.y).add(fn_clr).add(fn_h).add(col_bot_res)
+    } else {
+        body_avail_h.add(col_fn_res)
+    }
+    let out = frame.Frame.new(frame.Size.new(col_w, total_h))
+    let ty = library.Abs.zero()
+    for fl in col_top {
+        let dx = match fl.dx_val.clone() { .Some(v) => val_abs(v, col_w, fl.fs) ?? library.Abs.zero(), .None => library.Abs.zero() }
+        let dy = match fl.dy_val.clone() { .Some(v) => val_abs(v, total_h, fl.fs) ?? library.Abs.zero(), .None => library.Abs.zero() }
+        let fx = align_offset_x(fl.align_x, col_w, fl.frame.size.x).add(dx)
+        let fh = fl.frame.size.y
+        let ff = fl.frame.clone()
+        out.push_frame(frame.Point.new(fx, ty.add(dy)), move ff)
+        ty = ty.add(fh).add(fl.clearance)
+    }
+    if inner.baseline is .Some(bl) {
+        out.baseline = .Some(col_top_res.add(bl))
+    }
+    let ic = inner.clone()
+    out.push_frame(frame.Point.new(library.Abs.zero(), col_top_res), move ic)
+    let fn_y = if height_auto {
+        col_top_res.add(inner.size.y).add(fn_clr)
+    } else {
+        match fn_frame.baseline {
+            .None => total_h.add(fn_clr)
+            .Some(top0) if fn_h.to_pt() > total_h.to_pt() + 0.001 => top0.neg()
+            _ => abs_sub_clamp(total_h, col_bot_res.add(fn_h))
+        }
+    }
+    for te in fn_frame.tag_entries.clone() {
+        out.tag_entries.push(te.clone())
+    }
+    for entry in fn_frame.items.clone() {
+        let pt = entry.0.add(frame.Point.new(library.Abs.zero(), fn_y))
+        out.items.push((pt, entry.1.clone()))
+    }
+    let by = abs_sub_clamp(total_h, col_bot_res)
+    for fl in col_bot {
+        by = by.add(fl.clearance)
+        let fh = fl.frame.size.y
+        let dx = match fl.dx_val.clone() { .Some(v) => val_abs(v, col_w, fl.fs) ?? library.Abs.zero(), .None => library.Abs.zero() }
+        let dy = match fl.dy_val.clone() { .Some(v) => val_abs(v, total_h, fl.fs) ?? library.Abs.zero(), .None => library.Abs.zero() }
+        let fx = align_offset_x(fl.align_x, col_w, fl.frame.size.x).add(dx)
+        let ff = fl.frame.clone()
+        out.push_frame(frame.Point.new(fx, by.add(dy)), move ff)
+        by = by.add(fh)
+    }
+    out
+}
+
+priv fn flw_format_i64(n: i64) -> str {
     let b = std.text.Builder.new()
     b.push_i64(n)
     b.finish()
@@ -2050,6 +2121,7 @@ priv fn flw_footnote_sep(
         .Ok(f) => f
         .Err(_) => frame.Frame.zero()
     }
+    sep_frame.baseline = .None
     (sep_frame, clearance)
 }
 
@@ -2365,6 +2437,32 @@ priv fn flw_commit_footnotes(
             fn_spill.push(it.clone())
         }
     }
+    if spilling && !fn_spill.is_empty() && !page_fn_items.is_empty() {
+        let last_eid = page_fn_items[page_fn_items.len() - 1u64].entry_id
+        let spill_cnt: u64 = 0u64
+        while spill_cnt < fn_spill.len() && fn_spill[spill_cnt].entry_id == last_eid {
+            spill_cnt += 1u64
+        }
+        let kept_cnt: u64 = 0u64
+        let kp = page_fn_items.len()
+        while kp > 0u64 && page_fn_items[kp - 1u64].entry_id == last_eid {
+            kept_cnt += 1u64
+            kp -= 1u64
+        }
+        if spill_cnt == 1u64 && kept_cnt >= 3u64 {
+            match (try page_fn_items.pop()) {
+                .Ok(w_it) => {
+                    fn_reserved = abs_sub_clamp(fn_reserved, w_it.gap_before.add(w_it.frame.size.y))
+                    let new_spill: Vec<FlwFnItem> = [w_it]
+                    for old_s in fn_spill {
+                        new_spill.push(old_s.clone())
+                    }
+                    fn_spill = new_spill
+                }
+                .Err(_) => {}
+            }
+        }
+    }
     (page_fn_sep, page_fn_items, fn_reserved, fn_spill, fn_spill_sep)
 }
 
@@ -2521,6 +2619,23 @@ priv fn flw_push_inline_pieces_kc(
     let orphan_on = flw_text_cost_enabled(styles.clone(), "orphan")
     let widow_on = flw_text_cost_enabled(styles.clone(), "widow")
     let n_lines = lines.len()
+    let fn_counts: Vec<u64> = []
+    let total_fn_links: u64 = 0u64
+    if !par_fns.is_empty() {
+        for li_c in 0..n_lines {
+            let cnt: u64 = 0u64
+            for it_c in lines[li_c].items {
+                match it_c.1 {
+                    .Link(_, dest) if dest == "@@LOC|fn" => { cnt += 1u64 }
+                    _ => {}
+                }
+            }
+            fn_counts.push(cnt)
+            total_fn_links += cnt
+        }
+    }
+    let fn_per_line = !par_fns.is_empty() && total_fn_links == par_fns.len()
+    let fn_cursor: u64 = 0u64
     let vis_idx: u64 = 0u64
     let vis_len: u64 = 0u64
     for i in 0..n_lines {
@@ -2534,7 +2649,14 @@ priv fn flw_push_inline_pieces_kc(
         let pure_tags = lf.baseline is .None && lf.size.x.is_zero() && lf.size.y.is_zero() && !lf.items.is_empty()
         if pure_tags {
             let tp = flw_pure_tag_piece_from_frame(move lf)
-            if i == 0u64 && vis_len == 0u64 {
+            if fn_per_line {
+                let fc = fn_counts[i]
+                while fc > 0u64 {
+                    tp.flw_footnotes.push(par_fns[fn_cursor].clone())
+                    fn_cursor += 1u64
+                    fc -= 1u64
+                }
+            } else if i == 0u64 && vis_len == 0u64 {
                 tp.flw_footnotes = par_fns.clone()
             }
             out.push(move tp)
@@ -2557,7 +2679,17 @@ priv fn flw_push_inline_pieces_kc(
         if vis_idx == 0u64 {
             mut_fp.flw_fli_amt = fli_amt
             mut_fp.flw_fli_all = fli_all
-            mut_fp.flw_footnotes = par_fns.clone()
+            if !fn_per_line {
+                mut_fp.flw_footnotes = par_fns.clone()
+            }
+        }
+        if fn_per_line {
+            let fc2 = fn_counts[i]
+            while fc2 > 0u64 {
+                mut_fp.flw_footnotes.push(par_fns[fn_cursor].clone())
+                fn_cursor += 1u64
+                fc2 -= 1u64
+            }
         }
         vis_idx += 1u64
         out.push(move mut_fp)
@@ -2577,13 +2709,125 @@ priv fn align_block_frame(move f: frame.Frame, styles: realize.StyleChain, width
     out
 }
 
+priv fn flw_wrap_with_elem(template: library.Content, body: library.Content) -> library.Content {
+    let nf: Vec<(str, library.Value)> = []
+    for pair in template.fields.clone() {
+        if pair.0 != "body" {
+            nf.push(pair.clone())
+        }
+    }
+    nf.push(("body", .Content(body.clone())))
+    let out = library.Content.elem(template.elem, move nf, template.span)
+    if template.location is .Some(loc) { out = out.located(loc) }
+    if template.label is .Some(lbl) { out = out.labelled(lbl.clone()) }
+    out
+}
+
+priv fn flw_has_place_elem(c: library.Content) -> bool {
+    if c.elem == .PlaceElem { return true }
+    if c.elem == .SequenceElem {
+        match c.to_sequence_children() {
+            .Some(items) => {
+                for it in items {
+                    if it is .Content(ch) && flw_has_place_elem(ch) { return true }
+                }
+            }
+            .None => {}
+        }
+    } else if c.elem == .StyledElem {
+        match c.field("child") {
+            .Some(.Content(ch)) => return flw_has_place_elem(ch)
+            _ => {}
+        }
+    } else if c.elem == .TextUnderlineElem || c.elem == .TextOverlineElem || c.elem == .StrikeElem || c.elem == .HighlightElem || c.elem == .HideElem {
+        match c.field("body") {
+            .Some(.Content(b)) => return flw_has_place_elem(b)
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn flw_collect_wrapped_around_place_kc(
+    mut out: Vec<FlowPiece>,
+    wrapper: library.Content,
+    body: library.Content,
+    styles: realize.StyleChain,
+    width: library.Abs,
+    height: library.Abs,
+    book: FontBook,
+    mut kc: InlKernCache,
+) -> Result<(), library.SourceError> {
+    let items: Vec<library.Content> = match body.to_sequence_children() {
+        .Some(raw) => {
+            let acc: Vec<library.Content> = []
+            for it in raw {
+                if it is .Content(ch) { acc.push(ch.clone()) }
+            }
+            acc
+        }
+        .None => [body.clone()]
+    }
+    let run: Vec<library.Content> = []
+    for ch in items {
+        if flw_has_place_elem(ch.clone()) && ch.elem == .PlaceElem {
+            while !run.is_empty() && run[0].elem == .SpaceElem {
+                let rest: Vec<library.Content> = []
+                let rk = 1u64
+                while rk < run.len() { rest.push(run[rk].clone()); rk += 1u64 }
+                run = rest
+            }
+            while !run.is_empty() && run[run.len() - 1u64].elem == .SpaceElem {
+                let _ = try run.pop()
+            }
+            if !run.is_empty() {
+                let old = std.mem.replace(mut run, [])
+                let wrapped = flw_wrap_with_elem(wrapper.clone(), library.Content.sequence(move old))
+                if wrapper.elem == .HideElem {
+                    let f = flw_layout_hide_elem_h(wrapped, styles.clone(), width, height, book)?
+                    out.push(FlowPiece.new(move f, resolve_par_spacing(styles.clone())))
+                } else {
+                    flw_push_inline_pieces_kc(mut out, wrapped, styles.clone(), width, book, mut kc)?
+                }
+            }
+            let pbody = match ch.field("body") { .Some(.Content(pb)) => pb, _ => library.Content.empty() }
+            let new_place = flw_wrap_with_elem(ch, flw_wrap_with_elem(wrapper.clone(), pbody))
+            flw_collect_into_kc(mut out, new_place, styles.clone(), width, height, book, mut kc)?
+        } else {
+            run.push(ch.clone())
+        }
+    }
+    while !run.is_empty() && run[0].elem == .SpaceElem {
+        let rest: Vec<library.Content> = []
+        let rk = 1u64
+        while rk < run.len() { rest.push(run[rk].clone()); rk += 1u64 }
+        run = rest
+    }
+    while !run.is_empty() && run[run.len() - 1u64].elem == .SpaceElem {
+        let _ = try run.pop()
+    }
+    if !run.is_empty() {
+        let wrapped = flw_wrap_with_elem(wrapper.clone(), library.Content.sequence(move run))
+        if wrapper.elem == .HideElem {
+            let f = flw_layout_hide_elem_h(wrapped, styles.clone(), width, height, book)?
+            out.push(FlowPiece.new(move f, resolve_par_spacing(styles.clone())))
+        } else {
+            flw_push_inline_pieces_kc(mut out, wrapped, styles.clone(), width, book, mut kc)?
+        }
+    }
+    .Ok(())
+}
+
 priv fn is_inline_flow_content(c: library.Content, styles: realize.StyleChain) -> bool {
     match c.elem {
         .TextElem | .SpaceElem | .SymbolElem | .SmartQuoteElem | .LinebreakElem
         | .HElem | .StrongElem | .EmphElem | .SubElem | .SuperElem | .BoxElem
         | .MetadataElem | .RefElem | .CiteElem | .CiteGroup | .FootnoteElem
-        | .HighlightElem | .TextOverlineElem
-        | .TextUnderlineElem | .StrikeElem | .SmallcapsElem => true
+        | .SmallcapsElem => true
+        .HighlightElem | .TextOverlineElem | .TextUnderlineElem | .StrikeElem => match c.field("body") {
+            .Some(.Content(b)) => !flw_has_place_elem(b)
+            _ => true
+        }
         .LinkElem | .DirectLinkElem => match c.field("body") {
             .Some(.Content(b)) => is_inline_flow_content(b, styles)
             _ => true
@@ -2734,6 +2978,68 @@ priv fn flw_emit_par_with_block_hide_kc(
         }
         run = trimmed
     }
+    if !run.is_empty() {
+        flw_push_inline_pieces_kc(mut out, library.Content.sequence(move run), styles.clone(), width, book, mut kc)?
+    }
+    .Ok(())
+}
+
+priv fn flw_trim_edge_spaces(mut run: Vec<library.Content>) {
+    while !run.is_empty() && run[0].elem == .SpaceElem {
+        let rest: Vec<library.Content> = []
+        let k: u64 = 1u64
+        while k < run.len() { rest.push(run[k].clone()); k += 1u64 }
+        run = rest
+    }
+    while !run.is_empty() && run[run.len() - 1u64].elem == .SpaceElem {
+        let _ = try run.pop()
+    }
+}
+
+priv fn flw_emit_par_with_place_kc(
+    mut out: Vec<FlowPiece>,
+    body: library.Content,
+    styles: realize.StyleChain,
+    width: library.Abs,
+    height: library.Abs,
+    book: FontBook,
+    mut kc: InlKernCache,
+) -> Result<(), library.SourceError> {
+    let items: Vec<library.Content> = match body.to_sequence_children() {
+        .Some(raw) => {
+            let acc: Vec<library.Content> = []
+            for it in raw {
+                if it is .Content(ch) { acc.push(ch.clone()) }
+            }
+            acc
+        }
+        .None => [body.clone()]
+    }
+    let run: Vec<library.Content> = []
+    for ch in items {
+        if flw_has_place_elem(ch.clone()) {
+            flw_trim_edge_spaces(mut run)
+            if !run.is_empty() {
+                let old = std.mem.replace(mut run, [])
+                flw_push_inline_pieces_kc(mut out, library.Content.sequence(move old), styles.clone(), width, book, mut kc)?
+            }
+            if ch.elem == .PlaceElem {
+                flw_collect_into_kc(mut out, ch.clone(), styles.clone(), width, height, book, mut kc)?
+            } else if ch.elem == .StyledElem {
+                let inner = match ch.field("child") { .Some(.Content(c0)) => c0, _ => library.Content.empty() }
+                let local = match ch.field("styles") { .Some(.Styles(s0)) => s0, _ => library.Styles.new() }
+                flw_emit_par_with_place_kc(mut out, inner, styles.chain(local), width, height, book, mut kc)?
+            } else if ch.elem == .TextUnderlineElem || ch.elem == .TextOverlineElem || ch.elem == .StrikeElem || ch.elem == .HighlightElem || ch.elem == .HideElem {
+                let wbody = match ch.field("body") { .Some(.Content(b0)) => b0, _ => library.Content.empty() }
+                flw_collect_wrapped_around_place_kc(mut out, ch.clone(), wbody, styles.clone(), width, height, book, mut kc)?
+            } else {
+                flw_emit_par_with_place_kc(mut out, ch.clone(), styles.clone(), width, height, book, mut kc)?
+            }
+        } else {
+            run.push(ch.clone())
+        }
+    }
+    flw_trim_edge_spaces(mut run)
     if !run.is_empty() {
         flw_push_inline_pieces_kc(mut out, library.Content.sequence(move run), styles.clone(), width, book, mut kc)?
     }
@@ -2977,7 +3283,11 @@ priv fn flw_collect_into_kc(
                 .None => {}
             }
             match content.field("leading") {
-                .Some(v) => pstyles = chain_prop(pstyles, .ParElem, "leading", v)
+                .Some(v) => {
+                    let outer_lead_v = sv(styles.clone(), .ParElem, "leading") ?? .Length(library.Length.from_em(library.Em.new(DEFAULT_LEADING_EM)))
+                    pstyles = chain_prop(pstyles, .ParElem, "__link_leading", outer_lead_v)
+                    pstyles = chain_prop(pstyles, .ParElem, "leading", v)
+                }
                 .None => {}
             }
             match content.field("spacing") {
@@ -2996,7 +3306,9 @@ priv fn flw_collect_into_kc(
                 .Some(v) => pstyles = chain_prop(pstyles, .ParElem, "hanging-indent", v)
                 .None => {}
             }
-            if flw_par_has_block_hide(body.clone(), pstyles.clone()) {
+            if flw_has_place_elem(body.clone()) {
+                flw_emit_par_with_place_kc(mut out, body.clone(), pstyles, width, height, book, mut kc)?
+            } else if flw_par_has_block_hide(body.clone(), pstyles.clone()) {
                 flw_emit_par_with_block_hide_kc(mut out, body.clone(), pstyles, width, height, book, mut kc)?
             } else {
                 flw_push_inline_pieces_kc(mut out, body.clone(), pstyles, width, book, mut kc)?
@@ -3389,6 +3701,9 @@ priv fn flw_collect_into_kc(
                 let stroke_blk = resolve_explicit_stroke(content.clone(), styles.clone(), fs_blk)
                 let outset_blk = resolve_sides_val(cv(content.clone(), styles.clone(), "outset"), total_w, height, fs_blk, library.Abs.zero())
                 let radius_blk = resolve_box_radius(content.clone(), styles.clone(), total_w, height, fs_blk)
+                let shp_radius_blk = shp_corners_opt_or_zero(shp_resolve_corners_rel_folded(styles.clone(), .BlockElem, "radius", content.field("radius"), fs_blk))
+                let shp_outset_blk = shp_sides_opt_or_zero(shp_resolve_sides_rel_folded(styles.clone(), .BlockElem, "outset", content.field("outset"), fs_blk, Option.None))
+                let shp_stroke_blk = shp_resolve_sides_stroke_folded(styles.clone(), .BlockElem, "stroke", content.field("stroke"), fill_blk.clone(), fs_blk, false)
                 let has_clip = resolve_bool_field(content.clone(), styles.clone(), "clip", false)
                 let blk_spec = FlwBreakableBlock {
                     styles: styles.clone()
@@ -3404,6 +3719,10 @@ priv fn flw_collect_into_kc(
                     clip: has_clip
                     span_raw: content.span.raw
                     is_empty_body
+                    label: content.label.clone()
+                    shp_radius: shp_radius_blk
+                    shp_outset: shp_outset_blk
+                    shp_stroke: shp_stroke_blk
                 }
                 let can_single_pass = flw_link_dest is .None
                     && !is_empty_body
@@ -3707,6 +4026,10 @@ priv fn flw_collect_into_kc(
             .Ok(())
         }
         .HideElem => {
+            let hbody = resolve_opt_content(content.clone(), styles.clone(), "body") ?? library.Content.empty()
+            if flw_has_place_elem(hbody.clone()) {
+                return flw_collect_wrapped_around_place_kc(mut out, content, hbody, styles, width, height, book, mut kc)
+            }
             let f = flw_layout_hide_elem_h(content.clone(), styles.clone(), width, height, book)?
             let fp = FlowPiece.new(move f, resolve_par_spacing(styles.clone()))
             let hide_fns: Vec<library.Content> = []
@@ -3817,6 +4140,13 @@ priv fn flw_collect_into_kc(
         .FootnoteElem => {
             flw_push_inline_pieces_kc(mut out, content, styles, width, book, mut kc)
         }
+        .TextUnderlineElem | .TextOverlineElem | .StrikeElem | .HighlightElem => {
+            let wbody = resolve_opt_content(content.clone(), styles.clone(), "body") ?? library.Content.empty()
+            if flw_has_place_elem(wbody.clone()) {
+                return flw_collect_wrapped_around_place_kc(mut out, content, wbody, styles, width, height, book, mut kc)
+            }
+            flw_push_inline_pieces_kc(mut out, content, styles, width, book, mut kc)
+        }
         .TagElem => .Ok(())
         _ => {
             if is_inline_flow_content(content.clone(), styles.clone()) {
@@ -3857,7 +4187,8 @@ priv fn flw_layout_repeat_elem_kc(
         .None => 0.0
     }
     let fill_pt = width.to_pt()
-    let pw = piece.size.x.to_pt()
+    let raw_pw = piece.size.x.to_pt()
+    let pw = if raw_pw > fill_pt && fill_pt > 0.0 { fill_pt } else { raw_pw }
     let step = pw + gap_pt
     if pw <= 0.0 || step <= 0.0 {
         return .Ok(out)
@@ -4987,7 +5318,15 @@ priv fn page_level_styles(styles: realize.StyleChain) -> realize.StyleChain {
 }
 
 priv fn resolve_page_config(styles_in: realize.StyleChain) -> PageConfig {
-    let styles = page_level_styles(styles_in)
+    flw_resolve_page_config_inner(styles_in, true)
+}
+
+priv fn flw_resolve_page_config_full(styles_in: realize.StyleChain) -> PageConfig {
+    flw_resolve_page_config_inner(styles_in, false)
+}
+
+priv fn flw_resolve_page_config_inner(styles_in: realize.StyleChain, strip_inner: bool) -> PageConfig {
+    let styles = if strip_inner { page_level_styles(styles_in) } else { styles_in }
     let fs = resolve_font_size(styles.clone())
     let width_val = sv(styles.clone(), .PageElem, "width")
     let has_width = styles.has_prop(.PageElem, "width")
@@ -7298,7 +7637,11 @@ priv fn flw_collect_document_pieces_inner(
             .None
         }
         let pair_cfg: Option<PageConfig> = if has_page_props(pair.styles.clone()) {
-            let pc = resolve_page_config(pair.styles.clone())
+            let pc = if pair.content.elem == .PagebreakElem {
+                flw_resolve_page_config_full(pair.styles.clone())
+            } else {
+                resolve_page_config(pair.styles.clone())
+            }
             match sv(pair.styles.clone(), .ColumnsElem, "separator") {
                 .Some(sep_v) => {
                     pc.styles = chain_prop(pc.styles, .ColumnsElem, "separator", sep_v)
@@ -7428,12 +7771,21 @@ priv fn flw_collect_document_pieces_inner(
                         let pbody = resolve_opt_content(pair.content.clone(), pair.styles.clone(), "body") ?? library.Content.empty()
                         let pstyles = pair.styles.clone()
                         match pair.content.field("justify") { .Some(v) => pstyles = chain_prop(pstyles, .ParElem, "justify", v), .None => {} }
-                        match pair.content.field("leading") { .Some(v) => pstyles = chain_prop(pstyles, .ParElem, "leading", v), .None => {} }
+                        match pair.content.field("leading") {
+                            .Some(v) => {
+                                let outer_lead_v = sv(pstyles.clone(), .ParElem, "leading") ?? .Length(library.Length.from_em(library.Em.new(DEFAULT_LEADING_EM)))
+                                pstyles = chain_prop(pstyles, .ParElem, "__link_leading", outer_lead_v)
+                                pstyles = chain_prop(pstyles, .ParElem, "leading", v)
+                            }
+                            .None => {}
+                        }
                         match pair.content.field("spacing") { .Some(v) => pstyles = chain_prop(pstyles, .ParElem, "spacing", v), .None => {} }
                         match pair.content.field("linebreaks") { .Some(v) => pstyles = chain_prop(pstyles, .ParElem, "linebreaks", v), .None => {} }
                         match pair.content.field("first-line-indent") { .Some(v) => pstyles = chain_prop(pstyles, .ParElem, "first-line-indent", v), .None => {} }
                         match pair.content.field("hanging-indent") { .Some(v) => pstyles = chain_prop(pstyles, .ParElem, "hanging-indent", v), .None => {} }
-                        if flw_par_has_block_hide(pbody.clone(), pstyles.clone()) {
+                        if flw_has_place_elem(pbody.clone()) {
+                            flw_emit_par_with_place_kc(mut pieces, pbody.clone(), pstyles.clone(), col_w, area_h_hint, book, mut kc)?
+                        } else if flw_par_has_block_hide(pbody.clone(), pstyles.clone()) {
                             flw_emit_par_with_block_hide_kc(mut pieces, pbody.clone(), pstyles.clone(), col_w, area_h_hint, book, mut kc)?
                         } else {
                             flw_push_inline_pieces_kc(mut pieces, pbody, pstyles.clone(), col_w, book, mut kc)?
@@ -7481,10 +7833,12 @@ priv fn flw_collect_document_pieces_inner(
                 .Bottom => 2u8
                 .Top => 0u8
             }
+            let pkeep_outer = pair.content.elem == .PagebreakElem && pair.styles.links.len() > page_level_styles(pair.styles.clone()).links.len()
             while k < pieces.len() {
                 if cols_depth == 0u64 {
                     pieces[k].page_cfg = pair_cfg.clone()
                     pieces[k].page_cfg_depth = pdepth
+                    pieces[k].flw_page_cfg_keep_outer = pkeep_outer
                 }
                 pieces[k].flw_balanced = pbal
                 pieces[k].flw_v_align = pva
@@ -7712,6 +8066,7 @@ priv fn flw_layout_document_from_realized_book_kc(
     let page_used_w = library.Abs.zero()
     let need_empty_page = false
     let active_depth = cfg0_depth
+    let active_cfg_keep_outer = false
     let cur_col_items: Vec<FlowPageItem> = []
     let done_col_frames: Vec<(u64, frame.Frame)> = []
     let top_floats: Vec<FlwFloatItem> = []
@@ -8378,7 +8733,8 @@ priv fn flw_layout_document_from_realized_book_kc(
                 }
                 if !p.flw_footnotes.is_empty() {
                     let fn_st_fl = p.flw_fn_styles.clone() ?? active_cfg.styles.clone()
-                    let (c_sep, c_items) = flw_prepare_footnotes_kc(p.flw_footnotes.clone(), fn_st_fl, area_w, book.clone(), mut kc)
+                    let fn_w_fl = if cols > 1u64 { col_w } else { area_w }
+                    let (c_sep, c_items) = flw_prepare_footnotes_kc(p.flw_footnotes.clone(), fn_st_fl, fn_w_fl, book.clone(), mut kc)
                     let rem_fn = if active_cfg.height_auto { library.Abs.pt(1.0e9) } else { body_avail_h }
                     let (n_sep, n_items, n_res, n_spill, n_ssep) = flw_commit_footnotes(c_sep, c_items, active_cfg.height_auto, rem_fn, page_fn_sep, page_fn_items, fn_reserved, fn_spill, fn_spill_sep, true)
                     page_fn_sep = n_sep
@@ -8427,14 +8783,20 @@ priv fn flw_layout_document_from_realized_book_kc(
                             if !spill.is_empty() {
                                 trim_spacing_items(mut keep)
                                 let cf = flw_build_page_col_frame(pieces, keep, col_w, new_avail, active_cfg.height_auto, book.clone())
-                                let cf_w = flw_wrap_col_with_floats(
+                                let col_fn_opt_pf: Option<(frame.Frame, library.Abs)> = if cols > 1u64 {
+                                    flw_assemble_fn_frame(std.mem.replace(mut page_fn_sep, .None), std.mem.replace(mut page_fn_items, []), col_w)
+                                } else { .None }
+                                let col_fn_res_pf = if cols > 1u64 { let r0 = fn_reserved; fn_reserved = library.Abs.zero(); r0 } else { library.Abs.zero() }
+                                let cf_w = flw_wrap_col_with_floats_fn(
                                     cf,
                                     col_w,
-                                    abs_sub_clamp(area_h, top_reserved.add(bottom_reserved)),
+                                    abs_sub_clamp(area_h, top_reserved.add(bottom_reserved).add(col_fn_res_pf)),
                                     std.mem.replace(mut col_top_floats, []),
                                     std.mem.replace(mut col_bottom_floats, []),
                                     col_top_reserved,
                                     col_bottom_reserved,
+                                    col_fn_opt_pf,
+                                    col_fn_res_pf,
                                     active_cfg.height_auto,
                                 )
                                 if cf_w.size.y.to_pt() > page_used_h.to_pt() {
@@ -8535,7 +8897,8 @@ priv fn flw_layout_document_from_realized_book_kc(
             cur_col_items.push(.Placed(i))
             if !p.flw_footnotes.is_empty() {
                 let fn_st_pl = p.flw_fn_styles.clone() ?? active_cfg.styles.clone()
-                let (c_sep, c_items) = flw_prepare_footnotes_kc(p.flw_footnotes.clone(), fn_st_pl, area_w, book.clone(), mut kc)
+                let fn_w_pl = if cols > 1u64 { col_w } else { area_w }
+                let (c_sep, c_items) = flw_prepare_footnotes_kc(p.flw_footnotes.clone(), fn_st_pl, fn_w_pl, book.clone(), mut kc)
                 let rem_fn = if active_cfg.height_auto { library.Abs.pt(1.0e9) } else { body_avail_h }
                 let (n_sep, n_items, n_res, n_spill, n_ssep) = flw_commit_footnotes(c_sep, c_items, active_cfg.height_auto, rem_fn, page_fn_sep, page_fn_items, fn_reserved, fn_spill, fn_spill_sep, true)
                 page_fn_sep = n_sep
@@ -8564,7 +8927,10 @@ priv fn flw_layout_document_from_realized_book_kc(
                 if col + 1u64 < cols {
                     trim_spacing_items(mut cur_col_items)
                     let cf = flw_build_page_col_frame(pieces, cur_col_items, col_w, body_avail_h, active_cfg.height_auto, book.clone())
-                    let cf_w = flw_wrap_col_with_floats(
+                    let col_fn_opt_cb = flw_assemble_fn_frame(std.mem.replace(mut page_fn_sep, .None), std.mem.replace(mut page_fn_items, []), col_w)
+                    let col_fn_res_cb = fn_reserved
+                    fn_reserved = library.Abs.zero()
+                    let cf_w = flw_wrap_col_with_floats_fn(
                         cf,
                         col_w,
                         page_avail_h,
@@ -8572,6 +8938,8 @@ priv fn flw_layout_document_from_realized_book_kc(
                         std.mem.replace(mut col_bottom_floats, []),
                         col_top_reserved,
                         col_bottom_reserved,
+                        col_fn_opt_cb,
+                        col_fn_res_cb,
                         active_cfg.height_auto,
                     )
                     if cf_w.size.y.to_pt() > page_used_h.to_pt() {
@@ -8585,6 +8953,7 @@ priv fn flw_layout_document_from_realized_book_kc(
                     flw_sticky_group_disabled = false
                     flw_prev_was_par = false
                     col += 1u64
+                    flw_seed_fn_spill_ex(mut page_fn_sep, mut page_fn_items, mut fn_reserved, mut fn_spill, fn_spill_sep.clone(), if active_cfg.height_auto { library.Abs.pt(1.0e9) } else { abs_sub_clamp(area_h, top_reserved.add(bottom_reserved)) }, mut flw_bare_sep_emitted)
                     if !pending_floats.is_empty() {
                         let old_pf = std.mem.replace(mut pending_floats, [])
                         let blocked = false
@@ -8636,10 +9005,14 @@ priv fn flw_layout_document_from_realized_book_kc(
             for ci_r in cur_col_items.clone() {
                 match ci_r { .TagOnly(_) | .None => {}, _ => { has_real_cur = true; break } }
             }
-            if has_real_cur || !col_top_floats.is_empty() || !col_bottom_floats.is_empty() || done_col_frames.is_empty() {
+            if has_real_cur || !col_top_floats.is_empty() || !col_bottom_floats.is_empty() || done_col_frames.is_empty() || (cols > 1u64 && !page_fn_items.is_empty()) {
                 trim_spacing_items(mut cur_col_items)
                 let last_cf = flw_build_page_col_frame(pieces, cur_col_items, col_w, body_avail_h, active_cfg.height_auto, book.clone())
-                let last_cf_w = flw_wrap_col_with_floats(
+                let col_fn_opt_pb: Option<(frame.Frame, library.Abs)> = if cols > 1u64 {
+                    flw_assemble_fn_frame(std.mem.replace(mut page_fn_sep, .None), std.mem.replace(mut page_fn_items, []), col_w)
+                } else { .None }
+                let col_fn_res_pb = if cols > 1u64 { let r0 = fn_reserved; fn_reserved = library.Abs.zero(); r0 } else { library.Abs.zero() }
+                let last_cf_w = flw_wrap_col_with_floats_fn(
                     last_cf,
                     col_w,
                     page_avail_h,
@@ -8647,6 +9020,8 @@ priv fn flw_layout_document_from_realized_book_kc(
                     std.mem.replace(mut col_bottom_floats, []),
                     col_top_reserved,
                     col_bottom_reserved,
+                    col_fn_opt_pb,
+                    col_fn_res_pb,
                     active_cfg.height_auto,
                 )
                 if last_cf_w.size.y.to_pt() > page_used_h.to_pt() {
@@ -8725,6 +9100,7 @@ priv fn flw_layout_document_from_realized_book_kc(
                 if !keep_prev_for_spill {
                     active_cfg = c.clone()
                     active_depth = p.page_cfg_depth
+                    active_cfg_keep_outer = p.flw_page_cfg_keep_outer
                 }
             }
             done_col_frames = []
@@ -8799,8 +9175,11 @@ priv fn flw_layout_document_from_realized_book_kc(
             continue
         }
         if p.page_cfg.clone() is .Some(c) {
-            active_cfg = c.clone()
-            active_depth = p.page_cfg_depth
+            if !active_cfg_keep_outer || p.flw_page_cfg_keep_outer || p.page_cfg_depth > active_depth {
+                active_cfg = c.clone()
+                active_depth = p.page_cfg_depth
+                active_cfg_keep_outer = p.flw_page_cfg_keep_outer
+            }
         }
         let h = p.frame.size.y
         let (cur_y_before, _) = flw_measure_items(pieces, cur_col_items)
@@ -8948,7 +9327,8 @@ priv fn flw_layout_document_from_realized_book_kc(
                             }
                             if !p.flw_footnotes.is_empty() {
                                 let fn_st_b = p.flw_fn_styles.clone() ?? active_cfg.styles.clone()
-                                let (c_sep, c_items) = flw_prepare_footnotes_kc(p.flw_footnotes.clone(), fn_st_b, c_area_w, book.clone(), mut kc)
+                                let fn_w_b = if c_cols > 1u64 { c_col_w } else { c_area_w }
+                                let (c_sep, c_items) = flw_prepare_footnotes_kc(p.flw_footnotes.clone(), fn_st_b, fn_w_b, book.clone(), mut kc)
                                 let rem_fn = abs_sub_clamp(c_body_avail, (if at_top { library.Abs.zero() } else { cur_base_y }).add(cf_chunk.size.y))
                                 let (n_sep, n_items, n_res, n_spill, n_ssep) = flw_commit_footnotes(c_sep, c_items, active_cfg.height_auto, rem_fn, page_fn_sep, page_fn_items, fn_reserved, fn_spill, fn_spill_sep, true)
                                 page_fn_sep = n_sep
@@ -8982,7 +9362,11 @@ priv fn flw_layout_document_from_realized_book_kc(
                 if !bdone {
                     trim_spacing_items(mut cur_col_items)
                     let cf = flw_build_page_col_frame(pieces, cur_col_items, c_col_w, c_body_avail, active_cfg.height_auto, book.clone())
-                    let cf_w = flw_wrap_col_with_floats(
+                    let col_fn_opt_bk: Option<(frame.Frame, library.Abs)> = if c_cols > 1u64 {
+                        flw_assemble_fn_frame(std.mem.replace(mut page_fn_sep, .None), std.mem.replace(mut page_fn_items, []), c_col_w)
+                    } else { .None }
+                    let col_fn_res_bk = if c_cols > 1u64 { let r0 = fn_reserved; fn_reserved = library.Abs.zero(); r0 } else { library.Abs.zero() }
+                    let cf_w = flw_wrap_col_with_floats_fn(
                         cf,
                         c_col_w,
                         c_page_avail,
@@ -8990,6 +9374,8 @@ priv fn flw_layout_document_from_realized_book_kc(
                         std.mem.replace(mut col_bottom_floats, []),
                         col_top_reserved,
                         col_bottom_reserved,
+                        col_fn_opt_bk,
+                        col_fn_res_bk,
                         active_cfg.height_auto,
                     )
                     if cf_w.size.y.to_pt() > page_used_h.to_pt() {
@@ -9001,6 +9387,7 @@ priv fn flw_layout_document_from_realized_book_kc(
                     col_bottom_reserved = library.Abs.zero()
                     if col + 1u64 < c_cols {
                         col += 1u64
+                        flw_seed_fn_spill_ex(mut page_fn_sep, mut page_fn_items, mut fn_reserved, mut fn_spill, fn_spill_sep.clone(), if active_cfg.height_auto { library.Abs.pt(1.0e9) } else { abs_sub_clamp(c_area_h, top_reserved.add(bottom_reserved)) }, mut flw_bare_sep_emitted)
                         if !pending_floats.is_empty() {
                             let old_pf = std.mem.replace(mut pending_floats, [])
                             let blocked = false
@@ -9225,7 +9612,8 @@ priv fn flw_layout_document_from_realized_book_kc(
         let flw_prepared_fn: Option<((frame.Frame, library.Abs), Vec<FlwFnItem>)> = .None
         if !p.flw_footnotes.is_empty() {
             let fn_st_p = p.flw_fn_styles.clone() ?? active_cfg.styles.clone()
-            let (c_sep, c_items) = flw_prepare_footnotes_kc(p.flw_footnotes.clone(), fn_st_p, area_w, book.clone(), mut kc)
+            let fn_w_p = if cols > 1u64 { col_w } else { area_w }
+            let (c_sep, c_items) = flw_prepare_footnotes_kc(p.flw_footnotes.clone(), fn_st_p, fn_w_p, book.clone(), mut kc)
             if !active_cfg.height_auto && !c_items.is_empty() && tent_y.to_pt() + h.to_pt() <= body_avail_h.to_pt() + 0.001 {
                 let extra_sep = if page_fn_sep is .None { c_sep.1.add(c_sep.0.size.y) } else { library.Abs.zero() }
                 let first_need = extra_sep.add(c_items[0].gap_before).add(c_items[0].frame.size.y)
@@ -9257,7 +9645,11 @@ priv fn flw_layout_document_from_realized_book_kc(
             flw_prev_was_par = false
             trim_spacing_items(mut cur_col_items)
             let cf = flw_build_page_col_frame(pieces, cur_col_items, col_w, body_avail_h, active_cfg.height_auto, book.clone())
-            let cf_w = flw_wrap_col_with_floats(
+            let col_fn_opt_ov: Option<(frame.Frame, library.Abs)> = if cols > 1u64 {
+                flw_assemble_fn_frame(std.mem.replace(mut page_fn_sep, .None), std.mem.replace(mut page_fn_items, []), col_w)
+            } else { .None }
+            let col_fn_res_ov = if cols > 1u64 { let r0 = fn_reserved; fn_reserved = library.Abs.zero(); r0 } else { library.Abs.zero() }
+            let cf_w = flw_wrap_col_with_floats_fn(
                 cf,
                 col_w,
                 page_avail_h,
@@ -9265,6 +9657,8 @@ priv fn flw_layout_document_from_realized_book_kc(
                 std.mem.replace(mut col_bottom_floats, []),
                 col_top_reserved,
                 col_bottom_reserved,
+                col_fn_opt_ov,
+                col_fn_res_ov,
                 active_cfg.height_auto,
             )
             if cf_w.size.y.to_pt() > page_used_h.to_pt() {
@@ -9276,6 +9670,7 @@ priv fn flw_layout_document_from_realized_book_kc(
             col_bottom_reserved = library.Abs.zero()
             if !flw_fn_force_page && col + 1u64 < cols {
                 col += 1u64
+                flw_seed_fn_spill_ex(mut page_fn_sep, mut page_fn_items, mut fn_reserved, mut fn_spill, fn_spill_sep.clone(), if active_cfg.height_auto { library.Abs.pt(1.0e9) } else { abs_sub_clamp(area_h, top_reserved.add(bottom_reserved)) }, mut flw_bare_sep_emitted)
                 if !pending_floats.is_empty() {
                     let old_pf = std.mem.replace(mut pending_floats, [])
                     let blocked = false
@@ -9549,7 +9944,7 @@ priv fn flw_layout_document_from_realized_book_kc(
     for ci_r in cur_col_items {
         match ci_r { .TagOnly(_) | .None => {}, _ => { has_real_cur_end = true; break } }
     }
-    if page_has_content || pages.is_empty() || need_empty_page || has_real_cur_end || !done_col_frames.is_empty() || !top_floats.is_empty() || !bottom_floats.is_empty() || !col_top_floats.is_empty() || !col_bottom_floats.is_empty() || !page_fn_items.is_empty() {
+    if page_has_content || pages.is_empty() || need_empty_page || has_real_cur_end || !done_col_frames.is_empty() || !top_floats.is_empty() || !bottom_floats.is_empty() || !col_top_floats.is_empty() || !col_bottom_floats.is_empty() || !page_fn_items.is_empty() || page_fn_sep is .Some(_) {
         let cur_margin = margin_for_page(active_cfg.clone(), pages.len() + 1u64)
         let area_w = abs_sub_clamp(active_cfg.width, cur_margin.horizontal())
         let area_h = if active_cfg.height_auto { library.Abs.zero() } else { abs_sub_clamp(active_cfg.height, cur_margin.vertical()) }
@@ -9577,10 +9972,14 @@ priv fn flw_layout_document_from_realized_book_kc(
         for ci_r in cur_col_items.clone() {
             match ci_r { .TagOnly(_) | .None => {}, _ => { has_real_cur = true; break } }
         }
-        if has_real_cur || !col_top_floats.is_empty() || !col_bottom_floats.is_empty() || done_col_frames.is_empty() {
+        if has_real_cur || !col_top_floats.is_empty() || !col_bottom_floats.is_empty() || done_col_frames.is_empty() || (cols > 1u64 && !page_fn_items.is_empty()) {
             trim_spacing_items(mut cur_col_items)
             let last_cf = flw_build_page_col_frame(pieces, cur_col_items, col_w, body_avail_h, active_cfg.height_auto, book.clone())
-            let last_cf_w = flw_wrap_col_with_floats(
+            let col_fn_opt_end: Option<(frame.Frame, library.Abs)> = if cols > 1u64 {
+                flw_assemble_fn_frame(std.mem.replace(mut page_fn_sep, .None), std.mem.replace(mut page_fn_items, []), col_w)
+            } else { .None }
+            let col_fn_res_end = if cols > 1u64 { let r0 = fn_reserved; fn_reserved = library.Abs.zero(); r0 } else { library.Abs.zero() }
+            let last_cf_w = flw_wrap_col_with_floats_fn(
                 last_cf,
                 col_w,
                 page_avail_h,
@@ -9588,6 +9987,8 @@ priv fn flw_layout_document_from_realized_book_kc(
                 std.mem.replace(mut col_bottom_floats, []),
                 col_top_reserved,
                 col_bottom_reserved,
+                col_fn_opt_end,
+                col_fn_res_end,
                 active_cfg.height_auto,
             )
             if last_cf_w.size.y.to_pt() > page_used_h.to_pt() {
