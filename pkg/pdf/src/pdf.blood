@@ -1106,6 +1106,19 @@ priv struct FontStore {
     by_index: Map<u64, u64>
 }
 
+priv fn pdf_is_color_glyph(face: otf.Face, gid: u16) -> bool {
+    if face.is_color_glyph(gid) {
+        return true
+    }
+    if face.svg_document(gid) is .Some(_) {
+        return true
+    }
+    if face.raster_image(gid, 100u16) is .Some(_) {
+        return true
+    }
+    false
+}
+
 priv fn FontStore.new() -> FontStore {
     FontStore {
         fonts: Vec.with_capacity(0u64)
@@ -1341,7 +1354,16 @@ priv fn render_text_pdf(
             gi += 1u64
         }
     }
-    b.push_str("1 0 0 1 0 0 Tm\n")
+    // Krilla encodes horizontal x_offset via TJ adjustments without shifting
+    // the Tm origin, while vertical y_offset shifts Tm vertically.
+    let g0_oy: f64 = 0.0
+    if gn > 0u64 {
+        g0_oy = text.glyphs[0u64].y_offset.at(size).to_pt()
+    }
+    let g0_dy: f64 = 0.0 - g0_oy
+    b.push_str("1 0 0 1 0 ")
+    push_num(mut b, g0_dy)
+    b.push_str(" Tm\n")
     for sp in spans {
         if sp.actual {
             b.push_str("/Span << /ActualText ")
@@ -1370,7 +1392,15 @@ priv fn render_text_pdf(
     let szw = q_pt(size_pt)
     let det = eff_ctm.a * eff_ctm.d - eff_ctm.b * eff_ctm.c
     let out_size = std.f64.abs(szw) * std.f64.sqrt(std.f64.abs(det))
-    let (ox, oy) = sem_apply(eff_ctm, 0.0, 0.0)
+    let (ox, oy) = sem_apply(eff_ctm, 0.0, g0_dy)
+    let sem_font_name: str = {
+        let fi = fs.fonts[ufi].index.to_u64()
+        if gn > 0u64 && fi < fonts.len() && pdf_is_color_glyph(fonts[fi], text.glyphs[0u64].id) {
+            "Type3".clone()
+        } else {
+            fs.fonts[ufi].ps_name.clone()
+        }
+    }
     sem.out.push_str("  text [")
     sem.out.push_str(sem_num2(ox))
     sem.out.push_byte(' ')
@@ -1378,7 +1408,7 @@ priv fn render_text_pdf(
     sem.out.push_str("] ")
     sem.out.push_str(sem_num2(out_size))
     sem.out.push_byte(' ')
-    sem.out.push_str(fs.fonts[ufi].ps_name)
+    sem.out.push_str(sem_font_name)
     sem.out.push_byte(' ')
     sem.out.push_str(sem_paint_string(text.fill))
     sem.out.push_byte(' ')
@@ -3997,6 +4027,7 @@ priv fn tag_name_for(c: library.Content) -> Option<str> {
         .ImageElem => .Some("Figure".clone())
         .TextUnderlineElem | .TextOverlineElem | .StrikeElem | .HighlightElem | .SubElem | .SuperElem => .Some("Span".clone())
         .DividerElem => .Some("Div".clone())
+        .RepeatElem => .Some("Artifact".clone())
         .ArtifactElem => .Some("Artifact".clone())
         .HideElem => .Some("Artifact".clone())
         _ => .None
@@ -4563,6 +4594,20 @@ priv fn tag_open(mut tb: TagBuilder, loc: u64, elem_name: str, tagged: bool) {
     if tag_name_for(c.clone()) is .None {
         return
     }
+    // tag_build_grids / tag_build_tables reconstruct cells from the container's
+    // Content tree; skip cell markers so emitting cell tags for `paged` parity
+    // does not break flat leaf collection (and matches Transparent outside Grid).
+    if c.elem == .GridCell {
+        return
+    }
+    if c.elem == .TableCell {
+        for si in 0..tb.stack.len() {
+            let ni = tb.stack[si]
+            if tb.node_contents.get_view(ni) is .Some(sc) && sc.elem == .TableElem {
+                return
+            }
+        }
+    }
     while !tb.stack.is_empty() {
         let top = tb.stack[tb.stack.len() - 1u64]
         if tb.nodes[top].tag != "Artifact" || c.elem != .ParElem {
@@ -4743,7 +4788,25 @@ priv fn tag_close(mut tb: TagBuilder, loc: u64) {
                 }
             }
         }
-        .None => {}
+        .None => {
+            // An unmatched end tag at root level marks content belonging to a
+            // LogicalChild (e.g. a floated place) whose opening tag was elsewhere;
+            // upstream LogicalChild carries no lang, so emit /Lang on its leaf.
+            if tb.stack.is_empty() && !tb.nodes[0u64].kids.is_empty() {
+                let rlen = tb.nodes[0u64].kids.len()
+                let ri = rlen
+                while ri > 0u64 {
+                    ri -= 1u64
+                    match tb.nodes[0u64].kids[ri].clone() {
+                        .Content(pg, mc) => {
+                            let lg = tb.mcid_lang.lookup(tag_mcid_key(pg, mc)) ?? tb.doc_lang.clone()
+                            tb.nodes[0u64].kids[ri] = TagKid.ContentLang(pg, mc, lg)
+                        }
+                        _ => break
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -10416,8 +10479,30 @@ priv fn pdf_resolve_special_links(
     for mk in fn_order {
         match fn_groups.get_cloned(mk) {
             .Some(idxs) if idxs.len() >= 2u64 => {
-                let entry_i = idxs[idxs.len() - 1u64]
-                let ref_i = idxs[0u64]
+                // Prefer the last occurrence with no text to its left on the same
+                // baseline (the footnote entry label), avoiding @fn references inside
+                // footnote bodies being mistaken for the entry itself.
+                let entry_pos: u64 = idxs.len() - 1u64
+                let k_rev = idxs.len()
+                while k_rev > 0u64 {
+                    k_rev -= 1u64
+                    let cand = recs[idxs[k_rev]]
+                    let has_left = false
+                    for tt in page_texts[cand.page_idx] {
+                        let is_self = tt.x1 > cand.x0 + 0.05 && tt.x0 < cand.x1 - 0.05 && tt.baseline_y >= cand.y0 - 0.5 && tt.baseline_y <= cand.y1 + 0.5
+                        if !is_self && !tt.text.trim().is_empty() && std.f64.abs(tt.baseline_y - cand.line_baseline_y) <= 0.5 && tt.x1 <= cand.x0 + 0.5 {
+                            has_left = true
+                            break
+                        }
+                    }
+                    if !has_left {
+                        entry_pos = k_rev
+                        break
+                    }
+                }
+                let entry_i = idxs[entry_pos]
+                let ref_pos: u64 = if entry_pos == 0u64 { 1u64 } else { 0u64 }
+                let ref_i = idxs[ref_pos]
                 let entry = recs[entry_i]
                 let r0 = recs[ref_i]
                 let entry_ph = page_hs[entry.page_idx]
@@ -10465,15 +10550,17 @@ priv fn pdf_resolve_special_links(
                     mk: mk.clone()
                 })
                 let k: u64 = 0u64
-                while k + 1u64 < idxs.len() {
-                    let ri = recs[idxs[k]]
-                    out.insert(
-                        pdf_special_link_key(ri.page_idx, ri.link_idx),
-                        SpecialLinkResolved {
-                            target: .Some((entry.page_idx, ex, ey))
-                            contents: .Some("Footnote ${mk}")
-                        },
-                    )
+                while k < idxs.len() {
+                    if k != entry_pos {
+                        let ri = recs[idxs[k]]
+                        out.insert(
+                            pdf_special_link_key(ri.page_idx, ri.link_idx),
+                            SpecialLinkResolved {
+                                target: .Some((entry.page_idx, ex, ey))
+                                contents: .Some("Footnote ${mk}")
+                            },
+                        )
+                    }
                     k += 1u64
                 }
                 out.insert(
