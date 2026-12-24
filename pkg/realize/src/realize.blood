@@ -735,6 +735,8 @@ priv fn grouping_effect(rule: RuleId, content: library.Content, in_layout: bool)
                 || content.elem == .TextOverlineElem
                 || content.elem == .StrikeElem
                 || content.elem == .HideElem
+                || content.elem == .RefElem
+                || content.elem == .FootnoteElem
             ) {
                 if rz_wraps_par_elem(content, 0u64) { .Interrupt } else { .Trigger }
             } else if content.elem == .SpaceElem {
@@ -931,6 +933,8 @@ priv fn visit(mut s: State, content0: library.Content, styles: StyleChain) -> Re
         rz_realize_container_body(mut s, content.clone(), styles)?
     } else if in_layout && s.kind != .HtmlDocument && s.kind != .HtmlFragment && s.world is .Some(_) && s.show_depth < 32 && content.elem == .ParElem && !content.has("__inner_realized") {
         rz_realize_par_body(mut s, content.clone(), styles)?
+    } else if in_layout && s.kind != .HtmlDocument && s.kind != .HtmlFragment && s.world is .Some(_) && s.show_depth < 32 && rz_is_inline_wrapper(content.elem) && !content.has("__inner_realized") {
+        rz_realize_inline_wrapper_body(mut s, content.clone(), styles)?
     } else {
         content.clone()
     }
@@ -943,6 +947,13 @@ priv fn rz_is_container_elem(elem: library.ElemId) -> bool {
         || elem == .AlignElem || elem == .StackElem || elem == .SquareElem
         || elem == .EllipseElem || elem == .CircleElem || elem == .HideElem
         || elem == .TableElem || elem == .ArtifactElem || elem == .FootnoteElem
+}
+
+priv fn rz_is_inline_wrapper(elem: library.ElemId) -> bool {
+    elem == .EmphElem || elem == .StrongElem || elem == .TextUnderlineElem
+        || elem == .TextOverlineElem || elem == .StrikeElem || elem == .HighlightElem
+        || elem == .SmallcapsElem || elem == .SubElem || elem == .SuperElem
+        || elem == .LinkElem || elem == .DirectLinkElem
 }
 
 priv fn rz_has_realizable_descendant(c: library.Content, depth: u64) -> bool {
@@ -1113,6 +1124,23 @@ priv fn rz_realize_subcontent_ex(
 }
 
 priv fn rz_realize_par_body(
+    mut s: State,
+    content: library.Content,
+    styles: StyleChain,
+) -> Result<library.Content, library.SourceError> {
+    let out = content.clone()
+    match out.field("body") {
+        .Some(.Content(body)) if rz_has_context_or_counter_descendant(body, 0u64) => {
+            out.set_field("__inner_realized", .Bool(true))
+            let rbody = rz_realize_subcontent_ex(mut s, body, styles, .LayoutPar, true, true)?
+            out.set_field("body", .Content(rbody))
+            .Ok(out)
+        }
+        _ => .Ok(out)
+    }
+}
+
+priv fn rz_realize_inline_wrapper_body(
     mut s: State,
     content: library.Content,
     styles: StyleChain,
@@ -1611,6 +1639,8 @@ priv fn verdict(s: State, content: library.Content, styles: StyleChain) -> Optio
     let list_layout = in_layout || (s.world is .None && s.kind == .LayoutFragment)
     if step is .None && in_layout && s.measure_cache is .Some(_) && content.elem == .LinkElem && (match content.field("body") { .Some(.Content(b)) => b.elem == .BlockElem && b.has("inset"), _ => false }) {
         step = .Some(ShowStep.BuiltinLinkBlock)
+    } else if step is .None && in_layout && s.world is .Some(_) && content.elem == .BlockElem && !content.has("__blk_par_realized") && rz_has_par_recipe(styles) && rz_block_body_has_list_or_enum(content) {
+        step = .Some(ShowStep.BuiltinBlockListPar)
     } else if step is .None && in_layout && s.measure_cache is .Some(_) && content.elem == .BlockElem && content.has("__bounds_body") && !content.has("__bounds_realized") {
         step = .Some(ShowStep.BuiltinBounds)
     } else if step is .None && in_layout && content.elem == .StrongElem && (match content.field("body") { .Some(.Content(b)) => b.elem == .OutlineEntry || b.elem == .BlockElem, _ => false }) {
@@ -1700,6 +1730,7 @@ priv enum ShowStep {
     BuiltinTerms
     BuiltinTitle
     BuiltinLinkBlock
+    BuiltinBlockListPar
     BuiltinBounds
     BuiltinAsset
     BuiltinDocument
@@ -1761,8 +1792,14 @@ priv fn expr_apply_caption_rule(
                         .Some(l) => .Some(l)
                         .None => fallback_loc
                     }
-                    let val = eval_func_in_realize(mut s, func, move args, eval_loc, chained, recipe.span)?
-                    .Ok(val.display().spanned(recipe.span))
+                    let val = eval_func_in_realize(mut s, func, move args, eval_loc, chained.clone(), recipe.span)?
+                    let raw_cap = val.display().spanned(recipe.span)
+                    if s.world is .Some(_) && !s.introspector.is_empty && s.kind != .HtmlDocument && s.kind != .HtmlFragment {
+                        let rcap = rz_realize_subcontent_ex(mut s, raw_cap.clone(), chained, .LayoutFragment, false, false)?
+                        if rcap.is_empty() { .Ok(raw_cap) } else { .Ok(rcap) }
+                    } else {
+                        .Ok(raw_cap)
+                    }
                 }
             }
         },
@@ -1772,6 +1809,61 @@ priv fn expr_apply_caption_rule(
 
 /// Realize the figure numbering and apply caption show rules to the caption
 /// body while keeping the `FigureElem` for the layout layer.
+priv fn rz_content_has_list_or_enum(c: library.Content, depth: u64) -> bool {
+    if depth > 16u64 {
+        return false
+    }
+    if c.elem == .ListElem || c.elem == .EnumElem || c.elem == .ListItem || c.elem == .EnumItem {
+        return true
+    }
+    if c.elem == .StyledElem {
+        return match c.field("child") {
+            .Some(.Content(ch)) => rz_content_has_list_or_enum(ch, depth + 1u64)
+            _ => false
+        }
+    }
+    if c.elem == .SequenceElem {
+        return match c.to_sequence_children() {
+            .Some(items) => {
+                for it in items {
+                    if it is .Content(ch) && rz_content_has_list_or_enum(ch, depth + 1u64) {
+                        return true
+                    }
+                }
+                false
+            }
+            .None => false
+        }
+    }
+    false
+}
+
+priv fn rz_block_body_has_list_or_enum(blk: library.Content) -> bool {
+    match blk.field("body") {
+        .Some(.Content(b)) => rz_content_has_list_or_enum(b, 0u64)
+        _ => false
+    }
+}
+
+priv fn rz_has_par_recipe(styles: StyleChain) -> bool {
+    for link in styles.links {
+        for item in link.items {
+            if item is .Recipe(recipe) {
+                match recipe.selector {
+                    .Some(.Elem { elem: .ParElem, .. }) => {
+                        match recipe.transform {
+                            .Style(_) => {}
+                            _ => return true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    false
+}
+
 priv fn expr_eval_figure_layout(
     mut s: State,
     content: library.Content,
@@ -1779,6 +1871,17 @@ priv fn expr_eval_figure_layout(
     orig_caption_body: Option<library.Content>,
 ) -> Result<library.Content, library.SourceError> {
     let numbered = mdl_eval_figure_with_numbering(mut s, content.clone(), styles.clone())?
+    let has_par_rule = rz_has_par_recipe(styles.clone())
+    if has_par_rule {
+        match numbered.field("body") {
+            .Some(.Content(fb)) => {
+                let seq = library.Content.sequence([fb, library.Content.elem(.ParbreakElem, [], content.span)]).spanned(content.span)
+                let rbody = rz_realize_subcontent_ex(mut s, seq, styles.clone(), .LayoutFragment, false, true)?
+                numbered.set_field("body", .Content(rbody))
+            }
+            _ => {}
+        }
+    }
     let cap_opt: Option<library.Content> = match numbered.field("caption") {
         .Some(.Content(c)) if c.elem == .FigureCaption => .Some(c),
         _ => .None
@@ -2180,6 +2283,106 @@ priv fn expr_wrap_terms(content_in: library.Content, full: StyleChain, with_vele
         return library.Content.styled(padded, local)
     }
     padded
+}
+
+priv fn rz_realize_single_list_item(
+    mut s: State,
+    item: library.Content,
+    styles: StyleChain,
+    tight: bool,
+) -> Result<library.Content, library.SourceError> {
+    if item.elem == .StyledElem {
+        let ch_opt = item.field("child")
+        let st_opt = item.field("styles")
+        match (ch_opt, st_opt) {
+            (.Some(.Content(ch)), .Some(.Styles(st))) => {
+                let inner_styles = styles.chain(st.clone())
+                let rch = rz_realize_single_list_item(mut s, ch, inner_styles, tight)?
+                let out = item.clone()
+                out.set_field("child", .Content(rch))
+                return .Ok(out)
+            }
+            _ => return .Ok(item.clone())
+        }
+    }
+    if item.elem != .ListItem && item.elem != .EnumItem {
+        return .Ok(item.clone())
+    }
+    let body = match item.field("body") {
+        .Some(.Content(b)) => b
+        _ => return .Ok(item.clone())
+    }
+    let sub = if tight {
+        body
+    } else {
+        library.Content.sequence([body, library.Content.elem(.ParbreakElem, [], item.span)]).spanned(item.span)
+    }
+    let rbody = rz_realize_subcontent_ex(mut s, sub, styles, .LayoutFragment, false, true)?
+    let final_body = if rbody.elem == .SequenceElem {
+        match rbody.to_sequence_children() {
+            .Some(parts) if parts.len() > 1u64 => {
+                let separated: Vec<library.Content> = Vec.with_capacity(parts.len() * 2u64)
+                let need_break = false
+                for pt in parts {
+                    match pt {
+                        .Content(pc) => {
+                            if pc.elem == .TagElem || pc.elem == .SpaceElem || pc.elem == .VElem || pc.elem == .ParbreakElem {
+                                if pc.elem == .ParbreakElem {
+                                    need_break = false
+                                }
+                                separated.push(pc.clone())
+                            } else {
+                                if need_break {
+                                    separated.push(library.Content.elem(.VElem, [
+                                        ("amount", .Length(library.Length.zero())),
+                                        ("weak", .Bool(true)),
+                                    ], pc.span))
+                                }
+                                separated.push(pc.clone())
+                                need_break = true
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                library.Content.sequence(move separated).spanned(rbody.span)
+            }
+            _ => rbody
+        }
+    } else {
+        rbody
+    }
+    let out = item.clone()
+    out.set_field("body", .Content(final_body))
+    .Ok(out)
+}
+
+priv fn rz_realize_list_item_bodies(
+    mut s: State,
+    content_in: library.Content,
+    styles: StyleChain,
+) -> Result<library.Content, library.SourceError> {
+    let tight = match content_in.field("tight") {
+        .Some(.Bool(b)) => b
+        _ => true
+    }
+    let items = match content_in.field("children") {
+        .Some(.Array(xs)) => xs
+        _ => return .Ok(content_in.clone())
+    }
+    let out_items: Vec<library.Value> = Vec.with_capacity(items.len())
+    for it in items {
+        match it.clone() {
+            .Content(c) => {
+                let rc = rz_realize_single_list_item(mut s, c, styles.clone(), tight)?
+                out_items.push(.Content(rc))
+            }
+            other => out_items.push(other)
+        }
+    }
+    let out = content_in.clone()
+    out.set_field("children", .Array(out_items))
+    .Ok(out)
 }
 
 priv fn expr_wrap_tight_list(content_in: library.Content, full: StyleChain, with_velem: bool, attached: bool) -> library.Content {
@@ -2726,12 +2929,20 @@ priv fn visit_show_rules(mut s: State, content: library.Content, styles: StyleCh
             let chained = styles.chain(map.clone())
             let with_velem = s.world is .Some(_) || !(s.kind == .LayoutFragment && s.world is .None)
             let attached = if with_velem { s.may_attach } else { expr_has_pending_par(s) }
+            if s.world is .Some(_) && s.kind != .HtmlDocument && s.kind != .HtmlFragment && rz_has_par_recipe(chained.clone()) {
+                let rlist = rz_realize_list_item_bodies(mut s, output.clone(), chained.clone())
+                output = delay_result(mut s, move rlist)
+            }
             output = expr_wrap_tight_list(output.clone(), chained, with_velem, attached)
         }
         .Some(.BuiltinEnum) => {
             let chained = styles.chain(map.clone())
             let with_velem = s.world is .Some(_) || !(s.kind == .LayoutFragment && s.world is .None)
             let attached = if with_velem { s.may_attach } else { expr_has_pending_par(s) }
+            if s.world is .Some(_) && s.kind != .HtmlDocument && s.kind != .HtmlFragment && rz_has_par_recipe(chained.clone()) {
+                let rlist = rz_realize_list_item_bodies(mut s, output.clone(), chained.clone())
+                output = delay_result(mut s, move rlist)
+            }
             output = expr_wrap_tight_list(output.clone(), chained, with_velem, attached)
         }
         .Some(.BuiltinTerms) => {
@@ -2808,6 +3019,18 @@ priv fn visit_show_rules(mut s: State, content: library.Content, styles: StyleCh
                 }
                 _ => {}
             }
+        }
+        .Some(.BuiltinBlockListPar) => {
+            let chained = styles.chain(map.clone())
+            match output.field("body") {
+                .Some(.Content(bb)) => {
+                    let rres = rz_realize_subcontent_ex(mut s, bb, chained, .LayoutFragment, false, true)
+                    let rbody = delay_result(mut s, move rres)
+                    output.set_field("body", .Content(rbody))
+                }
+                _ => {}
+            }
+            output.set_field("__blk_par_realized", .Bool(true))
         }
         .Some(.BuiltinBounds) => {
             let chained = styles.chain(map.clone())
@@ -3045,14 +3268,10 @@ priv fn prepare(
                 s.introspected = true
                 match s.introspector.query_label(l.name.clone()) {
                     .Ok(target_elem) => out.set_field("element", .Content(target_elem))
-                    .Err(msg) => {
-                        let rform = match out.field("form") {
-                            .Some(.Str(f)) => f.clone(),
-                            _ => "normal".clone()
-                        }
-                        if rform != "normal" || !cit_key_in_any_bib(s, l.name.clone()) {
-                            s.delayed.push(library.err_at(out.span, move msg))
-                        }
+                    .Err(_) => {
+                        // Upstream `Synthesize for RefElem` leaves `element` as `none`
+                        // without erroring; `BuiltinRef` emits the delayed error only
+                        // if no user `show ref:` rule intercepted the element.
                     }
                 }
             }
