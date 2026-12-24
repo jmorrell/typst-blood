@@ -171,6 +171,67 @@ priv fn grd_content_has_elem(c: library.Content, elem: library.ElemId) -> bool {
     false
 }
 
+priv fn grd_elem_fields_match(c: library.Content, elem: library.ElemId, fields: [(str, library.Value)], styles: realize.StyleChain) -> bool {
+    if c.elem != elem {
+        return false
+    }
+    for kv in fields {
+        let k = kv.0
+        let fv = kv.1
+        match c.field(k) {
+            .Some(cv) => {
+                if !library.Value.eq_val(cv, fv) {
+                    return false
+                }
+            }
+            .None => {
+                if elem == .RawElem && k == "block" {
+                    let eff = grd_sv(styles, .RawElem, "block") ?? .Bool(false)
+                    if !library.Value.eq_val(eff, fv) {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn grd_val_has_elem_fields(v: library.Value, elem: library.ElemId, fields: [(str, library.Value)], styles: realize.StyleChain) -> bool {
+    match v {
+        .Content(c) => grd_content_has_elem_fields(c, elem, fields, styles),
+        .Array(items) => {
+            for it in items {
+                if grd_val_has_elem_fields(it, elem, fields, styles) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn grd_content_has_elem_fields(c: library.Content, elem: library.ElemId, fields: [(str, library.Value)], styles: realize.StyleChain) -> bool {
+    if c.elem == elem && grd_elem_fields_match(c, elem, fields, styles) {
+        return true
+    }
+    let next_styles: Option<realize.StyleChain> = if c.elem == .StyledElem {
+        match c.field("styles") {
+            .Some(.Styles(st)) => .Some(styles.chain(st))
+            _ => .None
+        }
+    } else {
+        .None
+    }
+    for pair in c.fields {
+        let hit = match next_styles {
+            .Some(ns) => grd_val_has_elem_fields(pair.1, elem, fields, ns)
+            .None => grd_val_has_elem_fields(pair.1, elem, fields, styles)
+        }
+        if hit { return true }
+    }
+    false
+}
+
 priv fn grd_selector_relevant(sel: library.Selector, content: library.Content) -> bool {
     match sel {
         .Elem { elem, .. } => elem == content.elem || grd_content_has_elem(content, elem)
@@ -193,6 +254,34 @@ priv fn grd_selector_relevant(sel: library.Selector, content: library.Content) -
     }
 }
 
+priv fn grd_selector_relevant_s(sel: library.Selector, content: library.Content, styles: realize.StyleChain) -> bool {
+    match sel {
+        .Elem { elem, fields } => {
+            if fields.is_empty() {
+                elem == content.elem || grd_content_has_elem(content, elem)
+            } else {
+                grd_content_has_elem_fields(content, elem, fields.view_of(), styles)
+            }
+        }
+        .Or(branches) => {
+            for b in branches {
+                if grd_selector_relevant_s(b, content, styles) { return true }
+            }
+            false
+        }
+        .And(branches) => {
+            for b in branches {
+                if !grd_selector_relevant_s(b, content, styles) { return false }
+            }
+            true
+        }
+        .Within { selector: inner, .. } => grd_selector_relevant_s(inner.view(), content, styles)
+        .Before { selector: inner, .. } => grd_selector_relevant_s(inner.view(), content, styles)
+        .After { selector: inner, .. } => grd_selector_relevant_s(inner.view(), content, styles)
+        _ => true
+    }
+}
+
 priv fn grd_has_relevant_recipe(styles: realize.StyleChain, content: library.Content) -> bool {
     for li in 0..styles.links.len() {
         let items = styles.links[li].items
@@ -203,7 +292,7 @@ priv fn grd_has_relevant_recipe(styles: realize.StyleChain, content: library.Con
                 .Recipe(recipe) => {
                     match recipe.selector {
                         .Some(sel) => {
-                            if grd_selector_relevant(sel, content) {
+                            if grd_selector_relevant_s(sel, content, styles) {
                                 return true
                             }
                         }
@@ -4621,7 +4710,7 @@ priv fn grd_cell_needs_world_files(content: library.Content, styles: realize.Sty
             if items[i] is .Recipe(rec) {
                 if rec.transform is .Func(_) {
                     match rec.selector {
-                        .Some(sel) => if grd_selector_relevant(sel, content) { return true }
+                        .Some(sel) => if grd_selector_relevant_s(sel, content, styles) { return true }
                         .None => return true
                     }
                 }
@@ -4651,19 +4740,72 @@ priv fn grd_cell_realize_has_recipe(styles: realize.StyleChain, content: library
     grd_has_relevant_recipe(styles, content)
 }
 
-priv fn grd_cell_intro_for_ns(prev_intro: library.Introspector, tag_ns: u64) -> library.Introspector {
+priv fn grd_cell_intro_for_ns_opt(prev_intro: library.Introspector, tag_ns: u64) -> Option<library.Introspector> {
     if tag_ns == 0u64 || prev_intro.is_empty {
-        return prev_intro.clone()
+        return .None
     }
-    let ns_locs: Map<u64, bool> = Map.new<u64, bool>()
+    let keep_idxs: Vec<u64> = []
+    match prev_intro.loc_to_idx.lookup(tag_ns) {
+        .Some(hidx) => keep_idxs.push(hidx)
+        .None => return .None
+    }
+    let has_child = false
     let k: u64 = 1u64
     while k < 64u64 {
-        ns_locs.insert(grd_remap_inner_tag_loc(tag_ns, k), true)
+        let rl = grd_remap_inner_tag_loc(tag_ns, k)
+        match prev_intro.loc_to_idx.lookup(rl) {
+            .Some(idx) => {
+                keep_idxs.push(idx)
+                has_child = true
+            }
+            .None => {}
+        }
         k += 1u64
     }
-    let elems: Vec<library.IntroElem> = Vec.with_capacity(prev_intro.elems.len())
-    for ie in prev_intro.elems {
-        let keep = ie.loc == tag_ns || (ns_locs.lookup(ie.loc) is .Some(_))
+    if !has_child {
+        return .None
+    }
+    let keep_count = keep_idxs.len()
+    let n_elems = prev_intro.elems.len()
+    let any_detach = false
+    let ci: u64 = 0u64
+    while ci < n_elems {
+        let ie = prev_intro.elems[ci]
+        if ie.loc != tag_ns && !ie.content.span.is_detached() {
+            let kept = false
+            let ki: u64 = 0u64
+            while ki < keep_count {
+                if keep_idxs[ki] == ci {
+                    kept = true
+                    break
+                }
+                ki += 1u64
+            }
+            if !kept {
+                any_detach = true
+                break
+            }
+        }
+        ci += 1u64
+    }
+    if !any_detach {
+        return .None
+    }
+    let elems: Vec<library.IntroElem> = Vec.with_capacity(n_elems)
+    let ei: u64 = 0u64
+    while ei < n_elems {
+        let ie = prev_intro.elems[ei]
+        let keep = ie.loc == tag_ns
+        if !keep {
+            let ki: u64 = 0u64
+            while ki < keep_count {
+                if keep_idxs[ki] == ei {
+                    keep = true
+                    break
+                }
+                ki += 1u64
+            }
+        }
         let nc = ie.content.clone()
         if !keep {
             nc.span = syntax.Span.detached()
@@ -4677,8 +4819,19 @@ priv fn grd_cell_intro_for_ns(prev_intro: library.Introspector, tag_ns: u64) -> 
             range_start: ie.range_start
             range_end: ie.range_end
         })
+        ei += 1u64
     }
-    library.Introspector.from_elems(move elems, prev_intro.pages_meta.clone())
+    .Some(library.Introspector {
+        is_empty: false
+        elems
+        labels: prev_intro.labels.clone()
+        loc_to_idx: prev_intro.loc_to_idx.clone()
+        elem_index: prev_intro.elem_index.clone()
+        fp_hi: prev_intro.fp_hi
+        fp_lo: prev_intro.fp_lo
+        total_pages: prev_intro.total_pages
+        pages_meta: prev_intro.pages_meta.clone()
+    })
 }
 
 priv fn grd_realize_cell_pairs_kc(
@@ -4706,25 +4859,17 @@ priv fn grd_realize_cell_pairs_kc(
                 .Some(grd_light_world_no_files(w_full))
             }
             let prev_intro = match saved_intro {
-                .Some(b) => b.get()
+                .Some(b) => b.take()
                 .None => library.Introspector.empty()
-            }
-            let mcache_map = match saved_mcache {
-                .Some(b) => b.get()
-                .None => Map.new<str, library.MeasureResult>()
             }
             let body_use = content.clone()
             let ns_intro_opt: Option<library.Introspector> = if tag_ns != 0u64 && !prev_intro.is_empty && prev_intro.loc_to_idx.lookup(tag_ns) is .Some(_) {
                 body_use.set_field("__measure_here", .Int(tag_ns.to_i64()))
-                .Some(grd_cell_intro_for_ns(prev_intro, tag_ns))
+                grd_cell_intro_for_ns_opt(prev_intro, tag_ns)
             } else {
                 .None
             }
-            let mcache_box: Option<Box<Map<str, library.MeasureResult>>> = if mcache_map.is_empty() {
-                .None
-            } else {
-                .Some(Box.new(mcache_map.clone()))
-            }
+            let mcache_box: Option<Box<Map<str, library.MeasureResult>>> = saved_mcache
             let out_res: Result<Vec<realize.Pair>, library.SourceError> = .Ok([])
             let mtry: u64 = 0u64
             while mtry < 16u64 {
@@ -4741,6 +4886,10 @@ priv fn grd_realize_cell_pairs_kc(
                 match rr {
                     .Ok(ro) => {
                         if !ro.measure_misses.is_empty() {
+                            let mcache_map = match std.mem.replace(mut mcache_box, .None) {
+                                .Some(b) => b.take()
+                                .None => Map.new<str, library.MeasureResult>()
+                            }
                             let added_new = false
                             for req in ro.measure_misses {
                                 if !(mcache_map.lookup(req.key.clone()) is .Some(_)) {
@@ -4762,8 +4911,8 @@ priv fn grd_realize_cell_pairs_kc(
                                     added_new = true
                                 }
                             }
+                            mcache_box = if mcache_map.is_empty() { .None } else { .Some(Box.new(mcache_map)) }
                             if added_new {
-                                mcache_box = .Some(Box.new(mcache_map.clone()))
                                 mtry += 1u64
                                 continue
                             }
@@ -4782,7 +4931,7 @@ priv fn grd_realize_cell_pairs_kc(
             }
             kc.world = .Some(w_full)
             kc.prev_intro = if prev_intro.is_empty { .None } else { .Some(Box.new(prev_intro)) }
-            kc.measure_cache = if mcache_map.is_empty() { .None } else { .Some(Box.new(mcache_map)) }
+            kc.measure_cache = mcache_box
             return out_res
         }
     }
@@ -4856,11 +5005,11 @@ priv fn grd_expand_layout_for_measure_kc(
                     .None => eval.EvalWorld.from_text("")
                 }
                 let prev_intro = match saved_intro {
-                    .Some(b) => b.get()
+                    .Some(b) => b.take()
                     .None => library.Introspector.empty()
                 }
                 let mcache = match saved_mcache {
-                    .Some(b) => b.get()
+                    .Some(b) => b.take()
                     .None => Map.new<str, library.MeasureResult>()
                 }
                 let res = flw_eval_layout_call(w, prev_intro, mcache, lf, avail_w, measure_h, styles, content.span)
@@ -4989,6 +5138,69 @@ priv fn grd_collect_pieces_regions_ext(
     grd_collect_pieces_regions_ext_kc(content, styles, width, first_height, height, book, emit_tags, suppress_first_par_indent, tag_ns, mut kc)
 }
 
+priv fn grd_flush_styled_run(
+    mut group: Vec<library.Content>,
+    mut run: Vec<library.Content>,
+    run_styles: Option<realize.StyleChain>,
+    base_depth: u64,
+) {
+    if run.is_empty() {
+        return
+    }
+    match run_styles {
+        .Some(rs) => {
+            let old_run = std.mem.replace(mut run, [])
+            let delta = rs.suffix(base_depth)
+            if delta.is_empty() {
+                for rc in move old_run {
+                    group.push(move rc)
+                }
+            } else if old_run.len() == 1u64 {
+                group.push(library.Content.styled(old_run[0].clone(), move delta))
+            } else {
+                group.push(library.Content.styled(library.Content.sequence(move old_run), move delta))
+            }
+        }
+        .None => {
+            run.clear()
+        }
+    }
+}
+
+priv fn grd_push_styled_run(
+    mut group: Vec<library.Content>,
+    mut run: Vec<library.Content>,
+    mut run_styles: Option<realize.StyleChain>,
+    item: library.Content,
+    pstyles: realize.StyleChain,
+    base_depth: u64,
+) {
+    let same_run = match run_styles.clone() {
+        .Some(rs) => realize.chain_eq(rs, pstyles.clone())
+        .None => false
+    }
+    if !same_run && !run.is_empty() {
+        grd_flush_styled_run(mut group, mut run, run_styles.clone(), base_depth)
+    }
+    if run.is_empty() {
+        run_styles = .Some(pstyles.clone())
+    }
+    run.push(item.clone())
+}
+
+priv fn grd_upgrade_fli(styles: realize.StyleChain, width: library.Abs) -> realize.StyleChain {
+    let (fli_amt, fli_all) = flw_resolve_fli(styles.clone(), width)
+    if !fli_all && fli_amt.to_pt() > 0.0 {
+        let d_fli: Vec<(str, library.Value)> = [
+            ("amount", .Length(library.Length.from_abs(fli_amt))),
+            ("all", .Bool(true)),
+        ]
+        chain_prop(styles, .ParElem, "first-line-indent", .Dict(library.Dict { entries: move d_fli }))
+    } else {
+        styles
+    }
+}
+
 priv fn grd_collect_pieces_regions_ext_kc(
     content: library.Content,
     styles: realize.StyleChain,
@@ -5008,12 +5220,16 @@ priv fn grd_collect_pieces_regions_ext_kc(
     }
     let out: Vec<FlowPiece> = []
     let group: Vec<library.Content> = []
+    let run: Vec<library.Content> = []
+    let run_styles: Option<realize.StyleChain> = .None
+    let base_depth = styles.depth()
     let group_open_tags: Vec<u64> = []
     let open_tags: Map<str, TagItem> = Map.new<str, TagItem>()
     let allowed_locs: Map<str, bool> = Map.new<str, bool>()
     let pending_starts: Vec<TagItem> = []
     let group_styles = styles.clone()
     let in_first_par = suppress_first_par_indent
+    let prev_was_par = false
     let used_first = false
     let pi: u64 = 0u64
     let np = pairs.len()
@@ -5079,31 +5295,60 @@ priv fn grd_collect_pieces_regions_ext_kc(
                     ki += 1u64
                 }
                 let _ = try group_open_tags.pop()
-                group.push(tag_c)
+                if !run.is_empty() {
+                    run.push(tag_c)
+                } else {
+                    group.push(tag_c)
+                }
                 continue
             }
             let la_inline = la < np && grd_is_inline_flow_content(pairs[la].content.clone(), inherit_par_justify(pairs[la].styles.clone(), styles.clone()))
             if la_inline {
-                if group.is_empty() {
-                    group_styles = inherit_par_justify(pairs[la].styles.clone(), styles.clone())
+                let la_styles = inherit_par_justify(pairs[la].styles.clone(), styles.clone())
+                if group.is_empty() && run.is_empty() {
+                    group_styles = la_styles.clone()
                 }
                 if t_kind == "start" {
                     group_open_tags.push(t_loc)
                 }
-                group.push(tag_c)
+                grd_push_styled_run(mut group, mut run, mut run_styles, tag_c, la_styles, base_depth)
                 continue
             }
-            if !group.is_empty() {
-                let old = std.mem.replace(mut group, [])
-                group_open_tags.clear()
-                let gc = library.Content.sequence(move old)
-                let gs = if in_first_par {
-                    in_first_par = false
-                    chain_prop(group_styles.clone(), .ParElem, "first-line-indent", .Length(library.Length.zero()))
+            if !group.is_empty() || !run.is_empty() {
+                let uniform_styles: Option<realize.StyleChain> = if group.is_empty() { run_styles.clone() } else { .None }
+                if uniform_styles is .Some(_) {
+                    let old = std.mem.replace(mut run, [])
+                    run_styles = .None
+                    group_open_tags.clear()
+                    let gc = library.Content.sequence(move old)
+                    let gs_base = uniform_styles ?? group_styles.clone()
+                    let gs = if in_first_par {
+                        in_first_par = false
+                        chain_prop(gs_base, .ParElem, "first-line-indent", .Length(library.Length.zero()))
+                    } else if prev_was_par {
+                        grd_upgrade_fli(gs_base, width)
+                    } else {
+                        gs_base
+                    }
+                    prev_was_par = true
+                    grd_push_inline_pieces(mut out, gc, gs, width, book, mut kc)?
                 } else {
-                    group_styles.clone()
+                    grd_flush_styled_run(mut group, mut run, run_styles.clone(), base_depth)
+                    run_styles = .None
+                    let old = std.mem.replace(mut group, [])
+                    group_open_tags.clear()
+                    let gc = library.Content.sequence(move old)
+                    let gs = if in_first_par {
+                        in_first_par = false
+                        chain_prop(styles.clone(), .ParElem, "first-line-indent", .Length(library.Length.zero()))
+                    } else if prev_was_par {
+                        grd_upgrade_fli(styles.clone(), width)
+                    } else {
+                        styles.clone()
+                    }
+                    prev_was_par = true
+                    grd_push_inline_pieces(mut out, gc, gs, width, book, mut kc)?
                 }
-                grd_push_inline_pieces(mut out, gc, gs, width, book, mut kc)?
             }
             if t_kind == "start" {
                 let real_content = match realize.tag_content(tag_c.clone()) {
@@ -5133,10 +5378,10 @@ priv fn grd_collect_pieces_regions_ext_kc(
             continue
         }
         if grd_is_inline_flow_content(pair.content.clone(), pstyles) {
-            if group.is_empty() {
+            if group.is_empty() && run.is_empty() {
                 group_styles = pstyles.clone()
             }
-            group.push(pair.content.clone())
+            grd_push_styled_run(mut group, mut run, mut run_styles, pair.content.clone(), pstyles, base_depth)
         } else if pair.content.elem == .ParElem && {
             let la_par = pi
             while la_par < np && pairs[la_par].content.elem == .TagElem {
@@ -5144,23 +5389,47 @@ priv fn grd_collect_pieces_regions_ext_kc(
             }
             la_par < np && grd_is_inline_flow_content(pairs[la_par].content.clone(), inherit_par_justify(pairs[la_par].styles, styles))
         } {
-            if group.is_empty() {
+            if group.is_empty() && run.is_empty() {
                 group_styles = pstyles.clone()
             }
             let pb = grd_resolve_opt_content(pair.content.clone(), pstyles, "body") ?? library.Content.empty()
-            group.push(move pb)
+            grd_push_styled_run(mut group, mut run, mut run_styles, pb, pstyles, base_depth)
         } else {
-            if !group.is_empty() {
-                let old = std.mem.replace(mut group, [])
-                group_open_tags.clear()
-                let gc = library.Content.sequence(move old)
-                let gs = if in_first_par {
-                    in_first_par = false
-                    chain_prop(group_styles.clone(), .ParElem, "first-line-indent", .Length(library.Length.zero()))
+            if !group.is_empty() || !run.is_empty() {
+                let uniform_styles: Option<realize.StyleChain> = if group.is_empty() { run_styles.clone() } else { .None }
+                if uniform_styles is .Some(_) {
+                    let old = std.mem.replace(mut run, [])
+                    run_styles = .None
+                    group_open_tags.clear()
+                    let gc = library.Content.sequence(move old)
+                    let gs_base = uniform_styles ?? group_styles.clone()
+                    let gs = if in_first_par {
+                        in_first_par = false
+                        chain_prop(gs_base, .ParElem, "first-line-indent", .Length(library.Length.zero()))
+                    } else if prev_was_par {
+                        grd_upgrade_fli(gs_base, width)
+                    } else {
+                        gs_base
+                    }
+                    prev_was_par = true
+                    grd_push_inline_pieces(mut out, gc, gs, width, book, mut kc)?
                 } else {
-                    group_styles.clone()
+                    grd_flush_styled_run(mut group, mut run, run_styles.clone(), base_depth)
+                    run_styles = .None
+                    let old = std.mem.replace(mut group, [])
+                    group_open_tags.clear()
+                    let gc = library.Content.sequence(move old)
+                    let gs = if in_first_par {
+                        in_first_par = false
+                        chain_prop(styles.clone(), .ParElem, "first-line-indent", .Length(library.Length.zero()))
+                    } else if prev_was_par {
+                        grd_upgrade_fli(styles.clone(), width)
+                    } else {
+                        styles.clone()
+                    }
+                    prev_was_par = true
+                    grd_push_inline_pieces(mut out, gc, gs, width, book, mut kc)?
                 }
-                grd_push_inline_pieces(mut out, gc, gs, width, book, mut kc)?
             }
             let was_first_par = in_first_par
             if pair.content.elem != .TagElem {
@@ -5173,6 +5442,7 @@ priv fn grd_collect_pieces_regions_ext_kc(
             if (pair.content.elem == .TableElem || pair.content.elem == .GridElem) && !used_first
                 && first_height.to_pt() != height.to_pt() {
                 used_first = true
+                prev_was_par = false
                 let before = resolve_par_spacing(pstyles.clone())
                 let pieces = grd_layout_grid_regions_kc(pair.content.clone(), pstyles, width, first_height, height, book, mut kc)?
                 for pp in move pieces {
@@ -5188,6 +5458,7 @@ priv fn grd_collect_pieces_regions_ext_kc(
                     out.push(move mut_pp)
                 }
             } else if pair.content.elem == .LayoutElem && kc.world is .Some(_) {
+                prev_was_par = false
                 match pair.content.field("func") {
                     .Some(.Func(lf)) => {
                         let saved_world = std.mem.replace(mut kc.world, .None)
@@ -5198,11 +5469,11 @@ priv fn grd_collect_pieces_regions_ext_kc(
                             .None => eval.EvalWorld.from_text("")
                         }
                         let prev_intro = match saved_intro {
-                            .Some(b) => b.get()
+                            .Some(b) => b.take()
                             .None => library.Introspector.empty()
                         }
                         let mcache = match saved_mcache {
-                            .Some(b) => b.get()
+                            .Some(b) => b.take()
                             .None => Map.new<str, library.MeasureResult>()
                         }
                         let res = flw_eval_layout_call(w, prev_intro, mcache, lf, width, height, pstyles, pair.content.span)
@@ -5225,6 +5496,27 @@ priv fn grd_collect_pieces_regions_ext_kc(
                     if pc_use.elem == .ParElem {
                         pc_use.set_field("first-line-indent", .Length(library.Length.zero()))
                     }
+                } else if pc_use.elem == .ParElem && prev_was_par {
+                    ps_use = grd_upgrade_fli(ps_use, width)
+                    match pc_use.field("first-line-indent") {
+                        .Some(fv) => {
+                            let ps_tmp = chain_prop(ps_use.clone(), .ParElem, "first-line-indent", fv)
+                            let (fli_amt, fli_all) = flw_resolve_fli(ps_tmp, width)
+                            if !fli_all && fli_amt.to_pt() > 0.0 {
+                                let d_fli: Vec<(str, library.Value)> = [
+                                    ("amount", .Length(library.Length.from_abs(fli_amt))),
+                                    ("all", .Bool(true)),
+                                ]
+                                pc_use.set_field("first-line-indent", .Dict(library.Dict { entries: move d_fli }))
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                if pc_use.elem == .ParElem {
+                    prev_was_par = true
+                } else if pc_use.elem != .ParbreakElem && pc_use.elem != .TagElem {
+                    prev_was_par = false
                 }
                 flw_collect_into_kc(mut out, pc_use, ps_use, width, height, book, mut kc)?
             }
@@ -5234,17 +5526,39 @@ priv fn grd_collect_pieces_regions_ext_kc(
         let old_starts = std.mem.replace(mut pending_starts, [])
         out.push(flw_tag_only_piece(move old_starts, []))
     }
-    if !group.is_empty() {
-        let old = std.mem.replace(mut group, [])
-        group_open_tags.clear()
-        let gc = library.Content.sequence(move old)
-        let gs = if in_first_par {
-            in_first_par = false
-            chain_prop(group_styles.clone(), .ParElem, "first-line-indent", .Length(library.Length.zero()))
+    if !group.is_empty() || !run.is_empty() {
+        let uniform_styles: Option<realize.StyleChain> = if group.is_empty() { run_styles.clone() } else { .None }
+        if uniform_styles is .Some(_) {
+            let old = std.mem.replace(mut run, [])
+            run_styles = .None
+            group_open_tags.clear()
+            let gc = library.Content.sequence(move old)
+            let gs_base = uniform_styles ?? group_styles.clone()
+            let gs = if in_first_par {
+                in_first_par = false
+                chain_prop(gs_base, .ParElem, "first-line-indent", .Length(library.Length.zero()))
+            } else if prev_was_par {
+                grd_upgrade_fli(gs_base, width)
+            } else {
+                gs_base
+            }
+            grd_push_inline_pieces(mut out, gc, gs, width, book, mut kc)?
         } else {
-            group_styles.clone()
+            grd_flush_styled_run(mut group, mut run, run_styles.clone(), base_depth)
+            run_styles = .None
+            let old = std.mem.replace(mut group, [])
+            group_open_tags.clear()
+            let gc = library.Content.sequence(move old)
+            let gs = if in_first_par {
+                in_first_par = false
+                chain_prop(styles.clone(), .ParElem, "first-line-indent", .Length(library.Length.zero()))
+            } else if prev_was_par {
+                grd_upgrade_fli(styles.clone(), width)
+            } else {
+                styles.clone()
+            }
+            grd_push_inline_pieces(mut out, gc, gs, width, book, mut kc)?
         }
-        grd_push_inline_pieces(mut out, gc, gs, width, book, mut kc)?
     }
     .Ok(out)
 }
@@ -6610,7 +6924,8 @@ priv fn grd_build_fragment_frame_opt(
             continue
         }
         if p.flw_float is .Some(fl_raw) {
-            let fl = flw_layout_float_for_scope(fl_raw, inner_w, inner_cap, book.clone())
+            let float_base_h = if m.measure_h.raw > 0.0 && m.measure_h.to_pt() < 1.0e8 { m.measure_h } else { inner_cap }
+            let fl = flw_layout_float_for_scope(fl_raw, inner_w, float_base_h, book.clone())
             let clear = if started { fl.clearance } else { library.Abs.zero() }
             let fh = fl.frame.size.y
             let need_f = fh.add(clear)
