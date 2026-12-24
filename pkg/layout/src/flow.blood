@@ -141,6 +141,13 @@ pub struct FlwColsSpec {
 }
 
 /// A single vertical flow chunk with spacing before it.
+pub struct FlwFliSrc {
+    pub content: library.Content
+    pub styles: realize.StyleChain
+    pub width: library.Abs
+    pub pln_url: Option<str>
+}
+
 pub struct FlowPiece {
     pub frame: frame.Frame
     pub before: library.Abs
@@ -174,6 +181,7 @@ pub struct FlowPiece {
     pub flw_balanced: bool = false
     pub flw_fli_amt: library.Abs = library.Abs.zero()
     pub flw_fli_all: bool = true
+    pub flw_fli_src: Option<Box<FlwFliSrc>> = .None
     pub flw_footnotes: Vec<library.Content> = []
     pub flw_fn_styles: Option<realize.StyleChain> = .None
     pub flw_page_cfg_keep_outer: bool = false
@@ -1734,47 +1742,89 @@ priv fn flw_strip_pln_markers(mut f: frame.Frame) {
     f.items = kept
 }
 
+priv fn flw_sess_take_scopes(mut sess: realize.RealizeSession) -> library.Scopes {
+    let std_sc = match std.mem.replace(mut sess.std_scope, .None) {
+        .Some(s) => s
+        .None => library.std_library_scope_with_inputs(sess.world.inputs.clone())
+    }
+    let math_sc = match std.mem.replace(mut sess.math_scope, .None) {
+        .Some(s) => s
+        .None => library.math_library_scope()
+    }
+    library.Scopes.new_with_math(.Some(std_sc), .Some(math_sc))
+}
+
+priv fn flw_sess_return_scopes(mut sess: realize.RealizeSession, move scopes: library.Scopes) {
+    sess.std_scope = scopes.base
+    sess.math_scope = scopes.math_base
+}
+
 priv fn flw_layout_pln_func_frame(
     line_num: u64,
     styles: realize.StyleChain,
-    kc: InlKernCache,
+    mut kc: InlKernCache,
+    mut mc: FlwMargCache,
     book: FontBook,
 ) -> Option<frame.Frame> {
-    let world = match kc.world {
-        .Some(w) => if !w.files.is_empty() { flw_light_world_no_files(w) } else { w.clone() }
-        .None => return .None
+    let .Some(world) = std.mem.replace(mut kc.world, .None) else {
+        return .None
     }
     let func = match sv(styles.clone(), .ParLine, "numbering") {
         .Some(.Func(f)) => f
-        _ => return .None
+        _ => {
+            kc.world = .Some(world)
+            return .None
+        }
     }
+    let saved_files = std.mem.replace(mut world.files, Map.new())
     let span = syntax.Span.detached()
-    let std_scope = library.std_library_scope_with_inputs(world.inputs.clone())
-    let math_scope = library.math_library_scope()
+    let std_scope = match std.mem.replace(mut mc.std_scope, .None) {
+        .Some(sc) => sc
+        .None => library.std_library_scope_with_inputs(world.inputs.clone())
+    }
+    let math_scope = match std.mem.replace(mut mc.math_scope, .None) {
+        .Some(sc) => sc
+        .None => library.math_library_scope()
+    }
     let scopes = library.Scopes.new_with_math(.Some(std_scope), .Some(math_scope))
-    let vm = eval.Vm.new(world.clone(), scopes, library.Context.empty(), library.Sink.new(), [], 0)
+    let vm = eval.Vm.new(world, scopes, library.Context.empty(), library.Sink.new(), [], 0)
     let args = library.Args.from_values(span, [.Int(line_num.to_i64())])
-    let out_c = match eval.call_func(mut vm, func, move args, span) {
+    let call_res = eval.call_func(mut vm, func, move args, span)
+    mc.std_scope = vm.scopes.base
+    mc.math_scope = vm.scopes.math_base
+    let world_back = vm.world
+    let out_c = match call_res {
         .Ok(.Content(c)) => c.clone()
         .Ok(.Str(s)) => library.Content.text(s.clone())
         .Ok(.Int(n)) => library.Content.text("$n")
         .Ok(.None) => library.Content.empty()
         .Ok(other) => library.Content.text(library.Value.repr(other))
-        .Err(_) => return .None
+        .Err(_) => {
+            world_back.files = saved_files
+            kc.world = .Some(world_back)
+            return .None
+        }
     }
-    let prev_intro = match kc.prev_intro.clone() {
-        .Some(b) => b.get()
+    let prev_intro = match std.mem.replace(mut kc.prev_intro, .None) {
+        .Some(b) => b.take()
         .None => library.Introspector.empty()
     }
-    let mc_opt = kc.measure_cache.clone()
-    let (rr, _, _) = realize.realize_with_world_introspector(
+    let mc_opt = std.mem.replace(mut kc.measure_cache, .None)
+    let sess = realize.RealizeSession.new(move world_back, move prev_intro, move mc_opt)
+    sess.std_scope = std.mem.replace(mut mc.std_scope, .None)
+    sess.math_scope = std.mem.replace(mut mc.math_scope, .None)
+    let (rr, _, _) = realize.realize_with_session(
         .LayoutFragment,
         out_c.clone(),
         styles.clone(),
-        world,
-        prev_intro,
-        mc_opt,
+        mut sess,
     )
+    mc.std_scope = std.mem.replace(mut sess.std_scope, .None)
+    mc.math_scope = std.mem.replace(mut sess.math_scope, .None)
+    sess.world.files = saved_files
+    kc.world = .Some(sess.world)
+    kc.prev_intro = .Some(Box.new(sess.introspector))
+    kc.measure_cache = sess.measure_cache
     let lay_c = match rr {
         .Ok(ro) => {
             let base_d = styles.depth()
@@ -1811,7 +1861,21 @@ priv fn flw_apply_line_numbers(
     cols: u64,
     line_num_in: u64,
     book: FontBook,
-    kc: InlKernCache,
+    mut kc: InlKernCache,
+) -> u64 {
+    let mc = flw_marg_cache_new()
+    flw_apply_line_numbers_mc(mut cf, cfg, col_idx, cols, line_num_in, book, mut kc, mut mc)
+}
+
+priv fn flw_apply_line_numbers_mc(
+    mut cf: frame.Frame,
+    cfg: PageConfig,
+    col_idx: u64,
+    cols: u64,
+    line_num_in: u64,
+    book: FontBook,
+    mut kc: InlKernCache,
+    mut mc: FlwMargCache,
 ) -> u64 {
     let line_num = line_num_in
     let markers: Vec<FlwLineMarker> = []
@@ -1857,7 +1921,7 @@ priv fn flw_apply_line_numbers(
         }
         line_num += 1u64
         let nf = if m.pattern == "@@FUNC" {
-            flw_layout_pln_func_frame(line_num, cfg.styles.clone(), kc, book) ?? frame.Frame.zero()
+            flw_layout_pln_func_frame(line_num, cfg.styles.clone(), mut kc, mut mc, book) ?? frame.Frame.zero()
         } else {
             let txt = library.apply_numbering_pattern(m.pattern.clone(), [line_num])
             layout_text_line(txt, cfg.styles.clone(), book)
@@ -2381,8 +2445,8 @@ priv fn flw_resolve_fn_refs_content(c_in: library.Content, labels: Map<str, (i64
     c
 }
 
-priv fn flw_number_footnotes_realized(r_in: realize.RealizeOutput) -> realize.RealizeOutput {
-    let r = r_in.clone()
+priv fn flw_number_footnotes_realized(move r_in: realize.RealizeOutput) -> realize.RealizeOutput {
+    let r = r_in
     let counter: u64 = 0u64
     let labels: Map<str, (i64, str)> = Map.new()
     let i: u64 = 0u64
@@ -2395,8 +2459,8 @@ priv fn flw_number_footnotes_realized(r_in: realize.RealizeOutput) -> realize.Re
     if !labels.is_empty() {
         let j: u64 = 0u64
         while j < r.pairs.len() {
-            let p = r.pairs[j].clone()
-            if flw_content_has_fn(p.content) {
+            if flw_content_has_fn(r.pairs[j].content) {
+                let p = r.pairs[j].clone()
                 p.content = flw_resolve_fn_refs_content(p.content, labels, false)
                 r.pairs[j] = p
             }
@@ -2450,14 +2514,18 @@ priv fn flw_content_has_fn_func(c: library.Content, styles: realize.StyleChain) 
     false
 }
 
-priv fn flw_eval_fn_marker_func(world: eval.EvalWorld, func: library.Func, fn_num: u64, span: syntax.Span) -> Option<str> {
-    let std_scope = library.std_library_scope_with_inputs(world.inputs.clone())
-    let math_scope = library.math_library_scope()
-    let scopes = library.Scopes.new_with_math(.Some(std_scope), .Some(math_scope))
+priv fn flw_eval_fn_marker_func(mut sess: realize.RealizeSession, func: library.Func, fn_num: u64, span: syntax.Span) -> Option<str> {
+    let scopes = flw_sess_take_scopes(mut sess)
+    let saved_files = std.mem.replace(mut sess.world.files, Map.new())
+    let world = std.mem.replace(mut sess.world, eval.EvalWorld.from_text(""))
     let ctx = library.Context.empty()
-    let vm = eval.Vm.new(world.clone(), scopes, ctx, library.Sink.new(), [], 0)
+    let vm = eval.Vm.new(world, scopes, ctx, library.Sink.new(), [], 0)
     let args = library.Args.from_values(span, [.Int(fn_num.to_i64())])
-    match eval.call_func(mut vm, func.clone(), move args, span) {
+    let res = eval.call_func(mut vm, func.clone(), move args, span)
+    flw_sess_return_scopes(mut sess, move vm.scopes)
+    sess.world = vm.world
+    sess.world.files = saved_files
+    match res {
         .Ok(.Str(s)) => .Some(s)
         .Ok(.None) => .Some("".clone())
         .Ok(.Int(n)) => .Some("$n")
@@ -2477,13 +2545,13 @@ priv fn flw_eval_fn_marker_func(world: eval.EvalWorld, func: library.Func, fn_nu
     }
 }
 
-priv fn flw_eval_fn_markers_val(world: eval.EvalWorld, v: library.Value, styles: realize.StyleChain) -> library.Value {
+priv fn flw_eval_fn_markers_val(mut sess: realize.RealizeSession, v: library.Value, styles: realize.StyleChain) -> library.Value {
     match v.clone() {
-        .Content(c) => .Content(flw_eval_fn_markers_content(world, c, styles))
+        .Content(c) => .Content(flw_eval_fn_markers_content(mut sess, c, styles))
         .Array(items) => {
             let out: Vec<library.Value> = Vec.with_capacity(items.len())
             for it in items {
-                out.push(flw_eval_fn_markers_val(world, it.clone(), styles))
+                out.push(flw_eval_fn_markers_val(mut sess, it.clone(), styles))
             }
             .Array(move out)
         }
@@ -2491,7 +2559,7 @@ priv fn flw_eval_fn_markers_val(world: eval.EvalWorld, v: library.Value, styles:
     }
 }
 
-priv fn flw_fn_entry_hidden_by_show(world: eval.EvalWorld, base: realize.StyleChain, fn_elem: library.Content) -> bool {
+priv fn flw_fn_entry_hidden_by_show(mut sess: realize.RealizeSession, base: realize.StyleChain, fn_elem: library.Content) -> bool {
     let dummy = library.Content.elem(.FootnoteEntry, [("note", .Content(fn_elem.clone()))], fn_elem.span)
     let ents = base.entries()
     let ei = ents.len()
@@ -2502,13 +2570,17 @@ priv fn flw_fn_entry_hidden_by_show(world: eval.EvalWorld, base: realize.StyleCh
                 .Some(sel) => if realize.selector_matches(sel, dummy.clone(), base.clone()) {
                     match r.transform {
                         .Func(func) => {
-                            let std_scope = library.std_library_scope_with_inputs(world.inputs.clone())
-                            let math_scope = library.math_library_scope()
-                            let scopes = library.Scopes.new_with_math(.Some(std_scope), .Some(math_scope))
+                            let scopes = flw_sess_take_scopes(mut sess)
+                            let saved_files = std.mem.replace(mut sess.world.files, Map.new())
+                            let world = std.mem.replace(mut sess.world, eval.EvalWorld.from_text(""))
                             let ctx = library.Context.empty()
-                            let vm = eval.Vm.new(world.clone(), scopes, ctx, library.Sink.new(), [], 0)
+                            let vm = eval.Vm.new(world, scopes, ctx, library.Sink.new(), [], 0)
                             let args = library.Args.from_values(fn_elem.span, [.Content(dummy.clone())])
-                            match eval.call_func(mut vm, func.clone(), move args, fn_elem.span) {
+                            let res = eval.call_func(mut vm, func.clone(), move args, fn_elem.span)
+                            flw_sess_return_scopes(mut sess, move vm.scopes)
+                            sess.world = vm.world
+                            sess.world.files = saved_files
+                            match res {
                                 .Ok(.None) => return true
                                 .Ok(.Content(cc)) if cc.is_empty() => return true
                                 .Ok(.Content(cc)) if cc.elem == .SequenceElem => {
@@ -2551,13 +2623,13 @@ priv fn flw_styles_has_fn_entry_show(base: realize.StyleChain) -> bool {
     false
 }
 
-priv fn flw_eval_fn_markers_content(world: eval.EvalWorld, c_in: library.Content, styles: realize.StyleChain) -> library.Content {
+priv fn flw_eval_fn_markers_content(mut sess: realize.RealizeSession, c_in: library.Content, styles: realize.StyleChain) -> library.Content {
     if !flw_content_has_fn(c_in) {
         return c_in.clone()
     }
     let c = c_in.clone()
     if c.elem == .FootnoteElem {
-        if flw_styles_has_fn_entry_show(styles.clone()) && flw_fn_entry_hidden_by_show(world, styles.clone(), c.clone()) {
+        if flw_styles_has_fn_entry_show(styles.clone()) && flw_fn_entry_hidden_by_show(mut sess, styles.clone(), c.clone()) {
             c.set_field("__fn_hidden", .Bool(true))
         }
         match cv(c.clone(), styles, "numbering") {
@@ -2566,7 +2638,7 @@ priv fn flw_eval_fn_markers_content(world: eval.EvalWorld, c_in: library.Content
                     .Some(.Int(n)) if n > 0 => n.to_u64()
                     _ => 1u64
                 }
-                match flw_eval_fn_marker_func(world, func, fn_num, c.span) {
+                match flw_eval_fn_marker_func(mut sess, func, fn_num, c.span) {
                     .Some(m) => c.set_field("__fn_marker", .Str(m))
                     .None => {}
                 }
@@ -2578,7 +2650,7 @@ priv fn flw_eval_fn_markers_content(world: eval.EvalWorld, c_in: library.Content
             if c.fields[i].0 == "body" {
                 let k = c.fields[i].0.clone()
                 let v = c.fields[i].1.clone()
-                c.fields[i] = (k, flw_eval_fn_markers_val(world, v, styles))
+                c.fields[i] = (k, flw_eval_fn_markers_val(mut sess, v, styles))
             }
             i += 1u64
         }
@@ -2598,14 +2670,14 @@ priv fn flw_eval_fn_markers_content(world: eval.EvalWorld, c_in: library.Content
         if k == "body" || k == "children" || k == "child" || k == "items"
             || k == "term" || k == "description" || k == "caption" {
             let v = c.fields[i].1.clone()
-            c.fields[i] = (k, flw_eval_fn_markers_val(world, v, next_styles))
+            c.fields[i] = (k, flw_eval_fn_markers_val(mut sess, v, next_styles))
         }
         i += 1u64
     }
     c
 }
 
-priv fn flw_eval_fn_markers_realized(world: eval.EvalWorld, r_in: realize.RealizeOutput) -> realize.RealizeOutput {
+priv fn flw_eval_fn_markers_realized(mut sess: realize.RealizeSession, move r_in: realize.RealizeOutput) -> realize.RealizeOutput {
     let any_work = false
     for p in r_in.pairs {
         if flw_content_has_fn_func(p.content.clone(), p.styles.clone())
@@ -2616,16 +2688,16 @@ priv fn flw_eval_fn_markers_realized(world: eval.EvalWorld, r_in: realize.Realiz
         }
     }
     if !any_work {
-        return r_in.clone()
+        return r_in
     }
-    let r = r_in.clone()
+    let r = r_in
     let i: u64 = 0u64
     while i < r.pairs.len() {
-        let p = r.pairs[i].clone()
-        if flw_content_has_fn_func(p.content.clone(), p.styles.clone())
-            || (flw_content_has_fn(p.content.clone()) && flw_styles_has_fn_entry_show(p.styles.clone()))
+        if flw_content_has_fn_func(r.pairs[i].content.clone(), r.pairs[i].styles.clone())
+            || (flw_content_has_fn(r.pairs[i].content.clone()) && flw_styles_has_fn_entry_show(r.pairs[i].styles.clone()))
         {
-            p.content = flw_eval_fn_markers_content(world, p.content, p.styles.clone())
+            let p = r.pairs[i].clone()
+            p.content = flw_eval_fn_markers_content(mut sess, p.content, p.styles.clone())
             r.pairs[i] = p
         }
         i += 1u64
@@ -3429,6 +3501,14 @@ priv fn flw_push_inline_pieces_ex_kc(
         if vis_idx == 0u64 {
             mut_fp.flw_fli_amt = fli_amt
             mut_fp.flw_fli_all = fli_all
+            if !fli_all && fli_amt.to_pt() > 0.0 {
+                mut_fp.flw_fli_src = .Some(Box.new(FlwFliSrc {
+                    content: content.clone()
+                    styles: styles.clone()
+                    width
+                    pln_url: pln_url.clone()
+                }))
+            }
             if !fn_per_line {
                 mut_fp.flw_footnotes = par_fns.clone()
             }
@@ -5890,26 +5970,33 @@ priv fn flw_collect_container_pieces_kc(
     mut kc: InlKernCache,
 ) -> Result<Vec<FlowPiece>, library.SourceError> {
     let pairs = if (flw_marginal_needs_realize(content.clone()) || flw_is_figure_caption(content.clone())) && kc.world is .Some(_) {
-        let prev_intro = match kc.prev_intro {
-            .Some(b) => b.get()
+        let .Some(world_use) = std.mem.replace(mut kc.world, .None) else {
+            return .Err(library.SourceError.empty())
+        }
+        let strip_files = !world_use.files.is_empty() && !flw_content_may_read_files(content.clone())
+        let saved_files: Map<str, Vec<u8>> = if strip_files {
+            std.mem.replace(mut world_use.files, Map.new())
+        } else {
+            Map.new()
+        }
+        let prev_intro = match std.mem.replace(mut kc.prev_intro, .None) {
+            .Some(b) => b.take()
             .None => library.Introspector.empty()
         }
-        let world_use = match kc.world {
-            .Some(w) => if !w.files.is_empty() && !flw_content_may_read_files(content.clone()) {
-                flw_light_world_no_files(w)
-            } else {
-                w.clone()
-            }
-            .None => eval.EvalWorld.from_text("")
-        }
-        let (rres, _, _) = realize.realize_with_world_introspector(
+        let mc_opt = std.mem.replace(mut kc.measure_cache, .None)
+        let sess_n = realize.RealizeSession.new(move world_use, move prev_intro, move mc_opt)
+        let (rres, _, _) = realize.realize_with_session(
             .LayoutFragment,
             content.clone(),
             styles.clone(),
-            world_use,
-            prev_intro,
-            kc.measure_cache.clone(),
+            mut sess_n,
         )
+        if strip_files {
+            sess_n.world.files = saved_files
+        }
+        kc.world = .Some(sess_n.world)
+        kc.prev_intro = .Some(Box.new(sess_n.introspector))
+        kc.measure_cache = sess_n.measure_cache
         match rres {
             .Ok(rout) => {
                 if rout.introspected {
@@ -7643,7 +7730,7 @@ priv fn layout_simple_page_fast(
     let orig_sz = current.size
     current.size = frame.Size.new(area_w, area_h)
     let empty_kc = inl_kern_cache_new()
-    let _ = flw_apply_line_numbers(mut current, cfg.clone(), 0u64, 1u64, 0u64, book, empty_kc)
+    let _ = flw_apply_line_numbers(mut current, cfg.clone(), 0u64, 1u64, 0u64, book, mut empty_kc)
     current.size = orig_sz
     let page = finalize_page_kc(current, cfg, total_used, library.Abs.zero(), bg, fg, 1u64, book, mut empty_kc)
     .Some([page])
@@ -8521,14 +8608,13 @@ pub fn build_introspector_from_doc(doc: frame.PagedDocument) -> library.Introspe
     let pages_meta: Vec<library.IntroPageMeta> = Vec.with_capacity(doc.pages.len())
     let p: u64 = 0u64
     while p < doc.pages.len() {
-        let page = doc.pages[p].clone()
         let nr = p + 1u64
         pages_meta.push(library.IntroPageMeta {
-            number: page.number
-            numbering: page.numbering.clone()
-            supplement: page.supplement.clone()
+            number: doc.pages[p].number
+            numbering: doc.pages[p].numbering.clone()
+            supplement: doc.pages[p].supplement.clone()
         })
-        flw_discover_frame(page.frame, frame.Transform.identity(), nr, mut b)
+        flw_discover_frame(doc.pages[p].frame, frame.Transform.identity(), nr, mut b)
         p += 1u64
     }
     let elems: Vec<library.IntroElem> = []
@@ -9063,16 +9149,15 @@ priv fn flw_eval_layout_call(
     styles: realize.StyleChain,
     span: syntax.Span,
 ) -> Option<library.Content> {
-    match flw_eval_layout_call_res(world, prev_intro, measure_cache, func, w, h, styles, span) {
+    let sess = realize.RealizeSession.new(world.clone(), prev_intro.clone(), .Some(Box.new(measure_cache.clone())))
+    match flw_eval_layout_call_res_sess(mut sess, func, w, h, styles, span) {
         .Ok(opt) => opt
         .Err(_) => .None
     }
 }
 
-priv fn flw_eval_layout_call_res(
-    world: eval.EvalWorld,
-    prev_intro: library.Introspector,
-    measure_cache: Map<str, library.MeasureResult>,
+priv fn flw_eval_layout_call_res_sess(
+    mut sess: realize.RealizeSession,
     func: library.Func,
     w: library.Abs,
     h: library.Abs,
@@ -9087,22 +9172,22 @@ priv fn flw_eval_layout_call_res(
             ("height", .Length(library.Length.pt(h_pt))),
         ]
     }
-    let std_scope = library.std_library_scope_with_inputs(world.inputs.clone())
-    let math_scope = library.math_library_scope()
-    let scopes = library.Scopes.new_with_math(.Some(std_scope), .Some(math_scope))
+    let scopes = flw_sess_take_scopes(mut sess)
+    let world = std.mem.replace(mut sess.world, eval.EvalWorld.from_text(""))
     let ctx = library.Context.empty()
-    let vm = eval.Vm.new(world.clone(), scopes, ctx, library.Sink.new(), [], 0)
+    let vm = eval.Vm.new(world, scopes, ctx, library.Sink.new(), [], 0)
     let args = library.Args.from_values(span, [.Dict(size_dict)])
-    match eval.call_func(mut vm, func.clone(), move args, span) {
+    let call_res = eval.call_func(mut vm, func.clone(), move args, span)
+    flw_sess_return_scopes(mut sess, move vm.scopes)
+    sess.world = vm.world
+    match call_res {
         .Ok(val) => {
             let out_c = library.Value.display(move val)
-            let (rr, _, _) = realize.realize_with_world_introspector(
+            let (rr, _, _) = realize.realize_with_session(
                 .LayoutFragment,
                 out_c.clone(),
                 styles.clone(),
-                world,
-                prev_intro,
-                .Some(Box.new(measure_cache.clone())),
+                mut sess,
             )
             match rr {
                 .Ok(ro) => {
@@ -9134,22 +9219,18 @@ priv fn flw_eval_layout_call_res(
     }
 }
 
-priv fn flw_resolve_layout_content(
-    world: eval.EvalWorld,
-    prev_intro: library.Introspector,
-    measure_cache: Map<str, library.MeasureResult>,
+priv fn flw_resolve_layout_content_sess(
+    mut sess: realize.RealizeSession,
     c_in: library.Content,
     styles: realize.StyleChain,
     w: library.Abs,
     h: library.Abs,
 ) -> Result<library.Content, library.SourceError> {
-    flw_resolve_layout_content_d(world, prev_intro, measure_cache, c_in, styles, w, h, 0u64)
+    flw_resolve_layout_content_d_sess(mut sess, c_in, styles, w, h, 0u64)
 }
 
-priv fn flw_resolve_layout_content_d(
-    world: eval.EvalWorld,
-    prev_intro: library.Introspector,
-    measure_cache: Map<str, library.MeasureResult>,
+priv fn flw_resolve_layout_content_d_sess(
+    mut sess: realize.RealizeSession,
     c_in: library.Content,
     styles: realize.StyleChain,
     w: library.Abs,
@@ -9167,8 +9248,8 @@ priv fn flw_resolve_layout_content_d(
         }
         match c.field("func") {
             .Some(.Func(f)) => {
-                match flw_eval_layout_call_res(world, prev_intro, measure_cache, f, w, h, styles.clone(), c.span)? {
-                    .Some(res_c) => return flw_resolve_layout_content_d(world, prev_intro, measure_cache, res_c, styles, w, h, depth + 1u64)
+                match flw_eval_layout_call_res_sess(mut sess, f, w, h, styles.clone(), c.span)? {
+                    .Some(res_c) => return flw_resolve_layout_content_d_sess(mut sess, res_c, styles, w, h, depth + 1u64)
                     .None => return .Ok(c)
                 }
             }
@@ -9183,7 +9264,7 @@ priv fn flw_resolve_layout_content_d(
         let next_styles = styles.clone().chain(local)
         match c.field("child") {
             .Some(.Content(ch)) => {
-                let nc = flw_resolve_layout_content_d(world, prev_intro, measure_cache, ch, next_styles, w, h, depth)?
+                let nc = flw_resolve_layout_content_d_sess(mut sess, ch, next_styles, w, h, depth)?
                 let i = 0u64
                 while i < c.fields.len() {
                     if c.fields[i].0 == "child" {
@@ -9216,7 +9297,7 @@ priv fn flw_resolve_layout_content_d(
                                 .Content(ch) => {
                                     let was_layout = ch.elem == .LayoutElem
                                     let sp_ch = ch.span
-                                    let rc = flw_resolve_layout_content_d(world, prev_intro, measure_cache, ch, styles.clone(), w, h, depth)?
+                                    let rc = flw_resolve_layout_content_d_sess(mut sess, ch, styles.clone(), w, h, depth)?
                                     if was_layout && non_triv_n >= 2u64 && rc.elem == .PlaceElem {
                                         out_items.push(.Content(library.Content.elem(.BlockElem, [("body", .Content(rc)), ("__flw_layout_place", .Bool(true))], sp_ch)))
                                     } else {
@@ -9253,7 +9334,7 @@ priv fn flw_resolve_layout_content_d(
         while i < c.fields.len() {
             if c.fields[i].0 == "body" {
                 if c.fields[i].1 is .Content(b) {
-                    let nb = flw_resolve_layout_content_d(world, prev_intro, measure_cache, b, styles.clone(), iw, ih, depth)?
+                    let nb = flw_resolve_layout_content_d_sess(mut sess, b, styles.clone(), iw, ih, depth)?
                     c.fields[i] = ("body", .Content(nb))
                 }
                 break
@@ -9266,7 +9347,7 @@ priv fn flw_resolve_layout_content_d(
     while i < c.fields.len() {
         if c.fields[i].0 == "body" {
             if c.fields[i].1 is .Content(b) {
-                let nb = flw_resolve_layout_content(world, prev_intro, measure_cache, b, styles.clone(), w, h)?
+                let nb = flw_resolve_layout_content_sess(mut sess, b, styles.clone(), w, h)?
                 c.fields[i] = ("body", .Content(nb))
             }
             break
@@ -9276,11 +9357,9 @@ priv fn flw_resolve_layout_content_d(
     .Ok(c)
 }
 
-priv fn flw_resolve_layout_in_realized(
-    world: eval.EvalWorld,
-    prev_intro: library.Introspector,
-    measure_cache: Map<str, library.MeasureResult>,
-    r_in: realize.RealizeOutput,
+priv fn flw_resolve_layout_in_realized_sess(
+    mut sess: realize.RealizeSession,
+    move r_in: realize.RealizeOutput,
     root: realize.StyleChain,
 ) -> Result<realize.RealizeOutput, library.SourceError> {
     let any_layout = false
@@ -9291,17 +9370,17 @@ priv fn flw_resolve_layout_in_realized(
         }
     }
     if !any_layout {
-        return .Ok(r_in.clone())
+        return .Ok(r_in)
     }
-    let r = r_in.clone()
+    let r = r_in
     let i = 0u64
     while i < r.pairs.len() {
-        let p = r.pairs[i].clone()
-        if flw_content_has_layout_elem(p.content.clone()) {
+        if flw_content_has_layout_elem(r.pairs[i].content.clone()) {
+            let p = r.pairs[i].clone()
             let pcfg = resolve_page_config(p.styles.clone())
             let aw = if pcfg.width_auto { library.Abs.pt(1.0e9) } else { abs_sub_clamp(pcfg.width, pcfg.margin.horizontal()) }
             let ah = if pcfg.height_auto { library.Abs.pt(1.0e9) } else { abs_sub_clamp(pcfg.height, pcfg.margin.vertical()) }
-            p.content = flw_resolve_layout_content(world, prev_intro, measure_cache, p.content, p.styles.clone(), aw, ah)?
+            p.content = flw_resolve_layout_content_sess(mut sess, p.content, p.styles.clone(), aw, ah)?
             r.pairs[i] = p
         }
         i += 1u64
@@ -9326,17 +9405,32 @@ priv fn flw_content_has_layout_elem(c: library.Content) -> bool {
     false
 }
 
-priv fn flw_hydrate_realized(world: eval.EvalWorld, r_in: realize.RealizeOutput) -> realize.RealizeOutput {
+priv fn flw_hydrate_realized(world: eval.EvalWorld, move r_in: realize.RealizeOutput) -> realize.RealizeOutput {
     if world.files.is_empty() {
-        return r_in.clone()
+        return r_in
     }
-    let r = r_in.clone()
+    let r = r_in
     let i: u64 = 0u64
     while i < r.pairs.len() {
-        let p = r.pairs[i].clone()
-        p.content = flw_hydrate_content(world, p.content)
-        p.styles = flw_hydrate_style_chain(world, p.styles)
-        r.pairs[i] = p
+        if flw_content_needs_hydrate(r.pairs[i].content) {
+            let p = r.pairs[i].clone()
+            p.content = flw_hydrate_content(world, p.content)
+            p.styles = flw_hydrate_style_chain(world, p.styles)
+            r.pairs[i] = p
+        } else {
+            let need_st = false
+            for link in r.pairs[i].styles.links {
+                if flw_styles_needs_hydrate(link) {
+                    need_st = true
+                    break
+                }
+            }
+            if need_st {
+                let p = r.pairs[i].clone()
+                p.styles = flw_hydrate_style_chain(world, p.styles)
+                r.pairs[i] = p
+            }
+        }
         i += 1u64
     }
     r
@@ -9350,14 +9444,13 @@ priv fn flw_eval_measure_request(
     book: FontBook,
     mut kc: InlKernCache,
 ) -> library.MeasureResult {
-    flw_eval_measure_request_diag(req, world, prev_intro, measure_cache, book, mut kc).0
+    let sess = realize.RealizeSession.new(world.clone(), prev_intro.clone(), .Some(Box.new(measure_cache.clone())))
+    flw_eval_measure_request_diag_sess(req, mut sess, book, mut kc).0
 }
 
-priv fn flw_eval_measure_request_diag(
+priv fn flw_eval_measure_request_diag_sess(
     req: library.MeasureRequest,
-    world: eval.EvalWorld,
-    prev_intro: library.Introspector,
-    measure_cache: Map<str, library.MeasureResult>,
+    mut sess: realize.RealizeSession,
     book: FontBook,
     mut kc: InlKernCache,
 ) -> (library.MeasureResult, Vec<library.SourceDiagnostic>) {
@@ -9371,17 +9464,21 @@ priv fn flw_eval_measure_request_diag(
         .Length(l) => l.at(fs)
         _ => library.Abs.pt(1.0e9)
     }
-    let (res, _, m_delayed) = realize.realize_with_world_introspector(
+    let (res, _, m_delayed) = realize.realize_with_session(
         .LayoutFragment,
         req.content.clone(),
         styles.clone(),
-        world,
-        prev_intro,
-        .Some(Box.new(measure_cache.clone())),
+        mut sess,
     )
+    let saved_w = std.mem.replace(mut kc.world, .Some(std.mem.replace(mut sess.world, eval.EvalWorld.from_text(""))))
+    let saved_i = std.mem.replace(mut kc.prev_intro, .Some(Box.new(std.mem.replace(mut sess.introspector, library.Introspector.empty()))))
+    let saved_mc = std.mem.replace(mut kc.measure_cache, std.mem.replace(mut sess.measure_cache, .None))
     match res {
         .Ok(realized) => {
-            let realized = flw_hydrate_realized(world.clone(), realized)
+            let realized = match kc.world {
+                .Some(w_ref) => flw_hydrate_realized(w_ref, move realized)
+                .None => realized
+            }
             let group: Vec<library.Content> = []
             let run: Vec<library.Content> = []
             let run_styles: Option<realize.StyleChain> = .None
@@ -9447,6 +9544,15 @@ priv fn flw_eval_measure_request_diag(
                     .Some(b) => b
                     .None => total_h
                 }
+                match std.mem.replace(mut kc.world, saved_w) {
+                    .Some(wb) => sess.world = move wb
+                    .None => {}
+                }
+                match std.mem.replace(mut kc.prev_intro, saved_i) {
+                    .Some(ib) => sess.introspector = ib.take()
+                    .None => {}
+                }
+                sess.measure_cache = std.mem.replace(mut kc.measure_cache, saved_mc)
                 return (library.MeasureResult { width: nat_w, height: total_h, baseline: bl }, m_delayed)
             }
         }
@@ -9466,6 +9572,15 @@ priv fn flw_eval_measure_request_diag(
             baseline: library.Abs.zero()
         }
     }
+    match std.mem.replace(mut kc.world, saved_w) {
+        .Some(wb) => sess.world = move wb
+        .None => {}
+    }
+    match std.mem.replace(mut kc.prev_intro, saved_i) {
+        .Some(ib) => sess.introspector = ib.take()
+        .None => {}
+    }
+    sess.measure_cache = std.mem.replace(mut kc.measure_cache, saved_mc)
     (mr, m_delayed)
 }
 
@@ -9486,11 +9601,10 @@ pub fn layout_document_with_world_full(
     let root = default_root_chain()
     let measure_cache: Map<str, library.MeasureResult> = Map.new()
     let measure_delayed_by_key: Map<str, Vec<library.SourceDiagnostic>> = Map.new()
-    let prev_intro = library.Introspector.empty()
-    let prev_fp = prev_intro.fingerprint()
+    let prev_fp = library.Introspector.empty().fingerprint()
     let kc = inl_kern_cache_new()
-    kc.world = .Some(world.clone())
-    let hydrated_root_content = flw_hydrate_content(world, content.clone())
+    let sess = realize.RealizeSession.new(world.clone(), library.Introspector.empty(), .None)
+    let hydrated_root_content = flw_hydrate_content(sess.world, content.clone())
     let final_doc: Result<frame.PagedDocument, library.SourceError> = .Err(library.SourceError.empty())
     let final_warnings: Vec<library.SourceDiagnostic> = []
     let final_delayed: Vec<library.SourceDiagnostic> = []
@@ -9514,15 +9628,13 @@ pub fn layout_document_with_world_full(
         let fatal_err: Option<library.SourceError> = .None
 
         let mtry: u64 = 0u64
-        let mc_box: Option<Box<Map<str, library.MeasureResult>>> = .Some(Box.new(measure_cache.clone()))
+        sess.measure_cache = .Some(Box.new(std.mem.replace(mut measure_cache, Map.new())))
         while mtry < 256u64 {
-            let (res, ws, ds) = realize.realize_with_world_introspector(
+            let (res, ws, ds) = realize.realize_with_session(
                 .LayoutDocument,
                 content.clone(),
                 root.clone(),
-                world,
-                prev_intro,
-                mc_box.clone(),
+                mut sess,
             )
             warnings = ws
             delayed = ds
@@ -9537,28 +9649,35 @@ pub fn layout_document_with_world_full(
                         break
                     }
                     let added_new = false
+                    let mc_map = match std.mem.replace(mut sess.measure_cache, .None) {
+                        .Some(b) => b.take()
+                        .None => Map.new()
+                    }
                     for req in realized.measure_misses {
-                        if !(measure_cache.lookup(req.key.clone()) is .Some(_)) {
-                            let (mr, m_ds) = flw_eval_measure_request_diag(
+                        if !(mc_map.lookup(req.key.clone()) is .Some(_)) {
+                            sess.measure_cache = .Some(Box.new(move mc_map))
+                            let (mr, m_ds) = flw_eval_measure_request_diag_sess(
                                 req,
-                                world,
-                                prev_intro,
-                                measure_cache,
+                                mut sess,
                                 book,
                                 mut kc,
                             )
-                            measure_cache.insert(req.key.clone(), mr)
+                            mc_map = match std.mem.replace(mut sess.measure_cache, .None) {
+                                .Some(b) => b.take()
+                                .None => Map.new()
+                            }
+                            mc_map.insert(req.key.clone(), mr)
                             if !m_ds.is_empty() {
                                 measure_delayed_by_key.insert(req.key.clone(), m_ds)
                             }
                             added_new = true
                         }
                     }
+                    sess.measure_cache = .Some(Box.new(move mc_map))
                     if !added_new {
                         realized_opt = .Some(realized)
                         break
                     }
-                    mc_box = .Some(Box.new(measure_cache.clone()))
                 }
             }
             mtry += 1u64
@@ -9574,15 +9693,35 @@ pub fn layout_document_with_world_full(
         }
         let info = realized.info.clone()
         let introspected = realized.introspected
-        let hydrated = flw_eval_fn_markers_realized(world, flw_number_footnotes_realized(flw_hydrate_realized(world, realized)))
-        let hydrated = match flw_resolve_layout_in_realized(world, prev_intro, measure_cache, hydrated, root) {
+        let hydrated = flw_hydrate_realized(sess.world, move realized)
+        let hydrated = flw_number_footnotes_realized(move hydrated)
+        let hydrated = flw_eval_fn_markers_realized(mut sess, move hydrated)
+        let hydrated = match flw_resolve_layout_in_realized_sess(mut sess, move hydrated, root) {
             .Ok(h) => h
             .Err(e) => return (.Err(e), warnings, delayed, info)
         }
-        kc.prev_intro = .Some(Box.new(prev_intro.clone()))
-        kc.measure_cache = mc_box
+        kc.world = .Some(std.mem.replace(mut sess.world, eval.EvalWorld.from_text("")))
+        kc.prev_intro = .Some(Box.new(std.mem.replace(mut sess.introspector, library.Introspector.empty())))
+        kc.measure_cache = std.mem.replace(mut sess.measure_cache, .None)
+        flw_marg_cache.std_scope = std.mem.replace(mut sess.std_scope, .None)
+        flw_marg_cache.math_scope = std.mem.replace(mut sess.math_scope, .None)
         kc.grid_introspected = false
         let doc_res = flw_layout_document_from_realized_book_kc_mc(hydrated_root_content.clone(), hydrated, book, mut kc, mut flw_marg_cache)
+        match std.mem.replace(mut kc.world, .None) {
+            .Some(wb) => sess.world = move wb
+            .None => {}
+        }
+        match std.mem.replace(mut kc.prev_intro, .None) {
+            .Some(ib) => sess.introspector = ib.take()
+            .None => {}
+        }
+        sess.measure_cache = std.mem.replace(mut kc.measure_cache, .None)
+        sess.std_scope = std.mem.replace(mut flw_marg_cache.std_scope, .None)
+        sess.math_scope = std.mem.replace(mut flw_marg_cache.math_scope, .None)
+        measure_cache = match std.mem.replace(mut sess.measure_cache, .None) {
+            .Some(b) => b.take()
+            .None => Map.new()
+        }
         final_warnings = warnings
         measure_delayed_by_key.for_each { _, mds =>
             for md in mds {
@@ -9601,7 +9740,7 @@ pub fn layout_document_with_world_full(
                 let next_intro = build_introspector_from_doc(doc)
                 let next_fp = next_intro.fingerprint()
                 final_doc = .Ok(doc)
-                if iter == 0u64 && !introspected && !kc.grid_introspected && !flw_has_implicit_introspect_elem(next_intro.clone()) {
+                if iter == 0u64 && !introspected && !kc.grid_introspected && !flw_has_implicit_introspect_elem(next_intro) {
                     converged = true
                     break
                 }
@@ -9609,7 +9748,7 @@ pub fn layout_document_with_world_full(
                     converged = true
                     break
                 }
-                prev_intro = next_intro
+                sess.set_introspector(move next_intro)
                 prev_fp = next_fp
             }
         }
@@ -10341,80 +10480,99 @@ priv fn flw_collect_document_pieces_inner(
                 eff_area_w
             }
             let body_c = resolve_opt_content(pair.content.clone(), pair.styles.clone(), "body") ?? library.Content.empty()
-            let inner_pairs: Vec<realize.Pair> = match kc.world {
-                .Some(world_ref) => {
-                    let world = if !world_ref.files.is_empty() && !flw_content_may_read_files(body_c.clone()) {
-                        flw_light_world_no_files(world_ref)
-                    } else {
-                        world_ref.clone()
-                    }
-                    let prev_intro = match kc.prev_intro {
-                        .Some(b) => b.get()
-                        .None => library.Introspector.empty()
-                    }
-                    let mc_map: Map<str, library.MeasureResult> = match kc.measure_cache {
-                        .Some(b) => b.get()
-                        .None => Map.new()
-                    }
-                    let mc_box: Option<Box<Map<str, library.MeasureResult>>> = .Some(Box.new(mc_map.clone()))
-                    let rout_opt: Option<realize.RealizeOutput> = .None
-                    let mtry_c: u64 = 0u64
-                    while mtry_c < 64u64 {
-                        let (rres, _, _) = realize.realize_with_world_introspector(
-                            .LayoutFragment,
-                            body_c.clone(),
-                            pair.styles.clone(),
-                            world.clone(),
-                            prev_intro.clone(),
-                            mc_box.clone(),
-                        )
-                        match rres {
-                            .Err(e) => return .Err(e)
-                            .Ok(rout) => {
-                                if rout.measure_misses.is_empty() {
-                                    rout_opt = .Some(rout)
-                                    break
-                                }
-                                let added_new_c = false
-                                for req in rout.measure_misses {
-                                    if !(mc_map.lookup(req.key.clone()) is .Some(_)) {
-                                        let (mr, _) = flw_eval_measure_request_diag(
-                                            req.clone(),
-                                            world.clone(),
-                                            prev_intro.clone(),
-                                            mc_map.clone(),
-                                            book,
-                                            mut kc,
-                                        )
-                                        mc_map.insert(req.key.clone(), mr)
-                                        added_new_c = true
+            let inner_pairs: Vec<realize.Pair> = if kc.world is .Some(_) {
+                let .Some(world_c) = std.mem.replace(mut kc.world, .None) else {
+                    return .Err(library.SourceError.empty())
+                }
+                let strip_files_c = !world_c.files.is_empty() && !flw_content_may_read_files(body_c.clone())
+                let saved_files_c: Map<str, Vec<u8>> = if strip_files_c {
+                    std.mem.replace(mut world_c.files, Map.new())
+                } else {
+                    Map.new()
+                }
+                let prev_intro_c = match std.mem.replace(mut kc.prev_intro, .None) {
+                    .Some(b) => b.take()
+                    .None => library.Introspector.empty()
+                }
+                let mc_opt_c = std.mem.replace(mut kc.measure_cache, .None)
+                let sess_c = realize.RealizeSession.new(move world_c, move prev_intro_c, move mc_opt_c)
+                let rout_opt: Option<realize.RealizeOutput> = .None
+                let mtry_c: u64 = 0u64
+                let err_c: Option<library.SourceError> = .None
+                while mtry_c < 64u64 {
+                    let (rres, _, _) = realize.realize_with_session(
+                        .LayoutFragment,
+                        body_c.clone(),
+                        pair.styles.clone(),
+                        mut sess_c,
+                    )
+                    match rres {
+                        .Err(e) => {
+                            err_c = .Some(e)
+                            break
+                        }
+                        .Ok(rout) => {
+                            if rout.measure_misses.is_empty() {
+                                rout_opt = .Some(rout)
+                                break
+                            }
+                            let added_new_c = false
+                            let mc_map = match std.mem.replace(mut sess_c.measure_cache, .None) {
+                                .Some(b) => b.take()
+                                .None => Map.new()
+                            }
+                            for req in rout.measure_misses {
+                                if !(mc_map.lookup(req.key.clone()) is .Some(_)) {
+                                    sess_c.measure_cache = .Some(Box.new(move mc_map))
+                                    let (mr, _) = flw_eval_measure_request_diag_sess(
+                                        req.clone(),
+                                        mut sess_c,
+                                        book,
+                                        mut kc,
+                                    )
+                                    mc_map = match std.mem.replace(mut sess_c.measure_cache, .None) {
+                                        .Some(b) => b.take()
+                                        .None => Map.new()
                                     }
+                                    mc_map.insert(req.key.clone(), mr)
+                                    added_new_c = true
                                 }
-                                if !added_new_c {
-                                    rout_opt = .Some(rout)
-                                    break
-                                }
-                                mc_box = .Some(Box.new(mc_map.clone()))
+                            }
+                            sess_c.measure_cache = .Some(Box.new(move mc_map))
+                            if !added_new_c {
+                                rout_opt = .Some(rout)
+                                break
                             }
                         }
-                        mtry_c += 1u64
                     }
-                    kc.measure_cache = mc_box
-                    match rout_opt {
+                    mtry_c += 1u64
+                }
+                let out_pairs_res: Result<Vec<realize.Pair>, library.SourceError> = match err_c {
+                    .Some(e) => .Err(e)
+                    .None => match rout_opt {
                         .Some(rout) => {
                             if rout.introspected {
                                 kc.grid_introspected = true
                             }
-                            let h1 = flw_eval_fn_markers_realized(world.clone(), flw_hydrate_realized(world.clone(), rout))
-                            match flw_resolve_layout_in_realized(world, prev_intro, mc_map, h1, pair.styles.clone()) {
-                                .Ok(h2) => h2.pairs
-                                .Err(e) => return .Err(e)
+                            let h0 = flw_hydrate_realized(sess_c.world, move rout)
+                            let h1 = flw_eval_fn_markers_realized(mut sess_c, move h0)
+                            match flw_resolve_layout_in_realized_sess(mut sess_c, move h1, pair.styles.clone()) {
+                                .Ok(h2) => .Ok(h2.pairs)
+                                .Err(e) => .Err(e)
                             }
                         }
-                        .None => return .Err(library.SourceError.single(library.err_at(syntax.Span.detached(), "maximum measurement retries exceeded")))
+                        .None => .Err(library.SourceError.single(library.err_at(syntax.Span.detached(), "maximum measurement retries exceeded")))
                     }
                 }
-                .None => realize.realize_content(.LayoutFragment, body_c, pair.styles.clone())?
+                if strip_files_c {
+                    sess_c.world.files = saved_files_c
+                }
+                kc.world = .Some(sess_c.world)
+                kc.prev_intro = .Some(Box.new(sess_c.introspector))
+                kc.measure_cache = sess_c.measure_cache
+                out_pairs_res?
+            } else {
+                realize.realize_content(.LayoutFragment, body_c, pair.styles.clone())?
             }
             let enter_fp = FlowPiece.new(frame.Frame.zero(), library.Abs.zero())
             enter_fp.flw_cols_enter = .Some(FlwColsSpec {
@@ -10637,7 +10795,9 @@ priv fn flw_collect_document_pieces_inner(
                 if pva > pieces[k].flw_v_align {
                     pieces[k].flw_v_align = pva
                 }
-                pieces[k].flw_fn_styles = .Some(pair.styles.clone())
+                if !pieces[k].flw_footnotes.is_empty() || pieces[k].flw_float is .Some(_) || pieces[k].place is .Some(_) || pieces[k].flw_grid_src is .Some(_) || pieces[k].flw_block is .Some(_) {
+                    pieces[k].flw_fn_styles = .Some(pair.styles.clone())
+                }
                 k += 1u64
             }
             if inline_group is .None && (pair.content.elem == .GridElem || pair.content.elem == .TableElem) && col_w.to_pt() < 1.0e8 {
@@ -10993,7 +11153,7 @@ priv fn flw_layout_document_from_realized_book_kc_mc(
         }
         flw_i += 1u64
         let p = pieces[i].clone()
-        let cur_margin = margin_for_page(active_cfg.clone(), pages.len() + 1u64)
+        let cur_margin = margin_for_page(active_cfg, pages.len() + 1u64)
         let area_w = abs_sub_clamp(active_cfg.width, cur_margin.horizontal())
         let area_h = if active_cfg.height_auto { library.Abs.zero() } else { abs_sub_clamp(active_cfg.height, cur_margin.vertical()) }
         let cols = if active_cfg.columns < 1u64 { 1u64 } else { active_cfg.columns }
@@ -11397,7 +11557,7 @@ priv fn flw_layout_document_from_realized_book_kc_mc(
                                 let ci_b = if rtl_b { cols - 1u64 - dcf.0 } else { dcf.0 }
                                 let bx = library.Abs.from_raw(ci_b.to_f64() * (col_w.raw + gutter_use.raw))
                                 let cf_b = dcf.1.clone()
-                                flw_line_num = flw_apply_line_numbers(mut cf_b, active_cfg.clone(), dcf.0, cols, flw_line_num, book, kc)
+                                flw_line_num = flw_apply_line_numbers_mc(mut cf_b, active_cfg.clone(), dcf.0, cols, flw_line_num, book, mut kc, mut mc)
                                 band_frame.push_frame(frame.Point.new(bx, library.Abs.zero()), move cf_b)
                             }
                             cur_col_items = []
@@ -12530,7 +12690,7 @@ priv fn flw_layout_document_from_realized_book_kc_mc(
             }
             let bdone = false
             while !bdone {
-                let c_margin = margin_for_page(active_cfg.clone(), pages.len() + 1u64)
+                let c_margin = margin_for_page(active_cfg, pages.len() + 1u64)
                 let c_area_w = abs_sub_clamp(active_cfg.width, c_margin.horizontal())
                 let c_area_h = abs_sub_clamp(active_cfg.height, c_margin.vertical())
                 let c_cols = if active_cfg.columns < 1u64 { 1u64 } else { active_cfg.columns }
@@ -13251,16 +13411,183 @@ priv fn flw_layout_document_from_realized_book_kc_mc(
             }
             if !already_shifted {
                 flw_fli_shifted.push(i)
-                let pf_sh = pieces[i].frame.clone()
-                let dx_sh = p.flw_fli_amt
-                let old_its = std.mem.replace(mut pf_sh.items, [])
-                let new_its: Vec<(frame.Point, frame.FrameItem)> = []
-                for e_sh in move old_its {
-                    new_its.push((frame.Point.new(e_sh.0.x.add(dx_sh), e_sh.0.y), move e_sh.1))
+                let relaid = false
+                match p.flw_fli_src.clone() {
+                    .Some(src_box) => {
+                        let src = src_box.get()
+                        let d_fli: Vec<(str, library.Value)> = [
+                            ("amount", .Length(library.Length.from_abs(p.flw_fli_amt))),
+                            ("all", .Bool(true)),
+                        ]
+                        let ind_styles = chain_prop(src.styles.clone(), .ParElem, "first-line-indent", .Dict(library.Dict { entries: move d_fli }))
+                        match inl_layout_lines_kc(src.content, ind_styles, src.width, book, mut kc) {
+                            .Ok(new_lines) => {
+                                let new_vis: Vec<frame.Frame> = []
+                                for nl in move new_lines {
+                                    if !(nl.baseline is .None && nl.size.x.is_zero() && nl.size.y.is_zero()) {
+                                        new_vis.push(move nl)
+                                    }
+                                }
+                                let old_vis_n = p.flw_par_len.to_u64()
+                                let was_expanded = p.frame.size.x.to_raw() >= src.width.to_raw() && src.width.to_pt() < 1.0e8
+                                if !new_vis.is_empty() && new_vis.len() == old_vis_n {
+                                    let vj: u64 = 0u64
+                                    let pi_k = i
+                                    while vj < old_vis_n && pi_k < pieces.len() {
+                                        if !pieces[pi_k].flw_tag_only && pieces[pi_k].flw_par_len == p.flw_par_len && pieces[pi_k].flw_par_idx == vj.to_u16() {
+                                            let nf = new_vis[vj].clone()
+                                            match src.pln_url.clone() {
+                                                .Some(u) => {
+                                                    let bl = nf.baseline ?? nf.size.y
+                                                    nf.items.push((frame.Point.new(library.Abs.zero(), bl), .Link(frame.Size.zero(), u)))
+                                                }
+                                                _ => {}
+                                            }
+                                            if was_expanded && nf.size.x.to_raw() < src.width.to_raw() {
+                                                nf.size.x = src.width
+                                            }
+                                            pieces[pi_k].frame = nf
+                                            if vj == 0u64 {
+                                                p = pieces[i].clone()
+                                                h = p.frame.size.y
+                                            }
+                                            vj += 1u64
+                                        }
+                                        pi_k += 1u64
+                                    }
+                                    relaid = true
+                                } else if !new_vis.is_empty() {
+                                    let old_vis_pieces: Vec<FlowPiece> = []
+                                    let mid_tags: Vec<FlowPiece> = []
+                                    let end_k = i
+                                    while end_k < pieces.len() && old_vis_pieces.len() < old_vis_n {
+                                        if pieces[end_k].flw_tag_only {
+                                            mid_tags.push(pieces[end_k].clone())
+                                            end_k += 1u64
+                                        } else if pieces[end_k].flw_par_len == p.flw_par_len && pieces[end_k].flw_par_idx == old_vis_pieces.len().to_u16() {
+                                            old_vis_pieces.push(pieces[end_k].clone())
+                                            end_k += 1u64
+                                        } else {
+                                            break
+                                        }
+                                    }
+                                    if old_vis_pieces.len() == old_vis_n {
+                                        let new_len = new_vis.len()
+                                        let new_len_u16 = if new_len > 65535u64 { 65535u16 } else { new_len.to_u16() }
+                                        let lead_sp = if old_vis_n > 1u64 { old_vis_pieces[1].before } else { resolve_leading(flw_extract_par_leading_from_content(src.content.clone(), src.styles.clone())) }
+                                        let repl: Vec<FlowPiece> = []
+                                        let last_tmpl = old_vis_pieces[old_vis_n - 1u64].clone()
+                                        let vj2: u64 = 0u64
+                                        while vj2 < new_len {
+                                            let tmpl = if vj2 < old_vis_n { old_vis_pieces[vj2].clone() } else { last_tmpl.clone() }
+                                            let nf2 = new_vis[vj2].clone()
+                                            match src.pln_url.clone() {
+                                                .Some(u) => {
+                                                    let bl2 = nf2.baseline ?? nf2.size.y
+                                                    nf2.items.push((frame.Point.new(library.Abs.zero(), bl2), .Link(frame.Size.zero(), u)))
+                                                }
+                                                _ => {}
+                                            }
+                                            if was_expanded && nf2.size.x.to_raw() < src.width.to_raw() {
+                                                nf2.size.x = src.width
+                                            }
+                                            tmpl.frame = nf2
+                                            tmpl.before = if vj2 == 0u64 { old_vis_pieces[0].before } else { lead_sp }
+                                            tmpl.before_weak = if vj2 == 0u64 { 4u8 } else { 5u8 }
+                                            tmpl.flw_par_idx = vj2.to_u16()
+                                            tmpl.flw_par_len = new_len_u16
+                                            if vj2 >= old_vis_n {
+                                                tmpl.flw_footnotes = []
+                                                tmpl.tags_start = []
+                                                tmpl.tags_end = []
+                                            }
+                                            if vj2 + 1u64 == new_len && new_len < old_vis_n {
+                                                let fk = new_len
+                                                while fk < old_vis_n {
+                                                    for fni in old_vis_pieces[fk].flw_footnotes {
+                                                        tmpl.flw_footnotes.push(fni.clone())
+                                                    }
+                                                    for ts in old_vis_pieces[fk].tags_start {
+                                                        tmpl.tags_start.push(ts.clone())
+                                                    }
+                                                    for te in old_vis_pieces[fk].tags_end {
+                                                        tmpl.tags_end.push(te.clone())
+                                                    }
+                                                    fk += 1u64
+                                                }
+                                            }
+                                            repl.push(move tmpl)
+                                            vj2 += 1u64
+                                        }
+                                        for mt in move mid_tags {
+                                            repl.push(move mt)
+                                        }
+                                        let old_count = end_k - i
+                                        let repl_len = repl.len()
+                                        if end_k <= flw_orig_len {
+                                            let old_all = std.mem.replace(mut pieces, [])
+                                            let rebuilt: Vec<FlowPiece> = Vec.with_capacity(old_all.len() - old_count + repl_len)
+                                            let idx_a: u64 = 0u64
+                                            for op in move old_all {
+                                                if idx_a < i || idx_a >= end_k {
+                                                    rebuilt.push(move op)
+                                                } else if idx_a == i {
+                                                    let repl_tmp = std.mem.replace(mut repl, [])
+                                                    for rp in move repl_tmp {
+                                                        rebuilt.push(move rp)
+                                                    }
+                                                }
+                                                idx_a += 1u64
+                                            }
+                                            pieces = rebuilt
+                                            flw_orig_len = if repl_len >= old_count {
+                                                flw_orig_len + (repl_len - old_count)
+                                            } else {
+                                                flw_orig_len - (old_count - repl_len)
+                                            }
+                                            let ci_k: u64 = 0u64
+                                            while ci_k < cur_col_items.len() {
+                                                match cur_col_items[ci_k] {
+                                                    .Frame(idx) if idx >= end_k => {
+                                                        cur_col_items[ci_k] = .Frame(idx - old_count + repl_len)
+                                                    }
+                                                    .FrBox(idx, v) if idx >= end_k => {
+                                                        cur_col_items[ci_k] = .FrBox(idx - old_count + repl_len, v)
+                                                    }
+                                                    .Placed(idx) if idx >= end_k => {
+                                                        cur_col_items[ci_k] = .Placed(idx - old_count + repl_len)
+                                                    }
+                                                    .TagOnly(idx) if idx >= end_k => {
+                                                        cur_col_items[ci_k] = .TagOnly(idx - old_count + repl_len)
+                                                    }
+                                                    _ => {}
+                                                }
+                                                ci_k += 1u64
+                                            }
+                                            p = pieces[i].clone()
+                                            h = p.frame.size.y
+                                            relaid = true
+                                        }
+                                    }
+                                }
+                            }
+                            .Err(_) => {}
+                        }
+                    }
+                    .None => {}
                 }
-                pf_sh.items = new_its
-                pf_sh.size = frame.Size.new(pf_sh.size.x.add(dx_sh), pf_sh.size.y)
-                pieces[i].frame = pf_sh
+                if !relaid {
+                    let pf_sh = pieces[i].frame.clone()
+                    let dx_sh = p.flw_fli_amt
+                    let old_its = std.mem.replace(mut pf_sh.items, [])
+                    let new_its: Vec<(frame.Point, frame.FrameItem)> = []
+                    for e_sh in move old_its {
+                        new_its.push((frame.Point.new(e_sh.0.x.add(dx_sh), e_sh.0.y), move e_sh.1))
+                    }
+                    pf_sh.items = new_its
+                    pf_sh.size = frame.Size.new(pf_sh.size.x.add(dx_sh), pf_sh.size.y)
+                    pieces[i].frame = pf_sh
+                }
             }
         }
         if p.flw_par_len > 0u16 {
@@ -13394,7 +13721,7 @@ priv fn flw_layout_document_from_realized_book_kc_mc(
         match ci_r { .TagOnly(_) | .None => {}, _ => { has_real_cur_end = true; break } }
     }
     if page_has_content || pages.is_empty() || need_empty_page || has_real_cur_end || !done_col_frames.is_empty() || !top_floats.is_empty() || !bottom_floats.is_empty() || !col_top_floats.is_empty() || !col_bottom_floats.is_empty() || !page_fn_items.is_empty() || page_fn_sep is .Some(_) {
-        let cur_margin = margin_for_page(active_cfg.clone(), pages.len() + 1u64)
+        let cur_margin = margin_for_page(active_cfg, pages.len() + 1u64)
         let area_w = abs_sub_clamp(active_cfg.width, cur_margin.horizontal())
         let area_h = if active_cfg.height_auto { library.Abs.zero() } else { abs_sub_clamp(active_cfg.height, cur_margin.vertical()) }
         let cols = if active_cfg.columns < 1u64 { 1u64 } else { active_cfg.columns }
@@ -13531,7 +13858,7 @@ priv fn flw_layout_document_from_realized_book_kc_mc(
             .Some(n) => { pending_page_num = .None; n }
             .None => display_page_num + 1u64
         }
-        let cur_margin = margin_for_page(active_cfg.clone(), display_page_num)
+        let cur_margin = margin_for_page(active_cfg, display_page_num)
         let area_w = abs_sub_clamp(active_cfg.width, cur_margin.horizontal())
         let area_h = if active_cfg.height_auto { library.Abs.zero() } else { abs_sub_clamp(active_cfg.height, cur_margin.vertical()) }
         let cols = if active_cfg.columns < 1u64 { 1u64 } else { active_cfg.columns }
@@ -13605,7 +13932,7 @@ priv fn flw_layout_document_from_realized_book_kc_mc(
             .Some(n) => { pending_page_num = .None; n }
             .None => display_page_num + 1u64
         }
-        let cur_margin = margin_for_page(active_cfg.clone(), display_page_num)
+        let cur_margin = margin_for_page(active_cfg, display_page_num)
         let area_w = abs_sub_clamp(active_cfg.width, cur_margin.horizontal())
         let area_h = if active_cfg.height_auto { library.Abs.zero() } else { abs_sub_clamp(active_cfg.height, cur_margin.vertical()) }
         let cols = if active_cfg.columns < 1u64 { 1u64 } else { active_cfg.columns }
@@ -14319,7 +14646,7 @@ priv fn flw_assemble_page_fn_kc_sep_mc(
             let ci = if rtl { cols - 1u64 - pair.0 } else { pair.0 }
             let x = library.Abs.from_raw(ci.to_f64() * (col_w.raw + gutter_use.raw))
             let cf = pair.1.clone()
-            line_num = flw_apply_line_numbers(mut cf, cfg.clone(), pair.0, cols, line_num, book, kc)
+            line_num = flw_apply_line_numbers_mc(mut cf, cfg.clone(), pair.0, cols, line_num, book, mut kc, mut mc)
             if pair.0 == 0u64 && col_group.baseline is .None && cf.baseline is .Some(b) {
                 col_group.baseline = .Some(b)
             }
@@ -14335,7 +14662,7 @@ priv fn flw_assemble_page_fn_kc_sep_mc(
     } else {
         for pair in done_col_frames {
             let cf = pair.1.clone()
-            line_num = flw_apply_line_numbers(mut cf, cfg.clone(), 0u64, 1u64, line_num, book, kc)
+            line_num = flw_apply_line_numbers_mc(mut cf, cfg.clone(), 0u64, 1u64, line_num, book, mut kc, mut mc)
             for te in move cf.tag_entries {
                 current.tag_entries.push(move te)
             }
@@ -14914,28 +15241,38 @@ priv fn flw_build_marginal_frame_kc_mc(
                         }
                     }
                     if !used_realized {
-                        match kc.world {
-                            .Some(world) => {
-                        let prev_intro = match kc.prev_intro {
-                            .Some(b) => b.get()
-                            .None => library.Introspector.empty()
-                        }
-                        let mc_opt: Option<Box<Map<str, library.MeasureResult>>> = kc.measure_cache.clone()
+                        match std.mem.replace(mut kc.world, .None) {
+                            .Some(world_m) => {
                         let sub_idx = 0u64
                         let c_use = flw_locate_marginal_elems(c.clone(), marg_loc, mut sub_idx)
-                        let world_m = if !world.files.is_empty() && !flw_content_may_read_files(c_use.clone()) {
-                            flw_light_world_no_files(world)
+                        let strip_files_m = !world_m.files.is_empty() && !flw_content_may_read_files(c_use.clone())
+                        let saved_files_m: Map<str, Vec<u8>> = if strip_files_m {
+                            std.mem.replace(mut world_m.files, Map.new())
                         } else {
-                            world.clone()
+                            Map.new()
                         }
-                        let (rres, _, _) = realize.realize_with_world_introspector(
+                        let prev_intro = match std.mem.replace(mut kc.prev_intro, .None) {
+                            .Some(b) => b.take()
+                            .None => library.Introspector.empty()
+                        }
+                        let mc_opt = std.mem.replace(mut kc.measure_cache, .None)
+                        let sess_m = realize.RealizeSession.new(move world_m, move prev_intro, move mc_opt)
+                        sess_m.std_scope = std.mem.replace(mut mc.std_scope, .None)
+                        sess_m.math_scope = std.mem.replace(mut mc.math_scope, .None)
+                        let (rres, _, _) = realize.realize_with_session(
                             .LayoutFragment,
                             c_use,
                             aligned.clone(),
-                            world_m,
-                            prev_intro,
-                            mc_opt,
+                            mut sess_m,
                         )
+                        mc.std_scope = std.mem.replace(mut sess_m.std_scope, .None)
+                        mc.math_scope = std.mem.replace(mut sess_m.math_scope, .None)
+                        if strip_files_m {
+                            sess_m.world.files = saved_files_m
+                        }
+                        kc.world = .Some(sess_m.world)
+                        kc.prev_intro = .Some(Box.new(sess_m.introspector))
+                        kc.measure_cache = sess_m.measure_cache
                         match rres {
                             .Ok(rout) => {
                                 if rout.introspected {
@@ -15167,27 +15504,37 @@ priv fn flw_layout_page_layer_kc(
             let bc_use = bc.clone()
             let layer_loc = (if is_bg { 930000000u64 } else { 940000000u64 }) + page_num
             if flw_marginal_needs_realize(bc_use.clone()) {
-                if kc.world is .Some(world_ref) {
-                    let world = if !world_ref.files.is_empty() && !flw_content_may_read_files(bc_use.clone()) {
-                        flw_light_world_no_files(world_ref)
-                    } else {
-                        world_ref.clone()
+                if kc.world is .Some(_) {
+                    let .Some(world_l) = std.mem.replace(mut kc.world, .None) else {
+                        return .None
                     }
-                    let prev_intro = match kc.prev_intro {
-                        .Some(b) => b.get()
+                    let strip_files_l = !world_l.files.is_empty() && !flw_content_may_read_files(bc_use.clone())
+                    let saved_files_l: Map<str, Vec<u8>> = if strip_files_l {
+                        std.mem.replace(mut world_l.files, Map.new())
+                    } else {
+                        Map.new()
+                    }
+                    let prev_intro = match std.mem.replace(mut kc.prev_intro, .None) {
+                        .Some(b) => b.take()
                         .None => library.Introspector.empty()
                     }
+                    let mc_opt_l = std.mem.replace(mut kc.measure_cache, .None)
                     if bc_use.elem == .ContextElem && bc_use.location is .None {
                         bc_use = bc_use.located(layer_loc)
                     }
-                    let (rres, _, _) = realize.realize_with_world_introspector(
+                    let sess_l = realize.RealizeSession.new(move world_l, move prev_intro, move mc_opt_l)
+                    let (rres, _, _) = realize.realize_with_session(
                         .LayoutFragment,
                         bc_use.clone(),
                         centered.clone(),
-                        world,
-                        prev_intro,
-                        kc.measure_cache.clone(),
+                        mut sess_l,
                     )
+                    if strip_files_l {
+                        sess_l.world.files = saved_files_l
+                    }
+                    kc.world = .Some(sess_l.world)
+                    kc.prev_intro = .Some(Box.new(sess_l.introspector))
+                    kc.measure_cache = sess_l.measure_cache
                     let layer_starts: Vec<TagItem> = []
                     let layer_ends: Vec<TagItem> = []
                     match rres {
