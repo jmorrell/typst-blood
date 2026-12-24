@@ -226,25 +226,38 @@ pub fn layout_heading_elem(
     let fs = grd_resolve_font_size(styles)
     let level2 = grd_resolve_int_field(content, styles, "level", 1)
     let scale = if level2 <= 1 { 1.4 } else if level2 == 2 { 1.2 } else { 1.0 }
-    let base_fs = library.Abs.pt(10.0)
-    let found_abs = false
-    for li in 0..styles.links.len() {
-        let items = styles.links[li].items
-        let idx = items.len()
-        while idx > 0u64 {
-            idx -= 1u64
+    let cur_pt = DEFAULT_FONT_SIZE
+    let saw_em = false
+    let li_out = styles.links.len()
+    while li_out > 0u64 {
+        li_out -= 1u64
+        let items = styles.links[li_out].items
+        for idx in 0..items.len() {
             match items[idx] {
                 .Property { elem: .TextElem, field: "size", value: .Length(l), .. } => {
-                    if !found_abs && l.abs.to_pt() > 0.0 {
-                        base_fs = l.abs
-                        found_abs = true
+                    if l.em.get() != 0.0 {
+                        saw_em = true
+                    }
+                    let next_pt = l.abs.to_pt() + l.em.get() * cur_pt
+                    if next_pt > 0.0 {
+                        cur_pt = next_pt
+                    }
+                }
+                .Property { elem: .TextElem, field: "size", value: .Relative(r), .. } => {
+                    if r.abs.em.get() != 0.0 || r.rel.get() != 0.0 {
+                        saw_em = true
+                    }
+                    let next_pt = r.abs.abs.to_pt() + r.abs.em.get() * cur_pt + r.rel.get() * cur_pt
+                    if next_pt > 0.0 {
+                        cur_pt = next_pt
                     }
                 }
                 _ => {}
             }
         }
     }
-    let hsize = library.Abs.pt(base_fs.to_pt() * scale)
+    let hsize = library.Abs.pt(if saw_em { cur_pt } else { cur_pt * scale })
+    let base_fs = library.Abs.pt(if saw_em { cur_pt / scale } else { cur_pt })
     let hstyles = chain_size(styles, hsize)
     hstyles = chain_prop(hstyles, .ParElem, "hanging-indent", .Length(library.Length.zero()))
     hstyles = chain_prop(hstyles, .ParElem, "first-line-indent", .Length(library.Length.zero()))
@@ -604,7 +617,8 @@ pub fn layout_list_like_elem(
             let term = grd_resolve_opt_content(item.clone(), styles, "term") ?? library.Content.empty()
             let desc = grd_resolve_opt_content(item.clone(), styles, "description") ?? library.Content.empty()
             let term_w = term_col.sub(indent)
-            let term_f = layout_inline_frame(term, styles, term_w, book)?
+            let term_styles = chain_prop(styles, .ParElem, "first-line-indent", .Length(library.Length.zero()))
+            let term_f = layout_inline_frame(term, term_styles, term_w, book)?
             let desc_pieces = collect_pieces(desc, styles, desc_w, book)?
             let term_x = if is_rtl { width.sub(term_col) } else { indent }
             let desc_x = if is_rtl { library.Abs.zero() } else { term_col }
@@ -840,7 +854,8 @@ pub fn layout_list_like_elem(
             next_parents.push(.Int(cur_num.to_i64()))
             body_styles = chain_prop(body_styles, .EnumElem, "parents", .Array(move next_parents))
         }
-        let body_pieces = grd_collect_pieces_h(body, body_styles, body_region_w, default_region_height(body_styles), book)?
+        let body_h = default_region_height(body_styles)
+        let body_pieces = grd_collect_pieces_regions_ext(body, body_styles, body_region_w, body_h, body_h, book, false, true)?
         let mf = if item_idx < marker_frames.len() {
             marker_frames[item_idx].clone()
         } else {
@@ -3940,7 +3955,9 @@ priv fn grd_push_inline_pieces(
     width: library.Abs,
     book: FontBook,
 ) -> Result<(), library.SourceError> {
-    let lines = layout_lines(content, styles, width, book)?
+    let lines = layout_lines(content.clone(), styles, width, book)?
+    let pln_styles = flw_extract_par_line_from_content(content, styles)
+    let pln_url = flw_build_pln_url(pln_styles)
     let leading = style_from_chain(styles).leading
     let par_spacing = grd_resolve_par_spacing(styles)
     let orphan_on = flw_text_cost_enabled(styles.clone(), "orphan")
@@ -3957,6 +3974,15 @@ priv fn grd_push_inline_pieces(
         let li = lines[i].clone()
         let pure_tags = li.baseline is .None && li.size.x.is_zero() && li.size.y.is_zero()
         let before = if vis_idx == 0u64 { par_spacing } else { leading }
+        if !pure_tags {
+            match pln_url.clone() {
+                .Some(u) => {
+                    let bl = li.baseline ?? li.size.y
+                    li.items.push((frame.Point.new(library.Abs.zero(), bl), .Link(frame.Size.zero(), u)))
+                }
+                _ => {}
+            }
+        }
         let mut_fp = FlowPiece.new(move li, before)
         mut_fp.before_weak = if vis_idx == 0u64 { 4u8 } else { 5u8 }
         if !pure_tags {
@@ -3989,10 +4015,27 @@ priv fn grd_collect_pieces_regions(
     height: library.Abs,
     book: FontBook,
 ) -> Result<Vec<FlowPiece>, library.SourceError> {
+    grd_collect_pieces_regions_ext(content, styles, width, first_height, height, book, false, false)
+}
+
+priv fn grd_collect_pieces_regions_ext(
+    content: library.Content,
+    styles: realize.StyleChain,
+    width: library.Abs,
+    first_height: library.Abs,
+    height: library.Abs,
+    book: FontBook,
+    emit_tags: bool,
+    suppress_first_par_indent: bool,
+) -> Result<Vec<FlowPiece>, library.SourceError> {
     let pairs = realize.realize_content(.LayoutFragment, content.clone(), styles)?
     let out: Vec<FlowPiece> = []
     let group: Vec<library.Content> = []
+    let group_open_tags: Vec<u64> = []
+    let open_tags: Map<str, TagItem> = Map.new<str, TagItem>()
+    let pending_starts: Vec<TagItem> = []
     let group_styles = styles.clone()
+    let in_first_par = suppress_first_par_indent
     let used_first = false
     let pi: u64 = 0u64
     let np = pairs.len()
@@ -4003,6 +4046,86 @@ priv fn grd_collect_pieces_regions(
             return .Err(library.SourceError.single(library.err_at(pair.content.span, "pagebreaks are not allowed inside of containers")))
         }
         let pstyles = inherit_par_justify(pair.styles, styles)
+        if emit_tags && pair.content.elem == .TagElem {
+            let t_kind = tag_kind(pair.content.clone())
+            let t_loc = realize.tag_loc(pair.content.clone()) ?? 0u64
+            let found_idx: Option<u64> = .None
+            if t_kind != "start" && !group_open_tags.is_empty() {
+                let oi = group_open_tags.len()
+                while oi > 0u64 {
+                    oi -= 1u64
+                    if group_open_tags[oi] == t_loc {
+                        found_idx = .Some(oi)
+                        break
+                    }
+                }
+            }
+            if found_idx is .Some(ri) {
+                let last_oi = group_open_tags.len() - 1u64
+                let ki = ri
+                while ki < last_oi {
+                    group_open_tags[ki] = group_open_tags[ki + 1u64]
+                    ki += 1u64
+                }
+                let _ = try group_open_tags.pop()
+                group.push(pair.content.clone())
+                continue
+            }
+            let la = pi
+            while la < np && pairs[la].content.elem == .TagElem {
+                la += 1u64
+            }
+            let la_inline = la < np && is_inline_flow_content(pairs[la].content.clone(), inherit_par_justify(pairs[la].styles.clone(), styles.clone()))
+            if la_inline {
+                if group.is_empty() {
+                    group_styles = inherit_par_justify(pairs[la].styles.clone(), styles.clone())
+                }
+                if t_kind == "start" {
+                    group_open_tags.push(t_loc)
+                }
+                group.push(pair.content.clone())
+                continue
+            }
+            if !group.is_empty() {
+                let old = std.mem.replace(mut group, [])
+                group_open_tags.clear()
+                let gc = library.Content.sequence(move old)
+                let gs = if in_first_par {
+                    in_first_par = false
+                    chain_prop(group_styles.clone(), .ParElem, "first-line-indent", .Length(library.Length.zero()))
+                } else {
+                    group_styles.clone()
+                }
+                grd_push_inline_pieces(mut out, gc, gs, width, book)?
+            }
+            let loc_key = "$t_loc"
+            if t_kind == "start" {
+                let real_content = match realize.tag_content(pair.content.clone()) {
+                    .Some(c) => c
+                    .None => if la < np { pairs[la].content.clone() } else { library.Content.empty() }
+                }
+                let info = tag_info_from(t_loc, real_content)
+                open_tags.insert(loc_key, info.clone())
+                pending_starts.push(info)
+            } else {
+                match open_tags.remove(loc_key) {
+                    .Some(info) => {
+                        let in_pending = false
+                        for ps in pending_starts {
+                            if ps.loc == t_loc { in_pending = true; break }
+                        }
+                        if in_pending {
+                            let old_starts = std.mem.replace(mut pending_starts, [])
+                            out.push(flw_tag_only_piece(move old_starts, [info]))
+                        } else {
+                            out.push(flw_tag_only_piece([], [info]))
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            continue
+        }
         if is_inline_flow_content(pair.content.clone(), pstyles) {
             if group.is_empty() {
                 group_styles = pstyles.clone()
@@ -4017,8 +4140,19 @@ priv fn grd_collect_pieces_regions(
         } else {
             if !group.is_empty() {
                 let old = std.mem.replace(mut group, [])
+                group_open_tags.clear()
                 let gc = library.Content.sequence(move old)
-                grd_push_inline_pieces(mut out, gc, group_styles, width, book)?
+                let gs = if in_first_par {
+                    in_first_par = false
+                    chain_prop(group_styles.clone(), .ParElem, "first-line-indent", .Length(library.Length.zero()))
+                } else {
+                    group_styles.clone()
+                }
+                grd_push_inline_pieces(mut out, gc, gs, width, book)?
+            }
+            let was_first_par = in_first_par
+            if pair.content.elem != .TagElem {
+                in_first_par = false
             }
             if (pair.content.elem == .TableElem || pair.content.elem == .GridElem) && !used_first
                 && first_height.to_pt() != height.to_pt() {
@@ -4038,14 +4172,29 @@ priv fn grd_collect_pieces_regions(
                     out.push(move mut_pp)
                 }
             } else {
-                collect_into(mut out, pair.content.clone(), pstyles, width, height, book)?
+                let pc_use = pair.content.clone()
+                let ps_use = pstyles
+                if was_first_par && pc_use.elem != .ParbreakElem && pc_use.elem != .VElem && pc_use.elem != .TagElem {
+                    ps_use = chain_prop(ps_use, .ParElem, "first-line-indent", .Length(library.Length.zero()))
+                    if pc_use.elem == .ParElem {
+                        pc_use.set_field("first-line-indent", .Length(library.Length.zero()))
+                    }
+                }
+                collect_into(mut out, pc_use, ps_use, width, height, book)?
             }
         }
     }
     if !group.is_empty() {
         let old = std.mem.replace(mut group, [])
+        group_open_tags.clear()
         let gc = library.Content.sequence(move old)
-        grd_push_inline_pieces(mut out, gc, group_styles, width, book)?
+        let gs = if in_first_par {
+            in_first_par = false
+            chain_prop(group_styles.clone(), .ParElem, "first-line-indent", .Length(library.Length.zero()))
+        } else {
+            group_styles.clone()
+        }
+        grd_push_inline_pieces(mut out, gc, gs, width, book)?
     }
     .Ok(out)
 }
@@ -4208,6 +4357,7 @@ priv fn grd_layout_cell_frame_pieces(
     let out = frame.Frame.new(frame.Size.new(width, out_h))
     let y = library.Abs.zero()
     let first_piece = true
+    let pending_end_tags: Vec<TagItem> = []
     for it in items {
         match it {
             .Abs(v, _) => y = y.add(v)
@@ -4217,7 +4367,16 @@ priv fn grd_layout_cell_frame_pieces(
                 }
             }
             .FrBox(i, v) => {
+                if !pending_end_tags.is_empty() {
+                    let old_ends = std.mem.replace(mut pending_end_tags, [])
+                    for te in move old_ends {
+                        out.push_tag_end(frame.Point.new(library.Abs.zero(), y), te.loc, te.introspectable, te.tagged)
+                    }
+                }
                 let p = pieces[i].clone()
+                for ts in p.tags_start.clone() {
+                    out.push_tag_start(frame.Point.new(library.Abs.zero(), y), ts.loc, ts.elem_name.clone(), ts.introspectable, ts.tagged, ts.content.clone())
+                }
                 let box_h = if fr_sum > 0.0 && fr_space_raw > 0.0 {
                     library.Abs.from_raw(fr_space_raw * v / fr_sum)
                 } else {
@@ -4240,9 +4399,21 @@ priv fn grd_layout_cell_frame_pieces(
                     }
                     .None => { y = y.add(box_h) }
                 }
+                for te in p.tags_end.clone() {
+                    pending_end_tags.push(te.clone())
+                }
             }
             .Placed(i) => {
+                if !pending_end_tags.is_empty() {
+                    let old_ends = std.mem.replace(mut pending_end_tags, [])
+                    for te in move old_ends {
+                        out.push_tag_end(frame.Point.new(library.Abs.zero(), y), te.loc, te.introspectable, te.tagged)
+                    }
+                }
                 let p = pieces[i].clone()
+                for ts in p.tags_start.clone() {
+                    out.push_tag_start(frame.Point.new(library.Abs.zero(), y), ts.loc, ts.elem_name.clone(), ts.introspectable, ts.tagged, ts.content.clone())
+                }
                 match p.place.clone() {
                     .Some(pi) => {
                         let pos = grd_place_at(pi.clone(), width, out_h, y)
@@ -4251,9 +4422,21 @@ priv fn grd_layout_cell_frame_pieces(
                     }
                     .None => {}
                 }
+                for te in p.tags_end.clone() {
+                    pending_end_tags.push(te.clone())
+                }
             }
             .Frame(i) => {
+                if !pending_end_tags.is_empty() {
+                    let old_ends = std.mem.replace(mut pending_end_tags, [])
+                    for te in move old_ends {
+                        out.push_tag_end(frame.Point.new(library.Abs.zero(), y), te.loc, te.introspectable, te.tagged)
+                    }
+                }
                 let p = pieces[i].clone()
+                for ts in p.tags_start.clone() {
+                    out.push_tag_start(frame.Point.new(library.Abs.zero(), y), ts.loc, ts.elem_name.clone(), ts.introspectable, ts.tagged, ts.content.clone())
+                }
                 let f = p.frame.clone()
                 let h = f.size.y
                 if first_piece {
@@ -4264,8 +4447,31 @@ priv fn grd_layout_cell_frame_pieces(
                 let mf = if grd_frame_has_group(f.clone()) { move f } else { grd_merge_frame_texts(move f, book) }
                 out.push_frame(frame.Point.new(extra, y), move mf)
                 y = y.add(h)
+                for te in p.tags_end.clone() {
+                    pending_end_tags.push(te.clone())
+                }
+            }
+            .TagOnly(i) => {
+                if !pending_end_tags.is_empty() {
+                    let old_ends = std.mem.replace(mut pending_end_tags, [])
+                    for te in move old_ends {
+                        out.push_tag_end(frame.Point.new(library.Abs.zero(), y), te.loc, te.introspectable, te.tagged)
+                    }
+                }
+                let p = pieces[i].clone()
+                for ts in p.tags_start.clone() {
+                    out.push_tag_start(frame.Point.new(library.Abs.zero(), y), ts.loc, ts.elem_name.clone(), ts.introspectable, ts.tagged, ts.content.clone())
+                }
+                for te in p.tags_end.clone() {
+                    out.push_tag_end(frame.Point.new(library.Abs.zero(), y), te.loc, te.introspectable, te.tagged)
+                }
             }
             _ => {}
+        }
+    }
+    if !pending_end_tags.is_empty() {
+        for te in move pending_end_tags {
+            out.push_tag_end(frame.Point.new(library.Abs.zero(), y), te.loc, te.introspectable, te.tagged)
         }
     }
     .Ok((out, pieces))
@@ -4336,7 +4542,12 @@ priv fn grd_wrap_cell_frame(
             cell_frame.push_tag_end(frame.Point.zero(), tag_loc, true, true)
         } else {
             cell_frame.push_tag_end(frame.Point.zero(), tag_loc, true, true)
-            cell_frame.push_frame(shift, move fr)
+            if !fr.items.is_empty() {
+                let g = frame.GroupItem.new(move fr, frame.Transform.identity(), .None)
+                g.parent_loc = .Some(tag_loc)
+                g.parent_inherit = true
+                cell_frame.items.push((shift, .Group(move g)))
+            }
         }
     } else {
         cell_frame.push_frame(frame.Point.new(m.inset.left, inner_y), move fr)
@@ -4358,7 +4569,10 @@ priv fn grd_wrap_frag_tags(
         out.push_tag_end(frame.Point.zero(), tag_loc, true, true)
     }
     if !fr.items.is_empty() {
-        out.items.push((frame.Point.zero(), .Group(frame.GroupItem.new(move fr, frame.Transform.identity(), .None))))
+        let g = frame.GroupItem.new(move fr, frame.Transform.identity(), .None)
+        g.parent_loc = .Some(tag_loc)
+        g.parent_inherit = true
+        out.items.push((frame.Point.zero(), .Group(move g)))
     }
     out
 }
@@ -5026,6 +5240,7 @@ priv fn grd_build_fragment_frame_opt(
     let inner = frame.Frame.new(frame.Size.new(inner_w, inner_cap))
     let y = library.Abs.zero()
     let started = false
+    let first_bl_set = false
     let fr_marks: Vec<(u64, f64)> = []
     let fr_sum = 0.0
     let n = cur.pieces.len()
@@ -5037,6 +5252,16 @@ priv fn grd_build_fragment_frame_opt(
                 cur.hit_break = true
                 break
             }
+            continue
+        }
+        if p.flw_tag_only {
+            for ts in p.tags_start.clone() {
+                inner.push_tag_start(frame.Point.new(library.Abs.zero(), y), ts.loc, ts.elem_name.clone(), ts.introspectable, ts.tagged, ts.content.clone())
+            }
+            for te in p.tags_end.clone() {
+                inner.push_tag_end(frame.Point.new(library.Abs.zero(), y), te.loc, te.introspectable, te.tagged)
+            }
+            cur.idx += 1u64
             continue
         }
         if p.place is .Some(pi) {
@@ -5086,9 +5311,17 @@ priv fn grd_build_fragment_frame_opt(
             if cur.piece_off.to_pt() > 0.001 {
                 let sl = grd_slice_frame(f.clone(), cur.piece_off, total_h, rem_h)
                 let slm = if grd_frame_has_group(sl.clone()) { move sl } else { grd_merge_frame_texts(move sl, book) }
+                if !first_bl_set {
+                    inner.baseline = match slm.baseline { .Some(b) => .Some(y.add(b)), .None => .None }
+                    first_bl_set = true
+                }
                 inner.push_frame(frame.Point.new(extra_x, y), move slm)
             } else {
                 let fm = if grd_frame_has_group(f.clone()) { move f } else { grd_merge_frame_texts(move f, book) }
+                if !first_bl_set {
+                    inner.baseline = match fm.baseline { .Some(b) => .Some(y.add(b)), .None => .None }
+                    first_bl_set = true
+                }
                 inner.push_frame(frame.Point.new(extra_x, y), move fm)
             }
             y = y.add(rem_h)
@@ -5154,9 +5387,12 @@ priv fn grd_build_fragment_frame_opt(
         }
     }
     let out = frame.Frame.new(frame.Size.new(m.span_w, slice_h))
-    out.baseline = inner.baseline
     if !inner.items.is_empty() {
         let oy = align_offset_y(m.align_y, inner_cap, y)
+        out.baseline = match inner.baseline {
+            .Some(b) => .Some(m.inset.top.add(oy).add(b))
+            .None => .None
+        }
         out.push_frame(frame.Point.new(m.inset.left, m.inset.top.add(oy)), move inner)
     }
     (out, cur, y)
