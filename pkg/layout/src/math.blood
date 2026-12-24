@@ -4282,7 +4282,7 @@ priv fn mth_frame_ascent(f: frame.Frame) -> library.Abs {
 }
 
 priv fn mth_frame_descent(f: frame.Frame) -> library.Abs {
-    f.size.y.sub(mth_frame_ascent(f.clone()))
+    f.size.y.sub(mth_frame_ascent(f))
 }
 
 priv fn mth_frame_translate(f0: frame.Frame, dx: library.Abs, dy: library.Abs) -> frame.Frame {
@@ -5334,7 +5334,7 @@ priv fn mth_glyph_ascent(g: MthGlyphFragment) -> library.Abs {
 }
 
 priv fn mth_glyph_descent(g: MthGlyphFragment) -> library.Abs {
-    g.height.sub(mth_glyph_ascent(g.clone()))
+    g.height.sub(mth_glyph_ascent(g))
 }
 
 priv fn mth_glyphs_advance_width(glyphs: Vec<frame.TextGlyph>, size: library.Abs) -> library.Abs {
@@ -5351,8 +5351,16 @@ priv struct MthBBoxCache {
     pub shape_cache: Map<str, Vec<frame.TextGlyph>>
     pub font_sub_lower: Vec<str>
     pub font_fam_norm: Vec<str>
+    pub font_fam_base_norm: Vec<str>
     pub sel_cache: Map<str, Option<u32>>
     pub glyph_font_cache: Map<str, Option<u32>>
+    pub math_glyph_info: Map<u64, (bool, f64, Option<f64>, bool, bool)>
+    pub math_constr: Map<u64, Option<otf.GlyphConstruction>>
+    pub math_kern: Map<u64, Option<otf.MathKern>>
+    pub space_em: Map<u32, f64>
+    pub eq_pieces_cache: Map<str, Vec<FlowPiece>>
+    pub par_items_cache: Map<str, Vec<MthParItem>>
+    pub inline_eq_cache: Map<str, frame.Frame>
 }
 
 priv fn mth_bbox_cache_new() -> MthBBoxCache {
@@ -5362,9 +5370,196 @@ priv fn mth_bbox_cache_new() -> MthBBoxCache {
         shape_cache: Map.new<str, Vec<frame.TextGlyph>>()
         font_sub_lower: Vec.with_capacity(0u64)
         font_fam_norm: Vec.with_capacity(0u64)
+        font_fam_base_norm: Vec.with_capacity(0u64)
         sel_cache: Map.new<str, Option<u32>>()
         glyph_font_cache: Map.new<str, Option<u32>>()
+        math_glyph_info: Map.new<u64, (bool, f64, Option<f64>, bool, bool)>()
+        math_constr: Map.new<u64, Option<otf.GlyphConstruction>>()
+        math_kern: Map.new<u64, Option<otf.MathKern>>()
+        space_em: Map.new<u32, f64>()
+        eq_pieces_cache: Map.new<str, Vec<FlowPiece>>()
+        par_items_cache: Map.new<str, Vec<MthParItem>>()
+        inline_eq_cache: Map.new<str, frame.Frame>()
     }
+}
+
+priv fn mth_elem_is_impure_cache(elem: library.ElemId) -> bool {
+    match elem {
+        .ContextElem | .CounterUpdateElem | .CounterDisplayElem | .StateUpdateElem
+        | .MetadataElem | .LayoutElem | .RefElem | .CiteElem | .CiteGroup
+        | .FootnoteElem | .FootnoteEntry | .FootnoteContainer | .FootnoteMarker
+        | .BibliographyElem | .OutlineElem | .OutlineEntry | .TagElem
+        | .PdfMarkerTag | .LinkMarker | .HeadingElem | .FigureElem | .FigureCaption => true
+        _ => false
+    }
+}
+
+priv fn mth_key_push_str(mut b: std.text.Builder, s: str) {
+    b.push_u64(s.len())
+    b.push_byte(':')
+    b.push_str(s)
+}
+
+priv fn mth_style_elem_skip_for_cache(elem: library.ElemId) -> bool {
+    match elem {
+        .PageElem | .DocumentElem | .MetadataElem | .OutlineElem | .OutlineEntry
+        | .BibliographyElem | .FootnoteElem | .FootnoteEntry | .FootnoteContainer
+        | .FootnoteMarker | .RefElem | .CiteElem | .CiteGroup | .PdfMarkerTag
+        | .LinkMarker | .HeadingElem => true
+        _ => false
+    }
+}
+
+priv fn mth_val_key_strict(mut b: std.text.Builder, v: library.Value, depth: u64, max_len: u64) -> bool {
+    if depth > 64u64 || b.len() > max_len { return false }
+    match v {
+        .None => { b.push_byte('N'); true }
+        .Auto => { b.push_byte('A'); true }
+        .Bool(fl) => { b.push_byte(if fl { 'T' } else { 'F' }); true }
+        .Int(n) => { b.push_byte('I'); b.push_i64(n); b.push_byte(';'); true }
+        .Float(x) => { b.push_byte('D'); b.push_u64(x.to_bits()); b.push_byte(';'); true }
+        .Length(l) => {
+            b.push_byte('L')
+            b.push_u64(l.abs.raw.to_bits())
+            b.push_byte(',')
+            b.push_u64(l.em.raw.to_bits())
+            b.push_byte(';')
+            true
+        }
+        .Angle(a) => { b.push_byte('g'); b.push_u64(a.raw.to_bits()); b.push_byte(';'); true }
+        .Ratio(r) => { b.push_byte('R'); b.push_u64(r.raw.to_bits()); b.push_byte(';'); true }
+        .Relative(r) => {
+            b.push_byte('r')
+            b.push_u64(r.rel.raw.to_bits())
+            b.push_byte(',')
+            b.push_u64(r.abs.abs.raw.to_bits())
+            b.push_byte(',')
+            b.push_u64(r.abs.em.raw.to_bits())
+            b.push_byte(';')
+            true
+        }
+        .Fraction(fr) => { b.push_byte('f'); b.push_u64(fr.raw.to_bits()); b.push_byte(';'); true }
+        .Str(s) => { b.push_byte('S'); mth_key_push_str(mut b, s); b.len() <= max_len }
+        .Symbol(sym) => {
+            if !sym.applied.is_empty() || sym.variants.len() > 1u64 { return false }
+            b.push_byte('y')
+            match sym.name { .Some(nm) => { b.push_byte('1'); mth_key_push_str(mut b, nm) }, .None => b.push_byte('0') }
+            match sym.get() { .Some(tx) => { b.push_byte('1'); mth_key_push_str(mut b, tx) }, .None => b.push_byte('0') }
+            b.len() <= max_len
+        }
+        .Color(c) => {
+            if c.spot is .Some(_) { return false }
+            b.push_byte('K')
+            b.push_str(c.space.name())
+            b.push_byte(',')
+            b.push_u64(c.c0.to_bits())
+            b.push_byte(',')
+            b.push_u64(c.c1.to_bits())
+            b.push_byte(',')
+            b.push_u64(c.c2.to_bits())
+            b.push_byte(',')
+            b.push_u64(c.c3.to_bits())
+            b.push_byte(';')
+            true
+        }
+        .Content(c) => mth_content_key_strict_lim(mut b, c, depth + 1u64, max_len)
+        .Array(items) => {
+            b.push_byte('[')
+            b.push_u64(items.len())
+            b.push_byte(':')
+            for it in items {
+                if !mth_val_key_strict(mut b, it, depth + 1u64, max_len) { return false }
+            }
+            b.push_byte(']')
+            b.len() <= max_len
+        }
+        .Dict(d) => {
+            b.push_byte('{')
+            b.push_u64(d.entries.len())
+            b.push_byte(':')
+            for pair in d.entries {
+                mth_key_push_str(mut b, pair.0)
+                if !mth_val_key_strict(mut b, pair.1, depth + 1u64, max_len) { return false }
+            }
+            b.push_byte('}')
+            b.len() <= max_len
+        }
+        .Styles(st) => mth_styles_key_strict_lim(mut b, st, depth + 1u64, max_len)
+        .Dyn(.Alignment(a)) => {
+            b.push_byte('a')
+            match a.x { .Some(h) => { b.push_byte('1'); b.push_str(h.repr()) }, .None => b.push_byte('0') }
+            b.push_byte(',')
+            match a.y { .Some(vy) => { b.push_byte('1'); b.push_str(vy.repr()) }, .None => b.push_byte('0') }
+            b.push_byte(';')
+            true
+        }
+        .Dyn(.Dir(d)) => {
+            let code: u8 = match d { .LTR => '0', .RTL => '1', .TTB => '2', .BTT => '3' }
+            b.push_byte('d')
+            b.push_byte(code)
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn mth_content_key_strict_lim(mut b: std.text.Builder, c: library.Content, depth: u64, max_len: u64) -> bool {
+    if depth > 64u64 || b.len() > max_len || mth_elem_is_impure_cache(c.elem) { return false }
+    b.push_byte('C')
+    b.push_str(library.ElemId.name(c.elem))
+    b.push_byte('@')
+    b.push_u64(c.span.raw)
+    match c.label {
+        .Some(lb) => { b.push_byte('#'); mth_key_push_str(mut b, lb) }
+        .None => {}
+    }
+    match c.location {
+        .Some(loc) => { b.push_byte('$'); b.push_u64(loc) }
+        .None => {}
+    }
+    if !c.guarded.is_empty() {
+        b.push_byte('G')
+        b.push_u64(c.guarded.len())
+        b.push_byte(':')
+        for g in c.guarded { b.push_u64(g); b.push_byte(',') }
+    }
+    b.push_byte('(')
+    b.push_u64(c.fields.len())
+    b.push_byte(':')
+    for pair in c.fields {
+        mth_key_push_str(mut b, pair.0)
+        if !mth_val_key_strict(mut b, pair.1, depth + 1u64, max_len) { return false }
+    }
+    b.push_byte(')')
+    b.len() <= max_len
+}
+
+priv fn mth_styles_key_strict_lim(mut b: std.text.Builder, st: library.Styles, depth: u64, max_len: u64) -> bool {
+    if depth > 64u64 || b.len() > max_len { return false }
+    b.push_byte('Y')
+    b.push_u64(st.items.len())
+    b.push_byte(':')
+    for item in st.items {
+        match item {
+            .Property { elem, field, value, span, outside, liftable } => {
+                if depth == 0u64 && mth_style_elem_skip_for_cache(elem) {
+                    continue
+                }
+                b.push_byte('P')
+                b.push_str(library.ElemId.name(elem))
+                b.push_byte('.')
+                mth_key_push_str(mut b, field)
+                b.push_byte(if outside { '1' } else { '0' })
+                b.push_byte(if liftable { '1' } else { '0' })
+                b.push_u64(span.raw)
+                b.push_byte('=')
+                if !mth_val_key_strict(mut b, value, depth + 1u64, max_len) { return false }
+            }
+            _ => return false
+        }
+    }
+    b.push_byte(';')
+    b.len() <= max_len
 }
 
 priv fn mth_take_bbox_cache(mut kc: InlKernCache) -> MthBBoxCache {
@@ -5383,10 +5578,12 @@ priv fn mth_cache_ensure_font_meta(book: FontBook, mut cache: MthBBoxCache) {
         return
     }
     cache.font_fam_norm = Vec.with_capacity(book.faces.len())
+    cache.font_fam_base_norm = Vec.with_capacity(book.faces.len())
     cache.font_sub_lower = Vec.with_capacity(book.faces.len())
     for fi in 0..book.faces.len() {
         let ef = book.faces[fi]
         cache.font_fam_norm.push(mth_family_norm(ef.family.clone()))
+        cache.font_fam_base_norm.push(mth_family_base_norm(ef.family.clone()))
         let sub_l = match ef.face.name_table() {
             .Some(nt) => {
                 let sub_opt: Option<str> = match nt.typographic_subfamily() {
@@ -5710,13 +5907,21 @@ priv fn mth_glyph_update(g0: MthGlyphFragment, book: FontBook, mut bbox: MthBBox
             return g
         }
     }
-    let info = book.math_glyph_info_at(g.font_index, gid)
+    let gkey = (g.font_index.to_u64() << 16u64) | gid.to_u64()
+    let info = match bbox.math_glyph_info.lookup(gkey) {
+        .Some(cached) => cached
+        .None => {
+            let computed = book.math_glyph_info_at(g.font_index, gid)
+            bbox.math_glyph_info.insert(gkey, computed)
+            computed
+        }
+    }
     let extended = info.0
     let italics_units: f64 = info.1
     let accent_units: Option<f64> = info.2
     let stretch_x = info.3
     let stretch_y = info.4
-    let width_before = mth_glyphs_advance_width(g.glyphs.clone(), g.size)
+    let width_before = mth_glyphs_advance_width(g.glyphs, g.size)
     let italics_abs = mth_font_units_abs(face, italics_units, g.size)
     if !extended {
         let gl = g.glyphs[0u64].clone()
@@ -5733,7 +5938,7 @@ priv fn mth_glyph_update(g0: MthGlyphFragment, book: FontBook, mut bbox: MthBBox
         updated.y_advance_raw = gl.y_advance_raw
         g.glyphs[0u64] = updated
     }
-    let width_after = mth_glyphs_advance_width(g.glyphs.clone(), g.size)
+    let width_after = mth_glyphs_advance_width(g.glyphs, g.size)
     let (ascent, descent) = match mth_bbox_at(book, mut bbox, g.font_index, gid) {
         .Some(bb) => (
             mth_font_units_abs(face, bb.y_max.to_f64(), g.size),
@@ -5951,11 +6156,15 @@ priv fn mth_glyph_decide(g: MthGlyphFragment, book: FontBook, stretch: MthStretc
     MthDecideResult { kind: 4u8, target: library.Abs.zero(), short_fall: library.Abs.zero() }
 }
 
-priv fn mth_glyph_construction(book: FontBook, font_index: u32, gid: u16, axis: library.Axis) -> Option<otf.GlyphConstruction> {
-    match axis {
-        .X => book.math_glyph_construction_at(font_index, gid, false)
-        .Y => book.math_glyph_construction_at(font_index, gid, true)
+priv fn mth_glyph_construction(book: FontBook, font_index: u32, gid: u16, axis: library.Axis, mut bbox: MthBBoxCache) -> Option<otf.GlyphConstruction> {
+    let vert = match axis { .X => false, .Y => true }
+    let ckey = (font_index.to_u64() << 17u64) | (gid.to_u64() << 1u64) | (if vert { 1u64 } else { 0u64 })
+    if bbox.math_constr.lookup(ckey) is .Some(cached) {
+        return cached
     }
+    let res = book.math_glyph_construction_at(font_index, gid, vert)
+    bbox.math_constr.insert(ckey, res.clone())
+    res
 }
 
 priv fn mth_assembly_parts(assembly: otf.GlyphAssembly, repeat: u64) -> Vec<otf.GlyphPart> {
@@ -6155,7 +6364,7 @@ priv fn mth_glyph_stretch(g0: MthGlyphFragment, book: FontBook, target: library.
         .Some(f) => f
         .None => return g
     }
-    let construction = match mth_glyph_construction(book, g.font_index, gid, axis) {
+    let construction = match mth_glyph_construction(book, g.font_index, gid, axis, mut bbox) {
         .Some(c) => c
         .None => return g
     }
@@ -6343,15 +6552,14 @@ priv struct MthFrameFragment {
     pub text_like: bool
 }
 
-priv fn mth_frame_fragment_new(props: MthMathProperties, styles: library.Styles, frame0: frame.Frame) -> MthFrameFragment {
-    let f = frame0.clone()
-    let base_ascent = mth_frame_ascent(f.clone())
-    let base_descent = mth_frame_descent(f.clone())
-    let accent = f.size.x.mul(0.5)
+priv fn mth_frame_fragment_new(props: MthMathProperties, styles: library.Styles, move frame0: frame.Frame) -> MthFrameFragment {
+    let base_ascent = mth_frame_ascent(frame0)
+    let base_descent = mth_frame_descent(frame0)
+    let accent = frame0.size.x.mul(0.5)
     MthFrameFragment {
-        frame: f
+        frame: frame0
         font_size: mth_effective_size(styles, props.size)
-        class: mth_props_class(props.clone())
+        class: mth_props_class(props)
         math_size: props.size
         base_ascent
         base_descent
@@ -6389,7 +6597,7 @@ priv fn mth_frag_height(f: MthMathFragment) -> library.Abs {
 priv fn mth_frag_ascent(f: MthMathFragment) -> library.Abs {
     match f {
         .Glyph(g) => mth_glyph_ascent(g)
-        .Frame(fr) => mth_frame_ascent(fr.frame.clone())
+        .Frame(fr) => mth_frame_ascent(fr.frame)
         _ => library.Abs.zero()
     }
 }
@@ -6397,7 +6605,7 @@ priv fn mth_frag_ascent(f: MthMathFragment) -> library.Abs {
 priv fn mth_frag_descent(f: MthMathFragment) -> library.Abs {
     match f {
         .Glyph(g) => mth_glyph_descent(g)
-        .Frame(fr) => mth_frame_descent(fr.frame.clone())
+        .Frame(fr) => mth_frame_descent(fr.frame)
         _ => library.Abs.zero()
     }
 }
@@ -6496,6 +6704,15 @@ priv fn mth_frag_into_frame(f: MthMathFragment) -> frame.Frame {
     }
 }
 
+priv fn mth_frag_take_frame(move f: MthMathFragment) -> frame.Frame {
+    match move f {
+        .Glyph(g) => mth_glyph_into_frame(g)
+        .Frame(fr) => fr.frame
+        .Space(a) => frame.Frame.new(frame.Size.new(a, library.Abs.zero()))
+        .Tag(_) => frame.Frame.new(frame.Size.zero())
+    }
+}
+
 priv fn mth_frag_fill(f: MthMathFragment) -> Option<library.Paint> {
     match f {
         .Glyph(g) => .Some(g.fill.clone())
@@ -6527,14 +6744,23 @@ priv fn mth_corner_inv(c: MthCorner) -> MthCorner {
     }
 }
 
-priv fn mth_math_kern_at_height(book: FontBook, font_index: u32, gid: u16, corner: MthCorner, height_em: library.Em, size: library.Abs) -> Option<library.Abs> {
+priv fn mth_math_kern_at_height(book: FontBook, font_index: u32, gid: u16, corner: MthCorner, height_em: library.Em, size: library.Abs, mut bbox: MthBBoxCache) -> Option<library.Abs> {
     let corner_code: u8 = match corner {
         .TopLeft => 0u8
         .TopRight => 1u8
         .BottomRight => 2u8
         .BottomLeft => 3u8
     }
-    let kern = book.math_kern_at(font_index, gid, corner_code)?
+    let kkey = (font_index.to_u64() << 18u64) | (gid.to_u64() << 2u64) | corner_code.to_u64()
+    let kern_opt = match bbox.math_kern.lookup(kkey) {
+        .Some(cached) => cached
+        .None => {
+            let computed = book.math_kern_at(font_index, gid, corner_code)
+            bbox.math_kern.insert(kkey, computed.clone())
+            computed
+        }
+    }
+    let kern = kern_opt?
     let upem = book.upem_at(font_index)
     let count = kern.count()
     let i: u16 = 0u16
@@ -6555,7 +6781,7 @@ priv fn mth_math_kern_at_height(book: FontBook, font_index: u32, gid: u16, corne
     .Some(library.Em.new(kv / upem).at(size))
 }
 
-priv fn mth_frag_kern_at_height(f: MthMathFragment, book: FontBook, corner: MthCorner, height: library.Abs) -> library.Abs {
+priv fn mth_frag_kern_at_height(f: MthMathFragment, book: FontBook, corner: MthCorner, height: library.Abs, mut bbox: MthBBoxCache) -> library.Abs {
     match f {
         .Glyph(g) => {
             if g.glyphs.is_empty() {
@@ -6579,7 +6805,7 @@ priv fn mth_frag_kern_at_height(f: MthMathFragment, book: FontBook, corner: MthC
             } else {
                 library.Em.zero()
             }
-            match mth_math_kern_at_height(book, g.font_index, gid, corner, height_em, g.size) {
+            match mth_math_kern_at_height(book, g.font_index, gid, corner, height_em, g.size, mut bbox) {
                 .Some(v) => v
                 .None => library.Abs.zero()
             }
@@ -6599,25 +6825,32 @@ priv struct MthCtx {
     pub bbox: MthBBoxCache
 }
 
-priv fn mth_ctx_push(mut ctx: MthCtx, f: MthMathFragment) {
-    ctx.fragments.push(f.clone())
+priv fn mth_ctx_push(mut ctx: MthCtx, move f: MthMathFragment) {
+    ctx.fragments.push(move f)
 }
 
-priv fn mth_ctx_extend(mut ctx: MthCtx, fs: Vec<MthMathFragment>) {
-    for f in fs {
-        ctx.fragments.push(f.clone())
+priv fn mth_ctx_extend(mut ctx: MthCtx, move fs: Vec<MthMathFragment>) {
+    for f in move fs {
+        ctx.fragments.push(move f)
     }
 }
 
 priv fn mth_ctx_drain_from(mut ctx: MthCtx, start: u64) -> Vec<MthMathFragment> {
-    let out: Vec<MthMathFragment> = []
     let n = ctx.fragments.len()
-    let i = start
-    while i < n {
-        out.push(ctx.fragments[i].clone())
-        i += 1u64
+    if start >= n {
+        return Vec.with_capacity(0u64)
     }
-    ctx.fragments.truncate(start)
+    if start == 0u64 {
+        return std.mem.replace(mut ctx.fragments, [])
+    }
+    let out: Vec<MthMathFragment> = Vec.with_capacity(n - start)
+    while ctx.fragments.len() > start {
+        match (try ctx.fragments.pop()) {
+            .Ok(f) => out.push(move f)
+            .Err(_) => break
+        }
+    }
+    out.reverse()
     out
 }
 
@@ -6630,15 +6863,98 @@ priv fn mth_styles_mark_embedded(styles: library.Styles) -> library.Styles {
 }
 
 priv fn mth_styles_chained_ms(styles: library.Styles, size: MthMathSize, cramped: bool) -> library.Styles {
-    let out = styles.clone()
     let size_str = match size {
         .Display => "display"
         .Text => "text"
         .Script => "script"
         .ScriptScript => "script-script"
     }
-    out.push(.Property { elem: .EquationElem, field: "size", value: .Str(size_str), span: syntax.Span.detached() })
-    out.push(.Property { elem: .EquationElem, field: "cramped", value: .Bool(cramped), span: syntax.Span.detached() })
+    let has_size = false
+    let size_ok = false
+    let has_cramped = false
+    let cramped_ok = false
+    let n = styles.items.len()
+    let i: u64 = 0u64
+    while i < n && (!has_size || !has_cramped) {
+        let idx = n - 1u64 - i
+        match styles.items[idx] {
+            .Property { elem: .EquationElem, field, value, .. } => {
+                if !has_size && field == "size" {
+                    has_size = true
+                    size_ok = match value { .Str(s) => s == size_str, _ => false }
+                } else if !has_cramped && field == "cramped" {
+                    has_cramped = true
+                    cramped_ok = match value { .Bool(b) => b == cramped, _ => false }
+                }
+            }
+            _ => {}
+        }
+        i += 1u64
+    }
+    if size_ok && cramped_ok {
+        return styles.clone()
+    }
+    let out = styles.clone()
+    if !size_ok {
+        let replaced_s = false
+        let on = out.items.len()
+        if on > 0u64 {
+            match out.items[on - 1u64] {
+                .Property { elem: .EquationElem, field: "size", .. } => {
+                    out.items[on - 1u64] = .Property { elem: .EquationElem, field: "size", value: .Str(size_str.clone()), span: syntax.Span.detached() }
+                    replaced_s = true
+                }
+                _ => {}
+            }
+        }
+        if !replaced_s && on > 1u64 {
+            match out.items[on - 2u64] {
+                .Property { elem: .EquationElem, field: "size", .. } => {
+                    match out.items[on - 1u64] {
+                        .Property { elem: .EquationElem, field: "cramped", .. } => {
+                            out.items[on - 2u64] = .Property { elem: .EquationElem, field: "size", value: .Str(size_str.clone()), span: syntax.Span.detached() }
+                            replaced_s = true
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !replaced_s {
+            out.push(.Property { elem: .EquationElem, field: "size", value: .Str(size_str), span: syntax.Span.detached() })
+        }
+    }
+    if !cramped_ok {
+        let replaced_c = false
+        let on = out.items.len()
+        if on > 0u64 {
+            match out.items[on - 1u64] {
+                .Property { elem: .EquationElem, field: "cramped", .. } => {
+                    out.items[on - 1u64] = .Property { elem: .EquationElem, field: "cramped", value: .Bool(cramped), span: syntax.Span.detached() }
+                    replaced_c = true
+                }
+                _ => {}
+            }
+        }
+        if !replaced_c && on > 1u64 {
+            match out.items[on - 2u64] {
+                .Property { elem: .EquationElem, field: "cramped", .. } => {
+                    match out.items[on - 1u64] {
+                        .Property { elem: .EquationElem, field: "size", .. } => {
+                            out.items[on - 2u64] = .Property { elem: .EquationElem, field: "cramped", value: .Bool(cramped), span: syntax.Span.detached() }
+                            replaced_c = true
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !replaced_c {
+            out.push(.Property { elem: .EquationElem, field: "cramped", value: .Bool(cramped), span: syntax.Span.detached() })
+        }
+    }
     out
 }
 
@@ -6675,25 +6991,43 @@ priv fn mth_layout_into_fragment(mut ctx: MthCtx, book: FontBook, item: MthMathI
     }
     let chained = mth_styles_chained_ms(item_styles, base_ms.size, base_ms.cramped)
     let props = mth_props_default(chained.clone(), syntax.Span.detached())
-    let frame0 = mth_fragments_into_frame(frags)
-    let ff = mth_frame_fragment_new(props, chained, frame0)
+    let frame0 = mth_fragments_into_frame(move frags)
+    let ff = mth_frame_fragment_new(props, chained, move frame0)
     if text_like { ff.text_like = true }
     .Ok(.Frame(ff))
 }
 
 priv fn mth_layout_into_self(mut ctx: MthCtx, book: FontBook, item: MthMathItem, styles: library.Styles) -> Result<(), library.SourceError> {
-    let outer_styles = match mth_item_styles(item.clone()) {
-        .Some(s) => s
-        .None => styles
+    let outer_styles = match item {
+        .Comp(comp) => comp.styles.clone()
+        _ => styles
     }
-    for sub in mth_item_as_slice(item) {
-        let sub_styles = match mth_item_styles(sub.clone()) {
-            .Some(s) => s
-            .None => outer_styles
+    let is_group = match item {
+        .Comp(comp) => match comp.kind.view() {
+            .Group(_) => true
+            _ => false
         }
-        mth_layout_realized(mut ctx, book, sub, sub_styles)?
+        _ => false
     }
-    .Ok(())
+    if is_group {
+        match item {
+            .Comp(comp) => match comp.kind.view() {
+                .Group(items) => {
+                    for sub in items {
+                        let sub_styles = match sub {
+                            .Comp(sc) => sc.styles.clone()
+                            _ => outer_styles
+                        }
+                        mth_layout_realized(mut ctx, book, sub, sub_styles)?
+                    }
+                    return .Ok(())
+                }
+                _ => {}
+            }
+            _ => {}
+        }
+    }
+    mth_layout_realized(mut ctx, book, item, outer_styles)
 }
 
 // ---------------------------------------------------------------------------
@@ -6720,7 +7054,7 @@ priv fn mth_measure_row(cells: Vec<Vec<MthMathFragment>>) -> (library.Abs, libra
             match f {
                 .Tag(_) => {}
                 _ => {
-                    let a = mth_frag_ascent(f.clone())
+                    let a = mth_frag_ascent(f)
                     let d = mth_frag_descent(f)
                     if !has {
                         asc = a
@@ -6771,14 +7105,14 @@ priv fn mth_push_frame_inline(mut fr: frame.Frame, pos: frame.Point, move inner:
 }
 
 priv fn mth_row_into_line_frame(
-    cells: Vec<Vec<MthMathFragment>>,
+    move cells: Vec<Vec<MthMathFragment>>,
     points: Vec<library.Abs>,
     alternator0: MthAlternator,
     height: Option<(library.Abs, library.Abs)>,
 ) -> frame.Frame {
     let measured = match height {
         .Some(h) => h
-        .None => mth_measure_row(cells.clone())
+        .None => mth_measure_row(cells)
     }
     let ascent = measured.0
     let descent = measured.1
@@ -6788,9 +7122,9 @@ priv fn mth_row_into_line_frame(
     let point_idx: u64 = 0u64
     let mut_alt = alternator0
     let x_end = library.Abs.zero()
-    for cell in cells {
+    for cell in move cells {
         let width = library.Abs.zero()
-        for f in cell.clone() {
+        for f in cell {
             width = width.add(mth_frag_width(f))
         }
         let mut_cell_x = prev_point
@@ -6811,10 +7145,10 @@ priv fn mth_row_into_line_frame(
             prev_point = point
         }
         let mut_x = mut_cell_x
-        for f in cell {
-            let y = ascent.sub(mth_frag_ascent(f.clone()))
-            let w = mth_frag_width(f.clone())
-            let ff = mth_frag_into_frame(f)
+        for f in move cell {
+            let y = ascent.sub(mth_frag_ascent(f))
+            let w = mth_frag_width(f)
+            let ff = mth_frag_take_frame(move f)
             mth_push_frame_inline(mut fr, frame.Point.new(mut_x, y), move ff)
             mut_x = mut_x.add(w)
         }
@@ -6824,17 +7158,17 @@ priv fn mth_row_into_line_frame(
     fr
 }
 
-priv fn mth_fragments_into_frame(frags: Vec<MthMathFragment>) -> frame.Frame {
-    let rows: Vec<Vec<MthMathFragment>> = [frags.clone()]
-    mth_row_into_line_frame(rows, Vec.with_capacity(0u64), .Right, .None)
+priv fn mth_fragments_into_frame(move frags: Vec<MthMathFragment>) -> frame.Frame {
+    let rows: Vec<Vec<MthMathFragment>> = [move frags]
+    mth_row_into_line_frame(move rows, Vec.with_capacity(0u64), .Right, .None)
 }
 
-priv fn mth_row_layout_new(cells: Vec<Vec<MthMathFragment>>, frame_height: (library.Abs, library.Abs), row_height: Option<(library.Abs, library.Abs)>) -> MthRowLayout {
-    MthRowLayout { cells: cells.clone(), frame_height, row_height }
+priv fn mth_row_layout_new(move cells: Vec<Vec<MthMathFragment>>, frame_height: (library.Abs, library.Abs), row_height: Option<(library.Abs, library.Abs)>) -> MthRowLayout {
+    MthRowLayout { cells, frame_height, row_height }
 }
 
 priv fn mth_stack_rows(
-    rows: Vec<MthRowLayout>,
+    move rows: Vec<MthRowLayout>,
     widths: Vec<library.Abs>,
     alternator: MthAlternator,
     align: MthFixedAlign,
@@ -6846,26 +7180,26 @@ priv fn mth_stack_rows(
     let total_width = cpoints.1
     let has_alignment = !points.is_empty()
     // Precompute row frames and heights
-    let row_frames: Vec<(frame.Frame, (library.Abs, library.Abs))> = []
-    for row in rows {
-        let fr = mth_row_into_line_frame(row.cells.clone(), points.clone(), alternator, .Some(row.frame_height))
+    let row_frames: Vec<(frame.Frame, (library.Abs, library.Abs))> = Vec.with_capacity(rows.len())
+    for row in move rows {
+        let fr = mth_row_into_line_frame(move row.cells, points.clone(), alternator, .Some(row.frame_height))
         let rh = match row.row_height {
             .Some(h) => h
             .None => row.frame_height
         }
-        row_frames.push((fr, rh))
+        row_frames.push((move fr, rh))
     }
-    let frames: Vec<(frame.Frame, frame.Point)> = []
+    let frames: Vec<(frame.Frame, frame.Point)> = Vec.with_capacity(row_frames.len())
     let size_x = library.Abs.zero()
     let size_y = start_y
     let idx: u64 = 0u64
-    for pair in row_frames {
+    for pair in move row_frames {
         if idx > 0u64 {
             size_y = size_y.add(leading)
         }
-        let sub = pair.0.clone()
+        let sub = pair.0
         let rh = pair.1
-        let pos_y = size_y.add(rh.0).sub(mth_frame_ascent(sub.clone()))
+        let pos_y = size_y.add(rh.0).sub(mth_frame_ascent(sub))
         let pos_x = if has_alignment {
             library.Abs.zero()
         } else {
@@ -6873,22 +7207,22 @@ priv fn mth_stack_rows(
         }
         if sub.size.x.to_pt() > size_x.to_pt() { size_x = sub.size.x }
         size_y = size_y.add(rh.0).add(rh.1)
-        frames.push((sub, frame.Point.new(pos_x, pos_y)))
+        frames.push((move sub, frame.Point.new(pos_x, pos_y)))
         idx += 1u64
     }
     MthRunFrameBuilder { size: frame.Size.new(size_x, size_y), frames }
 }
 
-priv fn mth_builder_from_frame(f: frame.Frame) -> MthRunFrameBuilder {
-    MthRunFrameBuilder { size: f.size, frames: [(f.clone(), frame.Point.zero())] }
+priv fn mth_builder_from_frame(move f: frame.Frame) -> MthRunFrameBuilder {
+    let sz = f.size
+    MthRunFrameBuilder { size: sz, frames: [(move f, frame.Point.zero())] }
 }
 
-priv fn mth_builder_build(b0: MthRunFrameBuilder, set_baseline0: bool) -> frame.Frame {
-    let b = b0
-    let fr = frame.Frame.new(b.size)
+priv fn mth_builder_build(move b0: MthRunFrameBuilder, set_baseline0: bool) -> frame.Frame {
+    let fr = frame.Frame.new(b0.size)
     let mut_set = set_baseline0
-    for pair in b.frames {
-        let sub = pair.0.clone()
+    for pair in move b0.frames {
+        let sub = pair.0
         let pos = pair.1
         if mut_set {
             match sub.baseline {
@@ -6902,12 +7236,12 @@ priv fn mth_builder_build(b0: MthRunFrameBuilder, set_baseline0: bool) -> frame.
     fr
 }
 
-priv fn mth_builder_build_aligned(b: MthRunFrameBuilder) -> frame.Frame {
-    mth_builder_build(b, true)
+priv fn mth_builder_build_aligned(move b: MthRunFrameBuilder) -> frame.Frame {
+    mth_builder_build(move b, true)
 }
 
-priv fn mth_builder_build_unaligned(b: MthRunFrameBuilder) -> frame.Frame {
-    mth_builder_build(b, false)
+priv fn mth_builder_build_unaligned(move b: MthRunFrameBuilder) -> frame.Frame {
+    mth_builder_build(move b, false)
 }
 
 priv fn mth_layout_aligned_row(mut ctx: MthCtx, book: FontBook, row: Vec<MthMathItem>, styles: library.Styles) -> Result<Vec<Vec<MthMathFragment>>, library.SourceError> {
@@ -6978,15 +7312,12 @@ priv fn mth_item_fenced_id(item0: MthMathItem) -> Option<u64> {
     }
 }
 
-priv fn mth_item_collect_fence_ids(item0: MthMathItem, ids0: Vec<u64>) -> Vec<u64> {
-    let ids = ids0.clone()
-    match item0.clone() {
-        .Comp(comp) => match comp.kind.get() {
+priv fn mth_item_collect_fence_ids(item0: MthMathItem, mut ids: Vec<u64>) {
+    match item0 {
+        .Comp(comp) => match comp.kind.view() {
             .Group(items) => {
                 for it in items {
-                    let next = mth_item_collect_fence_ids(it, ids.clone())
-                    ids.clear()
-                    for id in next { ids.push(id) }
+                    mth_item_collect_fence_ids(it, mut ids)
                 }
             }
             .Fenced { .. } => match comp.props.shared_fence_id {
@@ -6999,13 +7330,12 @@ priv fn mth_item_collect_fence_ids(item0: MthMathItem, ids0: Vec<u64>) -> Vec<u6
         }
         _ => {}
     }
-    ids
 }
 
 priv fn mth_item_shared_fence_best(item0: MthMathItem, id: u64, mut tctx: MthCtx, book: FontBook, styles: library.Styles, best0: library.Abs) -> Result<library.Abs, library.SourceError> {
     let best = best0
-    match item0.clone() {
-        .Comp(comp) => match comp.kind.get() {
+    match item0 {
+        .Comp(comp) => match comp.kind.view() {
             .Group(items) => {
                 let cur = best
                 for it in items {
@@ -7017,15 +7347,14 @@ priv fn mth_item_shared_fence_best(item0: MthMathItem, id: u64, mut tctx: MthCtx
             .Fenced { body, balanced, .. } => {
                 if comp.props.shared_fence_id == .Some(id) {
                     let b = body.get()
-                    let saved_frags = tctx.fragments.clone()
-                    tctx.fragments = []
+                    let saved_frags = std.mem.replace(mut tctx.fragments, [])
                     let frags = mth_layout_into_fragments(mut tctx, book, b.clone(), styles)?
                     tctx.fragments = saved_frags
                     let bstyles = match mth_item_styles(b) {
                         .Some(s) => s
                         .None => styles
                     }
-                    let r = mth_relative_to_from_fragments(frags, tctx.clone(), book, bstyles, balanced)
+                    let r = mth_relative_to_from_fragments(frags, tctx.font_index, book, bstyles, balanced)
                     if r.to_pt() > best.to_pt() { best = r }
                 }
             }
@@ -7071,20 +7400,19 @@ priv fn mth_item_apply_shared_fence(item0: MthMathItem, rels: Vec<(u64, library.
 
 priv fn mth_multiline_shared_rows(mut ctx: MthCtx, book: FontBook, rows0: Vec<Vec<MthMathItem>>, styles: library.Styles) -> Result<Vec<Vec<MthMathItem>>, library.SourceError> {
     let ids: Vec<u64> = []
-    for row in rows0.clone() {
+    for row in rows0 {
         for cell in row {
-            ids = mth_item_collect_fence_ids(cell, ids)
+            mth_item_collect_fence_ids(cell, mut ids)
         }
     }
     if ids.is_empty() {
         return .Ok(rows0.clone())
     }
     let rels: Vec<(u64, library.Abs)> = []
-    for id in ids.clone() {
-        let saved_frags = ctx.fragments.clone()
-        ctx.fragments = []
+    for id in ids {
+        let saved_frags = std.mem.replace(mut ctx.fragments, [])
         let best = library.Abs.zero()
-        for row in rows0.clone() {
+        for row in rows0 {
             for cell in row {
                 let r = mth_item_shared_fence_best(cell, id, mut ctx, book, styles, best)?
                 if r.to_pt() > best.to_pt() { best = r }
@@ -7110,18 +7438,167 @@ priv fn mth_layout_multiline(mut ctx: MthCtx, book: FontBook, rows0: Vec<Vec<Mth
     if nrows == 0u64 || ncols == 0u64 {
         return .Ok(MthRunFrameBuilder { size: frame.Size.zero(), frames: [] })
     }
-    let rows_in = mth_multiline_shared_rows(mut ctx, book, rows0.clone(), styles)?
+    let ids: Vec<u64> = []
+    for row in rows0 {
+        for cell in row {
+            mth_item_collect_fence_ids(cell, mut ids)
+        }
+    }
     let col_widths: Vec<library.Abs> = Vec.with_capacity(ncols)
     for _ in 0..ncols { col_widths.push(library.Abs.zero()) }
     let rows: Vec<Vec<Vec<MthMathFragment>>> = Vec.with_capacity(nrows)
-    for row in rows_in {
-        let cells = mth_layout_aligned_row(mut ctx, book, row, styles)?
-        for c in 0..cells.len() {
-            let width = library.Abs.zero()
-            for f in cells[c].clone() { width = width.add(mth_frag_width(f)) }
-            if width.to_pt() > col_widths[c].to_pt() { col_widths[c] = width }
+    let did_single_pass = false
+    if ids.len() == 1u64 {
+        let fid = ids[0u64]
+        let all_direct_fenced = true
+        for row in rows0 {
+            for cell in row {
+                let ok_cell = match cell {
+                    .Comp(comp) => match comp.kind.view() {
+                        .Fenced { .. } => comp.props.shared_fence_id == .Some(fid)
+                        _ => false
+                    }
+                    _ => false
+                }
+                if !ok_cell {
+                    all_direct_fenced = false
+                    break
+                }
+            }
+            if !all_direct_fenced { break }
         }
-        rows.push(cells)
+        if all_direct_fenced {
+            did_single_pass = true
+            let saved_bodies: Vec<Vec<Vec<MthMathFragment>>> = Vec.with_capacity(nrows)
+            let best = library.Abs.zero()
+            let saved_frags = std.mem.replace(mut ctx.fragments, [])
+            for r in 0..nrows {
+                let srow: Vec<Vec<MthMathFragment>> = Vec.with_capacity(rows0[r].len())
+                for c in 0..rows0[r].len() {
+                    let b_item_opt: Option<(MthMathItem, bool)> = match rows0[r][c] {
+                        .Comp(comp) => match comp.kind.view() {
+                            .Fenced { body, balanced, .. } => .Some((body.get(), balanced))
+                            _ => .None
+                        }
+                        _ => .None
+                    }
+                    match b_item_opt {
+                        .Some((b, balanced)) => {
+                            let cstyles = match rows0[r][c] {
+                                .Comp(comp) => comp.styles.clone()
+                                _ => styles
+                            }
+                            let cprops_sz = match rows0[r][c] {
+                                .Comp(comp) => (comp.props.size, comp.props.cramped)
+                                _ => (MthMathSize.Text, false)
+                            }
+                            let eff_styles = mth_styles_chained_ms(cstyles, cprops_sz.0, cprops_sz.1)
+                            let frags = mth_layout_into_fragments(mut ctx, book, b.clone(), eff_styles)?
+                            let bstyles = match mth_item_styles(b) {
+                                .Some(s) => s
+                                .None => eff_styles
+                            }
+                            let rv = mth_relative_to_from_fragments(frags, ctx.font_index, book, bstyles, balanced)
+                            if rv.to_pt() > best.to_pt() { best = rv }
+                            srow.push(move frags)
+                        }
+                        .None => srow.push([])
+                    }
+                }
+                saved_bodies.push(move srow)
+            }
+            ctx.fragments = saved_frags
+            for r in 0..nrows {
+                let n = rows0[r].len()
+                let cells: Vec<Vec<MthMathFragment>> = Vec.with_capacity(n)
+                for c in 0..n {
+                    let pre = std.mem.replace(mut saved_bodies[r][c], [])
+                    let start = ctx.fragments.len()
+                    match rows0[r][c] {
+                        .Comp(comp) => {
+                            let cprops = comp.props.clone()
+                            let eff_styles = mth_styles_chained_ms(comp.styles, cprops.size, cprops.cramped)
+                            let fs = mth_effective_size(eff_styles, cprops.size)
+                            match cprops.lspace {
+                                .Some(em) => {
+                                    if !cprops.align_form_infix && !em.is_zero() {
+                                        mth_ctx_push(mut ctx, .Space(em.at(fs)))
+                                    }
+                                }
+                                .None => {}
+                            }
+                            match comp.kind.view() {
+                                .Fenced { open, close, body, balanced: _ } => {
+                                    let b_item = body.get()
+                                    let has_mid = mth_item_has_mid_stretched(b_item)
+                                    match open {
+                                        .Some(o) => {
+                                            let o2 = mth_item_set_stretch_relative_to(o.get(), best, .Y)
+                                            let ofr = mth_layout_into_fragment(mut ctx, book, o2, eff_styles)?
+                                            mth_ctx_push(mut ctx, move ofr)
+                                        }
+                                        .None => {}
+                                    }
+                                    if !has_mid {
+                                        mth_ctx_extend(mut ctx, move pre)
+                                    } else {
+                                        let body2 = mth_item_mids_set_rel(b_item, best)
+                                        let frags2 = mth_layout_into_fragments(mut ctx, book, body2, eff_styles)?
+                                        mth_ctx_extend(mut ctx, move frags2)
+                                    }
+                                    match close {
+                                        .Some(cl) => {
+                                            let c2 = mth_item_set_stretch_relative_to(cl.get(), best, .Y)
+                                            let cfr = mth_layout_into_fragment(mut ctx, book, c2, eff_styles)?
+                                            mth_ctx_push(mut ctx, move cfr)
+                                        }
+                                        .None => {}
+                                    }
+                                }
+                                _ => {}
+                            }
+                            match cprops.rspace {
+                                .Some(em) => {
+                                    if !em.is_zero() {
+                                        mth_ctx_push(mut ctx, .Space(em.at(fs)))
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                    let frags_c = mth_ctx_drain_from(mut ctx, start)
+                    if c % 2u64 == 0u64 && c + 1u64 < n {
+                        match mth_alignment_lspace(rows0[r][c + 1u64]) {
+                            .Some(spacing) => frags_c.push(.Space(spacing))
+                            .None => {}
+                        }
+                    }
+                    let width = library.Abs.zero()
+                    for f in frags_c { width = width.add(mth_frag_width(f)) }
+                    if width.to_pt() > col_widths[c].to_pt() { col_widths[c] = width }
+                    cells.push(move frags_c)
+                }
+                rows.push(move cells)
+            }
+        }
+    }
+    if !did_single_pass {
+        let rows_in = if ids.is_empty() {
+            rows0.clone()
+        } else {
+            mth_multiline_shared_rows(mut ctx, book, rows0.clone(), styles)?
+        }
+        for row in rows_in {
+            let cells = mth_layout_aligned_row(mut ctx, book, row, styles)?
+            for c in 0..cells.len() {
+                let width = library.Abs.zero()
+                for f in cells[c] { width = width.add(mth_frag_width(f)) }
+                if width.to_pt() > col_widths[c].to_pt() { col_widths[c] = width }
+            }
+            rows.push(move cells)
+        }
     }
     let ms = mth_styles_msize(styles)
     let fs = mth_effective_size(styles, ms.size)
@@ -7132,11 +7609,11 @@ priv fn mth_layout_multiline(mut ctx: MthCtx, book: FontBook, rows0: Vec<Vec<Mth
     }
     let align = mth_resolve_align_x(styles)
     let row_layouts: Vec<MthRowLayout> = Vec.with_capacity(rows.len())
-    for cells in rows {
-        let height = mth_measure_row(cells.clone())
-        row_layouts.push(mth_row_layout_new(cells, height, .None))
+    for cells in move rows {
+        let height = mth_measure_row(cells)
+        row_layouts.push(mth_row_layout_new(move cells, height, .None))
     }
-    .Ok(mth_stack_rows(row_layouts, col_widths, .Right, align, leading, library.Abs.zero()))
+    .Ok(mth_stack_rows(move row_layouts, col_widths, .Right, align, leading, library.Abs.zero()))
 }
 
 priv fn mth_resolve_par_leading(styles: library.Styles, fs: library.Abs) -> library.Abs {
@@ -7293,9 +7770,9 @@ priv fn mth_layout_text(mut ctx: MthCtx, book: FontBook, text: str, styles: libr
         item.region_code = mth_style_region(styles)
         fr.push_text(frame.Point.new(library.Abs.zero(), mut_asc), move item)
     }
-    let ff = mth_frame_fragment_new(props, styles, fr)
+    let ff = mth_frame_fragment_new(props, styles, move fr)
     ff.text_like = true
-    mth_ctx_push(mut ctx, .Frame(ff))
+    mth_ctx_push(mut ctx, .Frame(move ff))
     .Ok(())
 }
 
@@ -7335,10 +7812,10 @@ priv fn mth_layout_number(mut ctx: MthCtx, book: FontBook, text: str, styles: li
             }
         }
     }
-    let fr = mth_fragments_into_frame(frags)
-    let ff = mth_frame_fragment_new(props, styles, fr)
+    let fr = mth_fragments_into_frame(move frags)
+    let ff = mth_frame_fragment_new(props, styles, move fr)
     ff.text_like = true
-    mth_ctx_push(mut ctx, .Frame(ff))
+    mth_ctx_push(mut ctx, .Frame(move ff))
     .Ok(())
 }
 
@@ -7393,7 +7870,7 @@ priv fn mth_layout_glyph(mut ctx: MthCtx, book: FontBook, item_text: str, item_c
                 g = mth_glyph_center_on_axis(g, book)
             }
             g.class = mth_props_class(props.clone())
-            mth_ctx_push(mut ctx, .Glyph(g))
+            mth_ctx_push(mut ctx, .Glyph(move g))
         }
         .None => {
             // Synthetic fallback
@@ -7421,7 +7898,7 @@ priv fn mth_layout_glyph(mut ctx: MthCtx, book: FontBook, item_text: str, item_c
                 align: library.Abs.zero()
                 shift: library.Abs.zero()
             }
-            mth_ctx_push(mut ctx, .Glyph(g))
+            mth_ctx_push(mut ctx, .Glyph(move g))
         }
     }
     .Ok(())
@@ -7492,16 +7969,23 @@ priv fn mth_glyph_new_with_flac(
 // Layout dispatch
 // ---------------------------------------------------------------------------
 
-priv fn mth_space_width(ctx: MthCtx, book: FontBook, fs: library.Abs) -> library.Abs {
-    match book.face_at(ctx.font_index) {
-        .Some(face) => match face.glyph_index(0x20u32) {
-            .Some(gid) => match face.glyph_hor_advance(gid) {
-                .Some(a) => mth_font_units_abs(face, a.to_f64(), fs)
-                .None => library.Em.new(0.25).at(fs)
+priv fn mth_space_width(mut ctx: MthCtx, book: FontBook, fs: library.Abs) -> library.Abs {
+    match ctx.bbox.space_em.lookup(ctx.font_index) {
+        .Some(em) => fs.mul(em)
+        .None => {
+            let em = match book.face_at(ctx.font_index) {
+                .Some(face) => match face.glyph_index(0x20u32) {
+                    .Some(gid) => match face.glyph_hor_advance(gid) {
+                        .Some(a) => a.to_f64() / mth_font_upem(face)
+                        .None => 0.25
+                    }
+                    .None => 0.25
+                }
+                .None => 0.25
             }
-            .None => library.Em.new(0.25).at(fs)
+            ctx.bbox.space_em.insert(ctx.font_index, em)
+            fs.mul(em)
         }
-        .None => library.Em.new(0.25).at(fs)
     }
 }
 
@@ -7598,7 +8082,7 @@ priv fn mth_layout_realized(mut ctx: MthCtx, book: FontBook, item: MthMathItem, 
             .Ok(())
         }
         .Space(fs) => {
-            let w = mth_space_width(ctx, book, fs)
+            let w = mth_space_width(mut ctx, book, fs)
             mth_ctx_push(mut ctx, .Space(w))
             .Ok(())
         }
@@ -7657,59 +8141,60 @@ priv fn mth_layout_realized(mut ctx: MthCtx, book: FontBook, item: MthMathItem, 
                     mth_layout_fenced(mut ctx, book, props.clone(), styles, open, close, body.get(), balanced)?
                 }
                 .Multiline { rows, centered } => {
-                    let fr = mth_builder_build_unaligned(mth_layout_multiline(mut ctx, book, rows, styles)?)
+                    let ml_b = mth_layout_multiline(mut ctx, book, rows, styles)?
+                    let fr = mth_builder_build_unaligned(move ml_b)
                     if centered {
                         let axis = mth_ctx_axis_height(ctx, book, fs)
                         fr.baseline = .Some(fr.size.y.mul(0.5).add(axis))
                     }
-                    mth_ctx_push(mut ctx, .Frame(mth_frame_fragment_new(props.clone(), styles, fr)))
+                    mth_ctx_push(mut ctx, .Frame(mth_frame_fragment_new(props.clone(), styles, move fr)))
                 }
                 .Group(_) => {
                     let fragment = mth_layout_into_fragment(mut ctx, book, item.clone(), styles)?
-                    let italics = mth_frag_italics_correction(fragment.clone())
-                    let atop = mth_frag_accent_attach_top(fragment.clone())
-                    let abot = mth_frag_accent_attach_bottom(fragment.clone())
-                    let frame0 = mth_frag_into_frame(fragment)
-                    let ff = mth_frame_fragment_new(props.clone(), styles, frame0)
+                    let italics = mth_frag_italics_correction(fragment)
+                    let atop = mth_frag_accent_attach_top(fragment)
+                    let abot = mth_frag_accent_attach_bottom(fragment)
+                    let frame0 = mth_frag_take_frame(move fragment)
+                    let ff = mth_frame_fragment_new(props.clone(), styles, move frame0)
                     ff.italics_correction = italics
                     ff.accent_attach_top = atop
                     ff.accent_attach_bottom = abot
-                    mth_ctx_push(mut ctx, .Frame(ff))
+                    mth_ctx_push(mut ctx, .Frame(move ff))
                 }
                 .Box(content) => {
                     let chain = mth_styles_chain(mth_styles_mark_embedded(mth_styles_for_embedded(styles)))
                     let frame0 = layout_box_elem(content.clone(), chain, ctx.region_size.x, book)?
                     let frame1 = mth_apply_box_baseline(frame0, content, styles)
-                    mth_ctx_push(mut ctx, .Frame(mth_frame_fragment_new(props.clone(), styles, frame1)))
+                    mth_ctx_push(mut ctx, .Frame(mth_frame_fragment_new(props.clone(), styles, move frame1)))
                 }
                 .Mathml(_) => {}
                 .Hidden(inner) => {
                     let f0 = mth_layout_into_fragment(mut ctx, book, inner.get(), styles)?
-                    let frame0 = mth_frag_into_frame(f0)
+                    let frame0 = mth_frag_take_frame(move f0)
                     let blank = frame.Frame.new(frame0.size)
                     blank.baseline = frame0.baseline
-                    blank.tag_entries = frame0.tag_entries.clone()
-                    mth_ctx_push(mut ctx, .Frame(mth_frame_fragment_new(props.clone(), styles, blank)))
+                    blank.tag_entries = frame0.tag_entries
+                    mth_ctx_push(mut ctx, .Frame(mth_frame_fragment_new(props.clone(), styles, move blank)))
                 }
                 .Linked { inner, dest } => {
                     let f0 = mth_layout_into_fragment(mut ctx, book, inner.get(), styles)?
-                    let base_asc = mth_frag_base_ascent(f0.clone())
-                    let base_desc = mth_frag_base_descent(f0.clone())
-                    let italics = mth_frag_italics_correction(f0.clone())
-                    let text_like = mth_frag_is_text_like(f0.clone())
-                    let atop = mth_frag_accent_attach_top(f0.clone())
-                    let abot = mth_frag_accent_attach_bottom(f0.clone())
-                    let frame0 = mth_frag_into_frame(f0)
+                    let base_asc = mth_frag_base_ascent(f0)
+                    let base_desc = mth_frag_base_descent(f0)
+                    let italics = mth_frag_italics_correction(f0)
+                    let text_like = mth_frag_is_text_like(f0)
+                    let atop = mth_frag_accent_attach_top(f0)
+                    let abot = mth_frag_accent_attach_bottom(f0)
+                    let frame0 = mth_frag_take_frame(move f0)
                     let sz = frame0.size
                     frame0.items.push((frame.Point.zero(), .Link(sz, dest)))
-                    let ff = mth_frame_fragment_new(props.clone(), styles, frame0)
+                    let ff = mth_frame_fragment_new(props.clone(), styles, move frame0)
                     ff.base_ascent = base_asc
                     ff.base_descent = base_desc
                     ff.italics_correction = italics
                     ff.text_like = text_like
                     ff.accent_attach_top = atop
                     ff.accent_attach_bottom = abot
-                    mth_ctx_push(mut ctx, .Frame(ff))
+                    mth_ctx_push(mut ctx, .Frame(move ff))
                 }
                 .External(content) => {
                     let mut_s = styles.clone()
@@ -7766,7 +8251,7 @@ priv fn mth_layout_realized(mut ctx: MthCtx, book: FontBook, item: MthMathItem, 
                         let axis = mth_ctx_axis_height(ctx, book, fs)
                         frame0.baseline = .Some(frame0.size.y.mul(0.5).add(axis))
                     }
-                    mth_ctx_push(mut ctx, .Frame(mth_frame_fragment_new(props.clone(), styles, frame0)))
+                    mth_ctx_push(mut ctx, .Frame(mth_frame_fragment_new(props.clone(), styles, move frame0)))
                 }
             }
             match props.rspace {
@@ -7819,21 +8304,21 @@ priv fn mth_opt_frag_font_info(o: Option<MthMathFragment>, ctx: MthCtx, styles: 
     }
 }
 
-priv fn mth_math_kern(base: MthMathFragment, script: MthMathFragment, shift: library.Abs, corner: MthCorner, book: FontBook) -> library.Abs {
+priv fn mth_math_kern(base: MthMathFragment, script: MthMathFragment, shift: library.Abs, corner: MthCorner, book: FontBook, mut bbox: MthBBoxCache) -> library.Abs {
     let (h1, h2) = match corner {
         .TopLeft | .TopRight => (
-            mth_frag_ascent(base.clone()).sub(shift),
-            shift.sub(mth_frag_descent(script.clone()))
+            mth_frag_ascent(base).sub(shift),
+            shift.sub(mth_frag_descent(script))
         )
         .BottomLeft | .BottomRight => (
-            mth_frag_ascent(script.clone()).sub(shift),
-            shift.sub(mth_frag_descent(base.clone()))
+            mth_frag_ascent(script).sub(shift),
+            shift.sub(mth_frag_descent(base))
         )
     }
-    let k1 = mth_frag_kern_at_height(base.clone(), book, corner, h1)
-        .add(mth_frag_kern_at_height(script.clone(), book, mth_corner_inv(corner), h1))
-    let k2 = mth_frag_kern_at_height(base, book, corner, h2)
-        .add(mth_frag_kern_at_height(script, book, mth_corner_inv(corner), h2))
+    let k1 = mth_frag_kern_at_height(base, book, corner, h1, mut bbox)
+        .add(mth_frag_kern_at_height(script, book, mth_corner_inv(corner), h1, mut bbox))
+    let k2 = mth_frag_kern_at_height(base, book, corner, h2, mut bbox)
+        .add(mth_frag_kern_at_height(script, book, mth_corner_inv(corner), h2, mut bbox))
     if k1.to_pt() >= k2.to_pt() { k1 } else { k2 }
 }
 
@@ -7962,7 +8447,7 @@ priv fn mth_layout_attachments(
     book: FontBook,
     props: MthMathProperties,
     styles: library.Styles,
-    base: MthMathFragment,
+    move base: MthMathFragment,
     stretchy: bool,
     frags: Vec<Option<MthMathFragment>>,
 ) -> Result<(), library.SourceError> {
@@ -8032,7 +8517,7 @@ priv fn mth_layout_attachments(
     let tl_pre_width = library.Abs.zero()
     match tl.clone() {
         .Some(tlf) => {
-            let kern = mth_math_kern(base.clone(), tlf.clone(), tx_shift, .TopLeft, book)
+            let kern = mth_math_kern(base, tlf, tx_shift, .TopLeft, book, mut ctx.bbox)
             tl_pre_width = space_after_script.add(mth_frag_width(tlf)).add(kern)
         }
         .None => {}
@@ -8040,7 +8525,7 @@ priv fn mth_layout_attachments(
     let bl_pre_width = library.Abs.zero()
     match bl.clone() {
         .Some(blf) => {
-            let kern = mth_math_kern(base.clone(), blf.clone(), bx_shift, .BottomLeft, book)
+            let kern = mth_math_kern(base, blf, bx_shift, .BottomLeft, book, mut ctx.bbox)
             bl_pre_width = space_after_script.add(mth_frag_width(blf)).add(kern)
         }
         .None => {}
@@ -8050,7 +8535,7 @@ priv fn mth_layout_attachments(
     let tr_kern = library.Abs.zero()
     match tr.clone() {
         .Some(trf) => {
-            tr_kern = mth_math_kern(base.clone(), trf.clone(), tx_shift, .TopRight, book)
+            tr_kern = mth_math_kern(base, trf, tx_shift, .TopRight, book, mut ctx.bbox)
             tr_post_width = space_after_script.add(mth_frag_width(trf)).add(tr_kern)
         }
         .None => {}
@@ -8059,7 +8544,7 @@ priv fn mth_layout_attachments(
     let br_kern = library.Abs.zero()
     match br.clone() {
         .Some(brf) => {
-            br_kern = mth_math_kern(base.clone(), brf.clone(), bx_shift, .BottomRight, book)
+            br_kern = mth_math_kern(base, brf, bx_shift, .BottomRight, book, mut ctx.bbox)
                 .sub(mth_frag_italics_correction(base.clone()))
             br_post_width = space_after_script.add(mth_frag_width(brf)).add(br_kern)
         }
@@ -8079,18 +8564,18 @@ priv fn mth_layout_attachments(
 
     let fr = frame.Frame.new(frame.Size.new(width, height))
     fr.baseline = .Some(ascent)
-    mth_push_frame_inline(mut fr, frame.Point.new(base_x, base_y), mth_frag_into_frame(base))
+    mth_push_frame_inline(mut fr, frame.Point.new(base_x, base_y), mth_frag_take_frame(move base))
     let tx_y_val = ascent.sub(tx_shift)
     let bx_y_val = ascent.add(bx_shift)
     let t_y_val = ascent.sub(t_shift)
     let b_y_val = ascent.add(b_shift)
-    match tl { .Some(e) => fr.push_frame(frame.Point.new(tl_x, tx_y_val.sub(mth_frag_ascent(e.clone()))), mth_frag_into_frame(e)), .None => {} }
-    match bl { .Some(e) => fr.push_frame(frame.Point.new(bl_x, bx_y_val.sub(mth_frag_ascent(e.clone()))), mth_frag_into_frame(e)), .None => {} }
-    match tr { .Some(e) => fr.push_frame(frame.Point.new(tr_x, tx_y_val.sub(mth_frag_ascent(e.clone()))), mth_frag_into_frame(e)), .None => {} }
-    match br { .Some(e) => fr.push_frame(frame.Point.new(br_x, bx_y_val.sub(mth_frag_ascent(e.clone()))), mth_frag_into_frame(e)), .None => {} }
-    match t { .Some(e) => fr.push_frame(frame.Point.new(t_x, t_y_val.sub(mth_frag_ascent(e.clone()))), mth_frag_into_frame(e)), .None => {} }
-    match b { .Some(e) => fr.push_frame(frame.Point.new(b_x, b_y_val.sub(mth_frag_ascent(e.clone()))), mth_frag_into_frame(e)), .None => {} }
-    mth_ctx_push(mut ctx, .Frame(mth_frame_fragment_new(props, styles, fr)))
+    match move tl { .Some(e) => { let ea = mth_frag_ascent(e); fr.push_frame(frame.Point.new(tl_x, tx_y_val.sub(ea)), mth_frag_take_frame(move e)) }, .None => {} }
+    match move bl { .Some(e) => { let ea = mth_frag_ascent(e); fr.push_frame(frame.Point.new(bl_x, bx_y_val.sub(ea)), mth_frag_take_frame(move e)) }, .None => {} }
+    match move tr { .Some(e) => { let ea = mth_frag_ascent(e); fr.push_frame(frame.Point.new(tr_x, tx_y_val.sub(ea)), mth_frag_take_frame(move e)) }, .None => {} }
+    match move br { .Some(e) => { let ea = mth_frag_ascent(e); fr.push_frame(frame.Point.new(br_x, bx_y_val.sub(ea)), mth_frag_take_frame(move e)) }, .None => {} }
+    match move t { .Some(e) => { let ea = mth_frag_ascent(e); fr.push_frame(frame.Point.new(t_x, t_y_val.sub(ea)), mth_frag_take_frame(move e)) }, .None => {} }
+    match move b { .Some(e) => { let ea = mth_frag_ascent(e); fr.push_frame(frame.Point.new(b_x, b_y_val.sub(ea)), mth_frag_take_frame(move e)) }, .None => {} }
+    mth_ctx_push(mut ctx, .Frame(mth_frame_fragment_new(props, styles, move fr)))
     .Ok(())
 }
 
@@ -8133,7 +8618,7 @@ priv fn mth_layout_scripts(
     let bl = mth_opt_layout(mut ctx, book, bottom_left, styles)?
     let br = mth_opt_layout(mut ctx, book, bottom_right, styles)?
     let frags: Vec<Option<MthMathFragment>> = [tl.clone(), t.clone(), tr.clone(), bl.clone(), b.clone(), br.clone()]
-    mth_layout_attachments(mut ctx, book, props, styles, base, stretchy, frags)
+    mth_layout_attachments(mut ctx, book, props, styles, move base, stretchy, frags)
 }
 
 priv fn mth_max2_abs(a: library.Abs, b: library.Abs) -> library.Abs {
@@ -8158,9 +8643,9 @@ priv fn mth_layout_primes(mut ctx: MthCtx, book: FontBook, props: MthMathPropert
         fr.push_frame(frame.Point.new(x, library.Abs.zero()), prime.clone())
         i += 1i64
     }
-    let ff = mth_frame_fragment_new(props, styles, fr)
+    let ff = mth_frame_fragment_new(props, styles, move fr)
     ff.text_like = true
-    mth_ctx_push(mut ctx, .Frame(ff))
+    mth_ctx_push(mut ctx, .Frame(move ff))
     .Ok(())
 }
 
@@ -8178,8 +8663,8 @@ priv fn mth_layout_fraction(
     line: bool,
     padding: library.Em,
 ) -> Result<(), library.SourceError> {
-    let num = mth_frag_into_frame(mth_layout_into_fragment(mut ctx, book, numerator, styles)?)
-    let denom = mth_frag_into_frame(mth_layout_into_fragment(mut ctx, book, denominator, styles)?)
+    let num = mth_frag_take_frame(mth_layout_into_fragment(mut ctx, book, numerator, styles)?)
+    let denom = mth_frag_take_frame(mth_layout_into_fragment(mut ctx, book, denominator, styles)?)
     let font_index = ctx.font_index
     if book.face_at(font_index) is .None {
         return .Ok(())
@@ -8194,9 +8679,9 @@ priv fn mth_layout_fraction(
         let shift_down = mth_math_const_abs(book, font_index, if math_size == .Display { 31u64 } else { 30u64 }, size)
         let num_min = mth_math_const_abs(book, font_index, if math_size == .Display { 33u64 } else { 32u64 }, size)
         let denom_min = mth_math_const_abs(book, font_index, if math_size == .Display { 36u64 } else { 35u64 }, size)
-        let num_gap0 = shift_up.sub(axis.add(thickness.mul(0.5))).sub(mth_frame_descent(num.clone()))
+        let num_gap0 = shift_up.sub(axis.add(thickness.mul(0.5))).sub(mth_frame_descent(num))
         let num_gap = if num_gap0.raw > num_min.raw { num_gap0 } else { num_min }
-        let denom_gap0 = shift_down.add(axis.sub(thickness.mul(0.5))).sub(mth_frame_ascent(denom.clone()))
+        let denom_gap0 = shift_down.add(axis.sub(thickness.mul(0.5))).sub(mth_frame_ascent(denom))
         let denom_gap = if denom_gap0.raw > denom_min.raw { denom_gap0 } else { denom_min }
         let line_width = if num.size.x.raw >= denom.size.x.raw { num.size.x } else { denom.size.x }
         let width = line_width.add(padding.at(size).mul(2.0))
@@ -8229,12 +8714,12 @@ priv fn mth_layout_fraction(
                 out.push_shape(line_pos, move sh)
             }
         }
-        mth_ctx_push(mut ctx, .Frame(mth_frame_fragment_new(props, styles, out)))
+        mth_ctx_push(mut ctx, .Frame(mth_frame_fragment_new(props, styles, move out)))
     } else {
         let shift_up = mth_math_const_abs(book, font_index, if math_size == .Display { 19u64 } else { 18u64 }, size)
         let shift_down = mth_math_const_abs(book, font_index, if math_size == .Display { 21u64 } else { 20u64 }, size)
         let gap_min = mth_math_const_abs(book, font_index, if math_size == .Display { 23u64 } else { 22u64 }, size)
-        let gap = shift_up.sub(mth_frame_descent(num.clone())).add(shift_down.sub(mth_frame_ascent(denom.clone())))
+        let gap = shift_up.sub(mth_frame_descent(num)).add(shift_down.sub(mth_frame_ascent(denom)))
         let width = mth_max2_abs(num.size.x, denom.size.x).add(padding.at(size).mul(2.0))
         let gap_use = if gap.raw > gap_min.raw { gap } else { gap_min }
         let height = num.size.y.add(gap_use).add(denom.size.y)
@@ -8244,12 +8729,12 @@ priv fn mth_layout_fraction(
             height.sub(denom.size.y)
         )
         let extra = if gap_min.raw > gap.raw { gap_min.sub(gap) } else { library.Abs.zero() }
-        let baseline = mth_frame_ascent(num.clone()).add(shift_up).add(extra.mul(0.5))
+        let baseline = mth_frame_ascent(num).add(shift_up).add(extra.mul(0.5))
         let out = frame.Frame.new(frame.Size.new(width, height))
         out.baseline = .Some(baseline)
         out.push_frame(num_pos, num)
         out.push_frame(denom_pos, denom)
-        mth_ctx_push(mut ctx, .Frame(mth_frame_fragment_new(props, styles, out)))
+        mth_ctx_push(mut ctx, .Frame(mth_frame_fragment_new(props, styles, move out)))
     }
     .Ok(())
 }
@@ -8314,7 +8799,7 @@ priv fn mth_layout_skewed_fraction(
     out.push_frame(frame.Point.new(mut_num_x, num_y), num_frame)
     out.push_frame(frame.Point.new(mut_den_x, denom_y), denom_frame)
     out.push_frame(frame.Point.new(slash_x, slash_y), slash_frame)
-    mth_ctx_push(mut ctx, .Frame(mth_frame_fragment_new(props, styles, out)))
+    mth_ctx_push(mut ctx, .Frame(mth_frame_fragment_new(props, styles, move out)))
     .Ok(())
 }
 
@@ -8331,7 +8816,7 @@ priv fn mth_layout_radical(
     index_opt: Option<Box<MthMathItem>>,
     sqrt_item: MthMathItem,
 ) -> Result<(), library.SourceError> {
-    let radicand = mth_frag_into_frame(mth_layout_into_fragment(mut ctx, book, radicand_item, styles)?)
+    let radicand = mth_frag_take_frame(mth_layout_into_fragment(mut ctx, book, radicand_item, styles)?)
     let sqrt_styles = match mth_item_styles(sqrt_item.clone()) {
         .Some(s) => mth_styles_chained_ms(s, props.size, props.cramped)
         .None => styles
@@ -8370,16 +8855,16 @@ priv fn mth_layout_radical(
     }
     let free_val = sqrt.size.y.sub(thickness).sub(radicand.size.y).add(gap_raw).mul(0.5)
     let gap = if gap_raw.raw >= free_val.raw { gap_raw } else { free_val }
-    let sqrt_ascent = radicand.size.y.sub(mth_frame_descent(radicand.clone())).add(gap).add(thickness)
+    let sqrt_ascent = radicand.size.y.sub(mth_frame_descent(radicand)).add(gap).add(thickness)
     let descent = sqrt.size.y.sub(sqrt_ascent)
     let inner_ascent = sqrt_ascent.add(extra_ascender)
     let sqrt_offset = library.Abs.zero()
     let shift_up = library.Abs.zero()
     let ascent = inner_ascent
-    match index_frame.clone() {
+    match index_frame {
         .Some(ix) => {
             sqrt_offset = kern_before.add(ix.size.x).add(kern_after)
-            let d = ix.size.y.sub(mth_frame_ascent(ix.clone()))
+            let d = ix.size.y.sub(mth_frame_ascent(ix))
             shift_up = inner_ascent.sub(descent).mul(raise_factor).add(d)
             let cand = shift_up.add(mth_frame_ascent(ix))
             if cand.raw > ascent.raw { ascent = cand }
@@ -8388,7 +8873,7 @@ priv fn mth_layout_radical(
     }
     let sqrt_x = if sqrt_offset.to_pt() > 0.0 { sqrt_offset } else { library.Abs.zero() }
     let radicand_x = sqrt_x.add(sqrt.size.x)
-    let radicand_y = ascent.sub(mth_frame_ascent(radicand.clone()))
+    let radicand_y = ascent.sub(mth_frame_ascent(radicand))
     let width = radicand_x.add(line_width)
     let height = ascent.add(descent)
     let sqrt_pos = frame.Point.new(sqrt_x, radicand_y.sub(gap).sub(thickness))
@@ -8396,12 +8881,12 @@ priv fn mth_layout_radical(
     let radicand_pos = frame.Point.new(radicand_x, radicand_y)
     let out = frame.Frame.new(frame.Size.new(width, height))
     out.baseline = .Some(ascent)
-    match index_frame {
+    match move index_frame {
         .Some(ix) => {
             let neg_off = if sqrt_offset.to_pt() < 0.0 { library.Abs.zero().sub(sqrt_offset) } else { library.Abs.zero() }
             let ix_x = neg_off.add(kern_before)
-            let ix_y = ascent.sub(mth_frame_ascent(ix.clone())).sub(shift_up)
-            out.push_frame(frame.Point.new(ix_x, ix_y), ix)
+            let ix_y = ascent.sub(mth_frame_ascent(ix)).sub(shift_up)
+            out.push_frame(frame.Point.new(ix_x, ix_y), move ix)
         }
         .None => {}
     }
@@ -8423,7 +8908,7 @@ priv fn mth_layout_radical(
         }
     }
     out.push_frame(radicand_pos, radicand)
-    mth_ctx_push(mut ctx, .Frame(mth_frame_fragment_new(props, styles, out)))
+    mth_ctx_push(mut ctx, .Frame(mth_frame_fragment_new(props, styles, move out)))
     .Ok(())
 }
 
@@ -8479,7 +8964,7 @@ priv fn mth_layout_accent(
     let accent_item4 = mth_item_set_stretch_font_size(accent_item3, size, .X)
     let accent = mth_layout_into_fragment(mut ctx, book, accent_item4, styles)?
     let accent_attach_top = mth_frag_accent_attach_top(accent.clone())
-    let accent_frame = mth_frag_into_frame(accent)
+    let accent_frame = mth_frag_take_frame(move accent)
     let base_width = mth_frag_width(base.clone())
     let accent_width = accent_frame.size.x
     let width = base_width
@@ -8507,17 +8992,18 @@ priv fn mth_layout_accent(
     let base_frame = mth_frag_into_frame(base.clone())
     if top_accent {
         let accent_base_height = mth_math_const_abs(book, font_index, 2u64, size)
-        let min_base = if mth_frag_ascent(base.clone()).to_pt() < accent_base_height.to_pt() { mth_frag_ascent(base.clone()) } else { accent_base_height }
-        gap = library.Abs.zero().sub(mth_frame_descent(accent_frame.clone())).sub(min_base)
+        let base_asc = mth_frag_ascent(base)
+        let min_base = if base_asc.to_pt() < accent_base_height.to_pt() { base_asc } else { accent_base_height }
+        gap = library.Abs.zero().sub(mth_frame_descent(accent_frame)).sub(min_base)
         accent_pos = frame.Point.new(accent_x, library.Abs.zero())
         base_pos = frame.Point.new(base_x, accent_frame.size.y.add(gap))
     } else {
-        gap = library.Abs.zero().sub(mth_frame_ascent(accent_frame.clone()))
+        gap = library.Abs.zero().sub(mth_frame_ascent(accent_frame))
         accent_pos = frame.Point.new(accent_x, base_frame.size.y.add(gap))
         base_pos = frame.Point.new(base_x, library.Abs.zero())
     }
     let height = accent_frame.size.y.add(gap).add(base_frame.size.y)
-    let baseline = base_pos.y.add(mth_frame_ascent(base_frame.clone()))
+    let baseline = base_pos.y.add(mth_frame_ascent(base_frame))
     let base_text_like = !exact && mth_frag_is_text_like(base.clone())
     let base_italics = mth_frag_italics_correction(base.clone())
     let base_ascent = mth_frag_base_ascent(base.clone())
@@ -8526,14 +9012,14 @@ priv fn mth_layout_accent(
     out.baseline = .Some(baseline)
     out.push_frame(base_pos, base_frame)
     out.push_frame(accent_pos, accent_frame)
-    let ff = mth_frame_fragment_new(props, styles, out)
+    let ff = mth_frame_fragment_new(props, styles, move out)
     ff.base_ascent = base_ascent
     ff.base_descent = base_descent
     ff.italics_correction = base_italics
     ff.text_like = base_text_like
     ff.accent_attach_top = base_attach_top
     ff.accent_attach_bottom = base_attach_bottom
-    mth_ctx_push(mut ctx, .Frame(ff))
+    mth_ctx_push(mut ctx, .Frame(move ff))
     .Ok(())
 }
 
@@ -8545,14 +9031,25 @@ priv fn mth_frame_height_helper(f: MthMathFragment) -> library.Abs {
 // Fenced
 // ---------------------------------------------------------------------------
 
-priv fn mth_frag_axis_height(f: MthMathFragment, ctx: MthCtx, book: FontBook, styles: library.Styles) -> library.Abs {
-    let (fi, sz) = mth_frag_font_info(f, ctx, styles)
+priv fn mth_frag_font_info_idx(f: MthMathFragment, default_fi: u32, styles: library.Styles) -> (u32, library.Abs) {
+    match f {
+        .Glyph(g) => (g.font_index, g.size)
+        .Frame(fr) => (default_fi, fr.font_size)
+        _ => {
+            let ms = mth_styles_msize(styles)
+            (default_fi, mth_effective_size(styles, ms.size))
+        }
+    }
+}
+
+priv fn mth_frag_axis_height(f: MthMathFragment, default_fi: u32, book: FontBook, styles: library.Styles) -> library.Abs {
+    let (fi, sz) = mth_frag_font_info_idx(f, default_fi, styles)
     mth_math_axis_height(book, fi, sz)
 }
 
 priv fn mth_relative_to_from_fragments(
     frags: Vec<MthMathFragment>,
-    ctx: MthCtx,
+    default_fi: u32,
     book: FontBook,
     styles: library.Styles,
     balanced: bool,
@@ -8560,8 +9057,8 @@ priv fn mth_relative_to_from_fragments(
     let best = library.Abs.zero()
     for f in frags {
         let v = if balanced {
-            let axis = mth_frag_axis_height(f.clone(), ctx, book, styles)
-            let a = mth_frag_ascent(f.clone()).sub(axis)
+            let axis = mth_frag_axis_height(f, default_fi, book, styles)
+            let a = mth_frag_ascent(f).sub(axis)
             let b = mth_frag_descent(f).add(axis)
             let m = if a.raw >= b.raw { a } else { b }
             m.mul(2.0)
@@ -8648,29 +9145,29 @@ priv fn mth_layout_fenced(
     }
     let relative_to = match props.shared_relative_to {
         .Some(r) => r
-        .None => mth_relative_to_from_fragments(initial_body.clone(), ctx, book, body_styles, balanced)
+        .None => mth_relative_to_from_fragments(initial_body, ctx.font_index, book, body_styles, balanced)
     }
-    let has_mid = mth_item_has_mid_stretched(body_item.clone())
+    let has_mid = mth_item_has_mid_stretched(body_item)
     match open {
         .Some(o) => {
             let o2 = mth_item_set_stretch_relative_to(o.get(), relative_to, .Y)
             let ofr = mth_layout_into_fragment(mut ctx, book, o2, styles)?
-            mth_ctx_push(mut ctx, ofr)
+            mth_ctx_push(mut ctx, move ofr)
         }
         .None => {}
     }
     if !has_mid {
-        mth_ctx_extend(mut ctx, initial_body)
+        mth_ctx_extend(mut ctx, move initial_body)
     } else {
         let body2 = mth_item_mids_set_rel(body_item, relative_to)
         let frags = mth_layout_into_fragments(mut ctx, book, body2, styles)?
-        mth_ctx_extend(mut ctx, frags)
+        mth_ctx_extend(mut ctx, move frags)
     }
     match close {
         .Some(c) => {
             let c2 = mth_item_set_stretch_relative_to(c.get(), relative_to, .Y)
             let cfr = mth_layout_into_fragment(mut ctx, book, c2, styles)?
-            mth_ctx_push(mut ctx, cfr)
+            mth_ctx_push(mut ctx, move cfr)
         }
         .None => {}
     }
@@ -8745,10 +9242,10 @@ priv fn mth_layout_line(
             out.push_shape(line_pos, move sh)
         }
     }
-    let ff = mth_frame_fragment_new(props, styles, out)
+    let ff = mth_frame_fragment_new(props, styles, move out)
     ff.italics_correction = content_italics
     ff.text_like = content_text_like
-    mth_ctx_push(mut ctx, .Frame(ff))
+    mth_ctx_push(mut ctx, .Frame(move ff))
     .Ok(())
 }
 
@@ -8850,12 +9347,12 @@ priv fn mth_layout_cancel(
             body.push_frame(center, second)
         }
     }
-    let ff = mth_frame_fragment_new(props, styles, body)
+    let ff = mth_frame_fragment_new(props, styles, move body)
     ff.italics_correction = body_italics
     ff.text_like = body_text_like
     ff.accent_attach_top = body_atop
     ff.accent_attach_bottom = body_abot
-    mth_ctx_push(mut ctx, .Frame(ff))
+    mth_ctx_push(mut ctx, .Frame(move ff))
     .Ok(())
 }
 
@@ -9002,17 +9499,18 @@ priv fn mth_layout_table(
         mut_x = mut_x.add(gap_x_abs)
     }
     for index in 0..cols.len() {
-        let col = cols[index].clone()
-        let sub_widths = mth_table_compute_sub_widths(col.clone())
+        let col = std.mem.replace(mut cols[index], Vec.with_capacity(0u64))
+        let sub_widths = mth_table_compute_sub_widths(col)
         let row_layouts: Vec<MthRowLayout> = Vec.with_capacity(col.len())
-        for r in 0..col.len() {
-            let cell_layout = col[r].clone()
-            row_layouts.push(mth_row_layout_new(cell_layout.sub_columns, cell_layout.height, .Some(heights[r])))
+        let r: u64 = 0u64
+        for cell_layout in move col {
+            row_layouts.push(mth_row_layout_new(move cell_layout.sub_columns, cell_layout.height, .Some(heights[r])))
+            r += 1u64
         }
         let start_y = if mth_vec_contains_i64(hline2.clone(), 0i64) { gap_y_abs } else { library.Abs.zero() }
-        let builder = mth_stack_rows(row_layouts, sub_widths, alternator, align, gap_y_abs, start_y)
-        for pair in builder.frames {
-            let cell_fr = pair.0.clone()
+        let builder = mth_stack_rows(move row_layouts, sub_widths, alternator, align, gap_y_abs, start_y)
+        for pair in move builder.frames {
+            let cell_fr = pair.0
             let pos = pair.1
             mth_push_frame_inline(mut fr, frame.Point.new(pos.x.add(mut_x), pos.y), move cell_fr)
         }
@@ -9047,7 +9545,7 @@ priv fn mth_layout_table(
     let axis = mth_ctx_axis_height(ctx, book, fs)
     let height = fr.size.y
     fr.baseline = .Some(height.mul(0.5).add(axis))
-    mth_ctx_push(mut ctx, .Frame(mth_frame_fragment_new(props, styles, fr)))
+    mth_ctx_push(mut ctx, .Frame(mth_frame_fragment_new(props, styles, move fr)))
     .Ok(())
 }
 // ---------------------------------------------------------------------------
@@ -9073,6 +9571,13 @@ priv fn mth_chain_to_map_filtered(styles_chain: realize.StyleChain, content: lib
                         out.push(items[i].clone())
                     }
                 }
+                .Property { elem, .. } => {
+                    if elem == .PageElem || elem == .DocumentElem || elem == .OutlineElem || elem == .BibliographyElem {
+                    } else if elem == .HeadingElem && elem != content.elem && !mth_content_has_elem(content, elem) {
+                    } else {
+                        out.push(items[i].clone())
+                    }
+                }
                 other => out.push(other.clone())
             }
         }
@@ -9080,7 +9585,7 @@ priv fn mth_chain_to_map_filtered(styles_chain: realize.StyleChain, content: lib
     out
 }
 
-priv fn mth_prepare_styles(styles_chain: realize.StyleChain, book: FontBook, content: library.Content) -> library.Styles {
+priv fn mth_prepare_styles(styles_chain: realize.StyleChain, book: FontBook, content: library.Content, mut bbox: MthBBoxCache) -> library.Styles {
     let styles = mth_chain_to_map_filtered(styles_chain, content)
     let out = styles
     let font_override: Option<library.Value> = .None
@@ -9149,7 +9654,7 @@ priv fn mth_prepare_styles(styles_chain: realize.StyleChain, book: FontBook, con
         out.push(.Property { elem: .TextElem, field: "font".clone(), value: .Str("New Computer Modern Math"), span: syntax.Span.detached() })
         out.push(.Property { elem: .TextElem, field: "weight".clone(), value: .Int(450), span: syntax.Span.detached() })
     }
-    let idx_opt = mth_select_font_index(book, out.clone())
+    let idx_opt = mth_select_font_index_cached(book, out, mut bbox)
     match idx_opt {
         .Some(idx) => {
             match book.math_script_scale_downs_at(idx) {
@@ -9168,8 +9673,8 @@ priv fn mth_prepare_styles(styles_chain: realize.StyleChain, book: FontBook, con
     out
 }
 
-priv fn mth_equation_styles(content: library.Content, styles_chain: realize.StyleChain, book: FontBook) -> library.Styles {
-    let s0 = mth_prepare_styles(styles_chain, book, content.clone())
+priv fn mth_equation_styles(content: library.Content, styles_chain: realize.StyleChain, book: FontBook, mut bbox: MthBBoxCache) -> library.Styles {
+    let s0 = mth_prepare_styles(styles_chain, book, content.clone(), mut bbox)
     if content.elem != .EquationElem {
         return s0
     }
@@ -9263,14 +9768,14 @@ priv fn mth_layout_equation_item_bb(
             }
             _ => {
                 match mth_layout_into_fragments(mut ctx, book, item, styles_snap.clone()) {
-                    .Ok(frags) => .Ok(mth_builder_from_frame(mth_fragments_into_frame(frags)))
+                    .Ok(frags) => .Ok(mth_builder_from_frame(mth_fragments_into_frame(move frags)))
                     .Err(e) => .Err(e)
                 }
             }
         }
         _ => {
             match mth_layout_into_fragments(mut ctx, book, item, styles_snap.clone()) {
-                .Ok(frags) => .Ok(mth_builder_from_frame(mth_fragments_into_frame(frags)))
+                .Ok(frags) => .Ok(mth_builder_from_frame(mth_fragments_into_frame(move frags)))
                 .Err(e) => .Err(e)
             }
         }
@@ -9450,14 +9955,40 @@ priv fn mth_layout_math_content_par_items_bb(
     if book.is_empty() {
         return .Ok([MthParItem.Frame(mth_empty_book_frame())])
     }
-    let styles_snap = mth_equation_styles(content.clone(), styles, book)
+    let styles_snap = mth_equation_styles(content.clone(), styles, book, mut bbox)
     if mth_styles_font_failed(styles_snap.clone(), book) {
         return .Err(library.SourceError.single(library.err_at(content.span, "no font could be found")))
+    }
+    let pk_b = std.text.Builder.new()
+    pk_b.push_str("PI:")
+    pk_b.push_u64(book.len())
+    pk_b.push_byte(if display { '1' } else { '0' })
+    let par_cache_key: Option<str> = if mth_styles_key_strict_lim(mut pk_b, styles_snap, 0u64, 8192u64) && mth_content_key_strict_lim(mut pk_b, content, 0u64, 8192u64) {
+        .Some(pk_b.finish())
+    } else {
+        .None
+    }
+    match par_cache_key {
+        .Some(pk) => {
+            if bbox.par_items_cache.get_view(pk) is .Some(cached_pi) {
+                return .Ok(cached_pi.to_owned())
+            }
+        }
+        .None => {}
     }
     let item = mth_resolve_equation(body, styles_snap.clone(), display)?
     if mth_item_is_multiline(item.clone()) {
         let fr = mth_layout_math_content_bb(content, styles, book, display, mut bbox)?
-        return .Ok([MthParItem.Space(library.Abs.zero()), MthParItem.Frame(fr), MthParItem.Space(library.Abs.zero())])
+        let res_pi: Vec<MthParItem> = [MthParItem.Space(library.Abs.zero()), MthParItem.Frame(fr), MthParItem.Space(library.Abs.zero())]
+        match par_cache_key {
+            .Some(pk) => {
+                if bbox.par_items_cache.len() < 512u64 && pk.len() <= 8192u64 {
+                    bbox.par_items_cache.insert(pk, res_pi.clone())
+                }
+            }
+            .None => {}
+        }
+        return .Ok(res_pi)
     }
     let font_index = mth_select_font_index_cached(book, styles_snap.clone(), mut bbox) ?? 0u32
     let ctx = MthCtx {
@@ -9524,6 +10055,14 @@ priv fn mth_layout_math_content_par_items_bb(
     }
     for it in move core {
         out.push(move it)
+    }
+    match par_cache_key {
+        .Some(pk) => {
+            if bbox.par_items_cache.len() < 512u64 && pk.len() <= 8192u64 {
+                bbox.par_items_cache.insert(pk, out.clone())
+            }
+        }
+        .None => {}
     }
     .Ok(out)
 }
@@ -9592,7 +10131,7 @@ priv fn mth_layout_math_content_bb(
     if book.is_empty() {
         return .Ok(mth_empty_book_frame())
     }
-    let styles_snap = mth_equation_styles(content.clone(), styles, book)
+    let styles_snap = mth_equation_styles(content.clone(), styles, book, mut bbox)
     if mth_styles_font_missing(styles_snap.clone(), book) {
         return .Err(library.SourceError.single(library.err_at(content.span, "no font could be found")))
     }
@@ -9604,7 +10143,7 @@ priv fn mth_layout_math_content_bb(
     let item = mth_resolve_equation(body, styles_snap.clone(), display)?
     let is_multi = mth_item_is_multiline(item.clone())
     let builder = mth_layout_equation_item_bb(item, styles_snap.clone(), book, library.Abs.pt(1.0e6), mut bbox)?
-    let fr = mth_builder_build_aligned(builder)
+    let fr = mth_builder_build_aligned(move builder)
     if !display {
         if is_multi {
             return .Ok(mth_adjust_inline_multiline_frame(fr, styles_snap))
@@ -9620,46 +10159,98 @@ pub fn layout_equation_inline(
     width: library.Abs,
     book: FontBook,
 ) -> Result<frame.Frame, library.SourceError> {
+    let bbox = mth_bbox_cache_new()
+    mth_layout_equation_inline_bb(content, styles, width, book, mut bbox)
+}
+
+pub fn layout_equation_inline_kc(
+    content: library.Content,
+    styles: realize.StyleChain,
+    width: library.Abs,
+    book: FontBook,
+    mut kc: InlKernCache,
+) -> Result<frame.Frame, library.SourceError> {
+    let bbox = mth_take_bbox_cache(mut kc)
+    let res = mth_layout_equation_inline_bb(content, styles, width, book, mut bbox)
+    mth_put_bbox_cache(mut kc, move bbox)
+    res
+}
+
+priv fn mth_layout_equation_inline_bb(
+    content: library.Content,
+    styles: realize.StyleChain,
+    width: library.Abs,
+    book: FontBook,
+    mut bbox: MthBBoxCache,
+) -> Result<frame.Frame, library.SourceError> {
     let body = mth_content_field(content.clone(), "body")
     if book.is_empty() {
         return .Ok(mth_empty_book_frame())
     }
-    let styles_snap = mth_equation_styles(content.clone(), styles, book)
+    let styles_snap = mth_equation_styles(content.clone(), styles, book, mut bbox)
     if mth_styles_font_missing(styles_snap.clone(), book) {
         return .Err(library.SourceError.single(library.err_at(content.span, "no font could be found")))
     }
+    let ik_b = std.text.Builder.new()
+    ik_b.push_str("IN:")
+    ik_b.push_u64(book.len())
+    ik_b.push_byte(',')
+    ik_b.push_u64(width.raw.to_bits())
+    ik_b.push_byte(',')
+    let inl_cache_key: Option<str> = if mth_styles_key_strict_lim(mut ik_b, styles_snap, 0u64, 8192u64) && mth_content_key_strict_lim(mut ik_b, content, 0u64, 8192u64) {
+        .Some(ik_b.finish())
+    } else {
+        .None
+    }
+    match inl_cache_key {
+        .Some(ik) => {
+            if bbox.inline_eq_cache.get_view(ik) is .Some(cached_f) {
+                return .Ok(cached_f.to_owned())
+            }
+        }
+        .None => {}
+    }
     let item = mth_resolve_equation(body, styles_snap.clone(), false)?
-    let font_index0 = mth_select_font_index(book, styles_snap.clone()) ?? 0u32
-    let ctx0 = MthCtx {
+    let font_index0 = mth_select_font_index_cached(book, styles_snap, mut bbox) ?? 0u32
+    let ctx = MthCtx {
         region_size: frame.Size.new(width, library.Abs.pt(1.0e9))
         font_index: font_index0
         fragments: []
-        bbox: mth_bbox_cache_new()
+        bbox: std.mem.replace(mut bbox, mth_bbox_cache_new())
     }
-    let ctx = ctx0
-    let frags = mth_layout_into_fragments(mut ctx, book, item.clone(), styles_snap.clone())?
+    let frags_res = mth_layout_into_fragments(mut ctx, book, item, styles_snap)
+    bbox = ctx.bbox
+    let frags = frags_res?
     let frame0 = if frags.len() == 1u64 {
-        mth_frag_into_frame(frags[0u64].clone())
+        mth_frag_into_frame(frags[0u64])
     } else {
-        mth_fragments_into_frame(frags)
+        mth_fragments_into_frame(move frags)
     }
-    let fs = mth_base_font_size(styles_snap.clone())
-    let ms = mth_styles_msize(styles_snap.clone())
-    let leading = mth_resolve_par_leading(styles_snap.clone(), mth_effective_size(styles_snap.clone(), ms.size))
+    let fs = mth_base_font_size(styles_snap)
+    let ms = mth_styles_msize(styles_snap)
+    let leading = mth_resolve_par_leading(styles_snap, mth_effective_size(styles_snap, ms.size))
     let slack = leading.mul(0.7)
-    let font_index = mth_select_font_index(book, styles_snap.clone()) ?? 0u32
-    let top = mth_math_top_edge_abs(styles_snap.clone(), book, font_index, fs, frame0.clone())
-    let bottom = mth_math_bottom_edge_abs(styles_snap.clone(), book, font_index, fs, frame0.clone())
-    let fa = mth_frame_ascent(frame0.clone()).sub(slack)
-    let fd = mth_frame_descent(frame0.clone()).sub(slack)
+    let font_index = font_index0
+    let top = mth_math_top_edge_abs(styles_snap, book, font_index, fs, frame0)
+    let bottom = mth_math_bottom_edge_abs(styles_snap, book, font_index, fs, frame0)
+    let fa = mth_frame_ascent(frame0).sub(slack)
+    let fd = mth_frame_descent(frame0).sub(slack)
     let ascent = if top.to_pt() >= fa.to_pt() { top } else { fa }
     let descent = if bottom.to_pt() >= fd.to_pt() { bottom } else { fd }
-    let dy = ascent.sub(mth_frame_ascent(frame0.clone()))
+    let dy = ascent.sub(mth_frame_ascent(frame0))
     frame0 = mth_frame_translate_y(frame0, dy)
     frame0.size.y = ascent.add(descent)
     frame0.baseline = .Some(ascent)
     let embedded = mth_style_get_bool(styles_snap, .EquationElem, "__math_embedded") ?? false
     if embedded {
+        match inl_cache_key {
+            .Some(ik) => {
+                if bbox.inline_eq_cache.len() < 512u64 && ik.len() <= 8192u64 {
+                    bbox.inline_eq_cache.insert(ik, frame0.clone())
+                }
+            }
+            .None => {}
+        }
         return .Ok(frame0)
     }
     let eq_w = frame0.size.x
@@ -9998,8 +10589,9 @@ priv fn mth_layout_equation_block_pieces_bb(
     mut bbox: MthBBoxCache,
 ) -> Result<Vec<FlowPiece>, library.SourceError> {
     let body = mth_content_field(content.clone(), "body")
+    let eq_cache_key: Option<str> = .None
     if !book.is_empty() {
-        let styles_snap = mth_equation_styles(content.clone(), styles.clone(), book)
+        let styles_snap = mth_equation_styles(content.clone(), styles.clone(), book, mut bbox)
         let br_outer = match styles.resolve_prop(.BlockElem, "breakable") {
             .Some(.Bool(b)) => b
             _ => false
@@ -10010,6 +10602,27 @@ priv fn mth_layout_equation_block_pieces_bb(
             _ => Option.None
         }
         let has_num = num_text_opt is .Some(_)
+        let par_sp_c = resolve_par_spacing(styles.clone())
+        let page_h_c = if breakable && has_num { flw_page_area_height(styles.clone()) } else { library.Abs.zero() }
+        let ek_b = std.text.Builder.new()
+        ek_b.push_str("EQ:")
+        ek_b.push_u64(book.len())
+        ek_b.push_byte(',')
+        ek_b.push_u64(width.raw.to_bits())
+        ek_b.push_byte(',')
+        ek_b.push_byte(if br_outer { '1' } else { '0' })
+        ek_b.push_byte(',')
+        ek_b.push_u64(par_sp_c.raw.to_bits())
+        ek_b.push_byte(',')
+        ek_b.push_u64(page_h_c.raw.to_bits())
+        ek_b.push_byte(',')
+        if mth_styles_key_strict_lim(mut ek_b, styles_snap, 0u64, 32768u64) && mth_content_key_strict_lim(mut ek_b, content, 0u64, 32768u64) {
+            let ek = ek_b.finish()
+            if bbox.eq_pieces_cache.get_view(ek) is .Some(cached_eq) {
+                return .Ok(cached_eq.to_owned())
+            }
+            eq_cache_key = .Some(ek)
+        }
         if breakable && has_num && !mth_styles_font_missing(styles_snap.clone(), book) {
             let page_h = flw_page_area_height(styles.clone())
             if page_h.to_pt() > 0.0 && page_h.to_pt() < 1.0e8 {
@@ -10072,6 +10685,14 @@ priv fn mth_layout_equation_block_pieces_bb(
                         start_i = end_i
                         chunk_idx += 1u64
                     }
+                    match eq_cache_key {
+                        .Some(ek) => {
+                            if bbox.eq_pieces_cache.len() < 512u64 && ek.len() <= 32768u64 {
+                                bbox.eq_pieces_cache.insert(ek, out.clone())
+                            }
+                        }
+                        .None => {}
+                    }
                     return .Ok(out)
                 }
             }
@@ -10114,13 +10735,59 @@ priv fn mth_layout_equation_block_pieces_bb(
                     prev_end = pos.y.add(rh)
                     i += 1u64
                 }
+                match eq_cache_key {
+                    .Some(ek) => {
+                        if bbox.eq_pieces_cache.len() < 512u64 && ek.len() <= 32768u64 {
+                            bbox.eq_pieces_cache.insert(ek, out.clone())
+                        }
+                    }
+                    .None => {}
+                }
                 return .Ok(out)
             }
+            let align_s = mth_resolve_align_x(styles_snap.clone())
+            let rtl_s = mth_is_rtl(styles_snap.clone())
+            let frame0 = mth_builder_build_aligned(move builder)
+            let eq_w = frame0.size.x
+            let use_w = width.to_pt() > 0.0 && width.to_pt() < 1.0e8
+            let out_w = if use_w { width } else { eq_w }
+            let free = out_w.sub(eq_w)
+            let x = if use_w {
+                match align_s {
+                    .Center => free.mul(0.5)
+                    .Start => if rtl_s { free } else { library.Abs.zero() }
+                    .End => if rtl_s { library.Abs.zero() } else { free }
+                }
+            } else {
+                library.Abs.zero()
+            }
+            let fout = frame.Frame.new(frame.Size.new(out_w, frame0.size.y))
+            fout.baseline = frame0.baseline
+            fout.push_frame(frame.Point.new(x, library.Abs.zero()), move frame0)
+            let out: Vec<FlowPiece> = Vec.new()
+            out.push(FlowPiece.new(move fout, resolve_par_spacing(styles)))
+            match eq_cache_key {
+                .Some(ek) => {
+                    if bbox.eq_pieces_cache.len() < 512u64 && ek.len() <= 32768u64 {
+                        bbox.eq_pieces_cache.insert(ek, out.clone())
+                    }
+                }
+                .None => {}
+            }
+            return .Ok(out)
         }
     }
     let f = mth_layout_equation_block_bb(content, styles.clone(), width, book, mut bbox)?
     let out: Vec<FlowPiece> = Vec.new()
     out.push(FlowPiece.new(move f, resolve_par_spacing(styles)))
+    match eq_cache_key {
+        .Some(ek) => {
+            if bbox.eq_pieces_cache.len() < 512u64 && ek.len() <= 32768u64 {
+                bbox.eq_pieces_cache.insert(ek, out.clone())
+            }
+        }
+        .None => {}
+    }
     .Ok(out)
 }
 
@@ -10145,7 +10812,7 @@ priv fn mth_layout_equation_block_bb(
     if book.is_empty() {
         return .Ok(mth_empty_book_frame())
     }
-    let styles_snap = mth_equation_styles(content.clone(), styles, book)
+    let styles_snap = mth_equation_styles(content.clone(), styles, book, mut bbox)
     if mth_styles_font_missing(styles_snap.clone(), book) {
         return .Err(library.SourceError.single(library.err_at(content.span, "no font could be found")))
     }
@@ -10177,7 +10844,7 @@ priv fn mth_layout_equation_block_bb(
         }
         .None => {}
     }
-    let frame0 = mth_builder_build_aligned(builder)
+    let frame0 = mth_builder_build_aligned(move builder)
     let eq_w = frame0.size.x
     let use_w = width.to_pt() > 0.0 && width.to_pt() < 1.0e8
     let out_w = if use_w { width } else { eq_w }
