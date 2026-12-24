@@ -4463,6 +4463,39 @@ priv fn inl_is_rtl_cp(cp: u32) -> bool {
         || (cp >= 0xFE70u32 && cp <= 0xFEFCu32)
 }
 
+priv fn inl_is_strong_rtl_cp(cp: u32) -> bool {
+    if (cp >= 0x0660u32 && cp <= 0x0669u32) || (cp >= 0x06F0u32 && cp <= 0x06F9u32) {
+        return false
+    }
+    inl_is_rtl_cp(cp)
+}
+
+priv fn inl_has_strong_rtl_cp(s: str) -> bool {
+    let pos: u64 = 0u64
+    let n = s.len()
+    while pos < n {
+        let d = std.text.decode_char(s, pos)
+        if inl_is_strong_rtl_cp(d.c) {
+            return true
+        }
+        pos += d.len
+    }
+    false
+}
+
+priv fn inl_has_arabic_digit_cp(s: str) -> bool {
+    let pos: u64 = 0u64
+    let n = s.len()
+    while pos < n {
+        let d = std.text.decode_char(s, pos)
+        if (d.c >= 0x0660u32 && d.c <= 0x0669u32) || (d.c >= 0x06F0u32 && d.c <= 0x06F9u32) {
+            return true
+        }
+        pos += d.len
+    }
+    false
+}
+
 priv fn inl_text_has_rtl(s: str) -> bool {
     let pos: u64 = 0u64
     let n = s.len()
@@ -7542,6 +7575,11 @@ priv fn inl_tokens_from_atoms_kc(atoms: Vec<InlineAtom>, book: FontBook, par_jus
                         .Word(_) | .FrameToken { .. } => { add_break = true }
                         _ => {}
                     }
+                } else if nx < nt && !sw.text.is_empty() && !sw.glyphs.is_empty() && match tokens[nx] {
+                    .Word(nw) => !nw.text.is_empty() && !nw.glyphs.is_empty() && inl_should_break_across_words(sw.text.clone(), nw.text.clone(), sw.lang.clone())
+                    _ => false
+                } {
+                    add_break = true
                 } else if nx < nt && sw.hyphenate && !sw.text.is_empty() {
                     match tokens[nx] {
                         .Word(nw) if nw.hyphenate && !nw.text.is_empty() => {
@@ -7615,6 +7653,35 @@ priv fn inl_tokens_from_atoms_kc(atoms: Vec<InlineAtom>, book: FontBook, par_jus
     }
     post = inl_apply_mixed_hyph(post, mut kc)
     post
+}
+
+priv fn inl_should_break_across_words(prev_text: str, next_text: str, lang: str) -> bool {
+    if prev_text.is_empty() || next_text.is_empty() {
+        return false
+    }
+    let lcp = inl_last_scalar(prev_text)
+    let fcp = inl_first_scalar(next_text)
+    if !inl_spacing_is_cj(lcp) && !inl_spacing_is_cj(fcp) {
+        return false
+    }
+    let b1 = std.text.Builder.new()
+    b1.push_scalar(lcp)
+    let ls = b1.finish()
+    let llen = ls.len()
+    let b2 = std.text.Builder.new()
+    b2.push_str(ls)
+    b2.push_scalar(fcp)
+    let pair = b2.finish()
+    let lang_l = lower_ascii(lang)
+    let is_cj = lang_l.starts_with("zh") || lang_l.starts_with("ja")
+    let hypher = textbreak.Hypher.english()
+    let bps = textbreak.typst_breakpoints(pair, is_cj, false, hypher)
+    for bp in bps {
+        if bp.offset == llen && bp.kind == 0u8 {
+            return true
+        }
+    }
+    false
 }
 
 priv fn inl_apply_mixed_hyph(tokens: Vec<InlineToken>, mut kc: InlKernCache) -> Vec<InlineToken> {
@@ -8265,6 +8332,35 @@ priv fn inl_bidi_flush_group(
     }
 }
 
+priv fn inl_bidi_flush_group_link(
+    mut placed: Vec<(u64, frame.Point, frame.FrameItem)>,
+    key: u64,
+    pos: frame.Point,
+    font_index: u32,
+    size: library.Abs,
+    move fill: library.Paint,
+    move words: Vec<str>,
+    move glyphs: Vec<frame.TextGlyph>,
+    lang: str,
+    region_code: Option<str>,
+    hide: bool,
+    variations: Vec<(u32, f32)>,
+    link_dest: str,
+    link_w: library.Abs,
+    link_asc: library.Abs,
+    link_desc: library.Abs,
+    link_lead: library.Abs,
+) {
+    inl_bidi_flush_group(mut placed, key, pos, font_index, size, fill, words, glyphs, lang, region_code, hide, variations)
+    if !link_dest.is_empty() && link_w.raw >= 0.0 {
+        let ly = pos.y.sub(link_asc)
+        let lh = link_asc.add(link_desc)
+        let y = ly.sub(link_lead.mul(0.5))
+        let h = lh.add(link_lead)
+        placed.push((key, frame.Point.new(pos.x, y), .Link(frame.Size.new(link_w, h), link_dest.clone())))
+    }
+}
+
 priv fn inl_bidi_space_group(
     mut placed: Vec<(u64, frame.Point, frame.FrameItem)>,
     key: u64,
@@ -8313,6 +8409,245 @@ priv fn inl_bidi_empty_group(
     placed.push((key, frame.Point.zero(), .Group(frame.GroupItem.new(wrapper, frame.Transform.scale(1.0, -1.0), .None))))
 }
 
+priv fn inl_split_bidi_word_tokens(
+    tokens: [InlineToken],
+    start: u64,
+    end: u64,
+    render_end: u64,
+    para_dir: u8,
+    book: FontBook,
+) -> Option<(Vec<InlineToken>, u64)> {
+    let count = render_end - start
+    if count == 0u64 {
+        return .None
+    }
+    let has_multi_glyph = false
+    for ki in start..render_end {
+        match tokens[ki] {
+            .Word(sw) if !sw.hide && !sw.text.is_empty() && sw.glyphs.len() > 1u64 && !inl_has_bidi_control(sw.text.clone()) => {
+                has_multi_glyph = true
+                break
+            }
+            _ => {}
+        }
+    }
+    if !has_multi_glyph {
+        return .None
+    }
+    let tb = std.text.Builder.new()
+    let tok_starts: Vec<u64> = []
+    let tok_lens: Vec<u64> = []
+    let cur_len: u64 = 0u64
+    let open_embed: u8 = 0u8
+    let k = start
+    while k < render_end {
+        let is_tag = tokens[k] is .Tag { .. }
+        let (dk, dlang, d_is_space): (u8, str, bool) = match tokens[k] {
+            .Word(sw) => (sw.dir_kind, sw.lang.clone(), false)
+            .Space(sp) => (sp.dir_kind, sp.lang.clone(), true)
+            _ => (2u8, "".clone(), false)
+        }
+        let d_has_next_word = false
+        if d_is_space {
+            let kn = k + 1u64
+            while kn < end {
+                match tokens[kn] {
+                    .Word(_) => { d_has_next_word = true; break }
+                    .Tag { .. } => { kn += 1u64 }
+                    _ => { break }
+                }
+            }
+        }
+        let eff_dk: u8 = if dk != 2u8 {
+            dk
+        } else if para_dir == 0u8 && (!d_is_space || d_has_next_word) && (dlang == "he" || dlang == "ar" || dlang == "fa" || dlang == "ur") {
+            1u8
+        } else {
+            2u8
+        }
+        if !is_tag {
+            let explicit = (eff_dk == 0u8 && para_dir == 1u8) || (eff_dk == 1u8 && para_dir == 0u8)
+            if explicit {
+                let want: u8 = eff_dk + 1u8
+                if open_embed != want {
+                    if open_embed != 0u8 {
+                        tb.push_scalar(0x202Cu32)
+                        cur_len += 3u64
+                    }
+                    if eff_dk == 0u8 {
+                        tb.push_scalar(0x202Au32)
+                    } else {
+                        tb.push_scalar(0x202Bu32)
+                    }
+                    cur_len += 3u64
+                    open_embed = want
+                }
+            } else if open_embed != 0u8 {
+                tb.push_scalar(0x202Cu32)
+                cur_len += 3u64
+                open_embed = 0u8
+            }
+        }
+        tok_starts.push(cur_len)
+        match tokens[k] {
+            .Word(sw) => {
+                tb.push_str(sw.text)
+                tok_lens.push(sw.text.len())
+                cur_len += sw.text.len()
+            }
+            .Space(_) => {
+                tb.push_byte(' ')
+                tok_lens.push(1u64)
+                cur_len += 1u64
+            }
+            .FrameToken { eq_iso, .. } => {
+                let tlen: u64 = 3u64
+                if (eq_iso & 1u8) != 0u8 { tb.push_scalar(0x2066u32); tlen += 3u64 }
+                tb.push_scalar(0xFFFCu32)
+                if (eq_iso & 2u8) != 0u8 { tb.push_scalar(0x2069u32); tlen += 3u64 }
+                tok_lens.push(tlen)
+                cur_len += tlen
+            }
+            .HSpace { .. } => {
+                tb.push_scalar(0xFFFCu32)
+                tok_lens.push(3u64)
+                cur_len += 3u64
+            }
+            .Penalty { .. } | .Break { .. } | .Tag { .. } => {
+                tok_lens.push(0u64)
+            }
+        }
+        k += 1u64
+    }
+    if open_embed != 0u8 {
+        tb.push_scalar(0x202Cu32)
+    }
+    let line_str = tb.finish()
+    let info = textbreak.bidi_info_dir(line_str, para_dir)
+    let any_split = false
+    for i in 0..count {
+        match tokens[start + i] {
+            .Word(sw) if !sw.hide && !sw.text.is_empty() && sw.glyphs.len() > 1u64 && !inl_has_bidi_control(sw.text.clone()) && !inl_text_has_rtl(sw.text.clone()) => {
+                let off = tok_starts[i]
+                let lvl0_set = false
+                let lvl0: u8 = 0u8
+                for gi in 0..sw.glyphs.len() {
+                    let rs = sw.glyphs[gi].range_start.to_u64()
+                    if off + rs < info.levels.len() {
+                        let lv = info.levels[off + rs]
+                        if !lvl0_set { lvl0 = lv; lvl0_set = true }
+                        else if lv != lvl0 { any_split = true; break }
+                    }
+                }
+                if any_split { break }
+            }
+            _ => {}
+        }
+    }
+    if !any_split {
+        return .None
+    }
+    let out_toks: Vec<InlineToken> = []
+    let new_end: u64 = 0u64
+    for i in 0..count {
+        if start + i == end {
+            new_end = out_toks.len()
+        }
+        match tokens[start + i].clone() {
+            .Word(sw) if !sw.hide && !sw.text.is_empty() && sw.glyphs.len() > 1u64 && !inl_has_bidi_control(sw.text.clone()) && !inl_text_has_rtl(sw.text.clone()) => {
+                let off = tok_starts[i]
+                let ng = sw.glyphs.len()
+                let gi: u64 = 0u64
+                let did_split = false
+                let g_lvls: Vec<u8> = []
+                let lvl_same = true
+                for gk in 0..ng {
+                    let rs = sw.glyphs[gk].range_start.to_u64()
+                    let lv = if off + rs < info.levels.len() { info.levels[off + rs] } else { sw.bidi_level }
+                    g_lvls.push(lv)
+                    if gk > 0u64 && lv != g_lvls[0] { lvl_same = false }
+                }
+                if lvl_same {
+                    out_toks.push(.Word(move sw))
+                } else {
+                    while gi < ng {
+                        let lv = g_lvls[gi]
+                        let ge = gi + 1u64
+                        while ge < ng && g_lvls[ge] == lv {
+                            ge += 1u64
+                        }
+                        let min_rs = sw.glyphs[gi].range_start.to_u64()
+                        let max_re = sw.glyphs[gi].range_end.to_u64()
+                        let sw_w = library.Abs.zero()
+                        for gk in gi..ge {
+                            let rs0 = sw.glyphs[gk].range_start.to_u64()
+                            let re0 = sw.glyphs[gk].range_end.to_u64()
+                            if rs0 < min_rs { min_rs = rs0 }
+                            if re0 > max_re { max_re = re0 }
+                            sw_w = sw_w.add(sw.glyphs[gk].x_advance.at(sw.size))
+                        }
+                        if min_rs > sw.text.len() { min_rs = sw.text.len() }
+                        if max_re > sw.text.len() { max_re = sw.text.len() }
+                        if max_re < min_rs { max_re = min_rs }
+                        let sv: view str = sw.text[min_rs..max_re]
+                        let s_txt = sv.to_owned()
+                        let s_glyphs: Vec<frame.TextGlyph> = []
+                        let mr32 = min_rs.to_u32()
+                        for gk in gi..ge {
+                            let gg = sw.glyphs[gk]
+                            s_glyphs.push(frame.TextGlyph.new(
+                                gg.id, gg.x_advance, gg.x_offset, gg.y_offset,
+                                gg.range_start - mr32, gg.range_end - mr32,
+                                gg.span_raw, gg.span_offset,
+                            ))
+                        }
+                        let mirrored_glyphs = s_glyphs
+                        if (lv & 1u8) == 1u8 {
+                            if book.face_at(sw.font_index) is .Some(mface) {
+                                let m_opts = shape.ShapeOptions.new()
+                                m_opts.rtl = true
+                                m_opts.lang_tag = inl_lang_tag(sw.lang.clone(), sw.region_code.clone())
+                                let mg = shape.shape_text(mface, s_txt.clone(), m_opts)
+                                let upem = mface.units_per_em().to_f64()
+                                if mg.len() == mirrored_glyphs.len() && upem > 0.0 {
+                                    let m_out: Vec<frame.TextGlyph> = []
+                                    let m_w = library.Abs.zero()
+                                    for gk in 0..mg.len() {
+                                        let og = mirrored_glyphs[gk]
+                                        let adv = library.Em.new(mg[gk].x_advance.to_f64() / upem)
+                                        let xoff = library.Em.new(mg[gk].x_offset.to_f64() / upem)
+                                        let yoff = library.Em.new(mg[gk].y_offset.to_f64() / upem)
+                                        m_w = m_w.add(adv.at(sw.size))
+                                        m_out.push(frame.TextGlyph.new(mg[gk].glyph_id, adv, xoff, yoff, og.range_start, og.range_end, og.span_raw, og.span_offset))
+                                    }
+                                    mirrored_glyphs = m_out
+                                    sw_w = m_w
+                                }
+                            }
+                        }
+                        let sub_w = sw.clone()
+                        sub_w.text = s_txt
+                        sub_w.glyphs = mirrored_glyphs
+                        sub_w.width = sw_w
+                        sub_w.bidi_level = lv
+                        out_toks.push(.Word(move sub_w))
+                        did_split = true
+                        gi = ge
+                    }
+                    let _ = did_split
+                }
+            }
+            other => {
+                out_toks.push(move other)
+            }
+        }
+    }
+    if end == render_end {
+        new_end = out_toks.len()
+    }
+    .Some((out_toks, new_end))
+}
+
 priv fn inl_reorder_line_indices(tokens: [InlineToken], start: u64, end: u64, para_dir: u8) -> Vec<u64> {
     let count = end - start
     let order: Vec<u64> = []
@@ -8356,22 +8691,40 @@ priv fn inl_reorder_line_indices(tokens: [InlineToken], start: u64, end: u64, pa
     let k = start
     while k < end {
         let is_tag = tokens[k] is .Tag { .. }
-        let dk: u8 = match tokens[k] {
-            .Word(sw) => sw.dir_kind
-            .Space(sp) => sp.dir_kind
-            _ => 2u8
+        let (dk, dlang, d_is_space): (u8, str, bool) = match tokens[k] {
+            .Word(sw) => (sw.dir_kind, sw.lang.clone(), false)
+            .Space(sp) => (sp.dir_kind, sp.lang.clone(), true)
+            _ => (2u8, "".clone(), false)
         }
-        tok_dirs.push(dk)
+        let d_has_next_word = false
+        if d_is_space {
+            let kn = k + 1u64
+            while kn < end {
+                match tokens[kn] {
+                    .Word(_) => { d_has_next_word = true; break }
+                    .Tag { .. } => { kn += 1u64 }
+                    _ => { break }
+                }
+            }
+        }
+        let eff_dk: u8 = if dk != 2u8 {
+            dk
+        } else if para_dir == 0u8 && (!d_is_space || d_has_next_word) && (dlang == "he" || dlang == "ar" || dlang == "fa" || dlang == "ur") {
+            1u8
+        } else {
+            2u8
+        }
+        tok_dirs.push(eff_dk)
         if !is_tag {
-            let explicit = (dk == 0u8 && para_dir == 1u8) || (dk == 1u8 && para_dir == 0u8)
+            let explicit = (eff_dk == 0u8 && para_dir == 1u8) || (eff_dk == 1u8 && para_dir == 0u8)
             if explicit {
-                let want: u8 = dk + 1u8
+                let want: u8 = eff_dk + 1u8
                 if open_embed != want {
                     if open_embed != 0u8 {
                         tb.push_scalar(0x202Cu32)
                         cur_len += 3u64
                     }
-                    if dk == 0u8 {
+                    if eff_dk == 0u8 {
                         tb.push_scalar(0x202Au32)
                     } else {
                         tb.push_scalar(0x202Bu32)
@@ -8772,7 +9125,15 @@ priv fn inl_line_all_rtl_scripts(tokens: [InlineToken], start: u64, end: u64, pa
                 words += 1u64
                 let sc = sw.script
                 if !inl_is_generic_script(sc.clone()) {
-                    if inl_script_is_rtl(sc) { has_rtl = true } else { has_other = true }
+                    if inl_script_is_rtl(sc) {
+                        if inl_has_strong_rtl_cp(sw.text.clone()) {
+                            has_rtl = true
+                        } else if inl_has_arabic_digit_cp(sw.text.clone()) {
+                            has_other = true
+                        }
+                    } else {
+                        has_other = true
+                    }
                 }
             }
             .Space(sp) => {
@@ -9168,16 +9529,64 @@ priv fn inl_render_line_ext_sp(
                     _ => {}
                 }
             }
-            if last_w is .Some(sw) {
-                if sw.overhang && (mut_oh > 1.0 || sw.glyphs.len() > 1u64) && sw.glyphs.len() > 0u64 {
-                    let cp = inl_last_scalar(sw.text.clone())
-                    let f = inl_overhang_factor(cp)
-                    if f > 0.0 {
-                        let g = sw.glyphs[sw.glyphs.len() - 1u64]
-                        overhang_right_abs = library.Abs.from_raw(f * g.x_advance.at(sw.size).raw)
-                    }
+        if last_w is .Some(sw) {
+            if sw.overhang && (mut_oh > 1.0 || sw.glyphs.len() > 1u64) && sw.glyphs.len() > 0u64 {
+                let cp = inl_last_scalar(sw.text.clone())
+                let f = inl_overhang_factor(cp)
+                if f > 0.0 {
+                    let g = sw.glyphs[sw.glyphs.len() - 1u64]
+                    overhang_right_abs = library.Abs.from_raw(f * g.x_advance.at(sw.size).raw)
                 }
             }
+        }
+        // Check visual leading item for RTL left overhang even in an LTR paragraph.
+        let line_has_rtl_lang = false
+        let krl = start
+        while krl < end {
+            match tokens[krl] {
+                .Word(sw) => {
+                    if sw.lang == "ar" || sw.lang == "he" || sw.lang == "fa" || sw.lang == "ur" || inl_text_has_rtl(sw.text) {
+                        line_has_rtl_lang = true
+                        break
+                    }
+                }
+                _ => {}
+            }
+            krl += 1u64
+        }
+        let lead_vis_rtl: Option<ShapedWord> = .None
+        if line_has_rtl_lang {
+            let oh_vis = inl_reorder_line_indices(tokens, start, end, para_dir)
+            let kvl = 0u64
+            while kvl < oh_vis.len() {
+                let vj = oh_vis[kvl]
+                if vj < end {
+                    match tokens[vj] {
+                        .Word(sw) => {
+                            if sw.glyphs.len() > 0u64 {
+                                if (sw.bidi_level & 1u8) == 1u8 || sw.lang == "ar" || sw.lang == "he" || sw.lang == "fa" || sw.lang == "ur" {
+                                    lead_vis_rtl = .Some(sw.clone())
+                                }
+                                break
+                            }
+                        }
+                        .Space(_) | .FrameToken { .. } | .HSpace { .. } => { break }
+                        _ => {}
+                    }
+                }
+                kvl += 1u64
+            }
+        }
+        if lead_vis_rtl is .Some(sw) {
+            if sw.overhang && (mut_oh > 1.0 || sw.glyphs.len() > 1u64) && sw.glyphs.len() > 0u64 {
+                let cp = inl_first_scalar(sw.text.clone())
+                let f = inl_overhang_factor(cp)
+                if f > 0.0 {
+                    let g = sw.glyphs[0]
+                    overhang_left_abs = library.Abs.from_raw(f * g.x_advance.at(sw.size).raw)
+                }
+            }
+        }
         }
     } else {
         let first_w: Option<ShapedWord> = .None
@@ -9412,6 +9821,26 @@ priv fn inl_render_line_ext_sp(
         }
     }
     if is_bidi_line {
+        let local_bidi_toks: Vec<InlineToken> = []
+        let b_use_local = false
+        let b_start = start
+        let b_end = end
+        let b_render_end = render_end
+        match inl_split_bidi_word_tokens(tokens, start, end, render_end, para_dir, book) {
+            .Some((stoks, new_end)) => {
+                local_bidi_toks = stoks
+                b_use_local = true
+                b_start = 0u64
+                b_end = new_end
+                b_render_end = local_bidi_toks.len()
+                vis_order = inl_reorder_line_indices(local_bidi_toks.view_of(), b_start, b_render_end, para_dir)
+            }
+            .None => {}
+        }
+        let tokens = if b_use_local { local_bidi_toks.view_of() } else { tokens }
+        let start = b_start
+        let end = b_end
+        let render_end = b_render_end
         // Upstream `line.rs::commit()`: lay out items at visual `x` positions
         // following `vis_order`, then sort final frame items back into logical
         // order so introspection and SVG group ordering match upstream. Adjacent
@@ -9438,6 +9867,9 @@ priv fn inl_render_line_ext_sp(
         let g_deco: u8 = 0u8
         let g_baseline_pt = 0.0
         let g_link = "".clone()
+        let g_link_asc = library.Abs.zero()
+        let g_link_desc = library.Abs.zero()
+        let g_link_lead = if base.link_leading_raw >= 0.0 { library.Abs.from_raw(base.link_leading_raw) } else { base.leading }
         let g_dir_kind: u8 = 2u8
         let g_bidi_lvl: u8 = 255u8
         let g_lang: str = base.lang.clone()
@@ -9461,17 +9893,27 @@ priv fn inl_render_line_ext_sp(
         let rtl_run_size_pt: f64 = 0.0
         let rtl_run_dir: u8 = 2u8
         let rtl_run_level: u8 = 0u8
+        let rtl_run_sid: u64 = 0u64
         for oi in 0..vis_order.len() {
             let j = vis_order[oi]
             match tokens[j].clone() {
                 .Word(sw) => {
                     if !sw.hide && !sw.text.is_empty() && !sw.glyphs.is_empty() {
-                        let sw_is_rtl_lang = sw.lang == "ar" || sw.lang == "he" || sw.lang == "fa" || sw.lang == "ur"
                         let sw_is_gen = inl_is_generic_script(sw.script.clone())
                         let sw_is_rtl_sc = inl_script_is_rtl(sw.script.clone())
-                        let sw_is_rtl_run = sw_is_rtl_lang && (sw.bidi_level & 1u8) == 1u8 && (sw_is_gen || sw_is_rtl_sc)
+                        let sw_has_iso = inl_has_bidi_control(sw.text.clone())
+                        let sw_is_rtl_run = !sw_has_iso && (sw.bidi_level & 1u8) == 1u8 && (sw_is_gen || sw_is_rtl_sc)
+                        let rtl_pending_start = false
+                        let rtl_pending_j: u64 = j
+                        let rtl_pending_gen = sw_is_gen
+                        let rtl_pending_rtl = sw_is_rtl_sc
+                        let rtl_pending_lang = sw.lang.clone()
+                        let rtl_pending_size_pt = sw.size.to_pt()
+                        let rtl_pending_dir = sw.dir_kind
+                        let rtl_pending_level = sw.bidi_level
+                        let rtl_pending_sid = sw.style_id
                         if sw_is_rtl_run {
-                            if rtl_run_active && rtl_run_lang == sw.lang && rtl_run_size_pt == sw.size.to_pt() && rtl_run_dir == sw.dir_kind && rtl_run_level == sw.bidi_level {
+                            if rtl_run_active && rtl_run_sid == sw.style_id && rtl_run_lang == sw.lang && rtl_run_size_pt == sw.size.to_pt() && rtl_run_dir == sw.dir_kind && rtl_run_level == sw.bidi_level {
                                 if j < rtl_run_min_j { rtl_run_min_j = j }
                                 if j != rtl_run_last_j {
                                     rtl_run_distinct += 1u64
@@ -9480,27 +9922,18 @@ priv fn inl_render_line_ext_sp(
                                 if sw_is_gen { rtl_run_has_generic = true }
                                 if sw_is_rtl_sc { rtl_run_rtl_words += 1u64 }
                             } else {
-                                if rtl_run_active && rtl_run_has_generic && rtl_run_rtl_words == 1u64 && rtl_run_distinct >= 2u64 {
+                                if rtl_run_active && rtl_run_rtl_words >= 1u64 && rtl_run_distinct >= 2u64 {
                                     let rpi = rtl_run_start_pi
                                     while rpi < placed.len() {
                                         placed[rpi].0 = rtl_run_min_j
                                         rpi += 1u64
                                     }
                                 }
-                                rtl_run_active = true
-                                rtl_run_start_pi = placed.len()
-                                rtl_run_min_j = j
-                                rtl_run_distinct = 1u64
-                                rtl_run_last_j = j
-                                rtl_run_has_generic = sw_is_gen
-                                rtl_run_rtl_words = if sw_is_rtl_sc { 1u64 } else { 0u64 }
-                                rtl_run_lang = sw.lang.clone()
-                                rtl_run_size_pt = sw.size.to_pt()
-                                rtl_run_dir = sw.dir_kind
-                                rtl_run_level = sw.bidi_level
+                                rtl_run_active = false
+                                rtl_pending_start = true
                             }
                         } else if rtl_run_active {
-                            if rtl_run_has_generic && rtl_run_rtl_words == 1u64 && rtl_run_distinct >= 2u64 {
+                            if rtl_run_rtl_words >= 1u64 && rtl_run_distinct >= 2u64 {
                                 let rpi = rtl_run_start_pi
                                 while rpi < placed.len() {
                                     placed[rpi].0 = rtl_run_min_j
@@ -9537,6 +9970,8 @@ priv fn inl_render_line_ext_sp(
                             && !(g_last_word && !inl_is_generic_script(g_script.clone()) && !inl_is_generic_script(sw.script.clone()) && !(g_script == sw.script && inl_is_emoji_str(sw.text.clone())))
                             && !(g_last_is_word && !inl_only_penalties_between(tokens, g_last_key, j))
                         if !same {
+                            let flushed_lead_sp = false
+                            let flushed_sp_key: u64 = 0u64
                             if g_have {
                                 let space_only = g_words.len() == 1u64 && g_glyphs.len() == 1u64
                                 let is_ws = false
@@ -9570,11 +10005,34 @@ priv fn inl_render_line_ext_sp(
                                     }
                                 }
                                 if mut_flush {
-                                    inl_bidi_flush_group(mut placed, g_key, frame.Point.new(g_x, g_y), g_font, g_size, g_fill.clone(), g_words.clone(), g_glyphs.clone(), g_lang.clone(), g_region_code.clone(), g_hide, g_vars.clone())
+                                    if rtl_pending_start && is_ws && g_link.is_empty() && g_lang == rtl_pending_lang && g_size.to_pt() == rtl_pending_size_pt && g_dir_kind == rtl_pending_dir && g_key > 0u64 && g_key < end {
+                                        match tokens[g_key] {
+                                            .Space(psp) if psp.style_id == rtl_pending_sid => {
+                                                flushed_lead_sp = true
+                                                flushed_sp_key = g_key
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    inl_bidi_flush_group_link(mut placed, g_key, frame.Point.new(g_x, g_y), g_font, g_size, g_fill.clone(), g_words.clone(), g_glyphs.clone(), g_lang.clone(), g_region_code.clone(), g_hide, g_vars.clone(), g_link.clone(), bx.sub(g_x), g_link_asc, g_link_desc, g_link_lead)
                                 }
                                 g_words.clear()
                                 g_glyphs.clear()
                                 g_text_len = 0u64
+                            }
+                            if rtl_pending_start {
+                                rtl_run_active = true
+                                rtl_run_start_pi = if flushed_lead_sp && placed.len() > 0u64 { placed.len() - 1u64 } else { placed.len() }
+                                rtl_run_min_j = if flushed_lead_sp && flushed_sp_key < rtl_pending_j { flushed_sp_key } else { rtl_pending_j }
+                                rtl_run_distinct = if flushed_lead_sp && flushed_sp_key != rtl_pending_j { 2u64 } else { 1u64 }
+                                rtl_run_last_j = rtl_pending_j
+                                rtl_run_has_generic = rtl_pending_gen
+                                rtl_run_rtl_words = if rtl_pending_rtl { 1u64 } else { 0u64 }
+                                rtl_run_lang = rtl_pending_lang.clone()
+                                rtl_run_size_pt = rtl_pending_size_pt
+                                rtl_run_dir = rtl_pending_dir
+                                rtl_run_level = rtl_pending_level
+                                rtl_run_sid = rtl_pending_sid
                             }
                             g_have = true
                             g_key = j
@@ -9587,6 +10045,9 @@ priv fn inl_render_line_ext_sp(
                             g_deco = sw.deco_flags
                             g_baseline_pt = sw.baseline_pt
                             g_link = sw.link_dest.clone()
+                            g_link_asc = sw.ascent
+                            g_link_desc = sw.descent
+                            g_link_lead = if sw.link_leading_raw >= 0.0 { library.Abs.from_raw(sw.link_leading_raw) } else { base.leading }
                             g_dir_kind = sw.dir_kind
                             g_bidi_lvl = sw.bidi_level
                             g_lang = sw.lang.clone()
@@ -9598,6 +10059,8 @@ priv fn inl_render_line_ext_sp(
                             g_text_len = 0u64
                         } else {
                             g_last_key = j
+                            if sw.ascent.raw > g_link_asc.raw { g_link_asc = sw.ascent }
+                            if sw.descent.raw > g_link_desc.raw { g_link_desc = sw.descent }
                             if g_bidi_lvl == 255u8 { g_bidi_lvl = sw.bidi_level }
                             if !inl_is_generic_script(sw.script.clone()) {
                                 g_script = sw.script.clone()
@@ -9650,8 +10113,14 @@ priv fn inl_render_line_ext_sp(
                     bx = bx.add(sw.width)
                 }
                 .Space(sp) => {
-                    if rtl_run_active {
-                        if !g_have && rtl_run_has_generic && rtl_run_rtl_words == 1u64 && rtl_run_distinct >= 2u64 {
+                    if rtl_run_active && j < end && sp.style_id == rtl_run_sid && sp.lang == rtl_run_lang && sp.size.to_pt() == rtl_run_size_pt && sp.dir_kind == rtl_run_dir && sp.link_dest.is_empty() {
+                        if j < rtl_run_min_j { rtl_run_min_j = j }
+                        if j != rtl_run_last_j {
+                            rtl_run_distinct += 1u64
+                            rtl_run_last_j = j
+                        }
+                    } else if rtl_run_active {
+                        if rtl_run_rtl_words >= 1u64 && rtl_run_distinct >= 2u64 {
                             let rpi = rtl_run_start_pi
                             while rpi < placed.len() {
                                 placed[rpi].0 = rtl_run_min_j
@@ -9676,7 +10145,14 @@ priv fn inl_render_line_ext_sp(
                                 _ => { break }
                             }
                         }
-                        let rtl_space_sep = g_have && para_dir == 0u8 && !next_same_font_ltr
+                        let g_has_strong_rtl = false
+                        for gw_r in g_words.clone() {
+                            if inl_has_strong_rtl_cp(gw_r) {
+                                g_has_strong_rtl = true
+                                break
+                            }
+                        }
+                        let rtl_space_sep = g_have && para_dir == 0u8 && !next_same_font_ltr && g_has_strong_rtl
                             && (g_script == "Hebrew" || g_script == "Arabic" || g_script == "Syriac" || g_script == "Thaana")
                         let sp_adj_raw = if justification_ratio >= 0.0 {
                             sp.stretch.raw * justification_ratio + extra_just_raw
@@ -9690,7 +10166,7 @@ priv fn inl_render_line_ext_sp(
                             sp.advance
                         }
                         if rtl_space_sep {
-                            inl_bidi_flush_group(mut placed, g_key, frame.Point.new(g_x, g_y), g_font, g_size, g_fill.clone(), g_words.clone(), g_glyphs.clone(), g_lang.clone(), g_region_code.clone(), g_hide, g_vars.clone())
+                            inl_bidi_flush_group_link(mut placed, g_key, frame.Point.new(g_x, g_y), g_font, g_size, g_fill.clone(), g_words.clone(), g_glyphs.clone(), g_lang.clone(), g_region_code.clone(), g_hide, g_vars.clone(), g_link.clone(), bx.sub(g_x), g_link_asc, g_link_desc, g_link_lead)
                             g_words.clear()
                             g_glyphs.clear()
                             g_text_len = 0u64
@@ -9769,7 +10245,7 @@ priv fn inl_render_line_ext_sp(
                                 }
                                 g_last_word = false
                             } else {
-                                inl_bidi_flush_group(mut placed, g_key, frame.Point.new(g_x, g_y), g_font, g_size, g_fill.clone(), g_words.clone(), g_glyphs.clone(), g_lang.clone(), g_region_code.clone(), g_hide, g_vars.clone())
+                                inl_bidi_flush_group_link(mut placed, g_key, frame.Point.new(g_x, g_y), g_font, g_size, g_fill.clone(), g_words.clone(), g_glyphs.clone(), g_lang.clone(), g_region_code.clone(), g_hide, g_vars.clone(), g_link.clone(), bx.sub(g_x), g_link_asc, g_link_desc, g_link_lead)
                                 g_words.clear()
                                 g_glyphs.clear()
                                 g_text_len = 0u64
@@ -9818,6 +10294,9 @@ priv fn inl_render_line_ext_sp(
                             g_deco = sp.deco_flags
                             g_baseline_pt = sp.baseline_pt
                             g_link = sp.link_dest.clone()
+                            g_link_asc = sp.ascent
+                            g_link_desc = sp.descent
+                            g_link_lead = if sp.link_leading_raw >= 0.0 { library.Abs.from_raw(sp.link_leading_raw) } else { base.leading }
                             g_dir_kind = sp.dir_kind
                             g_bidi_lvl = 255u8
                             g_lang = sp.lang.clone()
@@ -9866,6 +10345,13 @@ priv fn inl_render_line_ext_sp(
                                 }
                             }
                             if mut_ltr {
+                                if g_have {
+                                    inl_bidi_flush_group_link(mut placed, g_key, frame.Point.new(g_x, g_y), g_font, g_size, g_fill.clone(), g_words.clone(), g_glyphs.clone(), g_lang.clone(), g_region_code.clone(), g_hide, g_vars.clone(), g_link.clone(), bx.sub(g_x), g_link_asc, g_link_desc, g_link_lead)
+                                    g_words.clear()
+                                    g_glyphs.clear()
+                                    g_text_len = 0u64
+                                    g_have = false
+                                }
                                 let sy = if sp.baseline_pt == 0.0 { ascent } else { ascent.add(library.Abs.pt(sp.baseline_pt)) }
                                 inl_bidi_space_group(mut placed, start, bx, sy, sp.clone(), library.Em.zero(), sp.lang.clone(), sp.region_code.clone())
                             } else if !g_have {
@@ -9880,21 +10366,29 @@ priv fn inl_render_line_ext_sp(
                                 g_deco = sp.deco_flags
                                 g_baseline_pt = sp.baseline_pt
                                 g_link = sp.link_dest.clone()
+                                g_link_asc = sp.ascent
+                                g_link_desc = sp.descent
+                                g_link_lead = if sp.link_leading_raw >= 0.0 { library.Abs.from_raw(sp.link_leading_raw) } else { base.leading }
                                 g_dir_kind = sp.dir_kind
                                 g_lang = sp.lang.clone()
                                 g_region_code = sp.region_code.clone()
                                 g_vars = sp.variations.clone()
                                 g_script = "".clone()
                                 g_last_word = false
-                                g_words.push(" ".clone())
-                                g_text_len = 1u64
+                                let sp_txt_tr = if sp.bidi_prefix.is_empty() && sp.bidi_suffix.is_empty() {
+                                    " ".clone()
+                                } else {
+                                    "${sp.bidi_prefix} ${sp.bidi_suffix}"
+                                }
+                                g_words.push(sp_txt_tr.clone())
+                                g_text_len = sp_txt_tr.len()
                                 g_glyphs.push(frame.TextGlyph.new(
                                     sp.glyph_id,
                                     library.Em.zero(),
                                     library.Em.zero(),
                                     library.Em.zero(),
                                     0u32,
-                                    1u32,
+                                    sp_txt_tr.len().to_u32(),
                                     sp.span_raw,
                                     sp.span_off,
                                 ))
@@ -9917,6 +10411,13 @@ priv fn inl_render_line_ext_sp(
                                 }
                             }
                             if mut_rtl {
+                                if g_have {
+                                    inl_bidi_flush_group_link(mut placed, g_key, frame.Point.new(g_x, g_y), g_font, g_size, g_fill.clone(), g_words.clone(), g_glyphs.clone(), g_lang.clone(), g_region_code.clone(), g_hide, g_vars.clone(), g_link.clone(), bx.sub(g_x), g_link_asc, g_link_desc, g_link_lead)
+                                    g_words.clear()
+                                    g_glyphs.clear()
+                                    g_text_len = 0u64
+                                    g_have = false
+                                }
                                 let sy = if sp.baseline_pt == 0.0 { ascent } else { ascent.add(library.Abs.pt(sp.baseline_pt)) }
                                 inl_bidi_space_group(mut placed, j, bx, sy, sp.clone(), library.Em.zero(), sp.lang.clone(), sp.region_code.clone())
                             }
@@ -9925,14 +10426,14 @@ priv fn inl_render_line_ext_sp(
                 }
                 .HSpace { width: hw, fr, .. } => {
                     if g_have {
-                        inl_bidi_flush_group(mut placed, g_key, frame.Point.new(g_x, g_y), g_font, g_size, g_fill.clone(), g_words.clone(), g_glyphs.clone(), g_lang.clone(), g_region_code.clone(), g_hide, g_vars.clone())
+                        inl_bidi_flush_group_link(mut placed, g_key, frame.Point.new(g_x, g_y), g_font, g_size, g_fill.clone(), g_words.clone(), g_glyphs.clone(), g_lang.clone(), g_region_code.clone(), g_hide, g_vars.clone(), g_link.clone(), bx.sub(g_x), g_link_asc, g_link_desc, g_link_lead)
                         g_words.clear()
                         g_glyphs.clear()
                         g_text_len = 0u64
                         g_have = false
                     }
                     if rtl_run_active {
-                        if rtl_run_has_generic && rtl_run_rtl_words == 1u64 && rtl_run_distinct >= 2u64 {
+                        if rtl_run_rtl_words >= 1u64 && rtl_run_distinct >= 2u64 {
                             let rpi = rtl_run_start_pi
                             while rpi < placed.len() {
                                 placed[rpi].0 = rtl_run_min_j
@@ -9949,14 +10450,14 @@ priv fn inl_render_line_ext_sp(
                 }
                 .FrameToken { frame: child, ascent: fa, width: fw, hide, fr_spec, eq_bl_raw, .. } => {
                     if g_have {
-                        inl_bidi_flush_group(mut placed, g_key, frame.Point.new(g_x, g_y), g_font, g_size, g_fill.clone(), g_words.clone(), g_glyphs.clone(), g_lang.clone(), g_region_code.clone(), g_hide, g_vars.clone())
+                        inl_bidi_flush_group_link(mut placed, g_key, frame.Point.new(g_x, g_y), g_font, g_size, g_fill.clone(), g_words.clone(), g_glyphs.clone(), g_lang.clone(), g_region_code.clone(), g_hide, g_vars.clone(), g_link.clone(), bx.sub(g_x), g_link_asc, g_link_desc, g_link_lead)
                         g_words.clear()
                         g_glyphs.clear()
                         g_text_len = 0u64
                         g_have = false
                     }
                     if rtl_run_active {
-                        if rtl_run_has_generic && rtl_run_rtl_words == 1u64 && rtl_run_distinct >= 2u64 {
+                        if rtl_run_rtl_words >= 1u64 && rtl_run_distinct >= 2u64 {
                             let rpi = rtl_run_start_pi
                             while rpi < placed.len() {
                                 placed[rpi].0 = rtl_run_min_j
@@ -9986,14 +10487,14 @@ priv fn inl_render_line_ext_sp(
                 }
                 .Tag { is_start, item } => {
                     if g_have {
-                        inl_bidi_flush_group(mut placed, g_key, frame.Point.new(g_x, g_y), g_font, g_size, g_fill.clone(), g_words.clone(), g_glyphs.clone(), g_lang.clone(), g_region_code.clone(), g_hide, g_vars.clone())
+                        inl_bidi_flush_group_link(mut placed, g_key, frame.Point.new(g_x, g_y), g_font, g_size, g_fill.clone(), g_words.clone(), g_glyphs.clone(), g_lang.clone(), g_region_code.clone(), g_hide, g_vars.clone(), g_link.clone(), bx.sub(g_x), g_link_asc, g_link_desc, g_link_lead)
                         g_words.clear()
                         g_glyphs.clear()
                         g_text_len = 0u64
                         g_have = false
                     }
                     if rtl_run_active {
-                        if rtl_run_has_generic && rtl_run_rtl_words == 1u64 && rtl_run_distinct >= 2u64 {
+                        if rtl_run_rtl_words >= 1u64 && rtl_run_distinct >= 2u64 {
                             let rpi = rtl_run_start_pi
                             while rpi < placed.len() {
                                 placed[rpi].0 = rtl_run_min_j
@@ -10009,9 +10510,9 @@ priv fn inl_render_line_ext_sp(
             }
         }
         if g_have {
-            inl_bidi_flush_group(mut placed, g_key, frame.Point.new(g_x, g_y), g_font, g_size, g_fill.clone(), g_words.clone(), g_glyphs.clone(), g_lang.clone(), g_region_code.clone(), g_hide, g_vars.clone())
+            inl_bidi_flush_group_link(mut placed, g_key, frame.Point.new(g_x, g_y), g_font, g_size, g_fill.clone(), g_words.clone(), g_glyphs.clone(), g_lang.clone(), g_region_code.clone(), g_hide, g_vars.clone(), g_link.clone(), bx.sub(g_x), g_link_asc, g_link_desc, g_link_lead)
         }
-        if rtl_run_active && rtl_run_has_generic && rtl_run_rtl_words == 1u64 && rtl_run_distinct >= 2u64 {
+        if rtl_run_active && rtl_run_rtl_words >= 1u64 && rtl_run_distinct >= 2u64 {
             let rpi = rtl_run_start_pi
             while rpi < placed.len() {
                 placed[rpi].0 = rtl_run_min_j
@@ -10571,8 +11072,8 @@ priv fn inl_render_line_ext_sp(
         if !hglyphs.is_empty() {
             let hwords: Vec<str> = [move htxt]
             let hframe = frame.Frame.zero()
-            inl_flush_group(mut hframe, x, ascent, hw.width, hw.font_index, hw.size, hw.fill.clone(), hw.stroke.clone(), move hwords, move hglyphs, base.lang.clone(), base.region_code.clone(), false, 0u8, [], hw.size, book, hw.variations.clone())
-            f.items.push((frame.Point.zero(), .Group(frame.GroupItem.new(move hframe, frame.Transform.identity(), .None))))
+            inl_flush_group(mut hframe, library.Abs.zero(), library.Abs.zero(), hw.width, hw.font_index, hw.size, hw.fill.clone(), hw.stroke.clone(), move hwords, move hglyphs, base.lang.clone(), base.region_code.clone(), false, 0u8, [], hw.size, book, hw.variations.clone())
+            f.items.push((frame.Point.new(x, ascent), .Group(frame.GroupItem.new(move hframe, frame.Transform.identity(), .None))))
         }
         if !link_cur.is_empty() {
             inl_push_link_box(mut f, x, hw.width, height, base.leading, link_cur.clone())
@@ -10910,15 +11411,22 @@ priv fn inl_measure_line_ex(
             if tokens[e - 1u64] is .Space(_) { e -= 1u64 } else { break }
         }
     }
-    if !has_non_ascii {
-        let w = pw[e] - pw[start] + bp.width_add + inl_repeat_hyphen_width_pt(tokens, start, e, base, book)
-        return (w, pst[e] - pst[start], psh[e] - psh[start], pj[e] - pj[start])
+    let s = start
+    while s < e {
+        match tokens[s] {
+            .HSpace { weak: true, .. } => { s += 1u64 }
+            _ => { break }
+        }
     }
-    let w = pw[e] - pw[start] + bp.width_add + inl_line_boundary_delta_pt(tokens, start, e, base) + inl_repeat_hyphen_width_pt(tokens, start, e, base.clone(), book)
-    let st = pst[e] - pst[start]
-    let mut_sh = psh[e] - psh[start] - inl_line_boundary_shrink_pt(tokens, start, e, base.clone())
-    let mut_jc = pj[e] - pj[start]
-    if mut_jc > 0.0 && inl_range_trailing_cjk(tokens, start, e) {
+    if !has_non_ascii {
+        let w = pw[e] - pw[s] + bp.width_add + inl_repeat_hyphen_width_pt(tokens, s, e, base, book)
+        return (w, pst[e] - pst[s], psh[e] - psh[s], pj[e] - pj[s])
+    }
+    let w = pw[e] - pw[s] + bp.width_add + inl_line_boundary_delta_pt(tokens, s, e, base) + inl_repeat_hyphen_width_pt(tokens, s, e, base.clone(), book)
+    let st = pst[e] - pst[s]
+    let mut_sh = psh[e] - psh[s] - inl_line_boundary_shrink_pt(tokens, s, e, base.clone())
+    let mut_jc = pj[e] - pj[s]
+    if mut_jc > 0.0 && inl_range_trailing_cjk(tokens, s, e) {
         mut_jc = mut_jc - 1.0
     }
     (w, st, mut_sh, mut_jc)
@@ -11065,7 +11573,8 @@ priv fn inl_compute_breaks(
                     _ => false,
                 }
                 if (prev_is_space && !next_is_ws) || (fr <= 0.0 && ti + 1u64 < n && !next_is_ws && ((weak && ti > 0u64 && prev_visible_box) || (!weak && ti == 0u64 && width.to_pt() > 0.0))) {
-                    bps.push(InlBp { idx: ti, next_start: ti + 1u64, width_add: 0.0, penalty: 0.0, flagged: false, is_end: false })
+                    let hw_add = if !weak && fr <= 0.0 { width.to_pt() } else { 0.0 }
+                    bps.push(InlBp { idx: ti, next_start: ti + 1u64, width_add: hw_add, penalty: 0.0, flagged: false, is_end: false })
                 }
                 prev_visible_box = !weak && fr <= 0.0
             }
