@@ -5225,38 +5225,332 @@ priv fn mth_glyphs_advance_width(glyphs: Vec<frame.TextGlyph>, size: library.Abs
 priv struct MthBBoxCache {
     pub face_index: u32
     pub cff: Option<otf.Cff>
+    pub glyph_bboxes: Map<u64, Option<otf.Rect>>
+    pub shape_cache: Map<str, Vec<frame.TextGlyph>>
+    pub font_sub_lower: Vec<str>
+    pub font_fam_norm: Vec<str>
+    pub sel_cache: Map<str, Option<u32>>
+    pub glyph_font_cache: Map<str, Option<u32>>
 }
 
 priv fn mth_bbox_cache_new() -> MthBBoxCache {
-    MthBBoxCache { face_index: 0xFFFFFFFFu32, cff: Option.None }
+    MthBBoxCache {
+        face_index: 0xFFFFFFFFu32
+        cff: Option.None
+        glyph_bboxes: Map.new<u64, Option<otf.Rect>>()
+        shape_cache: Map.new<str, Vec<frame.TextGlyph>>()
+        font_sub_lower: Vec.with_capacity(0u64)
+        font_fam_norm: Vec.with_capacity(0u64)
+        sel_cache: Map.new<str, Option<u32>>()
+        glyph_font_cache: Map.new<str, Option<u32>>()
+    }
+}
+
+priv fn mth_cache_ensure_font_meta(book: FontBook, mut cache: MthBBoxCache) {
+    if cache.font_fam_norm.len() == book.faces.len() {
+        return
+    }
+    cache.font_fam_norm = Vec.with_capacity(book.faces.len())
+    cache.font_sub_lower = Vec.with_capacity(book.faces.len())
+    for fi in 0..book.faces.len() {
+        let ef = book.faces[fi]
+        cache.font_fam_norm.push(mth_family_norm(ef.family.clone()))
+        let sub_l = match ef.face.name_table() {
+            .Some(nt) => {
+                let sub_opt: Option<str> = match nt.typographic_subfamily() {
+                    .Some(x) => Option.Some(x)
+                    .None => nt.subfamily()
+                }
+                match sub_opt {
+                    .Some(sub) => std.text.lower(sub)
+                    .None => ""
+                }
+            }
+            .None => ""
+        }
+        cache.font_sub_lower.push(sub_l)
+    }
+}
+
+priv fn mth_cache_val_key(mut b: std.text.Builder, v: library.Value) {
+    match v {
+        .Str(s) => { b.push_str("s:"); b.push_str(s) }
+        .Int(n) => { b.push_str("i:"); b.push_str("$n") }
+        .Float(x) => { b.push_str("f:"); b.push_str("$x") }
+        .Bool(fl) => { b.push_str(if fl { "b:1" } else { "b:0" }) }
+        .None => b.push_str("none")
+        .Auto => b.push_str("auto")
+        .Array(items) => {
+            b.push_byte('[')
+            for it in items { mth_cache_val_key(mut b, it); b.push_byte(',') }
+            b.push_byte(']')
+        }
+        .Dict(d) => {
+            b.push_byte('{')
+            for k in d.keys() {
+                b.push_str(k)
+                b.push_byte(':')
+                match d.get(k) {
+                    .Some(dv) => mth_cache_val_key(mut b, dv)
+                    .None => {}
+                }
+                b.push_byte(',')
+            }
+            b.push_byte('}')
+        }
+        _ => b.push_str("other")
+    }
+}
+
+priv fn mth_shape_cache_key(
+    font_index: u32,
+    text: str,
+    feats: Vec<MthFeature>,
+    style: TextStyle,
+    script_tag: u32,
+) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("$font_index|$script_tag|")
+    b.push_byte(if style.kerning { '1' } else { '0' })
+    b.push_byte(if style.ligatures { '1' } else { '0' })
+    b.push_byte('|')
+    for f in feats {
+        b.push_str("${f.tag}=${f.value},")
+    }
+    b.push_byte('|')
+    b.push_str(text)
+    b.finish()
+}
+
+priv fn mth_shape_text_face_script_cached(
+    book: FontBook,
+    font_index: u32,
+    text: str,
+    feats: Vec<MthFeature>,
+    style: TextStyle,
+    script_tag: u32,
+    mut cache: MthBBoxCache,
+) -> Vec<frame.TextGlyph> {
+    let key = mth_shape_cache_key(font_index, text.clone(), feats.clone(), style.clone(), script_tag)
+    if cache.shape_cache.lookup(key.clone()) is .Some(cached) {
+        return cached.clone()
+    }
+    let out = match book.face_at(font_index) {
+        .Some(face) => mth_shape_text_face_script(face, text, feats, style, script_tag)
+        .None => Vec.with_capacity(0u64)
+    }
+    cache.shape_cache.insert(key, out.clone())
+    out
+}
+
+priv fn mth_select_font_index_cached(book: FontBook, styles: library.Styles, mut cache: MthBBoxCache) -> Option<u32> {
+    if book.is_empty() {
+        return .None
+    }
+    let b = std.text.Builder.new()
+    let has_complex = false
+    for i in 0..styles.items.len() {
+        match styles.items[i] {
+            .Property { elem: .TextElem, field, value, span: _ } => {
+                if field == "font" || field == "weight" || field == "style" || field == "stretch" || field == "fallback" {
+                    if field == "font" {
+                        match value {
+                            .Dict(_) => has_complex = true
+                            .Array(items) => {
+                                for it in items {
+                                    match it { .Dict(_) => has_complex = true, _ => {} }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    b.push_str(field)
+                    b.push_byte('=')
+                    mth_cache_val_key(mut b, value)
+                    b.push_byte(';')
+                }
+            }
+            _ => {}
+        }
+    }
+    if has_complex {
+        return mth_select_font_index_with_meta(book, styles, mut cache)
+    }
+    let key = b.finish()
+    if cache.sel_cache.lookup(key.clone()) is .Some(res) {
+        return res
+    }
+    let res = mth_select_font_index_with_meta(book, styles, mut cache)
+    cache.sel_cache.insert(key, res)
+    res
+}
+
+priv fn mth_select_font_index_with_meta(book: FontBook, styles: library.Styles, mut cache: MthBBoxCache) -> Option<u32> {
+    if book.is_empty() {
+        return .None
+    }
+    mth_cache_ensure_font_meta(book, mut cache)
+    let st = mth_styles_text_style(styles)
+    let any_w: Option<u16> = .None
+    for wi in 0..styles.items.len() {
+        match styles.items[wi].clone() {
+            .Property { elem: .TextElem, field: "weight", value, span: _ } => {
+                match value {
+                    .Str(ws) => {
+                        let low = std.text.lower(ws)
+                        if low == "regular" || low == "normal" { any_w = .Some(400u16) }
+                        else if low == "bold" { any_w = .Some(700u16) }
+                        else if low == "medium" { any_w = .Some(500u16) }
+                        else if low == "light" { any_w = .Some(300u16) }
+                    }
+                    .Int(n) => {
+                        if n > 0i64 && n < 1000i64 && n != 450i64 { any_w = .Some(n.to_u16()) }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    let weight_eff: u16 = match any_w {
+        .Some(w) => w,
+        .None => match mth_style_get(styles, .TextElem, "weight") {
+            .Some(.Str(ws)) => {
+                let low = std.text.lower(ws)
+                if low == "regular" || low == "normal" { 400u16 }
+                else if low == "medium" { 500u16 }
+                else if low == "semibold" { 600u16 }
+                else if low == "bold" { 700u16 }
+                else if low == "light" { 300u16 }
+                else { st.weight }
+            }
+            .Some(.Int(n)) => { if n > 0i64 && n < 1000i64 { n.to_u16() } else { st.weight } }
+            _ => st.weight
+        }
+    }
+    let desired_sub: str = if weight_eff == 450u16 { "book" }
+        else if weight_eff == 400u16 { "regular" }
+        else if weight_eff == 700u16 { "bold" }
+        else if weight_eff == 500u16 { "medium" }
+        else if weight_eff == 300u16 { "light" } else { "" }
+    let base_fams = mth_base_families(styles, st.clone())
+    let base_fams_norm: Vec<str> = Vec.with_capacity(base_fams.len())
+    let wants_newcm = false
+    for fam_i in 0..base_fams.len() {
+        let fn_i = mth_family_norm(base_fams[fam_i].clone())
+        if fn_i.contains("newcomputermodern") {
+            wants_newcm = true
+        }
+        base_fams_norm.push(fn_i)
+    }
+    if wants_newcm && !desired_sub.is_empty() {
+        let want_italic = st.style_kind != 0u8
+        for fi in 0..book.faces.len() {
+            let ef = book.faces[fi]
+            if ef.italic != want_italic {
+                continue
+            }
+            let efn = cache.font_fam_norm[fi]
+            let fam_match = false
+            for fam_j in 0..base_fams_norm.len() {
+                if base_fams_norm[fam_j] == efn {
+                    fam_match = true
+                    break
+                }
+            }
+            if fam_match && cache.font_sub_lower[fi] == desired_sub {
+                return Option.Some(fi.to_u32())
+            }
+        }
+    }
+    mth_select_font_index(book, styles)
+}
+
+priv fn mth_select_glyph_font_cached(
+    book: FontBook,
+    styles: library.Styles,
+    st: TextStyle,
+    cp: u32,
+    text: str,
+    base_idx: u32,
+    mut cache: MthBBoxCache,
+) -> Option<u32> {
+    let b = std.text.Builder.new()
+    b.push_str("$base_idx|$cp|${st.weight}|${st.style_kind}|${st.stretch}|")
+    b.push_byte(if st.fallback { '1' } else { '0' })
+    b.push_byte('|')
+    let has_complex = false
+    for i in 0..styles.items.len() {
+        match styles.items[i] {
+            .Property { elem: .TextElem, field: "font", value, span: _ } => {
+                match value {
+                    .Dict(_) => has_complex = true
+                    .Array(items) => {
+                        for it in items {
+                            match it { .Dict(_) => has_complex = true, _ => {} }
+                        }
+                    }
+                    _ => {}
+                }
+                mth_cache_val_key(mut b, value)
+                b.push_byte(',')
+            }
+            _ => {}
+        }
+    }
+    if has_complex {
+        return mth_select_glyph_font(book, styles, st, cp, text, base_idx)
+    }
+    b.push_byte('|')
+    b.push_str(text)
+    let key = b.finish()
+    if cache.glyph_font_cache.lookup(key.clone()) is .Some(res) {
+        return res
+    }
+    let res = mth_select_glyph_font(book, styles, st, cp, text, base_idx)
+    cache.glyph_font_cache.insert(key, res)
+    res
 }
 
 priv fn mth_bbox_at(book: FontBook, mut cache: MthBBoxCache, font_index: u32, gid: u16) -> Option<otf.Rect> {
-    if cache.face_index == font_index {
-        if cache.cff is .Some(c) {
-            return c.glyph_bbox(gid)
-        }
-        match book.face_at(font_index) {
-            .Some(face) => return face.glyph_bbox(gid)
-            .None => return .None
-        }
+    let gkey = (font_index.to_u64() << 16u64) | gid.to_u64()
+    if cache.glyph_bboxes.lookup(gkey) is .Some(cached) {
+        return cached
     }
-    match book.face_at(font_index) {
-        .Some(face) => {
-            if face.table(otf.TAG_CFF) is .Some(_) {
-                if face.cff() is .Some(c) {
-                    let b = c.glyph_bbox(gid)
+    let res: Option<otf.Rect> = if cache.face_index == font_index {
+        if cache.cff is .Some(c) {
+            c.glyph_bbox(gid)
+        } else {
+            match book.face_at(font_index) {
+                .Some(face) => face.glyph_bbox(gid)
+                .None => .None
+            }
+        }
+    } else {
+        match book.face_at(font_index) {
+            .Some(face) => {
+                if face.table(otf.TAG_CFF) is .Some(_) {
+                    if face.cff() is .Some(c) {
+                        let b = c.glyph_bbox(gid)
+                        cache.face_index = font_index
+                        cache.cff = .Some(c)
+                        b
+                    } else {
+                        cache.face_index = font_index
+                        cache.cff = Option.None
+                        face.glyph_bbox(gid)
+                    }
+                } else {
                     cache.face_index = font_index
-                    cache.cff = .Some(c)
-                    return b
+                    cache.cff = Option.None
+                    face.glyph_bbox(gid)
                 }
             }
-            cache.face_index = font_index
-            cache.cff = Option.None
-            face.glyph_bbox(gid)
+            .None => .None
         }
-        .None => .None
     }
+    cache.glyph_bboxes.insert(gkey, res)
+    res
 }
 
 priv fn mth_glyph_update(g0: MthGlyphFragment, book: FontBook, mut bbox: MthBBoxCache) -> MthGlyphFragment {
@@ -5365,11 +5659,21 @@ priv fn mth_glyph_base(
     if book.is_empty() {
         return .None
     }
-    let font_index_opt = mth_select_font_index(book, styles)
+    let font_index_opt = mth_select_font_index_cached(book, styles, mut bbox)
     let font_index = font_index_opt ?? 0u32
     let size = mth_effective_size(styles, ms_size)
     let feats = mth_build_features(styles, ms_size, flac, force_dtls)
-    let (used_idx, glyphs) = mth_shape_text_selected(book, font_index, text.clone(), styles, feats)
+    let st = mth_styles_text_style(styles)
+    let used_idx = font_index
+    if text.len() > 0u64 {
+        let d = std.text.decode_char(text, 0u64)
+        let cp: u32 = d.c
+        match mth_select_glyph_font_cached(book, styles, st.clone(), cp, text.clone(), font_index, mut bbox) {
+            .Some(fi) => { used_idx = fi }
+            .None => {}
+        }
+    }
+    let glyphs = mth_shape_text_face_script_cached(book, used_idx, text.clone(), feats, st, 0x6D617468u32, mut bbox)
     let g = MthGlyphFragment {
         font_index: used_idx
         text: text.clone()
@@ -5834,7 +6138,7 @@ priv fn mth_glyph_base_with_features(
     if book.is_empty() {
         return .None
     }
-    let font_index_opt = mth_select_font_index(book, styles)
+    let font_index_opt = mth_select_font_index_cached(book, styles, mut bbox)
     let font_index = font_index_opt ?? 0u32
     let size = mth_effective_size(styles, ms_size)
     let st = mth_styles_text_style(styles)
@@ -5842,22 +6146,12 @@ priv fn mth_glyph_base_with_features(
     if text.len() > 0u64 {
         let d = std.text.decode_char(text, 0u64)
         let cp: u32 = d.c
-        let has = match book.face_at(used_idx) {
-            .Some(face) => match face.glyph_index(cp) {
-                .Some(gid) => gid != 0u16
-                .None => false
-            }
-            .None => false
-        }
-        match mth_select_glyph_font(book, styles, st.clone(), cp, text.clone(), font_index) {
+        match mth_select_glyph_font_cached(book, styles, st.clone(), cp, text.clone(), font_index, mut bbox) {
             .Some(fi) => { used_idx = fi }
             .None => {}
         }
     }
-    let glyphs = match book.face_at(used_idx) {
-        .Some(face) => mth_shape_text_face(face, text.clone(), feats, st)
-        .None => Vec.with_capacity(0u64)
-    }
+    let glyphs = mth_shape_text_face_script_cached(book, used_idx, text.clone(), feats, st, 0x6D617468u32, mut bbox)
     let g = MthGlyphFragment {
         font_index: used_idx
         text: text.clone()
@@ -6540,14 +6834,14 @@ priv fn mth_item_collect_fence_ids(item0: MthMathItem, ids0: Vec<u64>) -> Vec<u6
     ids
 }
 
-priv fn mth_item_shared_fence_best(item0: MthMathItem, id: u64, tctx: MthCtx, book: FontBook, styles: library.Styles, best0: library.Abs) -> Result<library.Abs, library.SourceError> {
+priv fn mth_item_shared_fence_best(item0: MthMathItem, id: u64, mut tctx: MthCtx, book: FontBook, styles: library.Styles, best0: library.Abs) -> Result<library.Abs, library.SourceError> {
     let best = best0
     match item0.clone() {
         .Comp(comp) => match comp.kind.get() {
             .Group(items) => {
                 let cur = best
                 for it in items {
-                    let r = mth_item_shared_fence_best(it, id, tctx, book, styles, cur)?
+                    let r = mth_item_shared_fence_best(it, id, mut tctx, book, styles, cur)?
                     if r.to_pt() > cur.to_pt() { cur = r }
                 }
                 best = cur
@@ -6555,13 +6849,15 @@ priv fn mth_item_shared_fence_best(item0: MthMathItem, id: u64, tctx: MthCtx, bo
             .Fenced { body, balanced, .. } => {
                 if comp.props.shared_fence_id == .Some(id) {
                     let b = body.get()
-                    let tctx_local = MthCtx { region_size: tctx.region_size, font_index: tctx.font_index, fragments: [], bbox: mth_bbox_cache_new() }
-                    let frags = mth_layout_into_fragments(mut tctx_local, book, b.clone(), styles)?
+                    let saved_frags = tctx.fragments.clone()
+                    tctx.fragments = []
+                    let frags = mth_layout_into_fragments(mut tctx, book, b.clone(), styles)?
+                    tctx.fragments = saved_frags
                     let bstyles = match mth_item_styles(b) {
                         .Some(s) => s
                         .None => styles
                     }
-                    let r = mth_relative_to_from_fragments(frags, tctx_local.clone(), book, bstyles, balanced)
+                    let r = mth_relative_to_from_fragments(frags, tctx.clone(), book, bstyles, balanced)
                     if r.to_pt() > best.to_pt() { best = r }
                 }
             }
@@ -6605,7 +6901,7 @@ priv fn mth_item_apply_shared_fence(item0: MthMathItem, rels: Vec<(u64, library.
     }
 }
 
-priv fn mth_multiline_shared_rows(ctx: MthCtx, book: FontBook, rows0: Vec<Vec<MthMathItem>>, styles: library.Styles) -> Result<Vec<Vec<MthMathItem>>, library.SourceError> {
+priv fn mth_multiline_shared_rows(mut ctx: MthCtx, book: FontBook, rows0: Vec<Vec<MthMathItem>>, styles: library.Styles) -> Result<Vec<Vec<MthMathItem>>, library.SourceError> {
     let ids: Vec<u64> = []
     for row in rows0.clone() {
         for cell in row {
@@ -6617,14 +6913,16 @@ priv fn mth_multiline_shared_rows(ctx: MthCtx, book: FontBook, rows0: Vec<Vec<Mt
     }
     let rels: Vec<(u64, library.Abs)> = []
     for id in ids.clone() {
-        let tctx = MthCtx { region_size: ctx.region_size, font_index: ctx.font_index, fragments: [], bbox: mth_bbox_cache_new() }
+        let saved_frags = ctx.fragments.clone()
+        ctx.fragments = []
         let best = library.Abs.zero()
         for row in rows0.clone() {
             for cell in row {
-                let r = mth_item_shared_fence_best(cell, id, tctx, book, styles, best)?
+                let r = mth_item_shared_fence_best(cell, id, mut ctx, book, styles, best)?
                 if r.to_pt() > best.to_pt() { best = r }
             }
         }
+        ctx.fragments = saved_frags
         rels.push((id, best))
     }
     let out_rows: Vec<Vec<MthMathItem>> = Vec.with_capacity(rows0.len())
@@ -6644,7 +6942,7 @@ priv fn mth_layout_multiline(mut ctx: MthCtx, book: FontBook, rows0: Vec<Vec<Mth
     if nrows == 0u64 || ncols == 0u64 {
         return .Ok(MthRunFrameBuilder { size: frame.Size.zero(), frames: [] })
     }
-    let rows_in = mth_multiline_shared_rows(ctx, book, rows0.clone(), styles)?
+    let rows_in = mth_multiline_shared_rows(mut ctx, book, rows0.clone(), styles)?
     let col_widths: Vec<library.Abs> = Vec.with_capacity(ncols)
     for _ in 0..ncols { col_widths.push(library.Abs.zero()) }
     let rows: Vec<Vec<Vec<MthMathFragment>>> = Vec.with_capacity(nrows)
@@ -6716,7 +7014,7 @@ priv fn mth_glyph_bbox_metrics(book: FontBook, font_index: u32, glyphs: Vec<fram
 
 priv fn mth_layout_text(mut ctx: MthCtx, book: FontBook, text: str, styles: library.Styles, props: MthMathProperties) -> Result<(), library.SourceError> {
     let size = mth_effective_size(styles, props.size)
-    let sel = mth_select_font_index(book, styles)
+    let sel = mth_select_font_index_cached(book, styles, mut ctx.bbox)
     let font_index = sel ?? 0u32
     let feats_all = mth_build_features(styles, props.size, false, false)
     let feats: Vec<MthFeature> = []
@@ -6734,14 +7032,7 @@ priv fn mth_layout_text(mut ctx: MthCtx, book: FontBook, text: str, styles: libr
         if cluster.len() > 0u64 {
             let d = std.text.decode_char(cluster.clone(), 0u64)
             let cp: u32 = d.c
-            let has = match book.face_at(chosen) {
-                .Some(face) => match face.glyph_index(cp) {
-                    .Some(gid) => gid != 0u16
-                    .None => false
-                }
-                .None => false
-            }
-            match mth_select_glyph_font(book, styles, st.clone(), cp, cluster.clone(), font_index) {
+            match mth_select_glyph_font_cached(book, styles, st.clone(), cp, cluster.clone(), font_index, mut ctx.bbox) {
                 .Some(fi) => { chosen = fi }
                 .None => {}
             }
@@ -6768,10 +7059,7 @@ priv fn mth_layout_text(mut ctx: MthCtx, book: FontBook, text: str, styles: libr
         let fi = pair.0
         let run_text = pair.1.clone()
         let run_len = run_text.len()
-        let glyphs = match book.face_at(fi) {
-            .Some(face) => mth_shape_text_face_script(face.clone(), run_text, feats.clone(), st.clone(), st.script_tag)
-            .None => Vec.with_capacity(0u64)
-        }
+        let glyphs = mth_shape_text_face_script_cached(book, fi, run_text, feats.clone(), st.clone(), st.script_tag, mut ctx.bbox)
         mut_used_font = fi
         let w = mth_glyphs_advance_width(glyphs.clone(), size)
         mut_width = mut_width.add(w)
@@ -8222,6 +8510,7 @@ priv fn mth_layout_line(
     }
     let content_frame = mth_frag_into_frame(content.clone())
     let extra_height = library.Abs.zero()
+    let sep = library.Abs.zero()
     let thickness = library.Abs.zero()
     let gap = library.Abs.zero()
     let line_pos = frame.Point.zero()
@@ -8229,7 +8518,7 @@ priv fn mth_layout_line(
     let baseline = library.Abs.zero()
     let line_adjust = library.Abs.zero()
     if !above {
-        let sep = mth_math_const_abs(book, font_index, 44u64, size)
+        sep = mth_math_const_abs(book, font_index, 44u64, size)
         thickness = mth_math_const_abs(book, font_index, 43u64, size)
         gap = mth_math_const_abs(book, font_index, 42u64, size)
         extra_height = sep.add(thickness).add(gap)
@@ -8238,7 +8527,7 @@ priv fn mth_layout_line(
         baseline = mth_frame_ascent(content_frame.clone())
         line_adjust = library.Abs.zero().sub(mth_frag_italics_correction(content.clone()))
     } else {
-        let sep = mth_math_const_abs(book, font_index, 41u64, size)
+        sep = mth_math_const_abs(book, font_index, 41u64, size)
         thickness = mth_math_const_abs(book, font_index, 40u64, size)
         gap = mth_math_const_abs(book, font_index, 39u64, size)
         extra_height = sep.add(thickness).add(gap)
@@ -8248,7 +8537,7 @@ priv fn mth_layout_line(
         line_adjust = library.Abs.zero()
     }
     let width = content_frame.size.x
-    let height = content_frame.size.y.add(extra_height)
+    let height = content_frame.size.y.add(sep).add(thickness).add(gap)
     let line_width = width.add(line_adjust)
     let content_text_like = mth_frag_is_text_like(content.clone())
     let content_italics = mth_frag_italics_correction(content.clone())
@@ -8694,6 +8983,9 @@ priv fn mth_prepare_styles(styles_chain: realize.StyleChain, book: FontBook, con
 
 priv fn mth_equation_styles(content: library.Content, styles_chain: realize.StyleChain, book: FontBook) -> library.Styles {
     let s0 = mth_prepare_styles(styles_chain, book, content.clone())
+    if content.elem != .EquationElem {
+        return s0
+    }
     let rec = mth_apply_recipes(content, s0)
     match rec.styles {
         .Some(st) => st,
@@ -8753,20 +9045,19 @@ priv fn mth_styles_font_missing(styles: library.Styles, book: FontBook) -> bool 
     true
 }
 
-priv fn mth_layout_equation_body(
-    body: library.Content,
+priv fn mth_layout_equation_item(
+    item: MthMathItem,
     styles_snap: library.Styles,
     book: FontBook,
-    display: bool,
     region_w: library.Abs,
 ) -> Result<MthRunFrameBuilder, library.SourceError> {
-    let item = mth_resolve_equation(body, styles_snap.clone(), display)?
-    let font_index = mth_select_font_index(book, styles_snap.clone()) ?? 0u32
+    let bbox = mth_bbox_cache_new()
+    let font_index = mth_select_font_index_cached(book, styles_snap.clone(), mut bbox) ?? 0u32
     let ctx = MthCtx {
         region_size: frame.Size.new(region_w, library.Abs.pt(1.0e9))
         font_index
         fragments: []
-        bbox: mth_bbox_cache_new()
+        bbox
     }
     let builder = match item.clone() {
         .Comp(comp) => match comp.kind.get() {
@@ -8784,6 +9075,17 @@ priv fn mth_layout_equation_body(
         }
     }
     .Ok(builder)
+}
+
+priv fn mth_layout_equation_body(
+    body: library.Content,
+    styles_snap: library.Styles,
+    book: FontBook,
+    display: bool,
+    region_w: library.Abs,
+) -> Result<MthRunFrameBuilder, library.SourceError> {
+    let item = mth_resolve_equation(body, styles_snap.clone(), display)?
+    mth_layout_equation_item(item, styles_snap, book, region_w)
 }
 
 priv fn mth_math_top_edge_abs(styles: library.Styles, book: FontBook, font_index: u32, size: library.Abs, frame0: frame.Frame) -> library.Abs {
@@ -9043,9 +9345,9 @@ pub fn layout_math_content(
     } else {
         content
     }
-    let probe = mth_resolve_equation(body.clone(), styles_snap.clone(), display)?
-    let is_multi = mth_item_is_multiline(probe)
-    let builder = mth_layout_equation_body(body, styles_snap.clone(), book, display, library.Abs.pt(1.0e6))?
+    let item = mth_resolve_equation(body, styles_snap.clone(), display)?
+    let is_multi = mth_item_is_multiline(item.clone())
+    let builder = mth_layout_equation_item(item, styles_snap.clone(), book, library.Abs.pt(1.0e6))?
     let fr = mth_builder_build_aligned(builder)
     if !display {
         if is_multi {
