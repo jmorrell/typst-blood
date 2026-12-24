@@ -7057,7 +7057,7 @@ priv struct InlKernCache {
     pub fam_var_cache: Option<Box<Map<str, Option<u32>>>> = .None
     pub var_face_cache: Option<Box<Map<u32, bool>>> = .None
     pub cp_fb_cache: Option<Box<Map<u64, Option<u32>>>> = .None
-    pub par_cache: Option<Box<Map<str, Vec<frame.Frame>>>> = .None
+    pub par_cache: Option<Box<Map<utils.Hash128, Vec<frame.Frame>>>> = .None
 }
 
 priv fn inl_kern_cache_new() -> InlKernCache {
@@ -7708,12 +7708,29 @@ priv fn inl_tokens_from_atoms_kc(atoms: Vec<InlineAtom>, book: FontBook, par_jus
                     }
                     let chunk_v: view str = text[run_start..pos]
                     let chunk = chunk_v.to_owned()
-                    let is_rtl_chunk = cur_lang_rtl || (has_non_ascii && inl_text_has_rtl(chunk.clone()))
-                    let same_as_pending = match pstyle.clone() {
+                    let is_embed_ctrl = has_non_ascii && inl_is_embed_ctrl_only(chunk.clone())
+                    if is_embed_ctrl && ptext.is_empty() && !tokens.is_empty() && chunk.len() == 3u64 && chunk.byte(0u64) == 0xE2u8 && chunk.byte(1u64) == 0x80u8 && chunk.byte(2u64) == 0xACu8 {
+                        let li = tokens.len() - 1u64
+                        match tokens[li].clone() {
+                            .Word(pw) if pw.lang == style.lang && !pw.text.is_empty() => {
+                                let pw2 = pw
+                                pw2.text = "${pw2.text}${chunk}"
+                                tokens[li] = .Word(move pw2)
+                                continue
+                            }
+                            .Space(sp) if !sp.bidi_suffix.is_empty() => {
+                                continue
+                            }
+                            _ => {}
+                        }
+                    }
+                    let is_rtl_chunk = !is_embed_ctrl && (cur_lang_rtl || (has_non_ascii && inl_text_has_rtl(chunk.clone())))
+                    let ptext_ctrl_only = !ptext.is_empty() && inl_is_embed_ctrl_only(ptext.clone())
+                    let same_as_pending = ptext_ctrl_only || match pstyle.clone() {
                         .Some(ps) => style_same_text(ps, style.clone()),
                         .None => true
                     }
-                    if (!same_as_pending || (is_rtl_chunk && !ptext.is_empty())) && !ptext.is_empty() {
+                    if (!same_as_pending || (is_rtl_chunk && !ptext.is_empty() && !ptext_ctrl_only)) && !ptext.is_empty() {
                         let old_t = std.mem.replace(mut ptext, "")
                         let old_s = std.mem.replace(mut psegs, [])
                         let pre_w = tokens.len()
@@ -7722,6 +7739,12 @@ priv fn inl_tokens_from_atoms_kc(atoms: Vec<InlineAtom>, book: FontBook, par_jus
                         inl_fix_lead_embed_glyph(mut tokens, pre_w, ptext_lead_emb)
                         pstyle = .None
                         ptext_lead_emb = false
+                    }
+                    if ptext_ctrl_only {
+                        pstyle = .Some(style.clone())
+                        pws_ok = ws_cache_ok
+                        pws_prefix = ws_cache_prefix.clone()
+                        ptext_lead_emb = keep_lead_emb
                     }
                     let start = ptext.len()
                     ptext.push(chunk)
@@ -9747,6 +9770,41 @@ priv fn inl_group_final_w(nat_w: library.Abs, deltas: [library.Abs]) -> library.
     w
 }
 
+priv fn inl_scan_embed_stack(mut stack: Vec<u8>, s: str) {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i + 2u64 < n {
+        if s.byte(i) == 0xE2u8 && s.byte(i + 1u64) == 0x80u8 {
+            let b2 = s.byte(i + 2u64)
+            if b2 == 0xAAu8 { stack.push(0u8); i += 3u64; continue }
+            if b2 == 0xABu8 { stack.push(1u8); i += 3u64; continue }
+            if b2 == 0xACu8 {
+                if !stack.is_empty() { let _ = stack.pop() ?? 0u8 }
+                i += 3u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn inl_has_unclosed_rle(tokens: [InlineToken], start: u64, end: u64) -> bool {
+    let stack: Vec<u8> = []
+    let k = start
+    while k < end {
+        match tokens[k] {
+            .Word(sw) => inl_scan_embed_stack(mut stack, sw.text)
+            .Space(sp) => {
+                inl_scan_embed_stack(mut stack, sp.bidi_prefix)
+                inl_scan_embed_stack(mut stack, sp.bidi_suffix)
+            }
+            _ => {}
+        }
+        k += 1u64
+    }
+    !stack.is_empty() && stack[stack.len() - 1u64] == 1u8
+}
+
 priv fn inl_render_line_ext_sp(
     tokens: [InlineToken],
     start_in: u64,
@@ -10510,7 +10568,7 @@ priv fn inl_render_line_ext_sp(
                                 g_ends_pdf_w = true
                             }
                         }
-                        let block_ws_join = g_space_only && g_dir_kind != 2u8 && !g_sp_after_diff_rtl && !inl_is_generic_script(sw.script.clone()) && !inl_script_is_rtl(sw.script.clone())
+                        let block_ws_join = g_space_only && (inl_ends_with_pdf(sw.text.clone()) || (g_dir_kind != 2u8 && !g_sp_after_diff_rtl && !inl_is_generic_script(sw.script.clone()) && !inl_script_is_rtl(sw.script.clone())))
                         let same = g_have
                             && !g_ends_pdf_w
                             && !block_ws_join
@@ -10834,7 +10892,7 @@ priv fn inl_render_line_ext_sp(
                             let sp_key = j
                             if para_dir == 1u8 && j > start && j + 1u64 < end {
                                 let prev_is_rtl = match tokens[j - 1u64] {
-                                    .Word(pw) => inl_script_is_rtl(pw.script.clone()),
+                                    .Word(pw) => inl_script_is_rtl(pw.script.clone()) && !inl_ends_with_pdf(pw.text.clone()),
                                     _ => false,
                                 }
                                 let next_is_ltr = match tokens[j + 1u64] {
@@ -10931,44 +10989,72 @@ priv fn inl_render_line_ext_sp(
                                 }
                                 let ltr_sp_key = if has_rtl_before { kp } else { start }
                                 inl_bidi_space_group(mut placed, ltr_sp_key, bx, sy, sp.clone(), library.Em.zero(), sp.lang.clone(), sp.region_code.clone())
-                            } else if !g_have {
-                                g_have = true
-                                g_key = j
-                                g_x = bx
-                                g_y = if sp.baseline_pt == 0.0 { ascent } else { ascent.add(library.Abs.pt(sp.baseline_pt)) }
-                                g_font = sp.font_index
-                                g_size = sp.size
-                                g_fill = sp.fill.clone()
-                                g_hide = sp.hide
-                                g_deco = sp.deco_flags
-                                g_baseline_pt = sp.baseline_pt
-                                g_link = sp.link_dest.clone()
-                                g_link_asc = sp.ascent
-                                g_link_desc = sp.descent
-                                g_link_lead = if sp.link_leading_raw >= 0.0 { library.Abs.from_raw(sp.link_leading_raw) } else { base.leading }
-                                g_dir_kind = sp.dir_kind
-                                g_lang = sp.lang.clone()
-                                g_region_code = sp.region_code.clone()
-                                g_vars = sp.variations.clone()
-                                g_script = "".clone()
-                                g_last_word = false
-                                let sp_txt_tr = if sp.bidi_prefix.is_empty() && sp.bidi_suffix.is_empty() {
-                                    " ".clone()
-                                } else {
-                                    "${sp.bidi_prefix} ${sp.bidi_suffix}"
+                            } else if inl_has_unclosed_rle(tokens, start, j) {
+                                let sy = if sp.baseline_pt == 0.0 { ascent } else { ascent.add(library.Abs.pt(sp.baseline_pt)) }
+                                inl_bidi_space_group(mut placed, start, bx, sy, sp.clone(), library.Em.zero(), sp.lang.clone(), sp.region_code.clone())
+                                if g_have {
+                                    inl_bidi_flush_group_link(mut placed, g_key, frame.Point.new(g_x, g_y), g_font, g_size, g_fill.clone(), g_words.clone(), g_glyphs.clone(), g_lang.clone(), g_region_code.clone(), g_hide, g_vars.clone(), g_link.clone(), bx.sub(g_x), g_link_asc, g_link_desc, g_link_lead)
+                                    g_words.clear()
+                                    g_glyphs.clear()
+                                    g_text_len = 0u64
+                                    g_have = false
                                 }
-                                g_words.push(sp_txt_tr.clone())
-                                g_text_len = sp_txt_tr.len()
-                                g_glyphs.push(frame.TextGlyph.new(
-                                    sp.glyph_id,
-                                    library.Em.zero(),
-                                    library.Em.zero(),
-                                    library.Em.zero(),
-                                    0u32,
-                                    sp_txt_tr.len().to_u32(),
-                                    sp.span_raw,
-                                    sp.span_off,
-                                ))
+                            } else if !g_have {
+                                let prev_has_embed_lvl = false
+                                let k_emb = j
+                                while k_emb > start {
+                                    k_emb -= 1u64
+                                    match tokens[k_emb] {
+                                        .Word(pw) if !pw.text.is_empty() => {
+                                            if pw.bidi_level >= 3u8 { prev_has_embed_lvl = true }
+                                            break
+                                        }
+                                        .Space(_) | .Penalty { .. } | .Tag { .. } => {}
+                                        _ => { break }
+                                    }
+                                }
+                                if prev_has_embed_lvl {
+                                    let sy = if sp.baseline_pt == 0.0 { ascent } else { ascent.add(library.Abs.pt(sp.baseline_pt)) }
+                                    inl_bidi_space_group(mut placed, j, bx, sy, sp.clone(), library.Em.zero(), sp.lang.clone(), sp.region_code.clone())
+                                } else {
+                                    g_have = true
+                                    g_key = j
+                                    g_x = bx
+                                    g_y = if sp.baseline_pt == 0.0 { ascent } else { ascent.add(library.Abs.pt(sp.baseline_pt)) }
+                                    g_font = sp.font_index
+                                    g_size = sp.size
+                                    g_fill = sp.fill.clone()
+                                    g_hide = sp.hide
+                                    g_deco = sp.deco_flags
+                                    g_baseline_pt = sp.baseline_pt
+                                    g_link = sp.link_dest.clone()
+                                    g_link_asc = sp.ascent
+                                    g_link_desc = sp.descent
+                                    g_link_lead = if sp.link_leading_raw >= 0.0 { library.Abs.from_raw(sp.link_leading_raw) } else { base.leading }
+                                    g_dir_kind = sp.dir_kind
+                                    g_lang = sp.lang.clone()
+                                    g_region_code = sp.region_code.clone()
+                                    g_vars = sp.variations.clone()
+                                    g_script = "".clone()
+                                    g_last_word = false
+                                    let sp_txt_tr = if sp.bidi_prefix.is_empty() && sp.bidi_suffix.is_empty() {
+                                        " ".clone()
+                                    } else {
+                                        "${sp.bidi_prefix} ${sp.bidi_suffix}"
+                                    }
+                                    g_words.push(sp_txt_tr.clone())
+                                    g_text_len = sp_txt_tr.len()
+                                    g_glyphs.push(frame.TextGlyph.new(
+                                        sp.glyph_id,
+                                        library.Em.zero(),
+                                        library.Em.zero(),
+                                        library.Em.zero(),
+                                        0u32,
+                                        sp_txt_tr.len().to_u32(),
+                                        sp.span_raw,
+                                        sp.span_off,
+                                    ))
+                                }
                             }
                         } else {
                             let mut_rtl = false
@@ -12764,6 +12850,7 @@ pub fn layout_lines(
     book: FontBook,
 ) -> Result<Vec<frame.Frame>, library.SourceError> {
     let kc = InlKernCache.new()
+    kc.expand = false
     inl_layout_lines_kc(content, styles, width, book, mut kc)
 }
 
@@ -12793,10 +12880,38 @@ priv fn inl_val_matches_raw_block_true(v: library.Value) -> bool {
     }
 }
 
+priv fn inl_content_matches_raw_block_false(c: library.Content) -> bool {
+    if c.elem == .RawElem {
+        return match c.field("block") {
+            .Some(.Bool(true)) => false
+            _ => true
+        }
+    }
+    for pair in c.fields {
+        if inl_val_matches_raw_block_false(pair.1) { return true }
+    }
+    false
+}
+
+priv fn inl_val_matches_raw_block_false(v: library.Value) -> bool {
+    match v {
+        .Content(c) => inl_content_matches_raw_block_false(c)
+        .Array(items) => {
+            for it in items {
+                if inl_val_matches_raw_block_false(it) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
 priv fn inl_selector_elem_can_match(elem: library.ElemId, fields: [(str, library.Value)], content: library.Content) -> bool {
     if elem == .RawElem && fields.len() == 1u64 && fields[0].0 == "block" {
-        if fields[0].1 is .Bool(true) {
-            return inl_content_matches_raw_block_true(content)
+        match fields[0].1 {
+            .Bool(true) => return inl_content_matches_raw_block_true(content)
+            .Bool(false) => return inl_content_matches_raw_block_false(content)
+            _ => {}
         }
     }
     elem == content.elem || mth_content_has_elem(content, elem)
@@ -12809,41 +12924,58 @@ priv fn inl_par_key_strict(
     book: FontBook,
     expand: bool,
     in_natural_h: bool,
-) -> Option<str> {
-    let max_len: u64 = 8192u64
-    let b = std.text.Builder.new()
-    b.push_str("PAR:")
-    b.push_u64(book.len())
-    b.push_byte(',')
-    b.push_u64(width.raw.to_bits())
-    b.push_byte(if expand { 'E' } else { 'F' })
-    b.push_byte(if in_natural_h { 'N' } else { 'B' })
-    b.push_byte(',')
-    if !mth_content_key_strict_lim(mut b, content, 0u64, max_len) {
+) -> Option<utils.Hash128> {
+    let max_nodes: u64 = 4096u64
+    let nodes: u64 = 0u64
+    let h = utils.SipHasher13.new()
+    utils.SipHasher13.write_u8(mut h, 0x51u8)
+    utils.SipHasher13.write_u64(mut h, book.len())
+    utils.SipHasher13.write_f64(mut h, width.raw)
+    utils.SipHasher13.write_bool(mut h, expand)
+    utils.SipHasher13.write_bool(mut h, in_natural_h)
+    if !mth_content_hash_strict_lim(mut h, content, 0u64, mut nodes, max_nodes) {
         return .None
     }
-    b.push_byte('|')
-    b.push_u64(styles.links.len())
-    b.push_byte(':')
+    utils.SipHasher13.write_u64(mut h, styles.links.len())
+    let seen_lids: Vec<u64> = []
     for li in 0..styles.links.len() {
         let link = styles.links[li]
-        b.push_u64(styles.link_ids[li])
-        b.push_byte(':')
+        let raw_lid = styles.link_ids[li]
+        let norm_lid: u64 = if raw_lid == 0u64 {
+            0u64
+        } else {
+            let found: u64 = 0u64
+            for si in 0..seen_lids.len() {
+                if seen_lids[si] == raw_lid {
+                    found = si + 1u64
+                    break
+                }
+            }
+            if found == 0u64 {
+                seen_lids.push(raw_lid)
+                seen_lids.len()
+            } else {
+                found
+            }
+        }
+        utils.SipHasher13.write_u64(mut h, norm_lid)
+        utils.SipHasher13.write_u64(mut h, link.items.len())
         for item in link.items {
             match item {
                 .Property { elem, field, value, span, outside, liftable } => {
                     if mth_style_elem_skip_for_cache(elem) {
                         continue
                     }
-                    b.push_byte('P')
-                    b.push_str(library.ElemId.name(elem))
-                    b.push_byte('.')
-                    mth_key_push_str(mut b, field)
-                    b.push_byte(if outside { '1' } else { '0' })
-                    b.push_byte(if liftable { '1' } else { '0' })
-                    b.push_u64(span.raw)
-                    b.push_byte('=')
-                    if !mth_val_key_strict(mut b, value, 0u64, max_len) { return .None }
+                    if mth_style_elem_skip_when_absent(elem) && !(elem == .BlockElem && field == "breakable") && elem != content.elem && !mth_content_has_elem(content, elem) {
+                        continue
+                    }
+                    utils.SipHasher13.write_u8(mut h, 1u8)
+                    mth_hash_str(mut h, library.ElemId.name(elem))
+                    mth_hash_str(mut h, field)
+                    utils.SipHasher13.write_bool(mut h, outside)
+                    utils.SipHasher13.write_bool(mut h, liftable)
+                    utils.SipHasher13.write_u64(mut h, span.raw)
+                    if !mth_val_hash_strict(mut h, value, 1u64, mut nodes, max_nodes) { return .None }
                 }
                 .Recipe(recipe) => {
                     match recipe.selector {
@@ -12858,11 +12990,9 @@ priv fn inl_par_key_strict(
                 .Revocation(_) => return .None
             }
         }
-        if b.len() > max_len { return .None }
-        b.push_byte(';')
+        if nodes > max_nodes { return .None }
     }
-    let key = b.finish()
-    if key.len() > max_len { .None } else { .Some(key) }
+    .Some(utils.SipHasher13.finish128(h))
 }
 
 priv fn inl_layout_lines_kc(
@@ -12895,7 +13025,7 @@ priv fn inl_layout_lines_kc(
                 .Some(pk) => {
                     let pmap = match std.mem.replace(mut kc.par_cache, .None) {
                         .Some(b) => b.take()
-                        .None => Map.new<str, Vec<frame.Frame>>()
+                        .None => Map.new<utils.Hash128, Vec<frame.Frame>>()
                     }
                     if pmap.len() < 1024u64 {
                         pmap.insert(pk, lines.clone())
@@ -13141,7 +13271,8 @@ pub fn layout_inline_frame(
     width: library.Abs,
     book: FontBook,
 ) -> Result<frame.Frame, library.SourceError> {
-    let lines = layout_lines(content, styles.clone(), width, book)?
+    let kc = InlKernCache.new()
+    let lines = inl_layout_lines_kc(content, styles.clone(), width, book, mut kc)?
     let leading = inl_resolve_leading(styles)
     let total_h = library.Abs.zero()
     for i in 0..lines.len() {
