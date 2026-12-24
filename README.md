@@ -1,26 +1,30 @@
 # typst-blood
 
-A full, ownership-checked, zero-GC rewrite of the **[Typst](https://github.com/typst/typst)** typesetting engine (`v0.15.1`, pinned at [`e58a63af0`](UPSTREAM_PIN.txt)) in the **[Blood](https://github.com/anomalyco/blood)** programming language (`v0.0.19`), driven by a Rust differential oracle across **10 compiler, font, text-breaking, HTML/MathML, layout, and SVG stages** (**28,266** test cases).
+A full, ownership-checked, zero-GC rewrite of the **[Typst](https://github.com/typst/typst)** typesetting engine (`v0.15.1`, pinned at [`e58a63af0`](UPSTREAM_PIN.txt)) in the **[Blood](https://github.com/anomalyco/blood)** programming language (`v0.0.19`), driven by a Rust differential oracle across **15 compiler, font, shaping, text-breaking, HTML/MathML, layout, SVG, raster render, PDF, and frame stages**.
 
-> **145,060 LoC of pure Blood** · **18 workspace packages** · **242 / 242 unit tests passing** · **Zero-import freestanding `wasm32-unknown-unknown` WebAssembly binary (2.03 MiB gzip-9)** · See **[REPORT.md](REPORT.md)** for full engineering analysis and benchmarks.
+> **Pure Blood engine** · **18 workspace packages** · **259 / 259 unit tests passing** · **Zero-import freestanding `wasm32-unknown-unknown` WebAssembly binary** · See **[REPORT.md](REPORT.md)** for full engineering analysis and benchmarks.
 
 ## Live Differential Scoreboard
 
 All numbers below are verified directly against the pinned Rust `typst 0.15.1` oracle (`e58a63af0`) by `./_build/runner <stage>` and `python3 tools/classify.py <stage>` with **zero crashes** and **zero skipped/missing cases**:
 
-| Phase | Stage | Byte-Identical Pass | Pass Rate | Wall Time | Status |
-| :--- | :--- | ---: | ---: | ---: | :--- |
-| **P1** | `syntax` — lexer, parser, green/red tree, spans, diagnostics | **3,792 / 3,792** | **100.00%** | 2.31s | Complete |
-| **P1** | `ast` — typed AST + `Lines` byte/UTF-16/line conversions | **3,792 / 3,792** | **100.00%** | 2.63s | Complete |
-| **P1** | `reparse` — incremental `Source::edit` / `replace` (30,336 edits) | **3,792 / 3,792** | **100.00%** | 2.74s | Complete |
-| **P2** | `eval` — VM, closures, modules, stdlib, CMYK ICC | **3,782 / 3,792** | **99.74%** | 12.28s | **100% non-plugin**\* |
-| **P3** | `realize` — show/set rules, regex rules, grid validation, raw highlight | **3,753 / 3,792** | **98.97%** | 17.29s | Near-complete |
-| **P3** | `html` — HTML5 + MathML + BibTeX/CSL + frames + base64 images | **505 / 508** | **99.41%** | 2.19s | Near-complete |
-| **P4** | `font` — OpenType SFNT/glyf/CFF/CFF2/gvar/fvar/HVAR/MVAR/COLRv1 (85 faces) | **86 / 86** | **100.00%** | 13.49s | Complete |
-| **P4** | `break` — UAX#14/29/9 Bidi + Hypher tries + ICU Thai LSTM | **4,113 / 4,113** | **100.00%** | 4.27s | Complete |
-| **P4** | `svg` — byte-identical vector SVG + glyph outline emission | **477 / 2,299** | **20.75%** | 32.63s | Active climb |
-| **P4** | `paged` — `typst-frame-v1` IEEE-754 bit-exact frame dump | **178 / 2,299** | **7.74%** | 9.52s | Active climb |
-| **Total** | **All 10 Differential Stages** | **24,270 / 28,266** | **85.86%** | **99.35s** | 0 crashes |
+| Phase | Stage | Byte-Identical Pass | Pass Rate | Status |
+| :--- | :--- | ---: | ---: | :--- |
+| **P1** | `syntax` — lexer, parser, green/red tree, spans, diagnostics | **3,792 / 3,792** | **100.00%** | Complete |
+| **P1** | `ast` — typed AST + `Lines` byte/UTF-16/line conversions | **3,792 / 3,792** | **100.00%** | Complete |
+| **P1** | `reparse` — incremental `Source::edit` / `replace` (30,336 edits) | **3,792 / 3,792** | **100.00%** | Complete |
+| **P2** | `eval` — VM, closures, modules, stdlib, CMYK ICC | **3,782 / 3,792** | **99.74%** | **100% non-plugin**\* |
+| **P3** | `realize` — show/set rules, regex rules, grid validation, raw highlight | **3,784 / 3,792** | **99.79%** | Near-complete |
+| **P3** | `html` — HTML5 + MathML + BibTeX/CSL + frames + base64 images | **508 / 508** | **100.00%** | Complete |
+| **P4** | `font` — OpenType SFNT/glyf/CFF/CFF2/gvar/fvar/HVAR/MVAR/COLRv1 (85 faces) | **86 / 86** | **100.00%** | Complete |
+| **P4** | `break` — UAX#14/29/9 Bidi + Hypher tries + ICU Thai LSTM | **12,734 / 12,734** | **100.00%** | Complete |
+| **P4** | `shape` — OpenType GDEF/GSUB/GPOS shaping | **4,598 / 4,598** | **100.00%** | Complete |
+| **P4** | `shape-hb` — HarfBuzz conformance shaping suite | **2,250 / 2,250** | **100.00%** | Complete |
+| **P4** | `svg` — byte-identical vector SVG + glyph outline emission | **1,673 / 2,299** | **72.77%** | Active climb (Wave 8) |
+| **P4** | `render` — exact SHA-256 RGBA8 pixmap rasterization | **1,667 / 2,299** | **72.51%** | Active climb (Wave 8) |
+| **P4** | `pdf-semantic` — PDF 1.7 semantic extraction & annotations | **1,594 / 2,299** | **69.33%** | Active climb (Wave 8) |
+| **P4** | `pdftags` — PDF/UA tagged structure trees | **71 / 133** | **53.38%** | Active climb (Wave 8) |
+| **P4** | `paged` — `typst-frame-v1` IEEE-754 bit-exact frame dump | **359 / 2,299** | **15.62%** | Active climb (Wave 8) |
 
 *\*All 10 remaining `eval` failures are `foundations/plugin.txt` cases requiring an embedded WebAssembly (`wasmi`) plugin VM. **3,782 / 3,782 (100.00%)** of all non-plugin Typst evaluation cases are byte-identical.*
 
