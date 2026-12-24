@@ -462,6 +462,8 @@ priv struct PdfPageState {
     seps: Vec<SepEntry>
     links: Vec<LinkAnnot>
     image_names: Vec<str>
+    shading_names: Vec<str>
+    smask_gs: Vec<(str, str)>
 }
 
 priv fn PdfPageState.new() -> PdfPageState {
@@ -471,6 +473,8 @@ priv fn PdfPageState.new() -> PdfPageState {
         seps: Vec.with_capacity(0u64)
         links: Vec.with_capacity(0u64)
         image_names: Vec.with_capacity(0u64)
+        shading_names: Vec.with_capacity(0u64)
+        smask_gs: Vec.with_capacity(0u64)
     }
 }
 
@@ -521,6 +525,30 @@ priv fn register_pattern(mut st: PdfPageState, kind: str) -> str {
     let name = nb.finish()
     st.patterns.push(PatternEntry { kind: kind.clone(), name: name.clone() })
     name
+}
+
+priv fn register_shading_name(mut st: PdfPageState, name: str) {
+    for existing in st.shading_names {
+        if existing == name {
+            return
+        }
+    }
+    st.shading_names.push(name.clone())
+}
+
+priv fn register_smask_gs(mut st: PdfPageState, smask_name: str) -> str {
+    for e in st.smask_gs {
+        if e.1 == smask_name {
+            return e.0.clone()
+        }
+    }
+    let idx = st.smask_gs.len()
+    let nb = std.text.Builder.new()
+    nb.push_str("GSM")
+    nb.push_u64(idx)
+    let gs_name = nb.finish()
+    st.smask_gs.push((gs_name.clone(), smask_name.clone()))
+    gs_name
 }
 
 priv fn color_components(c: library.Color) -> (f64, f64, f64, f64, u64, f64) {
@@ -1103,6 +1131,8 @@ priv struct UsedFont {
     seen: Map<u64, u64>
     remapper: otf.GlyphRemapper
     can_subset: bool
+    upem: f64
+    hmtx_advances: Map<u64, f64>
 }
 
 priv struct FontStore {
@@ -1153,6 +1183,7 @@ priv fn font_ensure(mut fs: FontStore, faces: [otf.Face], font_index: u32) -> Op
     let has_ttf = face.has_table(0x676C7966u32) && face.has_table(0x6C6F6361u32)
     let has_cff = !has_ttf && face.has_table(0x43464620u32)
     let can_subset = has_ttf || has_cff
+    let upem = face.units_per_em().to_f64()
     let idx = fs.fonts.len()
     fs.fonts.push(UsedFont {
         index: font_index
@@ -1161,6 +1192,8 @@ priv fn font_ensure(mut fs: FontStore, faces: [otf.Face], font_index: u32) -> Op
         seen: Map.new<u64, u64>()
         remapper: otf.GlyphRemapper.new()
         can_subset
+        upem
+        hmtx_advances: Map.new<u64, f64>()
     })
     fs.by_index.insert(fi, idx)
     .Some(idx)
@@ -1365,7 +1398,7 @@ priv fn render_text_pdf(
     let gi: u64 = 0u64
     let fi_u = fs.fonts[ufi].index.to_u64()
     let has_face = fi_u < fonts.len()
-    let upem_f: f64 = if has_face { fonts[fi_u].units_per_em().to_f64() } else { 0.0 }
+    let upem_f = fs.fonts[ufi].upem
     let glyph_pos: Vec<(f64, f64, f64)> = Vec.with_capacity(gn)
     let spans_eff: Vec<TextSpan> = Vec.with_capacity(spans.len())
     for sp in spans {
@@ -1399,9 +1432,17 @@ priv fn render_text_pdf(
             // Store the font's un-tracked hmtx advance in /W so tracked/kerned first occurrences
             // do not poison glyph widths across the document; emit per-glyph TJ adjustments below.
             let raw_w: f64 = if has_face && upem_f > 0.0 {
-                match fonts[fi_u].glyph_hor_advance(gid) {
-                    .Some(hw) => hw.to_f64() / upem_f
-                    .None => adv_em
+                let gk = gid.to_u64()
+                match fs.fonts[ufi].hmtx_advances.lookup(gk) {
+                    .Some(v) => if v >= 0.0 { v } else { adv_em }
+                    .None => {
+                        let w_store: f64 = match fonts[fi_u].glyph_hor_advance(gid) {
+                            .Some(hw) => hw.to_f64() / upem_f
+                            .None => -1.0
+                        }
+                        fs.fonts[ufi].hmtx_advances.insert(gk, w_store)
+                        if w_store >= 0.0 { w_store } else { adv_em }
+                    }
                 }
             } else {
                 adv_em
@@ -12665,15 +12706,19 @@ priv fn pdf_special_link_key(page_idx: u64, link_idx: u64) -> u64 {
     (page_idx << 32u64) | (link_idx & 0xFFFFFFFFu64)
 }
 
-priv fn pdf_collect_page_min_x(
+priv fn pdf_collect_page_min_x_split(
     f: frame.Frame,
     acc: frame.Transform,
     root_h: f64,
-    in_min_x: f64,
-    in_has_x: bool,
-) -> (f64, bool) {
-    let min_x = in_min_x
-    let has_x = in_has_x
+    in_text_x: f64,
+    in_has_text: bool,
+    in_shape_x: f64,
+    in_has_shape: bool,
+) -> (f64, bool, f64, bool) {
+    let text_x = in_text_x
+    let has_text = in_has_text
+    let shape_x = in_shape_x
+    let has_shape = in_has_shape
     let i: u64 = 0u64
     while i < f.items.len() {
         let pos = f.items[i].0
@@ -12681,29 +12726,49 @@ priv fn pdf_collect_page_min_x(
         match f.items[i].1 {
             .Group(g) => {
                 let acc_g = acc_item.pre_concat(g.transform)
-                let (nx, nh) = pdf_collect_page_min_x(g.frame, acc_g, root_h, min_x, has_x)
-                min_x = nx
-                has_x = nh
+                let (ntx, nht, nsx, nhs) = pdf_collect_page_min_x_split(g.frame, acc_g, root_h, text_x, has_text, shape_x, has_shape)
+                text_x = ntx
+                has_text = nht
+                shape_x = nsx
+                has_shape = nhs
             }
             .Text(_) => {
                 let (ox, _) = sem_apply(sem_krilla_ctm(acc_item, root_h), 0.0, 0.0)
-                if ox >= 0.0 && (!has_x || ox < min_x) {
-                    min_x = ox
-                    has_x = true
+                if ox >= 0.0 && (!has_text || ox < text_x) {
+                    text_x = ox
+                    has_text = true
                 }
             }
             .Shape(sh) => {
                 let (x0, _, _, _, any) = sem_geometry_bbox(sh.geometry, sem_krilla_ctm(acc_item, root_h))
-                if any && x0 >= 0.0 && (!has_x || x0 < min_x) {
-                    min_x = x0
-                    has_x = true
+                if any && x0 >= 0.0 && (!has_shape || x0 < shape_x) {
+                    shape_x = x0
+                    has_shape = true
                 }
             }
             _ => {}
         }
         i += 1u64
     }
-    (min_x, has_x)
+    (text_x, has_text, shape_x, has_shape)
+}
+
+priv fn pdf_collect_page_min_x(
+    f: frame.Frame,
+    acc: frame.Transform,
+    root_h: f64,
+    in_min_x: f64,
+    in_has_x: bool,
+) -> (f64, bool) {
+    let (tx, ht, sx, hs) = pdf_collect_page_min_x_split(f, acc, root_h, in_min_x, in_has_x, in_min_x, in_has_x)
+    // Prefer text margin when a shape extends slightly left of text (e.g. table border corner overhang by 0.5pt).
+    if ht && (!hs || tx <= sx + 1.0) {
+        return (tx, true)
+    }
+    if hs {
+        return (sx, true)
+    }
+    (in_min_x, in_has_x)
 }
 
 priv fn pdf_extract_author_year(marker: str) -> Option<(str, str)> {
@@ -13877,6 +13942,15 @@ pub fn export_pdf_analyzed(
     let font_objs = build_font_objects(mut o, mut fs, fonts, opts.embed_font_files)
     let img_refs = pimg_build_xobjects(mut o, mut pool)
     let pat_refs = pimg_build_pattern_objects(mut o, mut pool, font_objs.clone(), img_refs.clone())
+    let (sh_refs, sm_refs) = pimg_build_shading_objects(mut o, mut pool)
+    let sh_ref_map: Map<str, u64> = Map.new<str, u64>()
+    for sr in sh_refs {
+        sh_ref_map.insert(sr.0.clone(), sr.1)
+    }
+    let sm_ref_map: Map<str, u64> = Map.new<str, u64>()
+    for smr in sm_refs {
+        sm_ref_map.insert(smr.0.clone(), smr.1)
+    }
     let img_ref_map: Map<str, u64> = Map.new<str, u64>()
     for ir in img_refs {
         img_ref_map.insert(ir.0.clone(), ir.1)
@@ -14003,7 +14077,7 @@ pub fn export_pdf_analyzed(
             fi += 1u64
         }
         page_dict.push_str(" >>")
-        if contents[pi].states.entries.len() > 0u64 {
+        if contents[pi].states.entries.len() > 0u64 || contents[pi].states.smask_gs.len() > 0u64 {
             page_dict.push_str(" /ExtGState <<")
             for e in contents[pi].states.entries {
                 page_dict.push_str(" /")
@@ -14017,9 +14091,31 @@ pub fn export_pdf_analyzed(
                 push_num(mut page_dict, e.alpha)
                 page_dict.push_str(" >>")
             }
+            for smg in contents[pi].states.smask_gs {
+                if sm_ref_map.lookup(smg.1) is .Some(smref) {
+                    page_dict.push_str(" /")
+                    page_dict.push_str(smg.0)
+                    page_dict.push_str(" << /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G ")
+                    page_dict.push_u64(smref)
+                    page_dict.push_str(" 0 R >> >>")
+                }
+            }
             page_dict.push_str(" >>")
         }
         push_pattern_resource_dict(mut page_dict, contents[pi].states.patterns, pat_refs)
+        if !contents[pi].states.shading_names.is_empty() {
+            page_dict.push_str(" /Shading <<")
+            for shn in contents[pi].states.shading_names {
+                if sh_ref_map.lookup(shn) is .Some(shref) {
+                    page_dict.push_str(" /")
+                    page_dict.push_str(shn)
+                    page_dict.push_byte(' ')
+                    page_dict.push_u64(shref)
+                    page_dict.push_str(" 0 R")
+                }
+            }
+            page_dict.push_str(" >>")
+        }
         push_sep_resource_dict(mut page_dict, contents[pi].states.seps)
         if !contents[pi].states.image_names.is_empty() {
             page_dict.push_str(" /XObject <<")
