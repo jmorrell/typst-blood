@@ -1347,12 +1347,36 @@ priv fn render_text_pdf(
         build_text_spans(text.text, text.glyphs.view_of())
     }
     let gi: u64 = 0u64
+    let spans_eff: Vec<TextSpan> = Vec.with_capacity(spans.len())
     for sp in spans {
+        let sp_actual = sp.actual
+        let sp_emit_text = sp.text.clone()
+        if !sp_actual && sp.gids.len() == 1u64 && sp.gids[0u64] == 0u16 {
+            let first_notdef_opt: Option<str> = match fs.fonts[ufi].seen.get_cloned(0u64) {
+                .Some(idx0) => .Some(fs.fonts[ufi].glyphs[idx0].text.clone())
+                .None => .None
+            }
+            match first_notdef_opt {
+                .None => {
+                    // First glyph mapped to `.notdef` (gid 0): krilla records it without
+                    // /ActualText and omits gid 0 from /ToUnicode, so extraction yields "".
+                    sp_emit_text = "".clone()
+                }
+                .Some(first_t) => {
+                    if !sp.text.is_empty() && sp.text != first_t {
+                        sp_actual = true
+                    } else {
+                        sp_emit_text = "".clone()
+                    }
+                }
+            }
+        }
         for gid in sp.gids {
             let g = text.glyphs[gi]
             font_add_glyph(mut fs, ufi, gid, g.x_advance.get(), sp.text)
             gi += 1u64
         }
+        spans_eff.push(TextSpan { gids: sp.gids.clone(), text: sp_emit_text, actual: sp_actual })
     }
     // Krilla encodes horizontal x_offset via TJ adjustments without shifting
     // the Tm origin, while vertical y_offset shifts Tm vertically.
@@ -1364,7 +1388,7 @@ priv fn render_text_pdf(
     b.push_str("1 0 0 1 0 ")
     push_num(mut b, g0_dy)
     b.push_str(" Tm\n")
-    for sp in spans {
+    for sp in spans_eff {
         if sp.actual {
             b.push_str("/Span << /ActualText ")
             push_pdf_string(mut b, sp.text)
@@ -1377,8 +1401,12 @@ priv fn render_text_pdf(
         }
     }
     let tb_s = std.text.Builder.new()
-    for sp in spans {
-        if !sp.text.is_empty() {
+    for sp in spans_eff {
+        if sp.actual {
+            tb_s.push_str(sp.text)
+        } else if sp.gids.len() == 1u64 && sp.gids[0u64] == 0u16 {
+            // gid 0 is omitted from /ToUnicode unless wrapped in /ActualText.
+        } else if !sp.text.is_empty() {
             tb_s.push_str(sp.text)
         } else {
             for gid in sp.gids {
@@ -2292,7 +2320,12 @@ priv fn build_tounicode(font: UsedFont) -> Vec<u8> {
     b.push_str("/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n")
     b.push_str("/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n")
     b.push_str("1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n")
-    let glyphs = font.glyphs.clone()
+    let glyphs: Vec<UsedGlyph> = []
+    for gg in font.glyphs {
+        if gg.gid != 0u16 {
+            glyphs.push(gg.clone())
+        }
+    }
     let total = glyphs.len()
     let first = true
     let i: u64 = 0u64
@@ -9517,6 +9550,189 @@ priv fn tag_nest_inner_links(mut tb: TagBuilder) {
     }
 }
 
+priv fn tag_split_deco_around_place(mut tb: TagBuilder) {
+    let total = tb.nodes.len()
+    let ni: u64 = 0u64
+    while ni < total {
+        let outer = tb.nodes[ni].clone()
+        if outer.tag != "Span" {
+            ni += 1u64
+            continue
+        }
+        let deco_opt = tag_attr_find(outer, "TextDecorationType")
+        let .Some(deco_type) = deco_opt else {
+            ni += 1u64
+            continue
+        }
+        let .Some((parent_ni, ppos)) = tag_find_node_parent(tb, 0u64, ni, 0u64) else {
+            ni += 1u64
+            continue
+        }
+        let okids = outer.kids.clone()
+        // Expect at least one P child wrapping inner Span(loc) nodes and a later
+        // sibling Span(loc) holding the floated place content (which may have been
+        // swallowed into the trailing P child by the inline-swallowing pass).
+        let p_pos_opt: Option<u64> = .None
+        let flt_pos_opt: Option<u64> = .None
+        let flt_in_p: Option<(u64, u64)> = .None
+        for ki in 0..okids.len() {
+            if okids[ki] is .Node(ci) {
+                if p_pos_opt is .None && tb.nodes[ci].tag == "P" {
+                    let inner_cnt: u64 = 0u64
+                    for pk in tb.nodes[ci].kids {
+                        if pk is .Node(gc) && tb.nodes[gc].tag == "Span" && tb.nodes[gc].loc == outer.loc {
+                            inner_cnt += 1u64
+                        }
+                    }
+                    if inner_cnt >= 2u64 {
+                        p_pos_opt = .Some(ki)
+                    }
+                } else if p_pos_opt is .Some(_) && flt_pos_opt is .None && flt_in_p is .None {
+                    if tb.nodes[ci].tag == "Span" && tb.nodes[ci].loc == outer.loc
+                        && tag_attr_find(tb.nodes[ci], "TextDecorationType") is .Some(dt) && dt == deco_type
+                    {
+                        flt_pos_opt = .Some(ki)
+                    } else if tb.nodes[ci].tag == "P" {
+                        let pk_len = tb.nodes[ci].kids.len()
+                        if pk_len >= 2u64 {
+                            if tb.nodes[ci].kids[pk_len - 1u64] is .Node(gc)
+                                && tb.nodes[gc].tag == "Span" && tb.nodes[gc].loc == outer.loc
+                                && tag_attr_find(tb.nodes[gc], "TextDecorationType") is .Some(dt2) && dt2 == deco_type
+                            {
+                                flt_in_p = .Some((ki, gc))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let .Some(p_ki) = p_pos_opt else {
+            ni += 1u64
+            continue
+        }
+        let flt_ni: u64 = match flt_pos_opt {
+            .Some(fki) => match okids[fki] { .Node(v) => v, _ => { ni += 1u64; continue } }
+            .None => match flt_in_p {
+                .Some((_, gc)) => gc
+                .None => { ni += 1u64; continue }
+            }
+        }
+        if flt_in_p is .Some((pk_host, _)) {
+            if okids[pk_host] is .Node(host_ni) {
+                let hkids = tb.nodes[host_ni].kids.clone()
+                if !hkids.is_empty() {
+                    hkids.truncate(hkids.len() - 1u64)
+                    tb.nodes[host_ni].kids = hkids
+                }
+            }
+        }
+        let p_ni = match okids[p_ki] { .Node(v) => v, _ => { ni += 1u64; continue } }
+        let has_place = match tag_get_node_content(tb, ni) {
+            .Some(c) => tag_content_has_elem(c, .PlaceElem)
+            .None => false
+        } || match tag_get_node_content(tb, p_ni) {
+            .Some(c) => tag_content_has_elem(c, .PlaceElem)
+            .None => false
+        }
+        if !has_place {
+            ni += 1u64
+            continue
+        }
+        // Split p_ni right after its first inner Span(loc).
+        let pkids = tb.nodes[p_ni].kids.clone()
+        let split_k: Option<u64> = .None
+        for pk_i in 0..pkids.len() {
+            if pkids[pk_i] is .Node(gc) && tb.nodes[gc].tag == "Span" && tb.nodes[gc].loc == outer.loc {
+                split_k = .Some(pk_i)
+                break
+            }
+        }
+        let .Some(sk) = split_k else {
+            ni += 1u64
+            continue
+        }
+        let left_pk: Vec<TagKid> = []
+        let right_pk: Vec<TagKid> = []
+        for pk_i in 0..pkids.len() {
+            if pk_i <= sk {
+                left_pk.push(pkids[pk_i].clone())
+            } else {
+                right_pk.push(pkids[pk_i].clone())
+            }
+        }
+        tb.nodes[p_ni].kids = left_pk
+        let p2_idx = tb.nodes.len()
+        for rk in right_pk.clone() {
+            if rk is .Node(gc) {
+                tb.nodes[gc].parent = .Some(p2_idx)
+            }
+        }
+        tb.nodes.push(TagNode {
+            tag: "P".clone()
+            loc: tb.nodes[p_ni].loc
+            lang: tb.nodes[p_ni].lang.clone()
+            title: .None
+            list_numbering: .None
+            attrs: Vec.with_capacity(0u64)
+            is_text_attr: false
+            bbox: .None
+            parent: .Some(parent_ni)
+            kids: right_pk
+        })
+        // Mark the floated Span as Placement: Block and ensure doc_lang on its Content leaf.
+        if tag_attr_find(tb.nodes[flt_ni], "Placement") is .None {
+            let new_attrs: Vec<(str, str)> = [("Placement".clone(), "Block".clone())]
+            for a in tb.nodes[flt_ni].attrs {
+                new_attrs.push(a.clone())
+            }
+            tb.nodes[flt_ni].attrs = new_attrs
+        }
+        let fkids_out: Vec<TagKid> = []
+        for fk in tb.nodes[flt_ni].kids {
+            match fk.clone() {
+                .Content(pg, mc) => {
+                    let lg = tb.mcid_lang.lookup(tag_mcid_key(pg, mc)) ?? tb.doc_lang.clone()
+                    fkids_out.push(TagKid.ContentLang(pg, mc, lg))
+                }
+                other => fkids_out.push(other)
+            }
+        }
+        tb.nodes[flt_ni].kids = fkids_out
+        tb.nodes[p_ni].parent = .Some(parent_ni)
+        tb.nodes[flt_ni].parent = .Some(parent_ni)
+        // Build replacement sequence in parent_ni.
+        let repl: Vec<TagKid> = []
+        for ki in 0..okids.len() {
+            if ki == p_ki {
+                repl.push(TagKid.Node(p_ni))
+                repl.push(TagKid.Node(flt_ni))
+                repl.push(TagKid.Node(p2_idx))
+            } else if flt_pos_opt is .Some(fki) && ki == fki {
+                // Already placed between split paragraphs.
+            } else {
+                let item_k = okids[ki].clone()
+                if item_k is .Node(ci) {
+                    tb.nodes[ci].parent = .Some(parent_ni)
+                }
+                repl.push(item_k)
+            }
+        }
+        let par_kids = tb.nodes[parent_ni].kids.clone()
+        let pout: Vec<TagKid> = []
+        for gi in 0..par_kids.len() {
+            if gi == ppos {
+                for rk in repl.clone() {
+                    pout.push(rk.clone())
+                }
+            } else {
+                pout.push(par_kids[gi].clone())
+            }
+        }
+        tb.nodes[parent_ni].kids = pout
+        ni += 1u64
+    }
+}
+
 priv fn tag_strip_sole_deco_lang(mut tb: TagBuilder) {
     let total = tb.nodes.len()
     for ni in 0..total {
@@ -9855,6 +10071,7 @@ priv fn tag_normalize(mut tb: TagBuilder) {
     tag_build_bib_list(mut tb)
     tag_build_footnotes(mut tb)
     tag_split_broken_quotes(mut tb)
+    tag_split_deco_around_place(mut tb)
     tag_strip_sole_deco_lang(mut tb)
     tag_split_deco_spans(mut tb)
     // Omit empty weak P nodes (outside Code blocks), mirroring upstream resolve/mod.rs.
@@ -10551,6 +10768,8 @@ priv struct SpecialLinkText {
     size_pt: f64
     cap_h: f64
     text: str
+    in_bib: bool
+    bib_y_top: Option<f64>
 }
 
 priv struct SpecialLinkRec {
@@ -10566,6 +10785,7 @@ priv struct SpecialLinkRec {
     text_cap_h: f64
     entry_x: f64
     isolated: bool
+    link_group_id: Option<u64>
 }
 
 priv struct FnGroupResolved {
@@ -10633,6 +10853,8 @@ priv fn pdf_collect_sl_texts(
     acc: frame.Transform,
     root_h: f64,
     fonts: [otf.Face],
+    in_hard: bool,
+    mut bib_stack: Vec<u64>,
     mut texts: Vec<SpecialLinkText>,
 ) {
     let i: u64 = 0u64
@@ -10642,7 +10864,23 @@ priv fn pdf_collect_sl_texts(
         match f.items[i].1 {
             .Group(g) => {
                 let acc_g = acc_item.pre_concat(g.transform)
-                pdf_collect_sl_texts(g.frame, acc_g, root_h, fonts, mut texts)
+                pdf_collect_sl_texts(g.frame, acc_g, root_h, fonts, false, mut bib_stack, mut texts)
+            }
+            .Link(_, dest) => {
+                if dest.starts_with("@@TGS|") {
+                    let parts = std.text.split(dest, "|")
+                    if parts.len() > 2u64 && parts[2u64] == "bibliography" {
+                        bib_stack.push(pdf_parse_u64(parts[1u64]))
+                    }
+                } else if dest.starts_with("@@TGE|") {
+                    if !bib_stack.is_empty() {
+                        let parts = std.text.split(dest, "|")
+                        let loc = if parts.len() > 1u64 { pdf_parse_u64(parts[1u64]) } else { 0u64 }
+                        if bib_stack[bib_stack.len() - 1u64] == loc {
+                            try { let _ = bib_stack.pop()? } catch { _ => {} }
+                        }
+                    }
+                }
             }
             .Text(t) => {
                 let eff = sem_krilla_ctm(acc_item, root_h)
@@ -10657,6 +10895,8 @@ priv fn pdf_collect_sl_texts(
                 let x1 = ox + adv_pt
                 let lo = if x0 < x1 { x0 } else { x1 }
                 let hi = if x0 > x1 { x0 } else { x1 }
+                let is_bib = !bib_stack.is_empty()
+                let bib_top: Option<f64> = if is_bib && in_hard { .Some(oy + cap_h) } else { .None }
                 texts.push(SpecialLinkText {
                     x0: lo
                     x1: hi
@@ -10664,6 +10904,8 @@ priv fn pdf_collect_sl_texts(
                     size_pt: sz
                     cap_h
                     text: t.text.clone()
+                    in_bib: is_bib
+                    bib_y_top: bib_top
                 })
             }
             _ => {}
@@ -10679,6 +10921,8 @@ priv fn pdf_collect_sl_links(
     page_idx: u64,
     entry_x_hint: f64,
     mut link_idx: u64,
+    mut next_link_gid: u64,
+    mut link_loc_stack: Vec<(u64, u64)>,
     texts: [SpecialLinkText],
     mut recs: Vec<SpecialLinkRec>,
 ) {
@@ -10695,10 +10939,25 @@ priv fn pdf_collect_sl_links(
                 } else {
                     entry_x_hint
                 }
-                pdf_collect_sl_links(g.frame, acc_g, root_h, page_idx, use_hint, mut link_idx, texts, mut recs)
+                pdf_collect_sl_links(g.frame, acc_g, root_h, page_idx, use_hint, mut link_idx, mut next_link_gid, mut link_loc_stack, texts, mut recs)
             }
             .Link(size, dest) => {
-                if !dest.starts_with("@@TGS|") && !dest.starts_with("@@TGE|") && !dest.is_empty() {
+                if dest.starts_with("@@TGS|") {
+                    let parts = std.text.split(dest, "|")
+                    if parts.len() > 2u64 && parts[2u64] == "link" {
+                        let gid = next_link_gid
+                        next_link_gid += 1u64
+                        link_loc_stack.push((pdf_parse_u64(parts[1u64]), gid))
+                    }
+                } else if dest.starts_with("@@TGE|") {
+                    if !link_loc_stack.is_empty() {
+                        let parts = std.text.split(dest, "|")
+                        let loc = if parts.len() > 1u64 { pdf_parse_u64(parts[1u64]) } else { 0u64 }
+                        if link_loc_stack[link_loc_stack.len() - 1u64].0 == loc {
+                            try { let _ = link_loc_stack.pop()? } catch { _ => {} }
+                        }
+                    }
+                } else if !dest.is_empty() {
                     let cur_idx = link_idx
                     link_idx += 1u64
                     if dest.starts_with("@@LOC|") || dest.starts_with("#__id_bib_") || dest.starts_with("#__id_cite_") {
@@ -10785,6 +11044,11 @@ priv fn pdf_collect_sl_links(
                         let marker = mb.finish()
                         let use_base = if got_line { line_base_y } else { base_y }
                         let use_cap = if got_line { line_cap_h } else { cap_h }
+                        let enc_gid: Option<u64> = if link_loc_stack.is_empty() {
+                            .None
+                        } else {
+                            .Some(link_loc_stack[link_loc_stack.len() - 1u64].1)
+                        }
                         recs.push(SpecialLinkRec {
                             page_idx
                             link_idx: cur_idx
@@ -10795,6 +11059,7 @@ priv fn pdf_collect_sl_links(
                             text_cap_h: use_cap
                             entry_x: entry_x_hint
                             isolated: !has_other_in_frame
+                            link_group_id: enc_gid
                         })
                     }
                 }
@@ -10803,6 +11068,28 @@ priv fn pdf_collect_sl_links(
         }
         i += 1u64
     }
+}
+
+priv fn pdf_cite_num_from_uri(uri: str) -> Option<str> {
+    if !uri.starts_with("#__id_cite_") {
+        return .None
+    }
+    let end = uri.len()
+    if end >= 2u64 && uri.byte(end - 1u64) == '_' && uri.byte(end - 2u64) == '_' {
+        end -= 2u64
+    }
+    let start = end
+    while start > 0u64 && uri.byte(start - 1u64) != '_' {
+        start -= 1u64
+    }
+    if start < end {
+        let sub: view str = uri[start..end]
+        let idx = pdf_parse_u64(sub.to_owned())
+        let b = std.text.Builder.new()
+        b.push_u64(idx + 1u64)
+        return .Some(b.finish())
+    }
+    .None
 }
 
 priv fn pdf_bib_num_from_uri(uri: str) -> Option<str> {
@@ -10917,6 +11204,20 @@ priv fn pdf_extract_author_year(marker: str) -> Option<(str, str)> {
         }
         yi += 1u64
     }
+    if yr.is_empty() {
+        let nd_opt = try std.text.find(t, "n.d.")
+        if nd_opt is .Ok(at) {
+            let e = at + 4u64
+            if e + 2u64 <= t.len() && t.byte(e) == '-' {
+                let nb = t.byte(e + 1u64)
+                if nb >= 'a' && nb <= 'z' {
+                    e += 2u64
+                }
+            }
+            let yv: view str = t[at..e]
+            yr = yv.to_owned()
+        }
+    }
     .Some((author, yr))
 }
 
@@ -10926,19 +11227,61 @@ priv fn pdf_find_bib_target_by_text(
     marker: str,
 ) -> Option<(u64, f64, f64)> {
     let (author, yr) = pdf_extract_author_year(marker)?
+    let has_bib_tag = false
+    for p in 0..page_texts.len() {
+        for t in page_texts[p].view_of() {
+            if t.in_bib {
+                has_bib_tag = true
+                break
+            }
+        }
+        if has_bib_tag { break }
+    }
     let seen_bib = false
+    let bib_line_y: Option<f64> = .None
+    let bib_single_line = true
+    if has_bib_tag {
+        for p0 in 0..page_texts.len() {
+            for t0 in page_texts[p0].view_of() {
+                if !t0.in_bib { continue }
+                let s0 = t0.text.trim()
+                if s0.is_empty() || s0 == "Bibliography" || s0 == "References" { continue }
+                match bib_line_y {
+                    .None => bib_line_y = .Some(t0.baseline_y)
+                    .Some(y0) => {
+                        if std.f64.abs(t0.baseline_y - y0) > 0.5 {
+                            bib_single_line = false
+                        }
+                    }
+                }
+            }
+        }
+    }
     for p in 0..page_texts.len() {
         let ts = page_texts[p].view_of()
         for t in ts {
-            let txt = t.text.trim()
-            if txt == "Bibliography" || txt == "References" {
-                seen_bib = true
-                continue
+            if has_bib_tag {
+                if !t.in_bib {
+                    continue
+                }
+            } else {
+                let txt = t.text.trim()
+                if txt == "Bibliography" || txt == "References" {
+                    seen_bib = true
+                    continue
+                }
+                if !seen_bib {
+                    continue
+                }
             }
-            if seen_bib && t.text.starts_with(author) {
+            if t.text.starts_with(author) {
                 if yr.is_empty() || t.text.contains(yr) {
                     let ph = page_hs[p]
-                    let ty = t.baseline_y + 10.0
+                    let ty = if has_bib_tag && bib_single_line && bib_line_y is .Some(_) {
+                        t.baseline_y + t.cap_h + 10.0
+                    } else {
+                        t.baseline_y + 10.0
+                    }
                     if ty > ph { ty = ph }
                     return .Some((p, t.x0, ty))
                 }
@@ -10996,6 +11339,7 @@ priv fn pdf_resolve_special_links(
     let page_hs: Vec<f64> = Vec.with_capacity(doc.pages.len())
     let page_min_xs: Vec<f64> = Vec.with_capacity(doc.pages.len())
     let page_texts: Vec<Vec<SpecialLinkText>> = Vec.with_capacity(doc.pages.len())
+    let next_link_gid: u64 = 0u64
     let p: u64 = 0u64
     while p < doc.pages.len() {
         let pg = doc.pages[p]
@@ -11006,9 +11350,11 @@ priv fn pdf_resolve_special_links(
         let (pmx, has_pmx) = pdf_collect_page_min_x(pg.frame, init_xf, root_h, 999999.0, false)
         page_min_xs.push(if has_pmx { pmx } else { 999999.0 })
         let texts: Vec<SpecialLinkText> = []
-        pdf_collect_sl_texts(pg.frame, init_xf, root_h, fonts, mut texts)
+        let bib_stack: Vec<u64> = []
+        pdf_collect_sl_texts(pg.frame, init_xf, root_h, fonts, false, mut bib_stack, mut texts)
         let link_idx: u64 = 0u64
-        pdf_collect_sl_links(pg.frame, init_xf, root_h, p, 999999.0, mut link_idx, texts.view_of(), mut recs)
+        let link_loc_stack: Vec<(u64, u64)> = []
+        pdf_collect_sl_links(pg.frame, init_xf, root_h, p, 999999.0, mut link_idx, mut next_link_gid, mut link_loc_stack, texts.view_of(), mut recs)
         page_texts.push(texts)
         p += 1u64
     }
@@ -11127,6 +11473,13 @@ priv fn pdf_resolve_special_links(
                     entry.entry_x
                 } else if pmx < 999990.0 && entry.x0 > pmx && entry.x0 - pmx <= 12.0 {
                     pmx
+                } else if entry.entry_x >= 999990.0
+                    && entry.page_idx > r0.page_idx
+                    && page_texts[entry.page_idx].len() <= 1u64
+                    && page_min_xs[r0.page_idx] < entry.x0
+                    && entry.x0 - page_min_xs[r0.page_idx] <= 12.0
+                {
+                    page_min_xs[r0.page_idx]
                 } else {
                     entry.x0
                 }
@@ -11138,19 +11491,15 @@ priv fn pdf_resolve_special_links(
                 if ry_iso > ref_ph { ry_iso = ref_ph }
                 let has_text_before = false
                 if r0.isolated {
-                    let pt_i: u64 = 0u64
-                    while pt_i <= r0.page_idx {
-                        for tt in page_texts[pt_i] {
-                            let is_self = pt_i == r0.page_idx && tt.x1 > r0.x0 + 0.05 && tt.x0 < r0.x1 - 0.05 && tt.baseline_y >= r0.y0 - 0.5 && tt.baseline_y <= r0.y1 + 0.5
-                            if !is_self && !tt.text.trim().is_empty() {
-                                if pt_i < r0.page_idx || tt.baseline_y > r0.line_baseline_y + 0.5 || (std.f64.abs(tt.baseline_y - r0.line_baseline_y) <= 0.5 && tt.x1 <= r0.x0 + 0.5) {
-                                    has_text_before = true
-                                    break
-                                }
+                    let pt_i: u64 = r0.page_idx
+                    for tt in page_texts[pt_i] {
+                        let is_self = tt.x1 > r0.x0 + 0.05 && tt.x0 < r0.x1 - 0.05 && tt.baseline_y >= r0.y0 - 0.5 && tt.baseline_y <= r0.y1 + 0.5
+                        if !is_self && !tt.text.trim().is_empty() {
+                            if tt.baseline_y > r0.line_baseline_y + 0.5 || (std.f64.abs(tt.baseline_y - r0.line_baseline_y) <= 0.5 && tt.x1 <= r0.x0 + 0.5) {
+                                has_text_before = true
+                                break
                             }
                         }
-                        if has_text_before { break }
-                        pt_i += 1u64
                     }
                 }
                 let ry = if r0.isolated && has_text_before { ry_iso } else { ry_base }
@@ -11295,15 +11644,51 @@ priv fn pdf_resolve_special_links(
         }
     }
     let bib_entries: Map<str, u64> = Map.new<str, u64>()
+    let bib_entries_by_idx: Map<str, u64> = Map.new<str, u64>()
     let first_cite_by_num: Map<str, u64> = Map.new<str, u64>()
     let cite_group_earliest: Map<str, u64> = Map.new<str, u64>()
+    let link_group_text: Map<u64, str> = Map.new<u64, str>()
+    let link_group_count: Map<u64, u64> = Map.new<u64, u64>()
+    let bib_entry_starts: Vec<(u64, f64, f64)> = []
+    for bp in 0..page_texts.len() {
+        let saw_bib_hdr = false
+        for bt in page_texts[bp].view_of() {
+            if !bt.in_bib || bt.text.trim().is_empty() {
+                continue
+            }
+            if !saw_bib_hdr && (bt.text.trim() == "Bibliography" || bt.text.trim() == "References") {
+                saw_bib_hdr = true
+                continue
+            }
+            if bt.x0 <= 12.0 {
+                let bph = page_hs[bp]
+                let bty = bt.baseline_y + bt.cap_h + 10.0
+                if bty > bph { bty = bph }
+                bib_entry_starts.push((bp, bt.x0, bty))
+            }
+        }
+    }
     let j: u64 = 0u64
     while j < recs.len() {
         let r = recs[j]
+        if r.uri.starts_with("#__id_bib_") {
+            if r.link_group_id is .Some(gid) {
+                let prev = link_group_text.lookup(gid) ?? "".clone()
+                let next = "${prev}${r.marker}"
+                link_group_text.insert(gid, next)
+                let cnt = link_group_count.lookup(gid) ?? 0u64
+                link_group_count.insert(gid, cnt + 1u64)
+            }
+        }
         if r.uri.starts_with("#__id_cite_") {
             let num = pdf_strip_bib_label(r.marker)
             if !num.is_empty() && !bib_entries.contains(num) {
                 bib_entries.insert(num, j)
+            }
+            if pdf_cite_num_from_uri(r.uri) is .Some(cnum) {
+                if !bib_entries_by_idx.contains(cnum) {
+                    bib_entries_by_idx.insert(cnum, j)
+                }
             }
         } else if r.uri.starts_with("#__id_bib_") {
             if pdf_bib_num_from_uri(r.uri) is .Some(num) {
@@ -11338,15 +11723,30 @@ priv fn pdf_resolve_special_links(
     while m < recs.len() {
         let r = recs[m]
         if r.uri.starts_with("#__id_bib_") {
-            let contents_opt: Option<str> = if !r.marker.is_empty() {
-                .Some(r.marker.clone())
-            } else {
-                .None
+            let full_opt: Option<str> = match r.link_group_id {
+                .Some(gid) => match link_group_count.lookup(gid) {
+                    .Some(cnt) if cnt >= 2u64 => link_group_text.lookup(gid)
+                    _ => .None
+                }
+                .None => .None
+            }
+            let contents_opt: Option<str> = match full_opt {
+                .Some(ft) if !ft.is_empty() => .Some(ft)
+                _ => if !r.marker.is_empty() {
+                    .Some(r.marker.clone())
+                } else {
+                    .None
+                }
             }
             let target_opt: Option<(u64, f64, f64)> = .Some((0u64, 0.0, page0_h))
             let matched = false
-            if pdf_bib_num_from_uri(r.uri) is .Some(num) {
-                if bib_entries.lookup(num) is .Some(ei) {
+            let bib_num_opt = pdf_bib_num_from_uri(r.uri)
+            if bib_num_opt.clone() is .Some(num) {
+                let ei_opt = bib_entries.lookup(num.clone())
+                if ei_opt is .None {
+                    ei_opt = bib_entries_by_idx.lookup(num)
+                }
+                if ei_opt is .Some(ei) {
                     let e = recs[ei]
                     let eph = page_hs[e.page_idx]
                     let ey = e.line_baseline_y + e.text_cap_h + 10.0
@@ -11356,9 +11756,14 @@ priv fn pdf_resolve_special_links(
                 }
             }
             if !matched {
-                if pdf_find_bib_target_by_text(page_texts.view_of(), page_hs.view_of(), r.marker) is .Some(t) {
+                let search_marker = contents_opt.clone() ?? r.marker.clone()
+                if pdf_find_bib_target_by_text(page_texts.view_of(), page_hs.view_of(), search_marker) is .Some(t) {
                     target_opt = .Some(t)
+                    matched = true
                 }
+            }
+            if !matched && bib_entry_starts.len() == 1u64 {
+                target_opt = .Some(bib_entry_starts[0u64])
             }
             out.insert(
                 pdf_special_link_key(r.page_idx, r.link_idx),
@@ -11378,10 +11783,20 @@ priv fn pdf_resolve_special_links(
             }
             if ci_opt is .Some(ci) {
                 let c = recs[ci]
-                let cph = page_hs[c.page_idx]
-                let cy = c.line_baseline_y + 10.0
-                if cy > cph { cy = cph }
-                target_opt = .Some((c.page_idx, c.x0, cy))
+                let redirected = false
+                for fg in fn_resolved {
+                    if c.page_idx == fg.entry_page && std.f64.abs(c.line_baseline_y + c.text_cap_h + 10.0 - fg.entry_y) < 1.5 {
+                        target_opt = .Some((fg.r0_page, fg.r0_x, fg.r0_y_base))
+                        redirected = true
+                        break
+                    }
+                }
+                if !redirected {
+                    let cph = page_hs[c.page_idx]
+                    let cy = c.line_baseline_y + 10.0
+                    if cy > cph { cy = cph }
+                    target_opt = .Some((c.page_idx, c.x0, cy))
+                }
             }
             out.insert(
                 pdf_special_link_key(r.page_idx, r.link_idx),
