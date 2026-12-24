@@ -921,6 +921,10 @@ priv fn visit(mut s: State, content0: library.Content, styles: StyleChain) -> Re
         return .Ok(())
     }
 
+    if s.kind == .LayoutPar && s.measure_cache is .Some(_) && content.elem == .ParbreakElem {
+        s.warnings.push(library.warn_at(content.span, "parbreak may not occur inside of a paragraph and was ignored"))
+    }
+
     if in_layout && s.world is .Some(_) && s.show_depth < 32 && content.elem == .AlignElem && !content.has("__inner_realized") {
         let pushed = rz_push_align_realized(mut s, content.clone(), styles)?
         if pushed {
@@ -963,7 +967,7 @@ priv fn rz_has_realizable_descendant(c: library.Content, depth: u64) -> bool {
     match c.elem {
         .RawLine | .RawElem | .QuoteElem | .OutlineElem | .OutlineEntry
         | .ListElem | .EnumElem | .TermsElem | .HeadingElem | .FigureElem | .FigureCaption
-        | .ContextElem | .RefElem | .CiteElem | .CiteGroup | .CounterDisplayElem => return true
+        | .EquationElem | .ContextElem | .RefElem | .CiteElem | .CiteGroup | .CounterDisplayElem => return true
         _ => {}
     }
     if !c.guarded.is_empty() {
@@ -1123,6 +1127,33 @@ priv fn rz_realize_subcontent_ex(
     }
 }
 
+priv fn rz_warn_parbreaks_in_par(mut s: State, body: library.Content, depth: u64) {
+    if depth >= 6u64 {
+        return
+    }
+    if body.elem == .ParbreakElem {
+        s.warnings.push(library.warn_at(body.span, "parbreak may not occur inside of a paragraph and was ignored"))
+        return
+    }
+    if body.elem == .SequenceElem {
+        match body.to_sequence_children() {
+            .Some(items) => {
+                for it in items {
+                    if it is .Content(ch) {
+                        rz_warn_parbreaks_in_par(mut s, ch, depth + 1u64)
+                    }
+                }
+            }
+            .None => {}
+        }
+    } else if body.elem == .StyledElem {
+        match body.field("child") {
+            .Some(.Content(ch)) => rz_warn_parbreaks_in_par(mut s, ch, depth + 1u64)
+            _ => {}
+        }
+    }
+}
+
 priv fn rz_realize_par_body(
     mut s: State,
     content: library.Content,
@@ -1130,14 +1161,48 @@ priv fn rz_realize_par_body(
 ) -> Result<library.Content, library.SourceError> {
     let out = content.clone()
     match out.field("body") {
-        .Some(.Content(body)) if rz_has_context_or_counter_descendant(body, 0u64) => {
-            out.set_field("__inner_realized", .Bool(true))
-            let rbody = rz_realize_subcontent_ex(mut s, body, styles, .LayoutPar, true, true)?
-            out.set_field("body", .Content(rbody))
+        .Some(.Content(body)) => {
+            if s.measure_cache is .Some(_) {
+                rz_warn_parbreaks_in_par(mut s, body.clone(), 0u64)
+            }
+            if rz_has_context_or_counter_descendant(body, 0u64) {
+                out.set_field("__inner_realized", .Bool(true))
+                let rbody = rz_realize_subcontent_ex(mut s, body, styles, .LayoutPar, true, true)?
+                out.set_field("body", .Content(rbody))
+            }
             .Ok(out)
         }
         _ => .Ok(out)
     }
+}
+
+priv fn rz_has_heading_descendant(c: library.Content, depth: u64) -> bool {
+    if depth >= 6u64 {
+        return false
+    }
+    if c.elem == .HeadingElem {
+        return true
+    }
+    if c.elem == .SequenceElem {
+        match c.to_sequence_children() {
+            .Some(items) => {
+                for it in items {
+                    if it is .Content(ch) && rz_has_heading_descendant(ch, depth + 1u64) {
+                        return true
+                    }
+                }
+            }
+            .None => {}
+        }
+        return false
+    }
+    if c.elem == .StyledElem {
+        return match c.field("child") {
+            .Some(.Content(ch)) => rz_has_heading_descendant(ch, depth + 1u64)
+            _ => false
+        }
+    }
+    false
 }
 
 priv fn rz_realize_inline_wrapper_body(
@@ -1147,7 +1212,7 @@ priv fn rz_realize_inline_wrapper_body(
 ) -> Result<library.Content, library.SourceError> {
     let out = content.clone()
     match out.field("body") {
-        .Some(.Content(body)) if rz_has_context_or_counter_descendant(body, 0u64) => {
+        .Some(.Content(body)) if rz_has_context_or_counter_descendant(body, 0u64) || rz_has_heading_descendant(body, 0u64) => {
             out.set_field("__inner_realized", .Bool(true))
             let rbody = rz_realize_subcontent_ex(mut s, body, styles, .LayoutPar, true, true)?
             out.set_field("body", .Content(rbody))
@@ -3563,6 +3628,18 @@ priv fn finish_interrupted(mut s: State, local: library.Styles) -> Result<(), li
     .Ok(())
 }
 
+priv fn rz_maybe_realize_grouping_item(
+    mut s: State,
+    content: library.Content,
+    styles: StyleChain,
+) -> Result<library.Content, library.SourceError> {
+    let real_layout = s.measure_cache is .Some(_) || !s.introspector.is_empty
+    if real_layout && s.kind != .HtmlDocument && s.kind != .HtmlFragment && s.world is .Some(_) && s.show_depth < 32 && rz_is_inline_wrapper(content.elem) && !content.has("__inner_realized") {
+        return rz_realize_inline_wrapper_body(mut s, content.clone(), styles)
+    }
+    .Ok(content.clone())
+}
+
 priv fn visit_grouping_rules(mut s: State, content: library.Content, styles: StyleChain) -> Result<bool, library.SourceError> {
     let in_layout = s.measure_cache is .Some(_) || !s.introspector.is_empty || (s.world is .None && s.kind == .LayoutFragment)
     let matching: Option<RuleId> = .None
@@ -3597,7 +3674,12 @@ priv fn visit_grouping_rules(mut s: State, content: library.Content, styles: Sty
             if effect == .Neutral {
                 s.groupings[last_idx].contains_neutral = true
             }
-            s.sink.push(Pair { content: content.clone(), styles: styles.clone() })
+            let item = if active_rule == .Par {
+                rz_maybe_realize_grouping_item(mut s, content, styles)?
+            } else {
+                content.clone()
+            }
+            s.sink.push(Pair { content: item, styles: styles.clone() })
             return .Ok(true)
         }
 
@@ -3612,7 +3694,12 @@ priv fn visit_grouping_rules(mut s: State, content: library.Content, styles: Sty
         .Some(rule) => {
             let start = s.sink.len()
             s.groupings.push(Grouping { start, rule, interrupted: false, contains_neutral: false })
-            s.sink.push(Pair { content: content.clone(), styles: styles.clone() })
+            let item = if rule == .Par {
+                rz_maybe_realize_grouping_item(mut s, content, styles)?
+            } else {
+                content.clone()
+            }
+            s.sink.push(Pair { content: item, styles: styles.clone() })
             .Ok(true)
         }
         .None => .Ok(false)
