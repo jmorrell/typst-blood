@@ -1133,7 +1133,11 @@ priv fn verdict(s: State, content: library.Content, styles: StyleChain) -> Optio
     }
     let in_layout = (s.measure_cache is .Some(_) || !s.introspector.is_empty) && s.kind != .HtmlDocument && s.kind != .HtmlFragment
     let list_layout = in_layout || (s.world is .None && s.kind == .LayoutFragment)
-    if step is .None && in_layout && content.elem == .StrongElem && (match content.field("body") { .Some(.Content(b)) => b.elem == .OutlineEntry || b.elem == .BlockElem, _ => false }) {
+    if step is .None && in_layout && s.measure_cache is .Some(_) && content.elem == .LinkElem && (match content.field("body") { .Some(.Content(b)) => b.elem == .BlockElem && b.has("inset"), _ => false }) {
+        step = .Some(ShowStep.BuiltinLinkBlock)
+    } else if step is .None && in_layout && s.measure_cache is .Some(_) && content.elem == .BlockElem && content.has("__bounds_body") && !content.has("__bounds_realized") {
+        step = .Some(ShowStep.BuiltinBounds)
+    } else if step is .None && in_layout && content.elem == .StrongElem && (match content.field("body") { .Some(.Content(b)) => b.elem == .OutlineEntry || b.elem == .BlockElem, _ => false }) {
         step = .Some(ShowStep.BuiltinStrong)
     } else if step is .None && in_layout && content.elem == .EmphElem && (match content.field("body") { .Some(.Content(b)) => b.elem == .OutlineEntry || b.elem == .BlockElem, _ => false }) {
         step = .Some(ShowStep.BuiltinEmph)
@@ -1214,6 +1218,8 @@ priv enum ShowStep {
     BuiltinList
     BuiltinEnum
     BuiltinTerms
+    BuiltinLinkBlock
+    BuiltinBounds
     BuiltinDocument
 }
 
@@ -1375,6 +1381,109 @@ priv fn expr_split_parbreaks(desc: library.Content) -> Vec<library.Content> {
     segments
 }
 
+priv fn expr_has_term_item(c: library.Content) -> bool {
+    if c.elem == .TermItem {
+        return true
+    }
+    if c.elem == .SequenceElem {
+        match c.to_sequence_children() {
+            .Some(items) => {
+                for it in items {
+                    if it is .Content(ch) && ch.elem == .TermItem {
+                        return true
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    false
+}
+
+priv fn expr_make_nested_terms(
+    parent: library.Content,
+    move items: Vec<library.Value>,
+    full: StyleChain,
+    with_velem: bool,
+    span: syntax.Span,
+) -> library.Content {
+    let fields: Vec<(str, library.Value)> = [("children", .Array(move items))]
+    for fname in ["tight", "separator", "indent", "hanging-indent", "spacing"] {
+        match parent.field(fname) {
+            .Some(v) => fields.push((fname.clone(), v))
+            .None => {}
+        }
+    }
+    let nested = library.Content.elem(.TermsElem, fields, span)
+    expr_wrap_terms(nested, full, with_velem, true)
+}
+
+/// Split a description segment into leading inline content (if any) and
+/// following block/nested-terms items.
+priv fn expr_split_seg_terms(
+    seg: library.Content,
+    parent: library.Content,
+    full: StyleChain,
+    with_velem: bool,
+    span: syntax.Span,
+) -> (library.Content, Vec<library.Content>) {
+    if seg.elem == .TermItem {
+        let nested = expr_make_nested_terms(parent, [.Content(seg.clone())], full, with_velem, span)
+        return (library.Content.empty(), [nested])
+    }
+    if seg.elem == .SequenceElem {
+        match seg.to_sequence_children() {
+            .Some(raw_items) => {
+                let lead: Vec<library.Content> = []
+                let lead_done = false
+                let extras: Vec<library.Content> = []
+                let cur_inline: Vec<library.Content> = []
+                let cur_terms: Vec<library.Value> = []
+                for it in move raw_items {
+                    match move it {
+                        .Content(c) if c.elem == .TermItem => {
+                            if !lead_done {
+                                lead = std.mem.replace(mut cur_inline, [])
+                                lead_done = true
+                            } else if !cur_inline.is_empty() {
+                                let seq = library.Content.sequence(std.mem.replace(mut cur_inline, [])).spanned(span)
+                                extras.push(library.Content.elem(.ParElem, [("body", .Content(seq))], span))
+                            }
+                            cur_terms.push(.Content(c))
+                        }
+                        .Content(c) if c.elem == .SpaceElem && !cur_terms.is_empty() => {}
+                        .Content(c) => {
+                            if !cur_terms.is_empty() {
+                                extras.push(expr_make_nested_terms(parent.clone(), std.mem.replace(mut cur_terms, []), full.clone(), with_velem, span))
+                            }
+                            cur_inline.push(c)
+                        }
+                        .Str(st) => {
+                            if !cur_terms.is_empty() {
+                                extras.push(expr_make_nested_terms(parent.clone(), std.mem.replace(mut cur_terms, []), full.clone(), with_velem, span))
+                            }
+                            cur_inline.push(library.Content.text(st.clone()))
+                        }
+                        _ => {}
+                    }
+                }
+                if !cur_terms.is_empty() {
+                    extras.push(expr_make_nested_terms(parent, std.mem.replace(mut cur_terms, []), full, with_velem, span))
+                }
+                if !lead_done {
+                    lead = std.mem.replace(mut cur_inline, [])
+                } else if !cur_inline.is_empty() {
+                    let seq = library.Content.sequence(std.mem.replace(mut cur_inline, [])).spanned(span)
+                    extras.push(library.Content.elem(.ParElem, [("body", .Content(seq))], span))
+                }
+                return (library.Content.sequence(lead).spanned(span), extras)
+            }
+            .None => {}
+        }
+    }
+    (seg.clone(), [])
+}
+
 /// Expand a term list like Typst's built-in `TERMS_RULE`: a padded stack
 /// whose items are `[unpad, strong(term), separator, description]` with the
 /// configured item gutter.
@@ -1457,18 +1566,40 @@ priv fn expr_wrap_terms(content_in: library.Content, full: StyleChain, with_vele
             span
         ))
         parts.push(separator.clone())
+        let first_extras: Vec<library.Content> = []
         if !desc_segs.is_empty() {
-            parts.push(desc_segs[0u64].clone())
+            if expr_has_term_item(desc_segs[0u64].clone()) {
+                let (lead, extras) = expr_split_seg_terms(desc_segs[0u64].clone(), content.clone(), full.clone(), with_velem, span)
+                if !lead.is_empty() {
+                    parts.push(lead)
+                }
+                first_extras = extras
+            } else {
+                parts.push(desc_segs[0u64].clone())
+            }
         }
         let first_body = library.Content.sequence(parts).spanned(ti.span)
         let paras: Vec<library.Content> = []
         paras.push(library.Content.elem(.ParElem, [("body", .Content(first_body))], ti.span))
+        for fe in move first_extras {
+            paras.push(move fe)
+        }
         for si in 1..desc_segs.len() {
-            paras.push(library.Content.elem(
-                .ParElem,
-                [("body", .Content(desc_segs[si].clone()))],
-                ti.span
-            ))
+            if expr_has_term_item(desc_segs[si].clone()) {
+                let (lead, extras) = expr_split_seg_terms(desc_segs[si].clone(), content.clone(), full.clone(), with_velem, span)
+                if !lead.is_empty() {
+                    paras.push(library.Content.elem(.ParElem, [("body", .Content(lead))], ti.span))
+                }
+                for fe in move extras {
+                    paras.push(move fe)
+                }
+            } else {
+                paras.push(library.Content.elem(
+                    .ParElem,
+                    [("body", .Content(desc_segs[si].clone()))],
+                    ti.span
+                ))
+            }
         }
         let item = if paras.len() == 1u64 {
             paras[0u64].clone()
@@ -1929,11 +2060,27 @@ priv fn visit_show_rules(mut s: State, content: library.Content, styles: StyleCh
     match v.step {
         .Some(.Recipe(recipe, guard)) => {
             let chained = styles.chain(map.clone())
+            let is_raw_recipe = output.elem == .RawElem
             let guarded_in = guard_content(move output, guard)
-            let res = apply_recipe_with_state(mut s, recipe.clone(), guarded_in, chained)
+            let res = apply_recipe_with_state(mut s, recipe.clone(), guarded_in, chained.clone())
             let result = delay_result(mut s, move res)
             if result.span.is_detached() && !result.is_empty() {
                 result = result.spanned(recipe.span)
+            }
+            if is_raw_recipe && s.measure_cache is .Some(_) {
+                match rl_fold_text_size_pt(chained) {
+                    .Some(pt) => {
+                        let sz_st = library.Styles.new()
+                        sz_st.push(.Property {
+                            elem: .TextElem
+                            field: "size"
+                            value: .Length(library.Length.pt(pt))
+                            span: syntax.Span.detached()
+                        })
+                        result = library.Content.styled(result, sz_st)
+                    }
+                    .None => {}
+                }
             }
             output = result
         }
@@ -2047,6 +2194,80 @@ priv fn visit_show_rules(mut s: State, content: library.Content, styles: StyleCh
             let with_velem = s.world is .Some(_) || !(s.kind == .LayoutFragment && s.world is .None)
             let attached = if with_velem { s.may_attach } else { expr_has_pending_par(s) }
             output = expr_wrap_terms(output.clone(), chained, with_velem, attached)
+        }
+        .Some(.BuiltinLinkBlock) => {
+            match output.field("body") {
+                .Some(.Content(blk)) if blk.elem == .BlockElem => {
+                    let dest_v = output.field("dest")
+                    let inner_b = match blk.field("body") {
+                        .Some(.Content(ib)) => ib
+                        _ => library.Content.empty()
+                    }
+                    let link_fields: Vec<(str, library.Value)> = [("body", .Content(inner_b))]
+                    match dest_v {
+                        .Some(.Dyn(.Location(loc))) => link_fields.push(("dest", .Str("@@LOC|$loc")))
+                        .Some(dv) => link_fields.push(("dest", dv))
+                        .None => {}
+                    }
+                    let new_link = library.Content.elem(.LinkElem, link_fields, output.span)
+                    let new_blk = blk.clone()
+                    new_blk.set_field("body", .Content(move new_link))
+                    output = new_blk
+                }
+                _ => {}
+            }
+        }
+        .Some(.BuiltinBounds) => {
+            let chained = styles.chain(map.clone())
+            match output.field("__bounds_body") {
+                .Some(.Content(bb)) => {
+                    let saved_sink = std.mem.replace(mut s.sink, [])
+                    let saved_groupings = std.mem.replace(mut s.groupings, [])
+                    let saved_outside = s.outside
+                    let saved_may_attach = s.may_attach
+                    let saved_saw_parbreak = s.saw_parbreak
+                    let saved_fk = s.fragment_kind
+                    let saved_kind = s.kind
+                    let saved_rules = std.mem.replace(mut s.rules, rules_for(.LayoutFragment))
+                    s.kind = .LayoutFragment
+                    s.outside = false
+                    s.may_attach = false
+                    s.saw_parbreak = false
+                    s.fragment_kind = .Block
+                    let base_depth = chained.links.len()
+                    let sub_res = visit(mut s, bb, chained.clone())
+                    if sub_res is .Ok(_) {
+                        sub_res = finish(mut s)
+                    }
+                    let sub_pairs = std.mem.replace(mut s.sink, saved_sink)
+                    s.groupings = saved_groupings
+                    s.outside = saved_outside
+                    s.may_attach = saved_may_attach
+                    s.saw_parbreak = saved_saw_parbreak
+                    s.fragment_kind = saved_fk
+                    s.kind = saved_kind
+                    s.rules = saved_rules
+                    match sub_res {
+                        .Ok(_) => {
+                            let children: Vec<library.Content> = []
+                            for pair in move sub_pairs {
+                                let delta = pair.styles.suffix(base_depth)
+                                let item = if !delta.is_empty() {
+                                    library.Content.styled(pair.content, move delta)
+                                } else {
+                                    pair.content
+                                }
+                                children.push(move item)
+                            }
+                            let seq = library.Content.sequence(move children)
+                            output.set_field("__bounds_body", .Content(move seq))
+                        }
+                        .Err(e) => return .Err(e)
+                    }
+                }
+                _ => {}
+            }
+            output.set_field("__bounds_realized", .Bool(true))
         }
         .Some(.BuiltinDocument) => {
             let diag = library.err_at(output.span, "cannot construct a document")
