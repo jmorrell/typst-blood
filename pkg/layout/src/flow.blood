@@ -2810,6 +2810,46 @@ priv fn flw_hide_pieces_if_styled(mut pieces: Vec<FlowPiece>, start_idx: u64, st
     }
 }
 
+priv fn flw_is_only_h_or_space(c: library.Content) -> bool {
+    if c.elem == .HElem {
+        return true
+    }
+    if c.elem == .SpaceElem || c.elem == .TagElem {
+        return false
+    }
+    if c.elem == .StyledElem {
+        match c.field("child") {
+            .Some(.Content(ch)) => return flw_is_only_h_or_space(ch)
+            _ => return false
+        }
+    }
+    if c.elem == .SequenceElem {
+        let saw_h = false
+        match c.to_sequence_children() {
+            .Some(items) => {
+                for it in items {
+                    match it {
+                        .Content(ch) => {
+                            if ch.elem == .HElem {
+                                saw_h = true
+                            } else if ch.elem == .SpaceElem || ch.elem == .TagElem {
+                            } else if flw_is_only_h_or_space(ch) {
+                                saw_h = true
+                            } else {
+                                return false
+                            }
+                        }
+                        _ => return false
+                    }
+                }
+                return saw_h
+            }
+            .None => return false
+        }
+    }
+    false
+}
+
 priv fn flw_push_inline_pieces_kc(
     mut out: Vec<FlowPiece>,
     content: library.Content,
@@ -2822,6 +2862,12 @@ priv fn flw_push_inline_pieces_kc(
     let par_fns: Vec<library.Content> = []
     flw_extract_footnotes(content.clone(), mut par_fns)
     let lines = inl_layout_lines_kc(content.clone(), styles.clone(), width, book, mut kc)?
+    if lines.len() == 1u64 && lines[0].items.is_empty() && flw_is_only_h_or_space(content.clone()) {
+        let sp_only = FlowPiece.new(frame.Frame.zero(), resolve_par_spacing(styles.clone()))
+        sp_only.before_weak = 4u8
+        out.push(move sp_only)
+        return .Ok(())
+    }
     let pln_styles = flw_extract_par_line_from_content(content.clone(), styles.clone())
     let pln_url = flw_build_pln_url(pln_styles)
     let fli_styles = flw_extract_par_fli_from_content(content, styles.clone())
@@ -4394,7 +4440,7 @@ priv fn flw_collect_into_kc(
             .Ok(())
         }
         .RotateElem => {
-            let f = layout_rotate_elem_h(content, styles.clone(), width, height, book)?
+            let f = align_block_frame(layout_rotate_elem_h(content, styles.clone(), width, height, book)?, styles.clone(), width)
             out.push(FlowPiece.new(move f, resolve_par_spacing(styles)))
             .Ok(())
         }
@@ -4908,7 +4954,31 @@ priv fn flw_collect_container_pieces_kc(
     book: FontBook,
     mut kc: InlKernCache,
 ) -> Result<Vec<FlowPiece>, library.SourceError> {
-    let pairs = realize.realize_content(.LayoutFragment, content.clone(), styles.clone())?
+    let pairs = if flw_marginal_needs_realize(content.clone()) && kc.world.clone() is .Some(world) {
+        let prev_intro = match kc.prev_intro.clone() {
+            .Some(b) => b.get()
+            .None => library.Introspector.empty()
+        }
+        let (rres, _, _) = realize.realize_with_world_introspector(
+            .LayoutFragment,
+            content.clone(),
+            styles.clone(),
+            world,
+            prev_intro,
+            kc.measure_cache.clone(),
+        )
+        match rres {
+            .Ok(rout) => {
+                if rout.introspected {
+                    kc.grid_introspected = true
+                }
+                rout.pairs
+            }
+            .Err(_) => realize.realize_content(.LayoutFragment, content.clone(), styles.clone())?
+        }
+    } else {
+        realize.realize_content(.LayoutFragment, content.clone(), styles.clone())?
+    }
     let out: Vec<FlowPiece> = []
     let group: Vec<library.Content> = []
     let group_open_tags: Vec<u64> = []
@@ -5890,6 +5960,72 @@ priv fn flw_page_level_styles_with_initial(styles: realize.StyleChain, initial: 
         return realize.StyleChain.new(library.Styles { items: kept })
     }
     page_level_styles(styles)
+}
+
+priv fn flw_page_run_trunk(
+    pairs: Vec<realize.Pair>,
+    from_idx: u64,
+    fallback: realize.StyleChain,
+) -> (u64, realize.StyleChain) {
+    let run_start = from_idx
+    while run_start > 0u64 {
+        let pe = pairs[run_start - 1u64].content.elem
+        if pe == .PagebreakElem || pe == .ColumnsElem {
+            break
+        }
+        run_start -= 1u64
+    }
+    let run_end = from_idx
+    while run_end < pairs.len() {
+        let pe = pairs[run_end].content.elem
+        if pe == .PagebreakElem || pe == .ColumnsElem {
+            break
+        }
+        run_end += 1u64
+    }
+    let have_base = false
+    let base_rev: Vec<library.Style> = []
+    let trunk_len: u64 = 0u64
+    let k = run_start
+    while k < run_end {
+        let ke = pairs[k].content.elem
+        if ke == .TagElem || ke == .PagebreakElem {
+            k += 1u64
+            continue
+        }
+        let ents: Vec<library.Style> = []
+        for st in pairs[k].styles.entries() {
+            ents.push(st.clone())
+        }
+        ents.reverse()
+        if !have_base {
+            base_rev = ents
+            trunk_len = base_rev.len()
+            have_base = true
+        } else {
+            let lim = if ents.len() < trunk_len { ents.len() } else { trunk_len }
+            let m: u64 = 0u64
+            while m < lim {
+                if realize.style_eq(base_rev[m].clone(), ents[m].clone()) {
+                    m += 1u64
+                } else {
+                    break
+                }
+            }
+            trunk_len = m
+        }
+        k += 1u64
+    }
+    if !have_base {
+        return (run_start, fallback.clone())
+    }
+    let kept: Vec<library.Style> = []
+    let i: u64 = 0u64
+    while i < trunk_len {
+        kept.push(base_rev[i].clone())
+        i += 1u64
+    }
+    (run_start, realize.StyleChain.new(library.Styles { items: kept }))
 }
 
 priv fn flw_resolve_page_config_with_initial(styles_in: realize.StyleChain, initial: realize.StyleChain) -> PageConfig {
@@ -8568,6 +8704,8 @@ priv fn flw_collect_document_pieces_inner(
     let open_tags: Map<str, TagItem> = Map.new<str, TagItem>()
     let pending_starts: Vec<TagItem> = []
     let flw_run_initial: realize.StyleChain = root.clone()
+    let flw_cached_trunk_start: u64 = 18446744073709551615u64
+    let flw_cached_trunk: realize.StyleChain = root.clone()
     let flw_col_prev_was_par = false
     let pi: u64 = 0u64
     while pi < pairs.len() {
@@ -8832,7 +8970,10 @@ priv fn flw_collect_document_pieces_inner(
                 la += 1u64
             }
             let pc = if !has_to && !hit_cu && la < pairs.len() && pairs[la].content.elem != .PagebreakElem {
-                flw_resolve_page_config_with_initial(pairs[la].styles.clone(), flw_run_initial.clone())
+                let (rs, rt) = flw_page_run_trunk(pairs, la, pairs[la].styles.clone())
+                flw_cached_trunk_start = rs
+                flw_cached_trunk = rt.clone()
+                flw_resolve_page_config_with_initial(rt, flw_run_initial.clone())
             } else {
                 resolve_page_config(pair.styles.clone())
             }
@@ -8844,7 +8985,23 @@ priv fn flw_collect_document_pieces_inner(
             }
             .Some(pc)
         } else if has_page_props(pair.styles.clone()) {
-            let pc = flw_resolve_page_config_with_initial(pair.styles.clone(), flw_run_initial.clone())
+            let run_start = pi
+            while run_start > 0u64 {
+                let pe_b = pairs[run_start - 1u64].content.elem
+                if pe_b == .PagebreakElem || pe_b == .ColumnsElem {
+                    break
+                }
+                run_start -= 1u64
+            }
+            let rt = if run_start == flw_cached_trunk_start {
+                flw_cached_trunk.clone()
+            } else {
+                let (rs, tr) = flw_page_run_trunk(pairs, pi, pair.styles.clone())
+                flw_cached_trunk_start = rs
+                flw_cached_trunk = tr.clone()
+                tr
+            }
+            let pc = flw_resolve_page_config_with_initial(rt, flw_run_initial.clone())
             match sv(pair.styles.clone(), .ColumnsElem, "separator") {
                 .Some(sep_v) => {
                     pc.styles = chain_prop(pc.styles, .ColumnsElem, "separator", sep_v)
@@ -9023,10 +9180,55 @@ priv fn flw_collect_document_pieces_inner(
                             emit_trail_sp = .Some(resolve_par_spacing(pstyles))
                         }
                         flw_col_prev_was_par = true
+                    } else if pair.content.elem == .AlignElem && !area_h_hint.is_zero() && area_h_hint.to_pt() < 1.0e8 {
+                        let av_top = cv(pair.content.clone(), pair.styles.clone(), "alignment")
+                        let a_top = match av_top.clone() {
+                            .Some(v) => alignment_from_value(v) ?? library.Alignment.start()
+                            .None => library.Alignment.start()
+                        }
+                        let top_va: u8 = match a_top.y {
+                            .Some(.Horizon) => 1u8
+                            .Some(.Bottom) => 2u8
+                            _ => 0u8
+                        }
+                        if top_va > 0u8 {
+                            let h_only = library.Alignment { x: a_top.x, y: .None }
+                            let inner_b = resolve_opt_content(pair.content.clone(), pair.styles.clone(), "body") ?? library.Content.empty()
+                            let h_st = chain_prop(pair.styles.clone(), .AlignElem, "alignment", .Dyn(.Alignment(h_only)))
+                            flw_collect_into_kc(mut pieces, inner_b, h_st, col_w, area_h_hint, book, mut kc)?
+                            let vk = before_len
+                            while vk < pieces.len() {
+                                if !pieces[vk].spacing && !pieces[vk].flw_tag_only && !pieces[vk].break_before && top_va > pieces[vk].flw_v_align {
+                                    pieces[vk].flw_v_align = top_va
+                                }
+                                vk += 1u64
+                            }
+                        } else {
+                            flw_collect_into_kc(mut pieces, pair.content.clone(), pair.styles.clone(), col_w, area_h_hint, book, mut kc)?
+                        }
+                        flw_col_prev_was_par = false
                     } else {
                         flw_collect_into_kc(mut pieces, pair.content.clone(), pair.styles.clone(), col_w, area_h_hint, book, mut kc)?
                         if pair.content.elem == .EquationElem && resolve_bool_field(pair.content.clone(), pair.styles.clone(), "block", false) {
                             emit_trail_sp = .Some(resolve_par_spacing(pair.styles.clone()))
+                        }
+                        if pair.content.elem == .BlockElem
+                            && pair.content.field("__outline_row") is .Some(.Bool(true))
+                            && !pair.styles.has_prop(.BlockElem, "below")
+                            && !pair.styles.has_prop(.BlockElem, "spacing")
+                            && pieces.len() > before_len
+                            && pieces[pieces.len() - 1u64].spacing
+                        {
+                            let next_p = pi + 1u64
+                            while next_p < pairs.len() && pairs[next_p].content.elem == .TagElem {
+                                next_p += 1u64
+                            }
+                            let next_is_outline_row = next_p < pairs.len()
+                                && pairs[next_p].content.elem == .BlockElem
+                                && pairs[next_p].content.field("__outline_row") is .Some(.Bool(true))
+                            if !next_is_outline_row {
+                                pieces[pieces.len() - 1u64].before = resolve_par_spacing(pair.styles.clone())
+                            }
                         }
                         if pair.content.elem != .ParbreakElem && pair.content.elem != .SpaceElem && pair.content.elem != .MetadataElem && pair.content.elem != .CounterUpdateElem && pair.content.elem != .StateUpdateElem && pair.content.elem != .ContextElem {
                             flw_col_prev_was_par = false
@@ -9076,7 +9278,9 @@ priv fn flw_collect_document_pieces_inner(
                     pieces[k].flw_grid_src = .None
                 }
                 pieces[k].flw_balanced = pbal
-                pieces[k].flw_v_align = pva
+                if pva > pieces[k].flw_v_align {
+                    pieces[k].flw_v_align = pva
+                }
                 pieces[k].flw_fn_styles = .Some(pair.styles.clone())
                 k += 1u64
             }
@@ -9487,30 +9691,56 @@ priv fn flw_layout_document_from_realized_book_kc(
                         if !pieces[sj_f].flw_footnotes.is_empty() {
                             let fn_st_f = pieces[sj_f].flw_fn_styles.clone() ?? active_cfg.styles.clone()
                             let (c_sep_f, c_items_f) = flw_prepare_footnotes_kc(pieces[sj_f].flw_footnotes.clone(), fn_st_f, col_w, book.clone(), mut kc)
-                            let f_pt = c_sep_f.1.to_pt() + c_sep_f.0.size.y.to_pt()
+                            let f_pt = if c_items_f.is_empty() { 0.0 } else { c_sep_f.1.to_pt() + c_sep_f.0.size.y.to_pt() }
+                            let fi_b: u64 = 0u64
                             for fit in c_items_f {
-                                f_pt += fit.gap_before.to_pt() + fit.frame.size.y.to_pt()
+                                let gb_b = if fi_b == 0u64 { fit.sep_gap.to_pt() } else { fit.gap_before.to_pt() }
+                                f_pt += gb_b + fit.frame.size.y.to_pt()
+                                fi_b += 1u64
                             }
                             piece_fn_pt[sj_f] = f_pt
                         }
                     }
                 }
-                let lo = 0.0
+                let slice_pieces: Vec<FlowPiece> = []
+                for s_i in slice {
+                    slice_pieces.push(pieces[s_i].clone())
+                }
+                let slice_items = flw_build_region_items(slice_pieces, false)
+                let (slice_total_h, _) = flw_measure_items(slice_pieces, slice_items)
+                let bal_init = if !any_bal_fn && cols > 1u64 {
+                    slice_total_h.to_pt() / cols.to_f64()
+                } else {
+                    0.0
+                }
                 let hi = if active_cfg.height_auto { total_est + 1.0 } else { page_avail_h.to_pt() }
+                let lo = if bal_init > 0.0 && bal_init <= hi { bal_init } else { 0.0 }
                 let fits_hi = flw_partition_balanced_slice_fn(pieces, slice, cols, hi, bal_page_avail_pt, piece_fn_pt.view_of(), false, book.clone()).2
                 if !fits_hi {
-                    let step = 0u64
-                    while step < 48u64 {
-                        let mid = (lo + hi) * 0.5
-                        let ov = flw_partition_balanced_slice_fn(pieces, slice, cols, mid, bal_page_avail_pt, piece_fn_pt.view_of(), false, book.clone()).2
-                        if ov { lo = mid } else { hi = mid }
-                        step += 1u64
+                    let used_bal_init = false
+                    if lo > 0.0 && !flw_partition_balanced_slice_fn(pieces, slice, cols, lo, bal_page_avail_pt, piece_fn_pt.view_of(), false, book.clone()).2 {
+                        hi = lo
+                        used_bal_init = true
+                    } else {
+                        let step = 0u64
+                        while step < 48u64 {
+                            let mid = (lo + hi) * 0.5
+                            let ov = flw_partition_balanced_slice_fn(pieces, slice, cols, mid, bal_page_avail_pt, piece_fn_pt.view_of(), false, book.clone()).2
+                            if ov { lo = mid } else { hi = mid }
+                            step += 1u64
+                        }
                     }
                     let (bcols, bcol_used, _, new_extra) = flw_partition_balanced_slice_fn(pieces, slice, cols, hi, bal_page_avail_pt, piece_fn_pt.view_of(), true, book.clone())
                     std.Vec.append_move(mut pieces, move new_extra)
                     for c in 0..cols {
                         if !bcols[c].is_empty() {
                             let cf = flw_build_page_col_frame(pieces, bcols[c].clone(), col_w, library.Abs.pt(hi), active_cfg.height_auto, book.clone())
+                            if used_bal_init && active_cfg.height_auto && hi > cf.size.y.to_pt() {
+                                cf.size = frame.Size.new(col_w, library.Abs.pt(hi))
+                                if hi > page_used_h.to_pt() {
+                                    page_used_h = library.Abs.pt(hi)
+                                }
+                            }
                             if bcol_used[c].to_pt() > page_used_h.to_pt() {
                                 page_used_h = bcol_used[c]
                             }
@@ -11532,6 +11762,36 @@ priv fn flw_layout_document_from_realized_book_kc(
         flw_page_cfgs.push(active_cfg.clone())
         flw_page_nums.push(eff_pnum_end)
         pages.push(move pframe)
+    } else if !pages.is_empty() {
+        let last_pi = pages.len() - 1u64
+        let bot_pos = frame.Point.new(library.Abs.zero(), pages[last_pi].frame.size.y)
+        let tail_tags: Vec<(bool, TagItem)> = std.mem.replace(mut pending_outer_tags, [])
+        for te_m in std.mem.replace(mut pending_migrated_ends, []) {
+            tail_tags.push((false, te_m.clone()))
+        }
+        for ci_t in cur_col_items {
+            match ci_t {
+                .TagOnly(ti) => {
+                    let tp = pieces[ti].clone()
+                    for ts in tp.tags_start {
+                        tail_tags.push((true, ts.clone()))
+                    }
+                    for te in tp.tags_end {
+                        tail_tags.push((false, te.clone()))
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !tail_tags.is_empty() {
+            for tt in move tail_tags {
+                if tt.0 {
+                    pages[last_pi].frame.push_tag_start(bot_pos, tt.1.loc, tt.1.elem_name.clone(), tt.1.introspectable, tt.1.tagged, tt.1.content.clone())
+                } else {
+                    pages[last_pi].frame.push_tag_end(bot_pos, tt.1.loc, tt.1.introspectable, tt.1.tagged)
+                }
+            }
+        }
     }
     while !fn_spill.is_empty() {
         display_page_num = match pending_page_num {
@@ -11780,9 +12040,11 @@ priv fn flw_build_page_col_frame_ex(
     }
     let out_h = if (fr_sum > 0.0 || ruler > 0u8) && !height_auto { body_avail_h } else { used_no_fr }
     let free_v = if ruler > 0u8 && !height_auto { abs_sub_clamp(out_h, used_no_fr) } else { library.Abs.zero() }
-    let v_shift = if ruler == 1u8 { library.Abs.from_raw(free_v.raw * 0.5) } else if ruler == 2u8 { free_v } else { library.Abs.zero() }
+    let use_per_item_va = ruler > 0u8 && !height_auto && fr_sum == 0.0
+    let cur_ruler: u8 = 0u8
+    let offset = library.Abs.zero()
     let cf = frame.Frame.new(frame.Size.new(col_w, out_h))
-    let cur_y = v_shift
+    let cur_y = library.Abs.zero()
     let first_baseline: Option<library.Abs> = .None
     let pending_end_tags: Vec<TagItem> = []
     let ii: u64 = 0u64
@@ -11792,7 +12054,15 @@ priv fn flw_build_page_col_frame_ex(
         let it = items[ii]
         ii += 1u64
         match it {
-            .Abs(v, _) => cur_y = cur_y.add(v)
+            .Abs(v, _) => {
+                offset = offset.add(v)
+                cur_y = if use_per_item_va {
+                    let sh = if cur_ruler == 1u8 { library.Abs.from_raw(free_v.raw * 0.5) } else if cur_ruler == 2u8 { free_v } else { library.Abs.zero() }
+                    offset.add(sh)
+                } else {
+                    cur_y.add(v)
+                }
+            }
             .Fr(v, wk) => {
                 if (wk != 250u8 || !col_page_has_real_fr) && fr_sum > 0.0 && fr_space_pt > 0.0 {
                     cur_y = cur_y.add(library.Abs.pt(fr_space_pt * v / fr_sum))
@@ -11873,13 +12143,20 @@ priv fn flw_build_page_col_frame_ex(
                 }
             }
             .Frame(idx) => {
+                let p = pieces[idx].clone()
+                if use_per_item_va && p.flw_v_align > cur_ruler {
+                    cur_ruler = p.flw_v_align
+                }
+                if use_per_item_va {
+                    let sh_f = if cur_ruler == 1u8 { library.Abs.from_raw(free_v.raw * 0.5) } else if cur_ruler == 2u8 { free_v } else { library.Abs.zero() }
+                    cur_y = offset.add(sh_f)
+                }
                 if !pending_end_tags.is_empty() {
                     let old_ends = std.mem.replace(mut pending_end_tags, [])
                     for te in move old_ends {
                         cf.push_tag_end(frame.Point.new(library.Abs.zero(), cur_y), te.loc, te.introspectable, te.tagged)
                     }
                 }
-                let p = pieces[idx].clone()
                 let h = p.frame.size.y
                 if first_baseline is .None {
                     first_baseline = p.frame.baseline
@@ -11913,7 +12190,13 @@ priv fn flw_build_page_col_frame_ex(
                 for te in p.tags_end.clone() {
                     pending_end_tags.push(te.clone())
                 }
-                cur_y = cur_y.add(h)
+                offset = offset.add(h)
+                cur_y = if use_per_item_va {
+                    let sh_e = if cur_ruler == 1u8 { library.Abs.from_raw(free_v.raw * 0.5) } else if cur_ruler == 2u8 { free_v } else { library.Abs.zero() }
+                    offset.add(sh_e)
+                } else {
+                    cur_y.add(h)
+                }
             }
             .TagOnly(idx) => {
                 let p = pieces[idx].clone()
