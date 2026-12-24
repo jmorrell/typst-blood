@@ -299,10 +299,11 @@ priv struct QuoteState {
     last: Option<u32>
     style_seq: u64
     open_tags: Map<str, TagItem>
+    after_parbreak: bool = false
 }
 
 priv fn quote_state_new() -> QuoteState {
-    QuoteState { depth: 0u8, kinds: 0u32, last: .None, style_seq: 0u64, open_tags: Map.new() }
+    QuoteState { depth: 0u8, kinds: 0u32, last: .None, style_seq: 0u64, open_tags: Map.new(), after_parbreak: false }
 }
 
 priv fn is_combining_cp(cp: u32) -> bool {
@@ -1693,7 +1694,7 @@ priv enum InlineAtom {
     Space { style: TextStyle, span_raw: u64 }
     Break { justify: bool }
     HSpace { width: library.Abs, weak: bool, fr: f64 }
-    FrameAtom { frame: frame.Frame, width: library.Abs, height: library.Abs, ascent: library.Abs, descent: library.Abs, hide: bool, fr_spec: Option<InlFrBoxSpec> }
+    FrameAtom { frame: frame.Frame, width: library.Abs, height: library.Abs, ascent: library.Abs, descent: library.Abs, hide: bool, fr_spec: Option<InlFrBoxSpec>, eq_iso: u8 = 3u8 }
     Tag { is_start: bool, item: TagItem }
 }
 
@@ -1721,6 +1722,7 @@ pub struct ShapedWord {
     pub item_id: u64 = 0u64
     pub overhang: bool = true
     pub bidi_level: u8 = 0u8
+    pub shift_kind: u8 = 0u8
     pub dir_kind: u8 = 2u8
     pub lang: str = ""
     pub region_code: Option<str> = .None
@@ -1771,7 +1773,7 @@ priv enum InlineToken {
     Word(ShapedWord)
     Space(SpaceToken)
     Penalty { penalty: f64, flagged: bool }
-    FrameToken { frame: frame.Frame, width: library.Abs, height: library.Abs, ascent: library.Abs, descent: library.Abs, hide: bool, fr_spec: Option<InlFrBoxSpec> }
+    FrameToken { frame: frame.Frame, width: library.Abs, height: library.Abs, ascent: library.Abs, descent: library.Abs, hide: bool, fr_spec: Option<InlFrBoxSpec>, eq_iso: u8 = 3u8 }
     HSpace { width: library.Abs, weak: bool, fr: f64 }
     Break { justify: bool }
     Tag { is_start: bool, item: TagItem }
@@ -3274,6 +3276,7 @@ priv fn inl_shape_word_runs(move text: str, style: TextStyle, book: FontBook) ->
                 style_id: style.style_id
                 overhang: style.overhang
                 bidi_level: slev
+                shift_kind: style.shift_kind
                 dir_kind: style.dir_kind
                 lang: style.lang.clone()
                 region_code: style.region_code.clone()
@@ -3746,6 +3749,7 @@ priv fn inl_flatten_children_ctx(
             inl_flatten_children_ctx(mut out, mut qs, child, styles.chain(local), width, book, use_ctx)?
         }
         .TextElem => {
+            qs.after_parbreak = false
             let raw_txt = match c.field("text") {
                 .Some(.Str(s)) => s
                 _ => ""
@@ -3782,6 +3786,8 @@ priv fn inl_flatten_children_ctx(
         }
         .SpaceElem => {
             qs.last = .Some(0x20u32)
+            let was_pb = qs.after_parbreak
+            qs.after_parbreak = false
             let prev_is_sp = false
             let si = out.len()
             while si > 0u64 {
@@ -3792,17 +3798,20 @@ priv fn inl_flatten_children_ctx(
                     _ => break
                 }
             }
-            if !prev_is_sp {
+            if !prev_is_sp || was_pb {
                 let style = inl_apply_ctx(resolve_text_style(c.clone(), styles.clone()), ctx)
                 out.push(InlineAtom.Space { style, span_raw: c.span.raw })
             }
         }
         .LinebreakElem => {
+            qs.after_parbreak = false
             qs.last = .Some(0x0Au32)
             let j = resolve_bool_field(c.clone(), styles.clone(), "justify", false)
             out.push(InlineAtom.Break { justify: j })
         }
-        .ParbreakElem => {}
+        .ParbreakElem | .BlockElem => {
+            qs.after_parbreak = true
+        }
         .TagElem => {
             inl_push_tag_atom(mut out, mut qs, c, .None)
         }
@@ -4057,6 +4066,7 @@ priv fn inl_flatten_children_ctx(
             out.push(InlineAtom.FrameAtom { frame: f, width: fw, height: h, ascent: asc, descent: desc, hide: ctx.hide, fr_spec: .None })
         }
         .EquationElem => {
+            qs.after_parbreak = false
             qs.last = .Some(0xFFFCu32)
             let b_sz = inl_resolve_font_size(styles.clone())
             let eq_bl = match sv(styles.clone(), .TextElem, "baseline") {
@@ -4068,6 +4078,7 @@ priv fn inl_flatten_children_ctx(
                 _ => c.clone()
             }
             let pieces = layout_math_content_par_items(body, styles.clone(), book.clone(), false)?
+            let eq_frame_idxs: Vec<u64> = []
             for piece in move pieces {
                 match move piece {
                     .Frame(f) => {
@@ -4086,10 +4097,37 @@ priv fn inl_flatten_children_ctx(
                         let fw = use_f.size.x
                         let asc = match use_f.baseline { .Some(b) => b, .None => library.Abs.pt(h.to_pt() * 0.8) }
                         let desc = abs_sub_clamp(h, asc)
-                        out.push(InlineAtom.FrameAtom { frame: use_f, width: fw, height: h, ascent: asc, descent: desc, hide: ctx.hide, fr_spec: .None })
+                        eq_frame_idxs.push(out.len())
+                        out.push(InlineAtom.FrameAtom { frame: use_f, width: fw, height: h, ascent: asc, descent: desc, hide: ctx.hide, fr_spec: .None, eq_iso: 0u8 })
                     }
                     .Space(w) => {
                         out.push(InlineAtom.HSpace { width: w, weak: true, fr: 0.0 })
+                    }
+                }
+            }
+            let en = eq_frame_idxs.len()
+            if en > 0u64 {
+                let first_ei = eq_frame_idxs[0]
+                let last_ei = eq_frame_idxs[en - 1u64]
+                if en == 1u64 {
+                    match out[first_ei].clone() {
+                        .FrameAtom { frame, width, height, ascent, descent, hide, fr_spec, .. } => {
+                            out[first_ei] = .FrameAtom { frame, width, height, ascent, descent, hide, fr_spec, eq_iso: 3u8 }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    match out[first_ei].clone() {
+                        .FrameAtom { frame, width, height, ascent, descent, hide, fr_spec, .. } => {
+                            out[first_ei] = .FrameAtom { frame, width, height, ascent, descent, hide, fr_spec, eq_iso: 1u8 }
+                        }
+                        _ => {}
+                    }
+                    match out[last_ei].clone() {
+                        .FrameAtom { frame, width, height, ascent, descent, hide, fr_spec, .. } => {
+                            out[last_ei] = .FrameAtom { frame, width, height, ascent, descent, hide, fr_spec, eq_iso: 2u8 }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -4656,6 +4694,21 @@ priv fn inl_shape_script_word_runs(move text: str, style: TextStyle, book: FontB
     out
 }
 
+priv fn inl_leading_bidi_ctrl_len(s: str) -> u64 {
+    let p: u64 = 0u64
+    let n = s.len()
+    while p < n {
+        let d = std.text.decode_char(s, p)
+        let cp: u32 = d.c
+        if (cp >= 0x2066u32 && cp <= 0x2069u32) || (cp >= 0x202Au32 && cp <= 0x202Eu32) || cp == 0x200Eu32 || cp == 0x200Fu32 || cp == 0x061Cu32 {
+            p += d.len
+        } else {
+            break
+        }
+    }
+    p
+}
+
 priv fn inl_shape_script_word(move text: str, style: TextStyle, book: FontBook) -> Vec<ShapedWord> {
     let out: Vec<ShapedWord> = []
     if text.is_empty() {
@@ -4720,13 +4773,113 @@ priv fn inl_shape_script_word(move text: str, style: TextStyle, book: FontBook) 
             sw.dir_kind = style.dir_kind
             sw.bidi_level = slev
             sw.span_off = (sw.span_off.to_u64() + sstart).to_u16()
+            if !out.is_empty() {
+                let lead_len = inl_leading_bidi_ctrl_len(sw.text.clone())
+                if lead_len > 0u64 && lead_len < sw.text.len() {
+                    let can_shift = true
+                    for gg in sw.glyphs.clone() {
+                        if gg.range_start.to_u64() < lead_len {
+                            can_shift = false
+                            break
+                        }
+                    }
+                    if can_shift {
+                        let pref_v: view str = sw.text[0u64..lead_len]
+                        let pref_s = pref_v.to_owned()
+                        let rest_v: view str = sw.text[lead_len..sw.text.len()]
+                        let rest_s = rest_v.to_owned()
+                        let li = out.len() - 1u64
+                        let prev_t = out[li].text.clone()
+                        let old_end = prev_t.len().to_u32()
+                        let new_t = "${prev_t}${pref_s}"
+                        let new_end = new_t.len().to_u32()
+                        for gi in 0..out[li].glyphs.len() {
+                            if out[li].glyphs[gi].range_end == old_end {
+                                out[li].glyphs[gi].range_end = new_end
+                            }
+                        }
+                        out[li].text = new_t
+                        let pl32 = lead_len.to_u32()
+                        for gi in 0..sw.glyphs.len() {
+                            sw.glyphs[gi].range_start = sw.glyphs[gi].range_start - pl32
+                            sw.glyphs[gi].range_end = sw.glyphs[gi].range_end - pl32
+                        }
+                        sw.text = rest_s
+                        sw.span_off = (sw.span_off.to_u64() + lead_len).to_u16()
+                    }
+                }
+            }
             out.push(move sw)
         }
     }
     out
 }
 
+priv fn inl_leading_isolate_len(s: str) -> u64 {
+    let p: u64 = 0u64
+    let n = s.len()
+    while p < n {
+        let d = std.text.decode_char(s, p)
+        let cp: u32 = d.c
+        if cp >= 0x2066u32 && cp <= 0x2069u32 {
+            p += d.len
+        } else {
+            break
+        }
+    }
+    p
+}
+
 priv fn inl_finalize_items(mut tokens: Vec<InlineToken>) {
+    // Hoist leading Unicode isolate controls (U+2066..U+2069) onto the
+    // preceding word when it shares style and language, matching upstream
+    // `bidi-nesting` text-item grouping.
+    for hi in 1..tokens.len() {
+        match tokens[hi].clone() {
+            .Word(sw) => {
+                let lead_len = inl_leading_isolate_len(sw.text.clone())
+                if lead_len > 0u64 && lead_len < sw.text.len() {
+                    let can_shift = true
+                    for gg in sw.glyphs.clone() {
+                        if gg.range_start.to_u64() < lead_len {
+                            can_shift = false
+                            break
+                        }
+                    }
+                    if can_shift {
+                        match tokens[hi - 1u64].clone() {
+                            .Word(prev) if !prev.text.is_empty() && !prev.glyphs.is_empty() && prev.style_id == sw.style_id && prev.lang == sw.lang => {
+                                let pref_v: view str = sw.text[0u64..lead_len]
+                                let pref_s = pref_v.to_owned()
+                                let rest_v: view str = sw.text[lead_len..sw.text.len()]
+                                let rest_s = rest_v.to_owned()
+                                let old_end = prev.text.len().to_u32()
+                                let new_prev_t = "${prev.text}${pref_s}"
+                                let new_end = new_prev_t.len().to_u32()
+                                for gi in 0..prev.glyphs.len() {
+                                    if prev.glyphs[gi].range_end == old_end {
+                                        prev.glyphs[gi].range_end = new_end
+                                    }
+                                }
+                                prev.text = new_prev_t
+                                let pl32 = lead_len.to_u32()
+                                for gi in 0..sw.glyphs.len() {
+                                    sw.glyphs[gi].range_start = sw.glyphs[gi].range_start - pl32
+                                    sw.glyphs[gi].range_end = sw.glyphs[gi].range_end - pl32
+                                }
+                                sw.text = rest_s
+                                sw.span_off = (sw.span_off.to_u64() + lead_len).to_u16()
+                                tokens[hi - 1u64] = .Word(move prev)
+                                tokens[hi] = .Word(move sw)
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     let next_id: u64 = 1u64
     let cur_item: u64 = 0u64
     let cur_sid: u64 = 0u64
@@ -5490,6 +5643,7 @@ priv fn inl_stamp_cached_word(move w: ShapedWord, style: TextStyle) -> ShapedWor
     out.fill = style.fill.clone()
     out.stroke = style.stroke.clone()
     out.baseline_pt = style.baseline_pt
+    out.shift_kind = style.shift_kind
     out.hide = style.hide
     out.deco_flags = style.deco_flags
     out.deco_id = style.deco_id
@@ -5927,6 +6081,7 @@ priv fn inl_apply_cjk_latin_spacing(mut tokens: Vec<InlineToken>, use_spacing: b
     let g_cp: Vec<u32> = []
     let g_kind: Vec<u8> = []
     let g_shift: Vec<f64> = []
+    let g_shift_kind: Vec<u8> = []
     let g_size: Vec<f64> = []
     let g_connected: Vec<bool> = []
     let mut_connected = false
@@ -5945,6 +6100,7 @@ priv fn inl_apply_cjk_latin_spacing(mut tokens: Vec<InlineToken>, use_spacing: b
                     g_cp.push(cp)
                     g_kind.push(mut_kind)
                     g_shift.push(sw.baseline_pt)
+                    g_shift_kind.push(sw.shift_kind)
                     g_size.push(sw.size.to_pt())
                     g_connected.push(mut_connected)
                     mut_connected = true
@@ -5956,6 +6112,7 @@ priv fn inl_apply_cjk_latin_spacing(mut tokens: Vec<InlineToken>, use_spacing: b
                 g_cp.push(32u32)
                 g_kind.push(0u8)
                 g_shift.push(sp.baseline_pt)
+                g_shift_kind.push(0u8)
                 g_size.push(sp.size.to_pt())
                 g_connected.push(mut_connected)
                 mut_connected = true
@@ -5979,7 +6136,7 @@ priv fn inl_apply_cjk_latin_spacing(mut tokens: Vec<InlineToken>, use_spacing: b
     let i = 1u64
     while i < m {
         if g_connected[i] {
-            let same_shift = std.f64.abs(g_shift[i] - g_shift[i - 1u64]) < 1e-6
+            let same_shift = g_shift_kind[i] == g_shift_kind[i - 1u64]
             if same_shift {
                 let pk = g_kind[i - 1u64]
                 let ck = g_kind[i]
@@ -7100,13 +7257,13 @@ priv fn inl_tokens_from_atoms_kc(atoms: Vec<InlineAtom>, book: FontBook, par_jus
                     tokens.push(.HSpace { width, weak, fr })
                 }
             }
-            .FrameAtom { frame, width, height, ascent, descent, hide, fr_spec } => {
+            .FrameAtom { frame, width, height, ascent, descent, hide, fr_spec, eq_iso } => {
                 let ot = std.mem.replace(mut ptext, "")
                 let os = std.mem.replace(mut psegs, [])
                 let ost = match pstyle.clone() { .Some(ps) => ps, .None => style_from_chain(realize.StyleChain.default_chain()) }
                 inl_flush_pending_word_kc(mut tokens, ot, ost, book, os, mut kc)
                 pstyle = .None
-                tokens.push(.FrameToken { frame, width, height, ascent, descent, hide, fr_spec })
+                tokens.push(.FrameToken { frame, width, height, ascent, descent, hide, fr_spec, eq_iso })
             }
             .Tag { is_start, item } => {
                 let ot = std.mem.replace(mut ptext, "")
@@ -7864,12 +8021,19 @@ priv fn inl_reorder_line_indices(tokens: [InlineToken], start: u64, end: u64, pa
                 tok_lens.push(1u64)
                 cur_len += 1u64
             }
-            .FrameToken { .. } => {
-                tb.push_scalar(0x2066u32)
+            .FrameToken { eq_iso, .. } => {
+                let tlen: u64 = 3u64
+                if (eq_iso & 1u8) != 0u8 {
+                    tb.push_scalar(0x2066u32)
+                    tlen += 3u64
+                }
                 tb.push_scalar(0xFFFCu32)
-                tb.push_scalar(0x2069u32)
-                tok_lens.push(9u64)
-                cur_len += 9u64
+                if (eq_iso & 2u8) != 0u8 {
+                    tb.push_scalar(0x2069u32)
+                    tlen += 3u64
+                }
+                tok_lens.push(tlen)
+                cur_len += tlen
             }
             .HSpace { .. } => {
                 tb.push_scalar(0xFFFCu32)
@@ -7891,11 +8055,14 @@ priv fn inl_reorder_line_indices(tokens: [InlineToken], start: u64, end: u64, pa
     let base_lvl: u8 = if para_dir == 1u8 { 1u8 } else { 0u8 }
     let tok_levels: Vec<u8> = []
     let tok_is_tag: Vec<bool> = []
+    let tok_is_zw: Vec<bool> = []
     for i in 0..count {
         let off = tok_starts[i]
         let tlen = tok_lens[i]
         let itag = tokens[start + i] is .Tag { .. }
+        let izw = itag || tokens[start + i] is .Penalty { .. } || tokens[start + i] is .Break { .. }
         tok_is_tag.push(itag)
+        tok_is_zw.push(izw)
         if tlen > 0u64 && off < info.levels.len() {
             let eff_off = off
             match tokens[start + i] {
@@ -7914,9 +8081,10 @@ priv fn inl_reorder_line_indices(tokens: [InlineToken], start: u64, end: u64, pa
                         eff_off = off + sp
                     }
                 }
-                .FrameToken { .. } => {
-                    if off + 3u64 < info.levels.len() {
-                        eff_off = off + 3u64
+                .FrameToken { eq_iso, .. } => {
+                    let foff: u64 = if (eq_iso & 1u8) != 0u8 { 3u64 } else { 0u64 }
+                    if off + foff < info.levels.len() {
+                        eff_off = off + foff
                     }
                 }
                 _ => {}
@@ -7933,7 +8101,7 @@ priv fn inl_reorder_line_indices(tokens: [InlineToken], start: u64, end: u64, pa
             let p = i
             while p > 0u64 {
                 p -= 1u64
-                if !tok_is_tag[p] {
+                if !tok_is_zw[p] {
                     lvl = tok_levels[p]
                     found = true
                     break
@@ -7942,7 +8110,7 @@ priv fn inl_reorder_line_indices(tokens: [InlineToken], start: u64, end: u64, pa
             if !found {
                 let q = i + 1u64
                 while q < count {
-                    if !tok_is_tag[q] {
+                    if !tok_is_zw[q] {
                         lvl = tok_levels[q]
                         break
                     }
@@ -7950,6 +8118,38 @@ priv fn inl_reorder_line_indices(tokens: [InlineToken], start: u64, end: u64, pa
                 }
             }
             tok_levels[i] = lvl
+        } else if tok_is_zw[i] {
+            let has_prev = false
+            let prev_lvl = base_lvl
+            let p = i
+            while p > 0u64 {
+                p -= 1u64
+                if !tok_is_zw[p] {
+                    prev_lvl = tok_levels[p]
+                    has_prev = true
+                    break
+                }
+            }
+            let has_next = false
+            let next_lvl = base_lvl
+            let q = i + 1u64
+            while q < count {
+                if !tok_is_zw[q] {
+                    next_lvl = tok_levels[q]
+                    has_next = true
+                    break
+                }
+                q += 1u64
+            }
+            if has_prev && has_next {
+                tok_levels[i] = if prev_lvl < next_lvl { prev_lvl } else { next_lvl }
+            } else if has_prev {
+                tok_levels[i] = prev_lvl
+            } else if has_next {
+                tok_levels[i] = next_lvl
+            } else {
+                tok_levels[i] = base_lvl
+            }
         }
     }
     let vis = textbreak.reorder_visual(tok_levels)
@@ -8142,9 +8342,46 @@ priv fn inl_script_is_rtl(sc: str) -> bool {
         || sc == "Nko" || sc == "Adlam" || sc == "Mandaic" || sc == "Samaritan"
 }
 
+priv fn inl_is_emoji_str(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let d = std.text.decode_char(s, 0u64)
+    let cp: u32 = d.c
+    cp >= 0x1F000u32
+}
+
+priv fn inl_only_tags_after(tokens: [InlineToken], from: u64) -> bool {
+    let k = from
+    while k < tokens.len() {
+        if !(tokens[k] is .Tag { .. }) {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+priv fn inl_only_penalties_between(tokens: [InlineToken], a: u64, b: u64) -> bool {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    if hi <= lo + 1u64 {
+        return true
+    }
+    let k = lo + 1u64
+    while k < hi {
+        if !(tokens[k] is .Penalty { .. }) {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
 priv fn inl_line_all_rtl_scripts(tokens: [InlineToken], start: u64, end: u64, para_dir: u8) -> bool {
     let has_rtl = false
     let has_other = false
+    let has_explicit_rtl_lang = false
     let words: u64 = 0u64
     let spaces: u64 = 0u64
     for k in start..end {
@@ -8152,6 +8389,9 @@ priv fn inl_line_all_rtl_scripts(tokens: [InlineToken], start: u64, end: u64, pa
             .Word(sw) => {
                 if sw.dir_kind != 2u8 && sw.dir_kind != para_dir {
                     return false
+                }
+                if sw.lang == "ar" || sw.lang == "he" || sw.lang == "fa" || sw.lang == "ur" {
+                    has_explicit_rtl_lang = true
                 }
                 words += 1u64
                 let sc = sw.script
@@ -8165,13 +8405,44 @@ priv fn inl_line_all_rtl_scripts(tokens: [InlineToken], start: u64, end: u64, pa
                 }
                 spaces += 1u64
             }
-            .FrameToken { .. } => {
+            .FrameToken { .. } | .Tag { .. } => {
                 return false
             }
             _ => {}
         }
     }
-    has_rtl && !has_other && words >= 2u64 && (spaces > 0u64 || para_dir == 1u8)
+    has_rtl && !has_other && words >= 2u64 && (spaces > 0u64 || para_dir == 1u8 || !has_explicit_rtl_lang)
+}
+
+priv fn inl_keep_visual_order(tokens: [InlineToken], start: u64, end: u64, para_dir: u8) -> bool {
+    if inl_line_all_rtl_scripts(tokens, start, end, para_dir) {
+        return true
+    }
+    if para_dir != 0u8 {
+        return false
+    }
+    let has_rtl = false
+    let has_explicit = false
+    let has_other = false
+    for k in start..end {
+        match tokens[k] {
+            .Word(sw) => {
+                if sw.dir_kind != 2u8 || sw.lang == "ar" || sw.lang == "he" || sw.lang == "fa" || sw.lang == "ur" {
+                    has_explicit = true
+                }
+                if inl_script_is_rtl(sw.script.clone()) {
+                    has_rtl = true
+                } else if !inl_is_generic_script(sw.script.clone()) {
+                    has_other = true
+                }
+            }
+            .Space(_) | .HSpace { .. } | .FrameToken { .. } | .Tag { .. } => {
+                return false
+            }
+            _ => {}
+        }
+    }
+    has_rtl && !has_explicit && has_other
 }
 
 priv fn inl_render_line_ext(
@@ -8189,6 +8460,14 @@ priv fn inl_render_line_ext(
     trailing_hyphen: bool,
 ) -> frame.Frame {
     inl_render_line_ext_sp(tokens, start_in, end_in, width, indent, align, base, book, justify, para_dir, repeat_hyphen, trailing_hyphen, .None)
+}
+
+priv fn inl_group_final_w(nat_w: library.Abs, deltas: [library.Abs]) -> library.Abs {
+    let w = nat_w
+    for d in deltas {
+        w = w.add(d)
+    }
+    w
 }
 
 priv fn inl_render_line_ext_sp(
@@ -8801,8 +9080,16 @@ priv fn inl_render_line_ext_sp(
                     if !sw.hide && !sw.text.is_empty() && !sw.glyphs.is_empty() {
                         let y_base = if sw.baseline_pt == 0.0 { ascent } else { ascent.add(library.Abs.pt(sw.baseline_pt)) }
                         let g_space_only = g_have && g_words.len() == 1u64 && g_glyphs.len() == 1u64 && g_script.is_empty()
+                        let g_ends_pdf_w = false
+                        if g_have && !g_words.is_empty() {
+                            let lw_w = g_words[g_words.len() - 1u64].clone()
+                            if lw_w.len() >= 3u64 && lw_w.byte(lw_w.len() - 3u64) == 0xE2u8 && lw_w.byte(lw_w.len() - 2u64) == 0x80u8 && lw_w.byte(lw_w.len() - 1u64) == 0xACu8 {
+                                g_ends_pdf_w = true
+                            }
+                        }
                         let block_ws_join = g_space_only && !g_sp_after_diff_rtl && !inl_is_generic_script(sw.script.clone()) && !inl_script_is_rtl(sw.script.clone())
                         let same = g_have
+                            && !g_ends_pdf_w
                             && !block_ws_join
                             && g_font == sw.font_index
                             && g_size.to_pt() == sw.size.to_pt()
@@ -8812,12 +9099,12 @@ priv fn inl_render_line_ext_sp(
                             && g_baseline_pt == sw.baseline_pt
                             && g_link == sw.link_dest
                             && g_dir_kind == sw.dir_kind
-                            && (g_bidi_lvl == 255u8 || g_bidi_lvl == sw.bidi_level)
+                            && (g_dir_kind != 2u8 || g_bidi_lvl == 255u8 || (g_bidi_lvl & 1u8) == (sw.bidi_level & 1u8))
                             && g_lang == sw.lang
                             && inl_var_eq(g_vars.view_of(), sw.variations.view_of())
                             && inl_script_compatible(g_script.clone(), sw.script.clone())
-                            && !(g_last_word && !inl_is_generic_script(g_script.clone()) && !inl_is_generic_script(sw.script.clone()))
-                            && !(g_last_is_word && j != g_last_key + 1u64 && g_last_key != j + 1u64)
+                            && !(g_last_word && !inl_is_generic_script(g_script.clone()) && !inl_is_generic_script(sw.script.clone()) && !(g_script == sw.script && inl_is_emoji_str(sw.text.clone())))
+                            && !(g_last_is_word && !inl_only_penalties_between(tokens, g_last_key, j))
                         if !same {
                             if g_have {
                                 let space_only = g_words.len() == 1u64 && g_glyphs.len() == 1u64
@@ -8827,7 +9114,7 @@ priv fn inl_render_line_ext_sp(
                                         if w == " " { is_ws = true }
                                     }
                                 }
-                                let mut_flush = !is_ws
+                                let mut_flush = true
                                 if is_ws {
                                     // A whitespace-only run between LTR words, explicit-dir runs,
                                     // or same-font styled tokens (e.g. raw) is emitted as a standalone
@@ -8978,7 +9265,9 @@ priv fn inl_render_line_ext_sp(
                                     g_ends_pdf = true
                                 }
                             }
+                            let sp_after_frame_rtl = para_dir == 1u8 && j > start && (tokens[j - 1u64] is .FrameToken { .. })
                             let same = !g_ends_pdf
+                                && !sp_after_frame_rtl
                                 && g_font == sp.font_index
                                 && g_size.to_pt() == sp.size.to_pt()
                                 && paint_eq(g_fill.clone(), sp.fill.clone())
@@ -9064,6 +9353,7 @@ priv fn inl_render_line_ext_sp(
                                 }
                                 let next_is_ltr = match tokens[j + 1u64] {
                                     .Word(nw) => !inl_is_generic_script(nw.script.clone()) && !inl_script_is_rtl(nw.script.clone()),
+                                    .FrameToken { .. } => true,
                                     _ => false,
                                 }
                                 if prev_is_rtl && next_is_ltr {
@@ -9247,7 +9537,7 @@ priv fn inl_render_line_ext_sp(
         // Sort by logical index (stable insertion sort preserves order for ties).
         // In an LTR paragraph, a line whose runs are all RTL matches upstream
         // output in visual order.
-        let keep_visual = inl_line_all_rtl_scripts(tokens, start, render_end, para_dir)
+        let keep_visual = inl_keep_visual_order(tokens, start, render_end, para_dir)
         if !keep_visual {
             let pi: u64 = 1u64
             while pi < placed.len() {
@@ -9274,6 +9564,7 @@ priv fn inl_render_line_ext_sp(
     let group_start = library.Abs.zero()
     let group_y = ascent
     let group_w = library.Abs.zero()
+    let group_just_deltas: Vec<library.Abs> = []
     let group_asc = library.Abs.zero()
     let group_desc = library.Abs.zero()
     let group_link_y = ascent
@@ -9312,11 +9603,13 @@ priv fn inl_render_line_ext_sp(
                         if has_group {
                             let flush_g = group_glyphs.clone()
                             let flush_w = std.mem.replace(mut group_words, [])
-                            inl_flush_group(mut f, group_start, group_y, group_w, group_font, group_size, group_fill.clone(), group_stroke.clone(), move flush_w, move flush_g, base.lang.clone(), base.region_code.clone(), group_hide, group_deco, group_decos.clone(), group_deco_size, book, group_vars.clone())
-                            x = x.add(group_w)
+                            let gw = inl_group_final_w(group_w, group_just_deltas.view_of())
+                            inl_flush_group(mut f, group_start, group_y, gw, group_font, group_size, group_fill.clone(), group_stroke.clone(), move flush_w, move flush_g, base.lang.clone(), base.region_code.clone(), group_hide, group_deco, group_decos.clone(), group_deco_size, book, group_vars.clone())
+                            x = x.add(gw)
                             group_glyphs.clear()
                             group_text_len = 0u64
                             group_w = library.Abs.zero()
+                            group_just_deltas.clear()
                             has_group = false
                         }
                         if x.raw > link_start.raw || !link_emitted {
@@ -9335,7 +9628,7 @@ priv fn inl_render_line_ext_sp(
                     group_link_desc = library.Abs.zero()
                     group_link_lead = link_lead
                     if !link_cur.is_empty() {
-                        link_start = if has_group { x.add(group_w) } else { x }
+                        link_start = if has_group { x.add(inl_group_final_w(group_w, group_just_deltas.view_of())) } else { x }
                     }
                 }
             }
@@ -9360,11 +9653,13 @@ priv fn inl_render_line_ext_sp(
                         if has_group {
                             let flush_g = group_glyphs.clone()
                             let flush_w = std.mem.replace(mut group_words, [])
-                            inl_flush_group(mut f, group_start, group_y, group_w, group_font, group_size, group_fill.clone(), group_stroke.clone(), move flush_w, move flush_g, base.lang.clone(), base.region_code.clone(), group_hide, group_deco, group_decos.clone(), group_deco_size, book, group_vars.clone())
-                            x = x.add(group_w)
+                            let gw = inl_group_final_w(group_w, group_just_deltas.view_of())
+                            inl_flush_group(mut f, group_start, group_y, gw, group_font, group_size, group_fill.clone(), group_stroke.clone(), move flush_w, move flush_g, base.lang.clone(), base.region_code.clone(), group_hide, group_deco, group_decos.clone(), group_deco_size, book, group_vars.clone())
+                            x = x.add(gw)
                             group_glyphs.clear()
                             group_text_len = 0u64
                             group_w = library.Abs.zero()
+                            group_just_deltas.clear()
                             has_group = false
                         }
                         let rwords: Vec<str> = ["-".clone()]
@@ -9376,8 +9671,9 @@ priv fn inl_render_line_ext_sp(
                     if !same && has_group {
                         let flush_g = group_glyphs.clone()
                         let flush_w = std.mem.replace(mut group_words, [])
-                        inl_flush_group(mut f, group_start, group_y, group_w, group_font, group_size, group_fill.clone(), group_stroke.clone(), move flush_w, move flush_g, base.lang.clone(), base.region_code.clone(), group_hide, group_deco, group_decos.clone(), group_deco_size, book, group_vars.clone())
-                        x = x.add(group_w)
+                        let gw = inl_group_final_w(group_w, group_just_deltas.view_of())
+                        inl_flush_group(mut f, group_start, group_y, gw, group_font, group_size, group_fill.clone(), group_stroke.clone(), move flush_w, move flush_g, base.lang.clone(), base.region_code.clone(), group_hide, group_deco, group_decos.clone(), group_deco_size, book, group_vars.clone())
+                        x = x.add(gw)
                         if !link_cur.is_empty() && x.raw > link_start.raw {
                             let ly = if group_link_asc.raw > 0.0 || group_link_desc.raw > 0.0 { group_link_y.sub(group_link_asc) } else { library.Abs.zero() }
                             let lh = if group_link_asc.raw > 0.0 || group_link_desc.raw > 0.0 { group_link_asc.add(group_link_desc) } else { height }
@@ -9388,6 +9684,7 @@ priv fn inl_render_line_ext_sp(
                         group_glyphs.clear()
                         group_text_len = 0u64
                         group_w = library.Abs.zero()
+                        group_just_deltas.clear()
                         group_asc = library.Abs.zero()
                         group_desc = library.Abs.zero()
                         group_link_y = ascent
@@ -9401,6 +9698,7 @@ priv fn inl_render_line_ext_sp(
                         group_start = match pending_lead { .Some(p) => p, .None => x }
                         group_y = if sw.baseline_pt == 0.0 { ascent } else { ascent.add(library.Abs.pt(sw.baseline_pt)) }
                         group_w = library.Abs.zero()
+                        group_just_deltas.clear()
                         group_asc = library.Abs.zero()
                         group_desc = library.Abs.zero()
                         group_link_y = if sw.deco_size_pt > 0.0 { ascent } else { group_y }
@@ -9503,8 +9801,21 @@ priv fn inl_render_line_ext_sp(
                         mut_adj_pt += adj_pt + (mut_jl + mut_jr) * sz_pt
                         let rs = base_idx + g.range_start.to_u64()
                         let re = base_idx + g.range_end.to_u64()
-                        let gadv_abs = adv.at(sw.size)
-                        group_w = group_w.add(gadv_abs)
+                        let g_base_adv = g.x_advance.get()
+                        if first_btok is .Some(ft4) && ft4 == j && gi == first_bgi {
+                            g_base_adv += first_bad
+                        }
+                        if last_btok is .Some(lt4) && lt4 == j && gi == last_bgi {
+                            g_base_adv += last_bad
+                        }
+                        group_w = group_w.add(library.Em.new(g_base_adv).at(sw.size))
+                        if mut_jl != 0.0 || mut_jr != 0.0 || adj_pt != 0.0 {
+                            let j_abs = library.Em.new(mut_jl).at(sw.size).add(library.Em.new(mut_jr).at(sw.size))
+                            if adj_pt != 0.0 && sz_pt > 0.0 {
+                                j_abs = j_abs.add(library.Em.new(adj_pt / sz_pt).at(sw.size))
+                            }
+                            group_just_deltas.push(j_abs)
+                        }
                         group_glyphs.push(frame.TextGlyph.new(
                             g.id,
                             adv,
@@ -9558,8 +9869,9 @@ priv fn inl_render_line_ext_sp(
                 if !space_same && has_group {
                     let flush_g = group_glyphs.clone()
                     let flush_w = std.mem.replace(mut group_words, [])
-                    inl_flush_group(mut f, group_start, group_y, group_w, group_font, group_size, group_fill.clone(), group_stroke.clone(), move flush_w, move flush_g, base.lang.clone(), base.region_code.clone(), group_hide, group_deco, group_decos.clone(), group_deco_size, book, group_vars.clone())
-                    x = x.add(group_w)
+                    let gw = inl_group_final_w(group_w, group_just_deltas.view_of())
+                    inl_flush_group(mut f, group_start, group_y, gw, group_font, group_size, group_fill.clone(), group_stroke.clone(), move flush_w, move flush_g, base.lang.clone(), base.region_code.clone(), group_hide, group_deco, group_decos.clone(), group_deco_size, book, group_vars.clone())
+                    x = x.add(gw)
                     if !link_cur.is_empty() && x.raw > link_start.raw {
                         let ly = if group_link_asc.raw > 0.0 || group_link_desc.raw > 0.0 { group_link_y.sub(group_link_asc) } else { library.Abs.zero() }
                         let lh = if group_link_asc.raw > 0.0 || group_link_desc.raw > 0.0 { group_link_asc.add(group_link_desc) } else { height }
@@ -9570,6 +9882,7 @@ priv fn inl_render_line_ext_sp(
                     group_glyphs.clear()
                     group_text_len = 0u64
                     group_w = library.Abs.zero()
+                    group_just_deltas.clear()
                     group_asc = library.Abs.zero()
                     group_desc = library.Abs.zero()
                     group_link_y = ascent
@@ -9590,7 +9903,14 @@ priv fn inl_render_line_ext_sp(
                     let base_idx = group_text_len
                     group_text_len = group_text_len + 1u64
                     group_words.push(" ".clone())
-                    group_w = group_w.add(total_sp_w)
+                    if is_trailing {
+                        // Trailing whitespace contributes zero width.
+                    } else {
+                        group_w = group_w.add(sp.width)
+                        if sp_adj_raw != 0.0 {
+                            group_just_deltas.push(library.Abs.from_raw(sp_adj_raw))
+                        }
+                    }
                     group_glyphs.push(frame.TextGlyph.new(
                         sp.glyph_id,
                         adj_adv,
@@ -9601,11 +9921,15 @@ priv fn inl_render_line_ext_sp(
                         sp.span_raw,
                         sp.span_off,
                     ))
-                } else if !no_lead_space {
+                } else if !no_lead_space && !(is_trailing && sp.deco_flags != 0u8 && inl_only_tags_after(tokens, j + 1u64)) {
                     has_group = true
                     group_start = x
                     group_y = if sp.baseline_pt == 0.0 { ascent } else { ascent.add(library.Abs.pt(sp.baseline_pt)) }
-                    group_w = total_sp_w
+                    group_w = if is_trailing { library.Abs.zero() } else { sp.width }
+                    group_just_deltas.clear()
+                    if !is_trailing && sp_adj_raw != 0.0 {
+                        group_just_deltas.push(library.Abs.from_raw(sp_adj_raw))
+                    }
                     group_link_y = if sp.deco_size_pt > 0.0 { ascent } else { group_y }
                     group_link_asc = if sp.deco_size_pt > 0.0 && sp.size.raw > 0.0 { sp.ascent.mul(sp.deco_size_pt / sp.size.to_pt()) } else { sp.ascent }
                     group_link_desc = if sp.deco_size_pt > 0.0 && sp.size.raw > 0.0 { sp.descent.mul(sp.deco_size_pt / sp.size.to_pt()) } else { sp.descent }
@@ -9641,17 +9965,21 @@ priv fn inl_render_line_ext_sp(
                     x = x.add(total_sp_w)
                 }
             }
-            .HSpace { width: hw, fr, .. } => {
+            .HSpace { width: hw, weak, fr } => {
                 pending_lead = .None
-                no_lead_space = true
+                if !weak {
+                    no_lead_space = true
+                }
                 if has_group {
                     let flush_g = group_glyphs.clone()
                     let flush_w = std.mem.replace(mut group_words, [])
-                    inl_flush_group(mut f, group_start, group_y, group_w, group_font, group_size, group_fill.clone(), group_stroke.clone(), move flush_w, move flush_g, base.lang.clone(), base.region_code.clone(), group_hide, group_deco, group_decos.clone(), group_deco_size, book, group_vars.clone())
-                    x = x.add(group_w)
+                    let gw = inl_group_final_w(group_w, group_just_deltas.view_of())
+                    inl_flush_group(mut f, group_start, group_y, gw, group_font, group_size, group_fill.clone(), group_stroke.clone(), move flush_w, move flush_g, base.lang.clone(), base.region_code.clone(), group_hide, group_deco, group_decos.clone(), group_deco_size, book, group_vars.clone())
+                    x = x.add(gw)
                     group_glyphs.clear()
                     group_text_len = 0u64
                     group_w = library.Abs.zero()
+                    group_just_deltas.clear()
                     has_group = false
                 }
                 if fr != 0.0 {
@@ -9666,11 +9994,13 @@ priv fn inl_render_line_ext_sp(
                 if has_group {
                     let flush_g = group_glyphs.clone()
                     let flush_w = std.mem.replace(mut group_words, [])
-                    inl_flush_group(mut f, group_start, group_y, group_w, group_font, group_size, group_fill.clone(), group_stroke.clone(), move flush_w, move flush_g, base.lang.clone(), base.region_code.clone(), group_hide, group_deco, group_decos.clone(), group_deco_size, book, group_vars.clone())
-                    x = x.add(group_w)
+                    let gw = inl_group_final_w(group_w, group_just_deltas.view_of())
+                    inl_flush_group(mut f, group_start, group_y, gw, group_font, group_size, group_fill.clone(), group_stroke.clone(), move flush_w, move flush_g, base.lang.clone(), base.region_code.clone(), group_hide, group_deco, group_decos.clone(), group_deco_size, book, group_vars.clone())
+                    x = x.add(gw)
                     group_glyphs.clear()
                     group_text_len = 0u64
                     group_w = library.Abs.zero()
+                    group_just_deltas.clear()
                     has_group = false
                 }
                 let use_child = child.clone()
@@ -9696,8 +10026,9 @@ priv fn inl_render_line_ext_sp(
                     if has_group {
                         let flush_g = group_glyphs.clone()
                         let flush_w = std.mem.replace(mut group_words, [])
-                        inl_flush_group(mut f, group_start, group_y, group_w, group_font, group_size, group_fill.clone(), group_stroke.clone(), move flush_w, move flush_g, base.lang.clone(), base.region_code.clone(), group_hide, group_deco, group_decos.clone(), group_deco_size, book, group_vars.clone())
-                        x = x.add(group_w)
+                        let gw = inl_group_final_w(group_w, group_just_deltas.view_of())
+                        inl_flush_group(mut f, group_start, group_y, gw, group_font, group_size, group_fill.clone(), group_stroke.clone(), move flush_w, move flush_g, base.lang.clone(), base.region_code.clone(), group_hide, group_deco, group_decos.clone(), group_deco_size, book, group_vars.clone())
+                        x = x.add(gw)
                         if !link_cur.is_empty() && x.raw > link_start.raw {
                             let ly = if group_link_asc.raw > 0.0 || group_link_desc.raw > 0.0 { group_link_y.sub(group_link_asc) } else { library.Abs.zero() }
                             let lh = if group_link_asc.raw > 0.0 || group_link_desc.raw > 0.0 { group_link_asc.add(group_link_desc) } else { height }
@@ -9708,6 +10039,7 @@ priv fn inl_render_line_ext_sp(
                         group_glyphs.clear()
                         group_text_len = 0u64
                         group_w = library.Abs.zero()
+                        group_just_deltas.clear()
                         group_asc = library.Abs.zero()
                         group_desc = library.Abs.zero()
                         group_link_y = ascent
@@ -9729,21 +10061,26 @@ priv fn inl_render_line_ext_sp(
         if has_group {
             let flush_g = group_glyphs.clone()
             let flush_w = std.mem.replace(mut group_words, [])
-            inl_flush_group(mut f, group_start, group_y, group_w, group_font, group_size, group_fill.clone(), group_stroke.clone(), move flush_w, move flush_g, base.lang.clone(), base.region_code.clone(), group_hide, group_deco, group_decos.clone(), group_deco_size, book, group_vars.clone())
-            x = x.add(group_w)
+            let gw = inl_group_final_w(group_w, group_just_deltas.view_of())
+            inl_flush_group(mut f, group_start, group_y, gw, group_font, group_size, group_fill.clone(), group_stroke.clone(), move flush_w, move flush_g, base.lang.clone(), base.region_code.clone(), group_hide, group_deco, group_decos.clone(), group_deco_size, book, group_vars.clone())
+            x = x.add(gw)
             group_glyphs.clear()
             group_text_len = 0u64
             group_w = library.Abs.zero()
+            group_just_deltas.clear()
             has_group = false
         }
-        let hwords: Vec<str> = [std.text.from_scalar(0xADu32)]
+        let htxt = std.text.from_scalar(0xADu32)
         let hglyphs = hw.glyphs.clone()
         if !link_cur.is_empty() {
             inl_push_link_box(mut f, link_start, x.sub(link_start), height, base.leading, link_cur.clone())
         }
-        let hframe = frame.Frame.zero()
-        inl_flush_group(mut hframe, x, ascent, hw.width, hw.font_index, hw.size, hw.fill.clone(), hw.stroke.clone(), move hwords, move hglyphs, base.lang.clone(), base.region_code.clone(), false, 0u8, [], hw.size, book, hw.variations.clone())
-        f.items.push((frame.Point.zero(), .Group(frame.GroupItem.new(move hframe, frame.Transform.identity(), .None))))
+        if !hglyphs.is_empty() {
+            let hwords: Vec<str> = [move htxt]
+            let hframe = frame.Frame.zero()
+            inl_flush_group(mut hframe, x, ascent, hw.width, hw.font_index, hw.size, hw.fill.clone(), hw.stroke.clone(), move hwords, move hglyphs, base.lang.clone(), base.region_code.clone(), false, 0u8, [], hw.size, book, hw.variations.clone())
+            f.items.push((frame.Point.zero(), .Group(frame.GroupItem.new(move hframe, frame.Transform.identity(), .None))))
+        }
         if !link_cur.is_empty() {
             inl_push_link_box(mut f, x, hw.width, height, base.leading, link_cur.clone())
             link_cur = "".clone()
@@ -9753,8 +10090,9 @@ priv fn inl_render_line_ext_sp(
     if has_group && !group_glyphs.is_empty() {
         let flush_g = group_glyphs
         let flush_w = std.mem.replace(mut group_words, [])
-        inl_flush_group(mut f, group_start, group_y, group_w, group_font, group_size, group_fill.clone(), group_stroke.clone(), move flush_w, move flush_g, base.lang.clone(), base.region_code.clone(), group_hide, group_deco, group_decos.clone(), group_deco_size, book, group_vars.clone())
-        x = x.add(group_w)
+        let gw = inl_group_final_w(group_w, group_just_deltas.view_of())
+        inl_flush_group(mut f, group_start, group_y, gw, group_font, group_size, group_fill.clone(), group_stroke.clone(), move flush_w, move flush_g, base.lang.clone(), base.region_code.clone(), group_hide, group_deco, group_decos.clone(), group_deco_size, book, group_vars.clone())
+        x = x.add(gw)
     }
     if !link_cur.is_empty() && (x.raw > link_start.raw || !link_emitted) {
         let ly = if group_link_asc.raw > 0.0 || group_link_desc.raw > 0.0 { group_link_y.sub(group_link_asc) } else { library.Abs.zero() }
