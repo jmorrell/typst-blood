@@ -14,18 +14,18 @@ All numbers below are verified directly against the pinned Rust `typst 0.15.1` o
 | **P1** | `ast` — typed AST + `Lines` byte/UTF-16/line conversions | **3,792 / 3,792** | **100.00%** | 1.82s | Complete |
 | **P1** | `reparse` — incremental `Source::edit` / `replace` (30,336 edits) | **3,792 / 3,792** | **100.00%** | 2.38s | Complete |
 | **P2** | `eval` — VM, closures, modules, stdlib, CMYK ICC | **3,782 / 3,792** | **99.74%** | 12.94s | **100% non-plugin**\* |
-| **P3** | `realize` — show/set rules, regex rules, grid validation, raw highlight | **3,784 / 3,792** | **99.79%** | 16.06s | Near-complete |
+| **P3** | `realize` — show/set rules, regex rules, grid validation, raw highlight | **3,785 / 3,792** | **99.82%** | 16.06s | Near-complete |
 | **P3** | `html` — HTML5 + MathML + BibTeX/CSL + frames + base64 images | **508 / 508** | **100.00%** | 2.06s | Complete |
 | **P4** | `font` — OpenType SFNT/glyf/CFF/CFF2/gvar/fvar/HVAR/MVAR/COLRv1 (85 faces) | **86 / 86** | **100.00%** | 13.82s | Complete |
 | **P4** | `break` — UAX#14/29/9 Bidi + Hypher tries + ICU Thai LSTM | **12,734 / 12,734** | **100.00%** | 5.04s | Complete |
 | **P4** | `shape` — OpenType GDEF/GSUB/GPOS shaping | **4,598 / 4,598** | **100.00%** | 0.60s | Complete |
 | **P4** | `shape-hb` — HarfBuzz conformance shaping suite | **2,250 / 2,250** | **100.00%** | 0.36s | Complete |
-| **P4** | `render` — exact SHA-256 RGBA8 pixmap rasterization (incl. COLR/SVGinOT) | **2,141 / 2,299** | **93.13%** | — | Round 4 (Wave 20) |
-| **P4** | `pdf-semantic` — PDF 1.7 semantic extraction, vector SVG, annotations | **2,122 / 2,299** | **92.30%** | — | Round 4 (Wave 20) |
-| **P4** | `svg` — byte-identical vector SVG + glyph outline emission | **2,124 / 2,299** | **92.39%** | — | Round 4 (Wave 20) |
-| **P4** | `pdftags` — PDF/UA tagged structure trees | **124 / 133** | **93.23%** | — | Round 4 (Wave 20) |
-| **P4** | `paged` — `typst-frame-v1` IEEE-754 bit-exact frame dump | **1,071 / 2,299** | **46.59%** | — | Round 4 (Wave 20) |
-| **Total** | **All 15 Differential Stages** | **46,700 / 48,479** | **96.33%** | — | 0 crashes |
+| **P4** | `render` — exact SHA-256 RGBA8 pixmap rasterization (incl. COLR/SVGinOT) | **2,174 / 2,299** | **94.56%** | — | Round 4 (Wave 21) |
+| **P4** | `pdf-semantic` — PDF 1.7 semantic extraction, vector SVG, annotations | **2,155 / 2,299** | **93.74%** | — | Round 4 (Wave 21) |
+| **P4** | `svg` — byte-identical vector SVG + glyph outline emission | **2,157 / 2,299** | **93.82%** | — | Round 4 (Wave 21) |
+| **P4** | `pdftags` — PDF/UA tagged structure trees | **127 / 133** | **95.49%** | — | Round 4 (Wave 21) |
+| **P4** | `paged` — `typst-frame-v1` IEEE-754 bit-exact frame dump | **1,099 / 2,299** | **47.80%** | — | Round 4 (Wave 21) |
+| **Total** | **All 15 Differential Stages** | **46,831 / 48,479** | **96.60%** | — | 0 crashes |
 
 *\*All 10 remaining `eval` failures are `foundations/plugin.txt` cases requiring an embedded WebAssembly (`wasmi`) plugin VM. **3,782 / 3,782 (100.00%)** of all non-plugin Typst evaluation cases are byte-identical.*
 
