@@ -2006,6 +2006,143 @@ priv fn shp_prepend_shapes(mut f: frame.Frame, pos: frame.Point, move shapes: Ve
     }
 }
 
+priv fn shp_prepare_tiling_val(v: library.Value, styles: realize.StyleChain) -> library.Value {
+    match v.clone() {
+        .Content(c) => .Content(shp_prepare_tiling_body(c, styles))
+        .Array(items) => {
+            let out: Vec<library.Value> = Vec.with_capacity(items.len())
+            for it in move items {
+                out.push(shp_prepare_tiling_val(it, styles.clone()))
+            }
+            .Array(move out)
+        }
+        other => other
+    }
+}
+
+priv fn shp_prepare_tiling_body(c_in: library.Content, styles: realize.StyleChain) -> library.Content {
+    let c = c_in.clone()
+    if c.elem == .StyledElem {
+        let local = match c.field("styles") {
+            .Some(.Styles(st)) => st
+            _ => library.Styles.new()
+        }
+        let next = styles.chain(local)
+        let i: u64 = 0u64
+        while i < c.fields.len() {
+            if c.fields[i].0 == "child" {
+                let k = c.fields[i].0.clone()
+                let v = c.fields[i].1.clone()
+                c.fields[i] = (k, shp_prepare_tiling_val(v, next))
+                break
+            }
+            i += 1u64
+        }
+        return c
+    }
+    if c.elem == .FootnoteElem && !c.has("__fn_num") && !c.has("__fn_marker") {
+        let num_pat: str = match cv(c.clone(), styles.clone(), "numbering") {
+            .Some(.Str(s)) => s
+            _ => "1".clone()
+        }
+        c.set_field("__fn_num", .Int(0))
+        c.set_field("__fn_marker", .Str(library.apply_numbering_pattern(num_pat, [0u64])))
+        return c
+    }
+    let i: u64 = 0u64
+    while i < c.fields.len() {
+        let k = c.fields[i].0.clone()
+        if k == "body" || k == "children" || k == "child" || k == "items"
+            || k == "term" || k == "description" || k == "caption" {
+            let v = c.fields[i].1.clone()
+            c.fields[i] = (k, shp_prepare_tiling_val(v, styles.clone()))
+        }
+        i += 1u64
+    }
+    c
+}
+
+priv fn shp_layout_tiling_frame(
+    body: library.Content,
+    styles: realize.StyleChain,
+    measure_w: library.Abs,
+    measure_h: library.Abs,
+    th_opt: Option<library.Abs>,
+    book: FontBook,
+) -> Result<frame.Frame, library.SourceError> {
+    let eff_body = shp_prepare_tiling_body(body, styles.clone())
+    let kc = inl_kern_cache_new()
+    let pieces = flw_collect_container_pieces_kc(eff_body.clone(), styles.clone(), measure_w, measure_h, book.clone(), mut kc)?
+    let has_float = false
+    for p in pieces {
+        if p.flw_float is .Some(_) {
+            has_float = true
+            break
+        }
+    }
+    if !has_float {
+        return layout_content_frame_hf(eff_body, styles, measure_w, measure_h, th_opt, book)
+    }
+    let top_floats: Vec<FlwFloatItem> = []
+    let bot_floats: Vec<FlwFloatItem> = []
+    let top_res = library.Abs.zero()
+    let bot_res = library.Abs.zero()
+    for p in pieces {
+        if p.flw_float.clone() is .Some(fl_raw) {
+            let fl = flw_layout_float_for_scope_kc(fl_raw, measure_w, measure_h, book.clone(), mut kc)
+            let fh = fl.frame.size.y
+            match fl.align_y {
+                .Some(.Bottom) => {
+                    bot_res = bot_res.add(fh)
+                    bot_floats.push(move fl)
+                }
+                _ => {
+                    top_res = top_res.add(fh)
+                    top_floats.push(move fl)
+                }
+            }
+        }
+    }
+    let base_f = shp_layout_content_frame_hf_kc(eff_body, styles, measure_w, measure_h, th_opt, book, mut kc)?
+    let items = flw_build_region_items(pieces, false)
+    let nat_w = library.Abs.zero()
+    for it in items {
+        match it {
+            .Frame(i) => {
+                let wx = pieces[i].frame.size.x
+                if wx.to_pt() > nat_w.to_pt() { nat_w = wx }
+            }
+            _ => {}
+        }
+    }
+    for fl in top_floats {
+        if fl.frame.size.x.to_pt() > nat_w.to_pt() { nat_w = fl.frame.size.x }
+    }
+    for fl in bot_floats {
+        if fl.frame.size.x.to_pt() > nat_w.to_pt() { nat_w = fl.frame.size.x }
+    }
+    let out_h = th_opt ?? top_res.add(base_f.size.y).add(bot_res)
+    let out = frame.Frame.new(frame.Size.new(nat_w, out_h))
+    let ty = library.Abs.zero()
+    for fl in top_floats {
+        let fx = align_offset_x(fl.align_x, nat_w, fl.frame.size.x)
+        let fh = fl.frame.size.y
+        out.push_frame(frame.Point.new(fx, ty), fl.frame.clone())
+        ty = ty.add(fh)
+    }
+    if !base_f.items.is_empty() {
+        out.push_frame(frame.Point.new(library.Abs.zero(), top_res), move base_f)
+    }
+    let by = abs_sub_clamp(out_h, bot_res)
+    for fl in bot_floats {
+        let fx = align_offset_x(fl.align_x, nat_w, fl.frame.size.x)
+        let fh = fl.frame.size.y
+        out.push_frame(frame.Point.new(fx, by), fl.frame.clone())
+        by = by.add(fh)
+    }
+    .Ok(out)
+}
+
 pub fn shp_resolve_tiling_frame(
     paint: library.Paint,
     styles: realize.StyleChain,
@@ -2031,7 +2168,7 @@ pub fn shp_resolve_tiling_frame(
             }
             let measure_w = tw_opt ?? library.Abs.pt(1.0e9)
             let measure_h = th_opt ?? library.Abs.pt(1.0e9)
-            let inner = match layout_content_frame_hf(body, styles.clone(), measure_w, measure_h, th_opt, book) {
+            let inner = match shp_layout_tiling_frame(body, styles.clone(), measure_w, measure_h, th_opt, book) {
                 .Ok(f) => f
                 .Err(_) => return .None
             }
@@ -2336,7 +2473,8 @@ priv fn shp_layout_content_frame_hf_kc(
                 }
             }
             .Frame(i) => {
-                let f = pieces[i].frame.clone()
+                let p = pieces[i].clone()
+                let f = p.frame
                 let h = f.size.y
                 if first_piece {
                     out.baseline = match f.baseline {
@@ -2345,18 +2483,28 @@ priv fn shp_layout_content_frame_hf_kc(
                     }
                     first_piece = false
                 }
+                for ts in p.tags_start {
+                    if ts.elem_name == "heading" {
+                        out.push_tag_start(frame.Point.new(library.Abs.zero(), y), ts.loc, ts.elem_name.clone(), ts.introspectable, ts.tagged, ts.content.clone())
+                    }
+                }
                 out.push_frame(frame.Point.new(library.Abs.zero(), y), move f)
                 y = y.add(h)
+                for te in p.tags_end {
+                    if te.elem_name == "heading" {
+                        out.push_tag_end(frame.Point.new(library.Abs.zero(), y), te.loc, te.introspectable, te.tagged)
+                    }
+                }
             }
             .TagOnly(i) => {
                 let p = pieces[i].clone()
                 for ts in p.tags_start.clone() {
-                    if ts.elem_name == "metadata" {
+                    if ts.elem_name == "metadata" || ts.elem_name == "heading" {
                         out.push_tag_start(frame.Point.new(library.Abs.zero(), y), ts.loc, ts.elem_name.clone(), ts.introspectable, ts.tagged, ts.content.clone())
                     }
                 }
                 for te in p.tags_end.clone() {
-                    if te.elem_name == "metadata" {
+                    if te.elem_name == "metadata" || te.elem_name == "heading" {
                         out.push_tag_end(frame.Point.new(library.Abs.zero(), y), te.loc, te.introspectable, te.tagged)
                     }
                 }
@@ -2617,6 +2765,9 @@ priv fn shp_layout_box_shape_kc(
                                 } else {
                                     mut_pod.x.sub(nw).mul(factor)
                                 }
+                            } else if laid_f.size.x.raw < mut_pod.x.raw {
+                                let factor = match ha { .Left | .Start => 0.0, .Center => 0.5, .Right | .End => 1.0 }
+                                mut_pod.x.sub(laid_f.size.x).mul(factor)
                             } else {
                                 library.Abs.zero()
                             }
@@ -4225,7 +4376,7 @@ priv fn shp_layout_stack_impl_kc(
                     local.push(.Property {
                         elem: .AlignElem
                         field: "alignment"
-                        value: .Dyn(.Alignment(library.Alignment.both(.Left, va_v)))
+                        value: .Dyn(.Alignment(library.Alignment.both(.Start, va_v)))
                         span: syntax.Span.detached()
                     })
                     (body_opt ?? library.Content.empty(), styles.chain(local))
@@ -4235,7 +4386,7 @@ priv fn shp_layout_stack_impl_kc(
                     local.push(.Property {
                         elem: .AlignElem
                         field: "alignment"
-                        value: .Dyn(.Alignment(library.Alignment.both(.Left, v)))
+                        value: .Dyn(.Alignment(library.Alignment.both(.Start, v)))
                         span: syntax.Span.detached()
                     })
                     (child.clone(), styles.chain(local))
@@ -4288,8 +4439,11 @@ priv fn shp_layout_stack_impl_kc(
                     }
                 } else {
                     flw_layout_content_frame_natural_h_kc(
-                        eff_child.clone(), child_styles, regions.size.x, avail_h, book, mut kc,
+                        eff_child.clone(), child_styles.clone(), regions.size.x, avail_h, book, mut kc,
                     )?
+                }
+                if !horizontal && is_rtl_styles(child_styles) && regions.size.x.to_pt() < 1.0e8 && f.size.x.raw < regions.size.x.raw {
+                    f.size = frame.Size.new(regions.size.x, f.size.y)
                 }
                 let specific_main = if horizontal { f.size.x } else { f.size.y }
                 let specific_cross = if horizontal { f.size.y } else { f.size.x }
