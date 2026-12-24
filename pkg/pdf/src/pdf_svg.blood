@@ -1,0 +1,1704 @@
+namespace pdf
+
+// ---------------------------------------------------------------------------
+// Pure-Blood vector SVG image renderer for PDF export (`img.format == 4u8`).
+// Emits real PDF vector/text operators and matching semantic lines.
+// ---------------------------------------------------------------------------
+
+priv struct SvgCssRule {
+    class_name: str
+    decls: Vec<(str, str)>
+}
+
+priv struct SvgDefEntry {
+    id: str
+    kind: str
+}
+
+priv struct SvgPaint {
+    kind: u8
+    // 0 = none, 1 = color, 2 = pattern(shading2/shading3/tiling)
+    r: u8
+    g: u8
+    b: u8
+    a: f64
+    pat_kind: str
+}
+
+priv struct SvgStyle {
+    has_fill: bool
+    fill: SvgPaint
+    has_stroke: bool
+    stroke: SvgPaint
+    stroke_width: f64
+    fill_opacity: f64
+    stroke_opacity: f64
+    opacity: f64
+    fill_rule_evenodd: bool
+    font_size: f64
+    font_family: str
+}
+
+priv struct SvgPt {
+    x: f64
+    y: f64
+}
+
+priv enum SvgPathCmd {
+    Move(f64, f64)
+    Line(f64, f64)
+    Cubic(f64, f64, f64, f64, f64, f64)
+    Close
+}
+
+priv struct SvgCtx {
+    css: Vec<SvgCssRule>
+    defs: Vec<SvgDefEntry>
+}
+
+priv fn psvg_paint_none() -> SvgPaint {
+    SvgPaint { kind: 0u8, r: 0u8, g: 0u8, b: 0u8, a: 1.0, pat_kind: "".clone() }
+}
+
+priv fn psvg_paint_black() -> SvgPaint {
+    SvgPaint { kind: 1u8, r: 0u8, g: 0u8, b: 0u8, a: 1.0, pat_kind: "".clone() }
+}
+
+priv fn psvg_paint_rgb(r: u8, g: u8, b: u8, a: f64) -> SvgPaint {
+    SvgPaint { kind: 1u8, r, g, b, a, pat_kind: "".clone() }
+}
+
+priv fn psvg_paint_pat(kind: str) -> SvgPaint {
+    SvgPaint { kind: 2u8, r: 0u8, g: 0u8, b: 0u8, a: 1.0, pat_kind: kind.clone() }
+}
+
+priv fn psvg_default_style() -> SvgStyle {
+    SvgStyle {
+        has_fill: true
+        fill: psvg_paint_black()
+        has_stroke: false
+        stroke: psvg_paint_none()
+        stroke_width: 1.0
+        fill_opacity: 1.0
+        stroke_opacity: 1.0
+        opacity: 1.0
+        fill_rule_evenodd: false
+        font_size: 16.0
+        font_family: "".clone()
+    }
+}
+
+priv fn psvg_is_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+priv fn psvg_is_name_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z')
+        || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9')
+        || c == '-' || c == '_' || c == ':' || c == '.'
+}
+
+priv fn psvg_lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.into_str() ?? s.clone()
+}
+
+priv fn psvg_skip_ws(s: str, in_pos: u64) -> u64 {
+    let pos = in_pos
+    while pos < s.len() && psvg_is_ws(s.byte(pos)) {
+        pos += 1u64
+    }
+    pos
+}
+
+priv fn psvg_skip_ws_comma(s: str, in_pos: u64) -> u64 {
+    let pos = in_pos
+    while pos < s.len() && (psvg_is_ws(s.byte(pos)) || s.byte(pos) == ',') {
+        pos += 1u64
+    }
+    pos
+}
+
+priv fn psvg_parse_f64_at(s: str, start: u64) -> Option<(f64, u64)> {
+    let n = s.len()
+    let p = psvg_skip_ws_comma(s, start)
+    if p >= n {
+        return .None
+    }
+    let tok_start = p
+    if s.byte(p) == '+' || s.byte(p) == '-' {
+        p += 1u64
+    }
+    let has_digit = false
+    while p < n && s.byte(p) >= '0' && s.byte(p) <= '9' {
+        has_digit = true
+        p += 1u64
+    }
+    if p < n && s.byte(p) == '.' {
+        p += 1u64
+        while p < n && s.byte(p) >= '0' && s.byte(p) <= '9' {
+            has_digit = true
+            p += 1u64
+        }
+    }
+    if !has_digit {
+        return .None
+    }
+    if p < n && (s.byte(p) == 'e' || s.byte(p) == 'E') {
+        let ep = p + 1u64
+        if ep < n && (s.byte(ep) == '+' || s.byte(ep) == '-') {
+            ep += 1u64
+        }
+        let exp_d = false
+        while ep < n && s.byte(ep) >= '0' && s.byte(ep) <= '9' {
+            exp_d = true
+            ep += 1u64
+        }
+        if exp_d {
+            p = ep
+        }
+    }
+    let sub: view str = s[tok_start..p]
+    match (try std.num.parse_f64(sub.to_owned())) {
+        .Ok(v) => .Some((v, p))
+        .Err(_) => .None
+    }
+}
+
+priv fn psvg_parse_len(raw: str, ref_len: f64) -> Option<f64> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let (v, end) = psvg_parse_f64_at(s, 0u64)?
+    let uv: view str = s[end..s.len()]
+    let unit = psvg_lower_ascii(uv.to_owned().trim())
+    if unit.is_empty() || unit == "px" {
+        return .Some(v)
+    }
+    if unit == "pt" {
+        return .Some(v * 96.0 / 72.0)
+    }
+    if unit == "in" {
+        return .Some(v * 96.0)
+    }
+    if unit == "cm" {
+        return .Some(v * 96.0 / 2.54)
+    }
+    if unit == "mm" {
+        return .Some(v * 96.0 / 25.4)
+    }
+    if unit == "pc" {
+        return .Some(v * 16.0)
+    }
+    if unit == "%" {
+        return .Some(v * 0.01 * ref_len)
+    }
+    .Some(v)
+}
+
+priv fn psvg_parse_nums(s: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let p: u64 = 0u64
+    while p < s.len() {
+        match psvg_parse_f64_at(s, p) {
+            .Some((v, next)) => {
+                out.push(v)
+                p = next
+            }
+            .None => break
+        }
+    }
+    out
+}
+
+priv fn psvg_hex_val(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' {
+        return .Some(c - '0')
+    }
+    if c >= 'a' && c <= 'f' {
+        return .Some(c - 'a' + 10u8)
+    }
+    if c >= 'A' && c <= 'F' {
+        return .Some(c - 'A' + 10u8)
+    }
+    .None
+}
+
+priv fn psvg_clamp_u8(v: f64) -> u8 {
+    if v <= 0.0 {
+        0u8
+    } else if v >= 255.0 {
+        255u8
+    } else {
+        std.f64.floor(v + 0.5).to_u8()
+    }
+}
+
+priv fn psvg_named_color(name: str) -> Option<(u8, u8, u8)> {
+    match name {
+        "black" => .Some((0u8, 0u8, 0u8))
+        "white" => .Some((255u8, 255u8, 255u8))
+        "red" => .Some((255u8, 0u8, 0u8))
+        "green" => .Some((0u8, 128u8, 0u8))
+        "lime" => .Some((0u8, 255u8, 0u8))
+        "blue" => .Some((0u8, 0u8, 255u8))
+        "yellow" => .Some((255u8, 255u8, 0u8))
+        "purple" => .Some((128u8, 0u8, 128u8))
+        "orange" => .Some((255u8, 165u8, 0u8))
+        "gray" | "grey" => .Some((128u8, 128u8, 128u8))
+        "silver" => .Some((192u8, 192u8, 192u8))
+        "maroon" => .Some((128u8, 0u8, 0u8))
+        "navy" => .Some((0u8, 0u8, 128u8))
+        "teal" => .Some((0u8, 128u8, 128u8))
+        "olive" => .Some((128u8, 128u8, 0u8))
+        "cyan" | "aqua" => .Some((0u8, 255u8, 255u8))
+        "magenta" | "fuchsia" => .Some((255u8, 0u8, 255u8))
+        "skyblue" => .Some((135u8, 206u8, 235u8))
+        "pink" => .Some((255u8, 192u8, 203u8))
+        "brown" => .Some((165u8, 42u8, 42u8))
+        "gold" => .Some((255u8, 215u8, 0u8))
+        _ => .None
+    }
+}
+
+priv fn psvg_find_def(ctx: SvgCtx, id: str) -> Option<str> {
+    for d in ctx.defs {
+        if d.id == id {
+            return .Some(d.kind.clone())
+        }
+    }
+    .None
+}
+
+priv fn psvg_parse_paint(raw: str, ctx: SvgCtx) -> Option<SvgPaint> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let low = psvg_lower_ascii(s)
+    if low == "none" || low == "transparent" {
+        return .Some(psvg_paint_none())
+    }
+    if low.starts_with("url(") {
+        let end = s.find(")") ?? s.len()
+        if end > 4u64 {
+            let inner: view str = s[4u64..end]
+            let id = inner.to_owned().trim()
+            if id.starts_with("'") && id.ends_with("'") && id.len() >= 2u64 {
+                let sv: view str = id[1u64..id.len() - 1u64]
+                id = sv.to_owned()
+            } else if id.starts_with("\"") && id.ends_with("\"") && id.len() >= 2u64 {
+                let sv: view str = id[1u64..id.len() - 1u64]
+                id = sv.to_owned()
+            }
+            if id.starts_with("#") {
+                let sv: view str = id[1u64..id.len()]
+                id = sv.to_owned()
+            }
+            if psvg_find_def(ctx, id) is .Some(kind) {
+                return .Some(psvg_paint_pat(kind))
+            }
+        }
+        return .Some(psvg_paint_pat("tiling".clone()))
+    }
+    if s.starts_with("#") {
+        let hn = s.len() - 1u64
+        if hn == 3u64 {
+            let r0 = psvg_hex_val(s.byte(1u64))?
+            let g0 = psvg_hex_val(s.byte(2u64))?
+            let b0 = psvg_hex_val(s.byte(3u64))?
+            return .Some(psvg_paint_rgb(r0 * 17u8, g0 * 17u8, b0 * 17u8, 1.0))
+        }
+        if hn == 6u64 || hn == 8u64 {
+            let r = psvg_hex_val(s.byte(1u64))? * 16u8 + psvg_hex_val(s.byte(2u64))?
+            let g = psvg_hex_val(s.byte(3u64))? * 16u8 + psvg_hex_val(s.byte(4u64))?
+            let b = psvg_hex_val(s.byte(5u64))? * 16u8 + psvg_hex_val(s.byte(6u64))?
+            let a = 1.0
+            if hn == 8u64 {
+                let av = psvg_hex_val(s.byte(7u64))? * 16u8 + psvg_hex_val(s.byte(8u64))?
+                a = av.to_f64() / 255.0
+            }
+            return .Some(psvg_paint_rgb(r, g, b, a))
+        }
+        return .None
+    }
+    if low.starts_with("rgb(") && low.ends_with(")") {
+        let inner: view str = s[4u64..s.len() - 1u64]
+        let ns = psvg_parse_nums(inner.to_owned())
+        if ns.len() >= 3u64 {
+            return .Some(psvg_paint_rgb(psvg_clamp_u8(ns[0u64]), psvg_clamp_u8(ns[1u64]), psvg_clamp_u8(ns[2u64]), 1.0))
+        }
+        return .None
+    }
+    if psvg_named_color(low) is .Some((r, g, b)) {
+        return .Some(psvg_paint_rgb(r, g, b, 1.0))
+    }
+    .None
+}
+
+priv fn psvg_parse_style_decls(s: str, mut out: Vec<(str, str)>) {
+    let parts = std.text.split(s, ";")
+    for part in parts {
+        let tr = part.trim()
+        if tr.is_empty() {
+            continue
+        }
+        let colon = tr.find(":") ?? continue
+        let kv: view str = tr[0u64..colon]
+        let vv: view str = tr[colon + 1u64..tr.len()]
+        let k = psvg_lower_ascii(kv.to_owned().trim())
+        let v = vv.to_owned().trim()
+        if !k.is_empty() {
+            out.push((k, v))
+        }
+    }
+}
+
+priv fn psvg_parse_css(css_text: str, mut rules: Vec<SvgCssRule>) {
+    let p: u64 = 0u64
+    let n = css_text.len()
+    while p < n {
+        let ob = css_text.find_from("{", p) ?? break
+        let cb = css_text.find_from("}", ob + 1u64) ?? break
+        let sel_v: view str = css_text[p..ob]
+        let body_v: view str = css_text[ob + 1u64..cb]
+        let decls: Vec<(str, str)> = []
+        psvg_parse_style_decls(body_v.to_owned(), mut decls)
+        let sels = std.text.split(sel_v.to_owned(), ",")
+        for sel in sels {
+            let st = sel.trim()
+            if st.starts_with(".") && st.len() > 1u64 {
+                let cv: view str = st[1u64..st.len()]
+                rules.push(SvgCssRule { class_name: cv.to_owned(), decls: decls.clone() })
+            }
+        }
+        p = cb + 1u64
+    }
+}
+
+priv fn psvg_apply_prop(mut st: SvgStyle, key: str, val: str, ctx: SvgCtx) {
+    match key {
+        "fill" => {
+            if psvg_parse_paint(val, ctx) is .Some(p) {
+                let hf = p.kind != 0u8
+                st.fill = p
+                st.has_fill = hf
+            }
+        }
+        "stroke" => {
+            if psvg_parse_paint(val, ctx) is .Some(p) {
+                let hs = p.kind != 0u8
+                st.stroke = p
+                st.has_stroke = hs
+            }
+        }
+        "stroke-width" => {
+            if psvg_parse_len(val, 100.0) is .Some(w) {
+                st.stroke_width = w
+            }
+        }
+        "fill-opacity" => {
+            if psvg_parse_f64_at(val, 0u64) is .Some((a, _)) {
+                st.fill_opacity = clamp_unit(a)
+            }
+        }
+        "stroke-opacity" => {
+            if psvg_parse_f64_at(val, 0u64) is .Some((a, _)) {
+                st.stroke_opacity = clamp_unit(a)
+            }
+        }
+        "opacity" => {
+            if psvg_parse_f64_at(val, 0u64) is .Some((a, _)) {
+                st.opacity = st.opacity * clamp_unit(a)
+            }
+        }
+        "fill-rule" => {
+            st.fill_rule_evenodd = psvg_lower_ascii(val.trim()) == "evenodd"
+        }
+        "font-size" => {
+            if psvg_parse_len(val, st.font_size) is .Some(fs) {
+                if fs > 0.0 {
+                    st.font_size = fs
+                }
+            }
+        }
+        "font-family" => {
+            st.font_family = val.trim()
+        }
+        _ => {}
+    }
+}
+
+priv fn psvg_parse_transform(raw: str) -> SemMat {
+    let m = sem_identity()
+    let p: u64 = 0u64
+    let n = raw.len()
+    while p < n {
+        p = psvg_skip_ws_comma(raw, p)
+        if p >= n {
+            break
+        }
+        let op_start = p
+        while p < n && raw.byte(p) != '(' && !psvg_is_ws(raw.byte(p)) {
+            p += 1u64
+        }
+        let op_v: view str = raw[op_start..p]
+        let op = psvg_lower_ascii(op_v.to_owned())
+        let ob = raw.find_from("(", p) ?? break
+        let cb = raw.find_from(")", ob + 1u64) ?? break
+        let args_v: view str = raw[ob + 1u64..cb]
+        let ns = psvg_parse_nums(args_v.to_owned())
+        let step = sem_identity()
+        if op == "matrix" && ns.len() >= 6u64 {
+            step = SemMat { a: ns[0u64], b: ns[1u64], c: ns[2u64], d: ns[3u64], e: ns[4u64], f: ns[5u64] }
+        } else if op == "translate" && ns.len() >= 1u64 {
+            let ty = if ns.len() >= 2u64 { ns[1u64] } else { 0.0 }
+            step = SemMat { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: ns[0u64], f: ty }
+        } else if op == "scale" && ns.len() >= 1u64 {
+            let sy = if ns.len() >= 2u64 { ns[1u64] } else { ns[0u64] }
+            step = SemMat { a: ns[0u64], b: 0.0, c: 0.0, d: sy, e: 0.0, f: 0.0 }
+        } else if op == "rotate" && ns.len() >= 1u64 {
+            let rad = ns[0u64] * 3.141592653589793 / 180.0
+            let co = std.f64.cos(rad)
+            let si = std.f64.sin(rad)
+            if ns.len() >= 3u64 {
+                let cx = ns[1u64]
+                let cy = ns[2u64]
+                let t1 = SemMat { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0 - cx, f: 0.0 - cy }
+                let rot = SemMat { a: co, b: si, c: 0.0 - si, d: co, e: 0.0, f: 0.0 }
+                let t2 = SemMat { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: cx, f: cy }
+                step = sem_mul(sem_mul(t1, rot), t2)
+            } else {
+                step = SemMat { a: co, b: si, c: 0.0 - si, d: co, e: 0.0, f: 0.0 }
+            }
+        }
+        m = sem_mul(step, m)
+        p = cb + 1u64
+    }
+    m
+}
+
+priv fn psvg_ellipse_cmds(cx: f64, cy: f64, rx: f64, ry: f64, mut cmds: Vec<SvgPathCmd>) {
+    let k = 0.5522847498307936
+    let kx = rx * k
+    let ky = ry * k
+    cmds.push(SvgPathCmd.Move(cx + rx, cy))
+    cmds.push(SvgPathCmd.Cubic(cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry))
+    cmds.push(SvgPathCmd.Cubic(cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy))
+    cmds.push(SvgPathCmd.Cubic(cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry))
+    cmds.push(SvgPathCmd.Cubic(cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy))
+    cmds.push(SvgPathCmd.Close)
+}
+
+priv fn psvg_rect_cmds(x: f64, y: f64, w: f64, h: f64, mut cmds: Vec<SvgPathCmd>) {
+    cmds.push(SvgPathCmd.Move(x, y))
+    cmds.push(SvgPathCmd.Line(x + w, y))
+    cmds.push(SvgPathCmd.Line(x + w, y + h))
+    cmds.push(SvgPathCmd.Line(x, y + h))
+    cmds.push(SvgPathCmd.Close)
+}
+
+priv fn psvg_parse_path_flag(s: str, in_pos: u64) -> Option<(bool, u64)> {
+    let pos = psvg_skip_ws_comma(s, in_pos)
+    if pos >= s.len() {
+        return .None
+    }
+    let c = s.byte(pos)
+    if c == '0' {
+        return .Some((false, pos + 1u64))
+    }
+    if c == '1' {
+        return .Some((true, pos + 1u64))
+    }
+    .None
+}
+
+priv fn psvg_parse_path_d(d: str, mut cmds: Vec<SvgPathCmd>) {
+    let n = d.len()
+    let p: u64 = 0u64
+    let cmd: u8 = 0u8
+    let cx: f64 = 0.0
+    let cy: f64 = 0.0
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    let lcx: f64 = 0.0
+    let lcy: f64 = 0.0
+    let prev_cubic = false
+    let prev_quad = false
+    while p < n {
+        p = psvg_skip_ws_comma(d, p)
+        if p >= n {
+            break
+        }
+        let ch = d.byte(p)
+        if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') {
+            cmd = ch
+            p += 1u64
+        } else if cmd == 0u8 {
+            break
+        }
+        if cmd == 'Z' || cmd == 'z' {
+            cmds.push(SvgPathCmd.Close)
+            cx = sx
+            cy = sy
+            prev_cubic = false
+            prev_quad = false
+            cmd = 0u8
+            continue
+        }
+        if cmd == 'M' || cmd == 'm' {
+            let .Some((x, p1)) = psvg_parse_f64_at(d, p) else { break }
+            let .Some((y, p2)) = psvg_parse_f64_at(d, p1) else { break }
+            p = p2
+            let nx = if cmd == 'm' { cx + x } else { x }
+            let ny = if cmd == 'm' { cy + y } else { y }
+            cmds.push(SvgPathCmd.Move(nx, ny))
+            cx = nx; cy = ny; sx = nx; sy = ny
+            prev_cubic = false; prev_quad = false
+            cmd = if cmd == 'm' { 'l' } else { 'L' }
+        } else if cmd == 'L' || cmd == 'l' {
+            let .Some((x, p1)) = psvg_parse_f64_at(d, p) else { break }
+            let .Some((y, p2)) = psvg_parse_f64_at(d, p1) else { break }
+            p = p2
+            let nx = if cmd == 'l' { cx + x } else { x }
+            let ny = if cmd == 'l' { cy + y } else { y }
+            cmds.push(SvgPathCmd.Line(nx, ny))
+            cx = nx; cy = ny
+            prev_cubic = false; prev_quad = false
+        } else if cmd == 'H' || cmd == 'h' {
+            let .Some((x, p1)) = psvg_parse_f64_at(d, p) else { break }
+            p = p1
+            let nx = if cmd == 'h' { cx + x } else { x }
+            cmds.push(SvgPathCmd.Line(nx, cy))
+            cx = nx
+            prev_cubic = false; prev_quad = false
+        } else if cmd == 'V' || cmd == 'v' {
+            let .Some((y, p1)) = psvg_parse_f64_at(d, p) else { break }
+            p = p1
+            let ny = if cmd == 'v' { cy + y } else { y }
+            cmds.push(SvgPathCmd.Line(cx, ny))
+            cy = ny
+            prev_cubic = false; prev_quad = false
+        } else if cmd == 'C' || cmd == 'c' {
+            let .Some((x1, p1)) = psvg_parse_f64_at(d, p) else { break }
+            let .Some((y1, p2)) = psvg_parse_f64_at(d, p1) else { break }
+            let .Some((x2, p3)) = psvg_parse_f64_at(d, p2) else { break }
+            let .Some((y2, p4)) = psvg_parse_f64_at(d, p3) else { break }
+            let .Some((x, p5)) = psvg_parse_f64_at(d, p4) else { break }
+            let .Some((y, p6)) = psvg_parse_f64_at(d, p5) else { break }
+            p = p6
+            let rel = cmd == 'c'
+            let ax1 = if rel { cx + x1 } else { x1 }
+            let ay1 = if rel { cy + y1 } else { y1 }
+            let ax2 = if rel { cx + x2 } else { x2 }
+            let ay2 = if rel { cy + y2 } else { y2 }
+            let ax = if rel { cx + x } else { x }
+            let ay = if rel { cy + y } else { y }
+            cmds.push(SvgPathCmd.Cubic(ax1, ay1, ax2, ay2, ax, ay))
+            lcx = ax2; lcy = ay2; cx = ax; cy = ay
+            prev_cubic = true; prev_quad = false
+        } else if cmd == 'S' || cmd == 's' {
+            let .Some((x2, p1)) = psvg_parse_f64_at(d, p) else { break }
+            let .Some((y2, p2)) = psvg_parse_f64_at(d, p1) else { break }
+            let .Some((x, p3)) = psvg_parse_f64_at(d, p2) else { break }
+            let .Some((y, p4)) = psvg_parse_f64_at(d, p3) else { break }
+            p = p4
+            let rel = cmd == 's'
+            let ax1 = if prev_cubic { 2.0 * cx - lcx } else { cx }
+            let ay1 = if prev_cubic { 2.0 * cy - lcy } else { cy }
+            let ax2 = if rel { cx + x2 } else { x2 }
+            let ay2 = if rel { cy + y2 } else { y2 }
+            let ax = if rel { cx + x } else { x }
+            let ay = if rel { cy + y } else { y }
+            cmds.push(SvgPathCmd.Cubic(ax1, ay1, ax2, ay2, ax, ay))
+            lcx = ax2; lcy = ay2; cx = ax; cy = ay
+            prev_cubic = true; prev_quad = false
+        } else if cmd == 'Q' || cmd == 'q' {
+            let .Some((x1, p1)) = psvg_parse_f64_at(d, p) else { break }
+            let .Some((y1, p2)) = psvg_parse_f64_at(d, p1) else { break }
+            let .Some((x, p3)) = psvg_parse_f64_at(d, p2) else { break }
+            let .Some((y, p4)) = psvg_parse_f64_at(d, p3) else { break }
+            p = p4
+            let rel = cmd == 'q'
+            let qx = if rel { cx + x1 } else { x1 }
+            let qy = if rel { cy + y1 } else { y1 }
+            let ax = if rel { cx + x } else { x }
+            let ay = if rel { cy + y } else { y }
+            let c1x = cx + (2.0 / 3.0) * (qx - cx)
+            let c1y = cy + (2.0 / 3.0) * (qy - cy)
+            let c2x = ax + (2.0 / 3.0) * (qx - ax)
+            let c2y = ay + (2.0 / 3.0) * (qy - ay)
+            cmds.push(SvgPathCmd.Cubic(c1x, c1y, c2x, c2y, ax, ay))
+            lcx = qx; lcy = qy; cx = ax; cy = ay
+            prev_cubic = false; prev_quad = true
+        } else if cmd == 'T' || cmd == 't' {
+            let .Some((x, p1)) = psvg_parse_f64_at(d, p) else { break }
+            let .Some((y, p2)) = psvg_parse_f64_at(d, p1) else { break }
+            p = p2
+            let rel = cmd == 't'
+            let qx = if prev_quad { 2.0 * cx - lcx } else { cx }
+            let qy = if prev_quad { 2.0 * cy - lcy } else { cy }
+            let ax = if rel { cx + x } else { x }
+            let ay = if rel { cy + y } else { y }
+            let c1x = cx + (2.0 / 3.0) * (qx - cx)
+            let c1y = cy + (2.0 / 3.0) * (qy - cy)
+            let c2x = ax + (2.0 / 3.0) * (qx - ax)
+            let c2y = ay + (2.0 / 3.0) * (qy - ay)
+            cmds.push(SvgPathCmd.Cubic(c1x, c1y, c2x, c2y, ax, ay))
+            lcx = qx; lcy = qy; cx = ax; cy = ay
+            prev_cubic = false; prev_quad = true
+        } else if cmd == 'A' || cmd == 'a' {
+            let .Some((_, p1)) = psvg_parse_f64_at(d, p) else { break }
+            let .Some((_, p2)) = psvg_parse_f64_at(d, p1) else { break }
+            let .Some((_, p3)) = psvg_parse_f64_at(d, p2) else { break }
+            let .Some((_, p4)) = psvg_parse_path_flag(d, p3) else { break }
+            let .Some((_, p5)) = psvg_parse_path_flag(d, p4) else { break }
+            let .Some((x, p6)) = psvg_parse_f64_at(d, p5) else { break }
+            let .Some((y, p7)) = psvg_parse_f64_at(d, p6) else { break }
+            p = p7
+            let rel = cmd == 'a'
+            let ax = if rel { cx + x } else { x }
+            let ay = if rel { cy + y } else { y }
+            cmds.push(SvgPathCmd.Line(ax, ay))
+            cx = ax; cy = ay
+            prev_cubic = false; prev_quad = false
+        } else {
+            break
+        }
+    }
+}
+
+priv fn psvg_cubic_eval(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
+    let mt = 1.0 - t
+    mt * mt * mt * p0 + 3.0 * mt * mt * t * p1 + 3.0 * mt * t * t * p2 + t * t * t * p3
+}
+
+priv fn psvg_cubic_extrema_update(
+    p0x: f64, p0y: f64, p1x: f64, p1y: f64, p2x: f64, p2y: f64, p3x: f64, p3y: f64,
+    in_x0: f64, in_y0: f64, in_x1: f64, in_y1: f64,
+) -> (f64, f64, f64, f64) {
+    let (x0, y0, x1, y1) = sem_bbox_update(in_x0, in_y0, in_x1, in_y1, p3x, p3y)
+    // X axis derivative roots
+    let ax = -p0x + 3.0 * p1x - 3.0 * p2x + p3x
+    let bx = 2.0 * (p0x - 2.0 * p1x + p2x)
+    let cx = p1x - p0x
+    if std.f64.abs(ax) > 1e-12 {
+        let disc = bx * bx - 4.0 * ax * cx
+        if disc >= 0.0 {
+            let sd = std.f64.sqrt(disc)
+            let t1 = (-bx + sd) / (2.0 * ax)
+            let t2 = (-bx - sd) / (2.0 * ax)
+            if t1 > 0.0 && t1 < 1.0 {
+                let (nx0, ny0, nx1, ny1) = sem_bbox_update(x0, y0, x1, y1, psvg_cubic_eval(p0x, p1x, p2x, p3x, t1), psvg_cubic_eval(p0y, p1y, p2y, p3y, t1))
+                x0 = nx0; y0 = ny0; x1 = nx1; y1 = ny1
+            }
+            if t2 > 0.0 && t2 < 1.0 {
+                let (nx0, ny0, nx1, ny1) = sem_bbox_update(x0, y0, x1, y1, psvg_cubic_eval(p0x, p1x, p2x, p3x, t2), psvg_cubic_eval(p0y, p1y, p2y, p3y, t2))
+                x0 = nx0; y0 = ny0; x1 = nx1; y1 = ny1
+            }
+        }
+    } else if std.f64.abs(bx) > 1e-12 {
+        let t = -cx / bx
+        if t > 0.0 && t < 1.0 {
+            let (nx0, ny0, nx1, ny1) = sem_bbox_update(x0, y0, x1, y1, psvg_cubic_eval(p0x, p1x, p2x, p3x, t), psvg_cubic_eval(p0y, p1y, p2y, p3y, t))
+            x0 = nx0; y0 = ny0; x1 = nx1; y1 = ny1
+        }
+    }
+    // Y axis derivative roots
+    let ay = -p0y + 3.0 * p1y - 3.0 * p2y + p3y
+    let by = 2.0 * (p0y - 2.0 * p1y + p2y)
+    let cy = p1y - p0y
+    if std.f64.abs(ay) > 1e-12 {
+        let disc = by * by - 4.0 * ay * cy
+        if disc >= 0.0 {
+            let sd = std.f64.sqrt(disc)
+            let t1 = (-by + sd) / (2.0 * ay)
+            let t2 = (-by - sd) / (2.0 * ay)
+            if t1 > 0.0 && t1 < 1.0 {
+                let (nx0, ny0, nx1, ny1) = sem_bbox_update(x0, y0, x1, y1, psvg_cubic_eval(p0x, p1x, p2x, p3x, t1), psvg_cubic_eval(p0y, p1y, p2y, p3y, t1))
+                x0 = nx0; y0 = ny0; x1 = nx1; y1 = ny1
+            }
+            if t2 > 0.0 && t2 < 1.0 {
+                let (nx0, ny0, nx1, ny1) = sem_bbox_update(x0, y0, x1, y1, psvg_cubic_eval(p0x, p1x, p2x, p3x, t2), psvg_cubic_eval(p0y, p1y, p2y, p3y, t2))
+                x0 = nx0; y0 = ny0; x1 = nx1; y1 = ny1
+            }
+        }
+    } else if std.f64.abs(by) > 1e-12 {
+        let t = -cy / by
+        if t > 0.0 && t < 1.0 {
+            let (nx0, ny0, nx1, ny1) = sem_bbox_update(x0, y0, x1, y1, psvg_cubic_eval(p0x, p1x, p2x, p3x, t), psvg_cubic_eval(p0y, p1y, p2y, p3y, t))
+            x0 = nx0; y0 = ny0; x1 = nx1; y1 = ny1
+        }
+    }
+    (x0, y0, x1, y1)
+}
+
+priv fn psvg_paint_sem(p: SvgPaint, eff_alpha: f64) -> str {
+    if p.kind == 2u8 {
+        return "pattern(${p.pat_kind})"
+    }
+    let a = q_u8(p.a * eff_alpha)
+    if p.r == p.g && p.g == p.b {
+        let l = q_u8(p.r.to_f64() / 255.0)
+        let base = "gray(${sem_num3(l)})"
+        if a < 1.0 { return "${base}@${sem_num2(a)}" }
+        return base
+    }
+    let r = q_u8(p.r.to_f64() / 255.0)
+    let g = q_u8(p.g.to_f64() / 255.0)
+    let bl = q_u8(p.b.to_f64() / 255.0)
+    let base = "rgb(${sem_num3(r)},${sem_num3(g)},${sem_num3(bl)})"
+    if a < 1.0 { return "${base}@${sem_num2(a)}" }
+    base
+}
+
+priv fn psvg_emit_paint_pdf(
+    mut b: std.bytes.Bytes,
+    mut st: PdfPageState,
+    p: SvgPaint,
+    eff_alpha: f64,
+    stroke: bool,
+) {
+    if p.kind == 2u8 {
+        let pname = register_pattern(mut st, p.pat_kind.clone())
+        if stroke {
+            b.push_str("/Pattern CS\n/")
+            b.push_str(pname)
+            b.push_str(" SCN\n")
+        } else {
+            b.push_str("/Pattern cs\n/")
+            b.push_str(pname)
+            b.push_str(" scn\n")
+        }
+        return
+    }
+    let a = p.a * eff_alpha
+    if a < 1.0 {
+        push_alpha_gs(mut b, mut st, stroke, a)
+    }
+    if p.r == p.g && p.g == p.b {
+        let g = p.r.to_f64() / 255.0
+        push_num(mut b, g)
+        if stroke { b.push_str(" G\n") } else { b.push_str(" g\n") }
+    } else {
+        push_num(mut b, p.r.to_f64() / 255.0)
+        push_space(mut b)
+        push_num(mut b, p.g.to_f64() / 255.0)
+        push_space(mut b)
+        push_num(mut b, p.b.to_f64() / 255.0)
+        if stroke { b.push_str(" RG\n") } else { b.push_str(" rg\n") }
+    }
+}
+
+priv fn psvg_emit_shape(
+    mut b: std.bytes.Bytes,
+    mut st: PdfPageState,
+    mut sem: SemBuilder,
+    cmds: [SvgPathCmd],
+    ctm: SemMat,
+    style: SvgStyle,
+) {
+    if cmds.is_empty() {
+        return
+    }
+    let do_fill = style.has_fill && style.fill.kind != 0u8
+    let do_stroke = style.has_stroke && style.stroke.kind != 0u8 && style.stroke_width > 0.0
+    if !do_fill && !do_stroke {
+        return
+    }
+    let x0 = 999999999.0
+    let y0 = 999999999.0
+    let x1 = -999999999.0
+    let y1 = -999999999.0
+    let curx = 0.0
+    let cury = 0.0
+    let any = false
+    let qctm = SemMat {
+        a: q_pt(ctm.a)
+        b: q_pt(ctm.b)
+        c: q_pt(ctm.c)
+        d: q_pt(ctm.d)
+        e: q_pt(ctm.e)
+        f: q_pt(ctm.f)
+    }
+    b.push_str("q\n")
+    pimg_push_semmat_cm(mut b, qctm)
+    if do_fill {
+        psvg_emit_paint_pdf(mut b, mut st, style.fill, style.fill_opacity * style.opacity, false)
+    }
+    if do_stroke {
+        psvg_emit_paint_pdf(mut b, mut st, style.stroke, style.stroke_opacity * style.opacity, true)
+        push_num(mut b, style.stroke_width)
+        b.push_str(" w\n")
+    }
+    for cmd in cmds {
+        match cmd {
+            .Move(x, y) => {
+                push_num(mut b, x); push_space(mut b); push_num(mut b, y); b.push_str(" m\n")
+                let (px, py) = sem_apply(qctm, q_pt(x), q_pt(y))
+                let (a0, b0, c0, d0) = sem_bbox_update(x0, y0, x1, y1, q_pt(px), q_pt(py))
+                x0 = a0; y0 = b0; x1 = c0; y1 = d0
+                curx = px; cury = py; any = true
+            }
+            .Line(x, y) => {
+                push_num(mut b, x); push_space(mut b); push_num(mut b, y); b.push_str(" l\n")
+                let (px, py) = sem_apply(qctm, q_pt(x), q_pt(y))
+                let (a0, b0, c0, d0) = sem_bbox_update(x0, y0, x1, y1, q_pt(px), q_pt(py))
+                x0 = a0; y0 = b0; x1 = c0; y1 = d0
+                curx = px; cury = py; any = true
+            }
+            .Cubic(ax1, ay1, ax2, ay2, ax, ay) => {
+                push_num(mut b, ax1); push_space(mut b); push_num(mut b, ay1); push_space(mut b)
+                push_num(mut b, ax2); push_space(mut b); push_num(mut b, ay2); push_space(mut b)
+                push_num(mut b, ax); push_space(mut b); push_num(mut b, ay); b.push_str(" c\n")
+                let (p1x, p1y) = sem_apply(qctm, q_pt(ax1), q_pt(ay1))
+                let (p2x, p2y) = sem_apply(qctm, q_pt(ax2), q_pt(ay2))
+                let (px, py) = sem_apply(qctm, q_pt(ax), q_pt(ay))
+                let (a0, b0, c0, d0) = sem_bbox_update(x0, y0, x1, y1, q_pt(p1x), q_pt(p1y))
+                let (a1, b1, c1, d1) = sem_bbox_update(a0, b0, c0, d0, q_pt(p2x), q_pt(p2y))
+                let (a2, b2, c2, d2) = sem_bbox_update(a1, b1, c1, d1, q_pt(px), q_pt(py))
+                x0 = a2; y0 = b2; x1 = c2; y1 = d2
+                curx = px; cury = py; any = true
+            }
+            .Close => {
+                b.push_str("h\n")
+            }
+        }
+    }
+    let op = if do_fill && do_stroke {
+        if style.fill_rule_evenodd { "B*" } else { "B" }
+    } else if do_fill {
+        if style.fill_rule_evenodd { "f*" } else { "f" }
+    } else {
+        "S"
+    }
+    b.push_str(op)
+    b.push_str("\nQ\n")
+    if !any {
+        return
+    }
+    sem.out.push_str("  path ")
+    sem.out.push_str(op)
+    sem.out.push_str(" [")
+    sem.out.push_str(sem_num2(x0))
+    sem.out.push_byte(' ')
+    sem.out.push_str(sem_num2(y0))
+    sem.out.push_byte(' ')
+    sem.out.push_str(sem_num2(x1))
+    sem.out.push_byte(' ')
+    sem.out.push_str(sem_num2(y1))
+    sem.out.push_byte(']')
+    if do_fill {
+        sem.out.push_str(" fill=")
+        sem.out.push_str(psvg_paint_sem(style.fill, style.fill_opacity * style.opacity))
+    }
+    if do_stroke {
+        sem.out.push_str(" stroke=")
+        sem.out.push_str(psvg_paint_sem(style.stroke, style.stroke_opacity * style.opacity))
+    }
+    sem.out.push_byte('\n')
+}
+
+priv fn psvg_find_font(fonts: [otf.Face], family: str) -> Option<u32> {
+    let want = psvg_lower_ascii(family.trim())
+    if want.starts_with("'") && want.ends_with("'") && want.len() >= 2u64 {
+        let sv: view str = want[1u64..want.len() - 1u64]
+        want = sv.to_owned()
+    }
+    if !want.is_empty() {
+        let i: u64 = 0u64
+        while i < fonts.len() {
+            let ps = psvg_lower_ascii(font_ps_name(fonts[i], i.to_u32()))
+            if ps.contains(want) {
+                return .Some(i.to_u32())
+            }
+            i += 1u64
+        }
+    }
+    // Fallback to LibertinusSerif-Regular (or font 0).
+    let j: u64 = 0u64
+    while j < fonts.len() {
+        if font_ps_name(fonts[j], j.to_u32()) == "LibertinusSerif-Regular" {
+            return .Some(j.to_u32())
+        }
+        j += 1u64
+    }
+    if fonts.len() > 0u64 { .Some(0u32) } else { .None }
+}
+
+priv fn psvg_u16(d: [u8], off: u64) -> Option<u16> {
+    if off + 2u64 > d.len() { return .None }
+    .Some((d[off].to_u16() << 8u16) | d[off + 1u64].to_u16())
+}
+
+priv fn psvg_i16(d: [u8], off: u64) -> Option<i16> {
+    let u = psvg_u16(d, off)?
+    .Some(if u >= 0x8000u16 { (u.to_i32() - 65536i32).to_i16() } else { u.to_i16() })
+}
+
+priv fn psvg_u32(d: [u8], off: u64) -> Option<u32> {
+    if off + 4u64 > d.len() { return .None }
+    .Some((d[off].to_u32() << 24u32) | (d[off + 1u64].to_u32() << 16u32) | (d[off + 2u64].to_u32() << 8u32) | d[off + 3u64].to_u32())
+}
+
+priv fn psvg_val_rec_size(fmt: u16) -> u64 {
+    let bits: u64 = 0u64
+    let i: u16 = 0u16
+    while i < 8u16 {
+        if (fmt & (1u16 << i)) != 0u16 { bits += 1u64 }
+        i += 1u16
+    }
+    bits * 2u64
+}
+
+priv fn psvg_val_rec_x_adv(d: [u8], off: u64, fmt: u16) -> i16 {
+    if (fmt & 0x0004u16) == 0u16 { return 0i16 }
+    let skip: u64 = 0u64
+    if (fmt & 0x0001u16) != 0u16 { skip += 2u64 }
+    if (fmt & 0x0002u16) != 0u16 { skip += 2u64 }
+    psvg_i16(d, off + skip) ?? 0i16
+}
+
+priv fn psvg_cov_index(d: [u8], cov_off: u64, gid: u16) -> Option<u64> {
+    let fmt = psvg_u16(d, cov_off)?
+    if fmt == 1u16 {
+        let cnt = psvg_u16(d, cov_off + 2u64)?.to_u64()
+        let i: u64 = 0u64
+        while i < cnt {
+            let g = psvg_u16(d, cov_off + 4u64 + i * 2u64)?
+            if g == gid { return .Some(i) }
+            if g > gid { return .None }
+            i += 1u64
+        }
+    } else if fmt == 2u16 {
+        let cnt = psvg_u16(d, cov_off + 2u64)?.to_u64()
+        let i: u64 = 0u64
+        while i < cnt {
+            let ro = cov_off + 4u64 + i * 6u64
+            let sg = psvg_u16(d, ro)?
+            let eg = psvg_u16(d, ro + 2u64)?
+            if gid >= sg && gid <= eg {
+                let base = psvg_u16(d, ro + 4u64)?.to_u64()
+                return .Some(base + (gid - sg).to_u64())
+            }
+            i += 1u64
+        }
+    }
+    .None
+}
+
+priv fn psvg_class_get(d: [u8], cls_off: u64, gid: u16) -> u64 {
+    let fmt = psvg_u16(d, cls_off) ?? return 0u64
+    if fmt == 1u16 {
+        let sg = psvg_u16(d, cls_off + 2u64) ?? return 0u64
+        let cnt = psvg_u16(d, cls_off + 4u64) ?? return 0u64
+        if gid >= sg && gid < sg + cnt {
+            return (psvg_u16(d, cls_off + 6u64 + (gid - sg).to_u64() * 2u64) ?? 0u16).to_u64()
+        }
+    } else if fmt == 2u16 {
+        let cnt = (psvg_u16(d, cls_off + 2u64) ?? 0u16).to_u64()
+        let i: u64 = 0u64
+        while i < cnt {
+            let ro = cls_off + 4u64 + i * 6u64
+            let sg = psvg_u16(d, ro) ?? return 0u64
+            let eg = psvg_u16(d, ro + 2u64) ?? return 0u64
+            if gid >= sg && gid <= eg {
+                return (psvg_u16(d, ro + 4u64) ?? 0u16).to_u64()
+            }
+            i += 1u64
+        }
+    }
+    0u64
+}
+
+priv fn psvg_gpos_pair_subtable(d: [u8], sub_off: u64, left: u16, right: u16) -> Option<i16> {
+    let fmt = psvg_u16(d, sub_off)?
+    let cov_off = sub_off + psvg_u16(d, sub_off + 2u64)?.to_u64()
+    let ci = psvg_cov_index(d, cov_off, left)?
+    let vf1 = psvg_u16(d, sub_off + 4u64)?
+    let vf2 = psvg_u16(d, sub_off + 6u64)?
+    let sz1 = psvg_val_rec_size(vf1)
+    let sz2 = psvg_val_rec_size(vf2)
+    if fmt == 1u16 {
+        let pcnt = psvg_u16(d, sub_off + 8u64)?.to_u64()
+        if ci >= pcnt { return .None }
+        let ps_off = sub_off + psvg_u16(d, sub_off + 10u64 + ci * 2u64)?.to_u64()
+        let vc = psvg_u16(d, ps_off)?.to_u64()
+        let rec_sz = 2u64 + sz1 + sz2
+        let k: u64 = 0u64
+        while k < vc {
+            let ro = ps_off + 2u64 + k * rec_sz
+            let sg = psvg_u16(d, ro)?
+            if sg == right {
+                return .Some(psvg_val_rec_x_adv(d, ro + 2u64, vf1))
+            }
+            if sg > right { return .None }
+            k += 1u64
+        }
+    } else if fmt == 2u16 {
+        let cd1_off = sub_off + psvg_u16(d, sub_off + 8u64)?.to_u64()
+        let cd2_off = sub_off + psvg_u16(d, sub_off + 10u64)?.to_u64()
+        let c1_cnt = psvg_u16(d, sub_off + 12u64)?.to_u64()
+        let c2_cnt = psvg_u16(d, sub_off + 14u64)?.to_u64()
+        let c1 = psvg_class_get(d, cd1_off, left)
+        let c2 = psvg_class_get(d, cd2_off, right)
+        if c1 < c1_cnt && c2 < c2_cnt {
+            let ro = sub_off + 16u64 + (c1 * c2_cnt + c2) * (sz1 + sz2)
+            let v = psvg_val_rec_x_adv(d, ro, vf1)
+            if v != 0i16 { return .Some(v) }
+        }
+    }
+    .None
+}
+
+priv fn psvg_gpos_kern(face: otf.Face, left: u16, right: u16) -> i16 {
+    let .Some(d) = face.table(0x47504F53u32) else { return 0i16 }
+    let .Some(feat_off_u) = psvg_u16(d, 6u64) else { return 0i16 }
+    let .Some(lk_off_u) = psvg_u16(d, 8u64) else { return 0i16 }
+    let feat_off = feat_off_u.to_u64()
+    let lk_off = lk_off_u.to_u64()
+    let fcnt = (psvg_u16(d, feat_off) ?? 0u16).to_u64()
+    let fi: u64 = 0u64
+    while fi < fcnt {
+        let ro = feat_off + 2u64 + fi * 6u64
+        let tag = psvg_u32(d, ro) ?? 0u32
+        if tag == 0x6B65726Eu32 {
+            let ft_off = feat_off + (psvg_u16(d, ro + 4u64) ?? 0u16).to_u64()
+            let lcnt = (psvg_u16(d, ft_off + 2u64) ?? 0u16).to_u64()
+            let li: u64 = 0u64
+            while li < lcnt {
+                let lidx = (psvg_u16(d, ft_off + 4u64 + li * 2u64) ?? 0u16).to_u64()
+                let lt_off = lk_off + (psvg_u16(d, lk_off + 2u64 + lidx * 2u64) ?? 0u16).to_u64()
+                let ltype = psvg_u16(d, lt_off) ?? 0u16
+                let scnt = (psvg_u16(d, lt_off + 4u64) ?? 0u16).to_u64()
+                let si: u64 = 0u64
+                while si < scnt {
+                    let sub_off = lt_off + (psvg_u16(d, lt_off + 6u64 + si * 2u64) ?? 0u16).to_u64()
+                    let eff_type = ltype
+                    let eff_sub = sub_off
+                    if eff_type == 9u16 {
+                        eff_type = psvg_u16(d, sub_off + 2u64) ?? 0u16
+                        eff_sub = sub_off + (psvg_u32(d, sub_off + 4u64) ?? 0u32).to_u64()
+                    }
+                    if eff_type == 2u16 {
+                        if psvg_gpos_pair_subtable(d, eff_sub, left, right) is .Some(kv) {
+                            return kv
+                        }
+                    }
+                    si += 1u64
+                }
+                li += 1u64
+            }
+        }
+        fi += 1u64
+    }
+    0i16
+}
+
+priv fn psvg_emit_text(
+    mut b: std.bytes.Bytes,
+    mut st: PdfPageState,
+    mut fs: FontStore,
+    mut sem: SemBuilder,
+    fonts: [otf.Face],
+    text_raw: str,
+    x: f64,
+    y: f64,
+    ctm: SemMat,
+    style: SvgStyle,
+) {
+    let txt = text_raw.trim()
+    if txt.is_empty() || !style.has_fill || style.fill.kind == 0u8 {
+        return
+    }
+    let .Some(font_index) = psvg_find_font(fonts, style.font_family) else {
+        return
+    }
+    let .Some(ufi) = font_ensure(mut fs, fonts, font_index) else {
+        return
+    }
+    let face = fonts[font_index.to_u64()]
+    let upem = face.units_per_em().to_f64()
+    if upem <= 0.0 {
+        return
+    }
+    let det = ctm.a * ctm.d - ctm.b * ctm.c
+    let out_size = style.font_size * std.f64.sqrt(std.f64.abs(det))
+    let paint_s = psvg_paint_sem(style.fill, style.fill_opacity * style.opacity)
+    let ps = fs.fonts[ufi].ps_name.clone()
+    let kern_opt = face.kern_table()
+    let prev_gid: Option<u16> = .None
+    let cur_x = x
+    let pos: u64 = 0u64
+    while pos < txt.len() {
+        let dec = std.text.decode_char(txt, pos)
+        let cp: u32 = dec.c
+        let ch_s = std.text.from_scalar(cp)
+        let gid = face.glyph_index(cp) ?? 0u16
+        if prev_gid is .Some(pg) {
+            let applied_kern = false
+            if kern_opt is .Some(kt) {
+                for sub in kt.subtables {
+                    if sub.kerning(pg, gid) is .Some(kv) {
+                        cur_x += kv.to_f64() / upem * style.font_size
+                        applied_kern = true
+                        break
+                    }
+                }
+            }
+            if !applied_kern {
+                let gkv = psvg_gpos_kern(face, pg, gid)
+                if gkv != 0i16 {
+                    cur_x += gkv.to_f64() / upem * style.font_size
+                }
+            }
+        }
+        prev_gid = .Some(gid)
+        let adv_u = face.glyph_hor_advance(gid) ?? 0u16
+        let adv = adv_u.to_f64() / upem
+        font_add_glyph(mut fs, ufi, gid, adv, ch_s.clone())
+        let (ox, oy) = sem_apply(ctm, cur_x, y)
+        b.push_str("q\n")
+        psvg_emit_paint_pdf(mut b, mut st, style.fill, style.fill_opacity * style.opacity, false)
+        b.push_str("BT\n/F")
+        b.push_u64(ufi)
+        push_space(mut b)
+        push_num(mut b, out_size)
+        b.push_str(" Tf\n1 0 0 1 ")
+        push_num(mut b, ox)
+        push_space(mut b)
+        push_num(mut b, oy)
+        b.push_str(" Tm\n<")
+        push_hex4(mut b, gid)
+        b.push_str("> Tj\nET\nQ\n")
+        sem.out.push_str("  text [")
+        sem.out.push_str(sem_num2(ox))
+        sem.out.push_byte(' ')
+        sem.out.push_str(sem_num2(oy))
+        sem.out.push_str("] ")
+        sem.out.push_str(sem_num2(out_size))
+        sem.out.push_byte(' ')
+        sem.out.push_str(ps.clone())
+        sem.out.push_byte(' ')
+        sem.out.push_str(paint_s.clone())
+        sem.out.push_byte(' ')
+        syntax.push_rust_debug_str(mut sem.out, ch_s)
+        sem.out.push_byte('\n')
+        cur_x += adv * style.font_size
+        pos += dec.len
+    }
+}
+
+priv fn psvg_attr(attrs: [(str, str)], key: str) -> Option<str> {
+    for kv in attrs {
+        if kv.0 == key {
+            return .Some(kv.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn psvg_parse_open_tag(xml: str, start: u64) -> Option<(str, Vec<(str, str)>, bool, u64)> {
+    let n = xml.len()
+    let p = start + 1u64
+    p = psvg_skip_ws(xml, p)
+    let name_start = p
+    while p < n && psvg_is_name_char(xml.byte(p)) {
+        p += 1u64
+    }
+    if p == name_start {
+        return .None
+    }
+    let nv: view str = xml[name_start..p]
+    let tag_name = psvg_lower_ascii(nv.to_owned())
+    let attrs: Vec<(str, str)> = []
+    let self_close = false
+    while p < n {
+        p = psvg_skip_ws(xml, p)
+        if p >= n {
+            break
+        }
+        if xml.byte(p) == '>' {
+            p += 1u64
+            break
+        }
+        if xml.byte(p) == '/' && p + 1u64 < n && xml.byte(p + 1u64) == '>' {
+            self_close = true
+            p += 2u64
+            break
+        }
+        let ks = p
+        while p < n && psvg_is_name_char(xml.byte(p)) {
+            p += 1u64
+        }
+        if p == ks {
+            p += 1u64
+            continue
+        }
+        let kv: view str = xml[ks..p]
+        let key = psvg_lower_ascii(kv.to_owned())
+        p = psvg_skip_ws(xml, p)
+        let val = "".clone()
+        if p < n && xml.byte(p) == '=' {
+            p = psvg_skip_ws(xml, p + 1u64)
+            if p < n && (xml.byte(p) == '"' || xml.byte(p) == '\'') {
+                let q = xml.byte(p)
+                p += 1u64
+                let vs = p
+                while p < n && xml.byte(p) != q {
+                    p += 1u64
+                }
+                let vv: view str = xml[vs..p]
+                val = vv.to_owned()
+                if p < n {
+                    p += 1u64
+                }
+            }
+        }
+        attrs.push((key, val))
+    }
+    .Some((tag_name, attrs, self_close, p))
+}
+
+priv fn psvg_find_end_tag(xml: str, start: u64, tag_name: str) -> u64 {
+    let n = xml.len()
+    let p = start
+    while p < n {
+        let lt = xml.find_from("<", p) ?? return n
+        if lt + 2u64 < n && xml.byte(lt + 1u64) == '/' {
+            let ns = lt + 2u64
+            let ne = ns
+            while ne < n && psvg_is_name_char(xml.byte(ne)) {
+                ne += 1u64
+            }
+            let nv: view str = xml[ns..ne]
+            if psvg_lower_ascii(nv.to_owned()) == tag_name {
+                return lt
+            }
+        }
+        p = lt + 1u64
+    }
+    n
+}
+
+priv fn psvg_skip_element(xml: str, start: u64, tag_name: str) -> u64 {
+    let n = xml.len()
+    let p = start
+    let depth: u64 = 1u64
+    while p < n && depth > 0u64 {
+        let lt = xml.find_from("<", p) ?? return n
+        if std.text.matches_at(xml, lt, "<!--") {
+            let ce = xml.find_from("-->", lt + 4u64) ?? return n
+            p = ce + 3u64
+            continue
+        }
+        if lt + 1u64 < n && xml.byte(lt + 1u64) == '/' {
+            let ns = lt + 2u64
+            let ne = ns
+            while ne < n && psvg_is_name_char(xml.byte(ne)) {
+                ne += 1u64
+            }
+            let gt = xml.find_from(">", ne) ?? return n
+            let nv: view str = xml[ns..ne]
+            if psvg_lower_ascii(nv.to_owned()) == tag_name {
+                depth -= 1u64
+            }
+            p = gt + 1u64
+        } else if lt + 1u64 < n && (xml.byte(lt + 1u64) == '?' || xml.byte(lt + 1u64) == '!') {
+            let gt = xml.find_from(">", lt + 1u64) ?? return n
+            p = gt + 1u64
+        } else {
+            match psvg_parse_open_tag(xml, lt) {
+                .Some((nm, _, sc, next)) => {
+                    if !sc && nm == tag_name {
+                        depth += 1u64
+                    }
+                    p = next
+                }
+                .None => { p = lt + 1u64 }
+            }
+        }
+    }
+    p
+}
+
+priv fn psvg_collect_meta(xml: str, start: u64, end: u64, mut ctx: SvgCtx) {
+    let p = start
+    while p < end {
+        let lt = xml.find_from("<", p) ?? break
+        if lt >= end {
+            break
+        }
+        if std.text.matches_at(xml, lt, "<!--") {
+            let ce = xml.find_from("-->", lt + 4u64) ?? break
+            p = ce + 3u64
+            continue
+        }
+        if lt + 1u64 < end && (xml.byte(lt + 1u64) == '?' || xml.byte(lt + 1u64) == '!' || xml.byte(lt + 1u64) == '/') {
+            let gt = xml.find_from(">", lt + 1u64) ?? break
+            p = gt + 1u64
+            continue
+        }
+        let .Some((nm, attrs, sc, next)) = psvg_parse_open_tag(xml, lt) else {
+            p = lt + 1u64
+            continue
+        }
+        if nm == "style" && !sc {
+            let close_pos = psvg_find_end_tag(xml, next, "style")
+            let body_v: view str = xml[next..close_pos]
+            psvg_parse_css(body_v.to_owned(), mut ctx.css)
+            let gt = xml.find_from(">", close_pos) ?? end
+            p = gt + 1u64
+            continue
+        }
+        if psvg_attr(attrs.view_of(), "id") is .Some(id) {
+            if nm == "lineargradient" {
+                ctx.defs.push(SvgDefEntry { id, kind: "shading2".clone() })
+            } else if nm == "radialgradient" {
+                ctx.defs.push(SvgDefEntry { id, kind: "shading3".clone() })
+            } else if nm == "pattern" {
+                ctx.defs.push(SvgDefEntry { id, kind: "tiling".clone() })
+            }
+        }
+        p = next
+    }
+}
+
+priv fn psvg_resolve_elem_style(parent: SvgStyle, attrs: [(str, str)], ctx: SvgCtx) -> SvgStyle {
+    let st = parent.clone()
+    st.opacity = 1.0
+    if psvg_attr(attrs, "class") is .Some(cls_list) {
+        let classes = std.text.split(cls_list, " ")
+        for cls in classes {
+            let c = cls.trim()
+            if c.is_empty() { continue }
+            for rule in ctx.css {
+                if rule.class_name == c {
+                    for kv in rule.decls {
+                        psvg_apply_prop(mut st, kv.0, kv.1, ctx)
+                    }
+                }
+            }
+        }
+    }
+    for kv in attrs {
+        if kv.0 == "style" {
+            let decls: Vec<(str, str)> = []
+            psvg_parse_style_decls(kv.1, mut decls)
+            for d in decls {
+                psvg_apply_prop(mut st, d.0, d.1, ctx)
+            }
+        } else {
+            psvg_apply_prop(mut st, kv.0, kv.1, ctx)
+        }
+    }
+    st.opacity = st.opacity * parent.opacity
+    st
+}
+
+priv fn psvg_walk_render(
+    xml: str,
+    start: u64,
+    end: u64,
+    parent_style: SvgStyle,
+    parent_ctm: SemMat,
+    ctx: SvgCtx,
+    mut b: std.bytes.Bytes,
+    mut pst: PdfPageState,
+    mut fs: FontStore,
+    mut sem: SemBuilder,
+    fonts: [otf.Face],
+    in_switch: bool,
+) -> bool {
+    let p = start
+    let rendered_any = false
+    while p < end {
+        let lt = xml.find_from("<", p) ?? break
+        if lt >= end {
+            break
+        }
+        if std.text.matches_at(xml, lt, "<!--") {
+            let ce = xml.find_from("-->", lt + 4u64) ?? break
+            p = ce + 3u64
+            continue
+        }
+        if lt + 1u64 < end && xml.byte(lt + 1u64) == '/' {
+            break
+        }
+        if lt + 1u64 < end && (xml.byte(lt + 1u64) == '?' || xml.byte(lt + 1u64) == '!') {
+            let gt = xml.find_from(">", lt + 1u64) ?? break
+            p = gt + 1u64
+            continue
+        }
+        let .Some((nm, attrs, sc, next)) = psvg_parse_open_tag(xml, lt) else {
+            p = lt + 1u64
+            continue
+        }
+        if nm == "defs" || nm == "style" || nm == "foreignobject" || nm == "title" || nm == "desc" || nm == "metadata" {
+            p = if sc { next } else { psvg_skip_element(xml, next, nm) }
+            continue
+        }
+        let elem_style = psvg_resolve_elem_style(parent_style, attrs.view_of(), ctx)
+        let local_m = match psvg_attr(attrs.view_of(), "transform") {
+            .Some(tr) => psvg_parse_transform(tr)
+            .None => sem_identity()
+        }
+        let elem_ctm = sem_mul(local_m, parent_ctm)
+        if nm == "g" || nm == "svg" {
+            if !sc {
+                let close_pos = psvg_skip_element(xml, next, nm)
+                let _ = psvg_walk_render(xml, next, close_pos, elem_style, elem_ctm, ctx, mut b, mut pst, mut fs, mut sem, fonts, false)
+                p = close_pos
+            } else {
+                p = next
+            }
+            rendered_any = true
+        } else if nm == "switch" {
+            if !sc {
+                let close_pos = psvg_skip_element(xml, next, nm)
+                let _ = psvg_walk_render(xml, next, close_pos, elem_style, elem_ctm, ctx, mut b, mut pst, mut fs, mut sem, fonts, true)
+                p = close_pos
+            } else {
+                p = next
+            }
+            rendered_any = true
+        } else if nm == "rect" {
+            let x = match psvg_attr(attrs.view_of(), "x") { .Some(v) => psvg_parse_len(v, 100.0) ?? 0.0, .None => 0.0 }
+            let y = match psvg_attr(attrs.view_of(), "y") { .Some(v) => psvg_parse_len(v, 100.0) ?? 0.0, .None => 0.0 }
+            let w = match psvg_attr(attrs.view_of(), "width") { .Some(v) => psvg_parse_len(v, 100.0) ?? 0.0, .None => 0.0 }
+            let h = match psvg_attr(attrs.view_of(), "height") { .Some(v) => psvg_parse_len(v, 100.0) ?? 0.0, .None => 0.0 }
+            if w > 0.0 && h > 0.0 {
+                let cmds: Vec<SvgPathCmd> = []
+                psvg_rect_cmds(x, y, w, h, mut cmds)
+                psvg_emit_shape(mut b, mut pst, mut sem, cmds.view_of(), elem_ctm, elem_style)
+                rendered_any = true
+            }
+            p = if sc { next } else { psvg_skip_element(xml, next, nm) }
+        } else if nm == "circle" {
+            let cx = match psvg_attr(attrs.view_of(), "cx") { .Some(v) => psvg_parse_len(v, 100.0) ?? 0.0, .None => 0.0 }
+            let cy = match psvg_attr(attrs.view_of(), "cy") { .Some(v) => psvg_parse_len(v, 100.0) ?? 0.0, .None => 0.0 }
+            let r = match psvg_attr(attrs.view_of(), "r") { .Some(v) => psvg_parse_len(v, 100.0) ?? 0.0, .None => 0.0 }
+            if r > 0.0 {
+                let cmds: Vec<SvgPathCmd> = []
+                psvg_ellipse_cmds(cx, cy, r, r, mut cmds)
+                psvg_emit_shape(mut b, mut pst, mut sem, cmds.view_of(), elem_ctm, elem_style)
+                rendered_any = true
+            }
+            p = if sc { next } else { psvg_skip_element(xml, next, nm) }
+        } else if nm == "ellipse" {
+            let cx = match psvg_attr(attrs.view_of(), "cx") { .Some(v) => psvg_parse_len(v, 100.0) ?? 0.0, .None => 0.0 }
+            let cy = match psvg_attr(attrs.view_of(), "cy") { .Some(v) => psvg_parse_len(v, 100.0) ?? 0.0, .None => 0.0 }
+            let rx = match psvg_attr(attrs.view_of(), "rx") { .Some(v) => psvg_parse_len(v, 100.0) ?? 0.0, .None => 0.0 }
+            let ry = match psvg_attr(attrs.view_of(), "ry") { .Some(v) => psvg_parse_len(v, 100.0) ?? 0.0, .None => 0.0 }
+            if rx > 0.0 && ry > 0.0 {
+                let cmds: Vec<SvgPathCmd> = []
+                psvg_ellipse_cmds(cx, cy, rx, ry, mut cmds)
+                psvg_emit_shape(mut b, mut pst, mut sem, cmds.view_of(), elem_ctm, elem_style)
+                rendered_any = true
+            }
+            p = if sc { next } else { psvg_skip_element(xml, next, nm) }
+        } else if nm == "line" {
+            let x1 = match psvg_attr(attrs.view_of(), "x1") { .Some(v) => psvg_parse_len(v, 100.0) ?? 0.0, .None => 0.0 }
+            let y1 = match psvg_attr(attrs.view_of(), "y1") { .Some(v) => psvg_parse_len(v, 100.0) ?? 0.0, .None => 0.0 }
+            let x2 = match psvg_attr(attrs.view_of(), "x2") { .Some(v) => psvg_parse_len(v, 100.0) ?? 0.0, .None => 0.0 }
+            let y2 = match psvg_attr(attrs.view_of(), "y2") { .Some(v) => psvg_parse_len(v, 100.0) ?? 0.0, .None => 0.0 }
+            let cmds: Vec<SvgPathCmd> = [SvgPathCmd.Move(x1, y1), SvgPathCmd.Line(x2, y2)]
+            psvg_emit_shape(mut b, mut pst, mut sem, cmds.view_of(), elem_ctm, elem_style)
+            rendered_any = true
+            p = if sc { next } else { psvg_skip_element(xml, next, nm) }
+        } else if nm == "polygon" || nm == "polyline" {
+            if psvg_attr(attrs.view_of(), "points") is .Some(pts_s) {
+                let ns = psvg_parse_nums(pts_s)
+                let cmds: Vec<SvgPathCmd> = []
+                let k: u64 = 0u64
+                while k + 1u64 < ns.len() {
+                    if k == 0u64 {
+                        cmds.push(SvgPathCmd.Move(ns[k], ns[k + 1u64]))
+                    } else {
+                        cmds.push(SvgPathCmd.Line(ns[k], ns[k + 1u64]))
+                    }
+                    k += 2u64
+                }
+                if nm == "polygon" && !cmds.is_empty() {
+                    cmds.push(SvgPathCmd.Close)
+                }
+                psvg_emit_shape(mut b, mut pst, mut sem, cmds.view_of(), elem_ctm, elem_style)
+                rendered_any = true
+            }
+            p = if sc { next } else { psvg_skip_element(xml, next, nm) }
+        } else if nm == "path" {
+            if psvg_attr(attrs.view_of(), "d") is .Some(d_s) {
+                let cmds: Vec<SvgPathCmd> = []
+                psvg_parse_path_d(d_s, mut cmds)
+                psvg_emit_shape(mut b, mut pst, mut sem, cmds.view_of(), elem_ctm, elem_style)
+                rendered_any = true
+            }
+            p = if sc { next } else { psvg_skip_element(xml, next, nm) }
+        } else if nm == "text" {
+            if !sc {
+                let close_pos = psvg_find_end_tag(xml, next, "text")
+                let body_v: view str = xml[next..close_pos]
+                let body_s = body_v.to_owned()
+                let tx = match psvg_attr(attrs.view_of(), "x") { .Some(v) => psvg_parse_len(v, 100.0) ?? 0.0, .None => 0.0 }
+                let ty = match psvg_attr(attrs.view_of(), "y") { .Some(v) => psvg_parse_len(v, 100.0) ?? 0.0, .None => 0.0 }
+                if body_s.contains("<") {
+                    let tp: u64 = 0u64
+                    while tp < body_s.len() {
+                        let tlt_res = try body_s.find_from("<", tp)
+                        let tlt = match tlt_res {
+                            .Ok(idx) => idx
+                            .Err(_) => {
+                                let rem_v: view str = body_s[tp..body_s.len()]
+                                psvg_emit_text(mut b, mut pst, mut fs, mut sem, fonts, rem_v.to_owned(), tx, ty, elem_ctm, elem_style)
+                                break
+                            }
+                        }
+                        if tlt > tp {
+                            let pre_v: view str = body_s[tp..tlt]
+                            psvg_emit_text(mut b, mut pst, mut fs, mut sem, fonts, pre_v.to_owned(), tx, ty, elem_ctm, elem_style)
+                        }
+                        if psvg_parse_open_tag(body_s, tlt) is .Some((snm, sattrs, ssc, snext)) {
+                            if snm == "tspan" && !ssc {
+                                let sclose = psvg_find_end_tag(body_s, snext, "tspan")
+                                let sb_v: view str = body_s[snext..sclose]
+                                let stx = match psvg_attr(sattrs.view_of(), "x") { .Some(v) => psvg_parse_len(v, 100.0) ?? tx, .None => tx }
+                                let sty = match psvg_attr(sattrs.view_of(), "y") { .Some(v) => psvg_parse_len(v, 100.0) ?? ty, .None => ty }
+                                let sstyle = psvg_resolve_elem_style(elem_style, sattrs.view_of(), ctx)
+                                psvg_emit_text(mut b, mut pst, mut fs, mut sem, fonts, sb_v.to_owned(), stx, sty, elem_ctm, sstyle)
+                                let sgt = body_s.find_from(">", sclose) ?? body_s.len()
+                                tp = sgt + 1u64
+                            } else {
+                                tp = if ssc { snext } else { psvg_skip_element(body_s, snext, snm) }
+                            }
+                        } else {
+                            tp = tlt + 1u64
+                        }
+                    }
+                } else {
+                    psvg_emit_text(mut b, mut pst, mut fs, mut sem, fonts, body_s, tx, ty, elem_ctm, elem_style)
+                }
+                rendered_any = true
+                let gt = xml.find_from(">", close_pos) ?? end
+                p = gt + 1u64
+            } else {
+                p = next
+            }
+        } else {
+            p = if sc { next } else { psvg_skip_element(xml, next, nm) }
+        }
+        if in_switch && rendered_any {
+            return true
+        }
+    }
+    rendered_any
+}
+
+priv fn psvg_render_svg_pdf(
+    mut b: std.bytes.Bytes,
+    mut st: PdfPageState,
+    mut fs: FontStore,
+    mut tb: TagBuilder,
+    mut sem: SemBuilder,
+    state: frame.Transform,
+    img: frame.ImageItem,
+    fonts: [otf.Face],
+    eff_ctm: SemMat,
+    bbox_ctm: SemMat,
+) {
+    let sx = q_pt(img.size.x.to_pt())
+    let sy = q_pt(img.size.y.to_pt())
+    if sx <= 0.0 || sy <= 0.0 {
+        return
+    }
+    let xb = std.bytes.Bytes.new()
+    xb.push_bytes(img.data.view_of())
+    let xml = match (try xb.into_str()) {
+        .Ok(s) => s
+        .Err(_) => return
+    }
+    // Locate root <svg ...> tag.
+    let svg_start: u64 = 0u64
+    let found_svg = false
+    let root_attrs: Vec<(str, str)> = []
+    let body_start: u64 = 0u64
+    let p: u64 = 0u64
+    while p < xml.len() {
+        let lt = xml.find_from("<", p) ?? break
+        if std.text.matches_at(xml, lt, "<!--") {
+            let ce = xml.find_from("-->", lt + 4u64) ?? break
+            p = ce + 3u64
+            continue
+        }
+        if lt + 1u64 < xml.len() && (xml.byte(lt + 1u64) == '?' || xml.byte(lt + 1u64) == '!') {
+            let gt = xml.find_from(">", lt + 1u64) ?? break
+            p = gt + 1u64
+            continue
+        }
+        if psvg_parse_open_tag(xml, lt) is .Some((nm, attrs, sc, next)) {
+            if nm == "svg" {
+                svg_start = lt
+                root_attrs = attrs
+                body_start = next
+                found_svg = !sc
+                break
+            }
+            p = next
+        } else {
+            p = lt + 1u64
+        }
+    }
+    let _ = svg_start
+    if !found_svg {
+        return
+    }
+    let vb_x = 0.0
+    let vb_y = 0.0
+    let vb_w = 0.0
+    let vb_h = 0.0
+    let has_vb = false
+    if psvg_attr(root_attrs.view_of(), "viewbox") is .Some(vb_s) {
+        let ns = psvg_parse_nums(vb_s)
+        if ns.len() >= 4u64 && ns[2u64] > 0.0 && ns[3u64] > 0.0 {
+            vb_x = ns[0u64]
+            vb_y = ns[1u64]
+            vb_w = ns[2u64]
+            vb_h = ns[3u64]
+            has_vb = true
+        }
+    }
+    if !has_vb {
+        let w = match psvg_attr(root_attrs.view_of(), "width") { .Some(v) => psvg_parse_len(v, sx) ?? sx, .None => sx }
+        let h = match psvg_attr(root_attrs.view_of(), "height") { .Some(v) => psvg_parse_len(v, sy) ?? sy, .None => sy }
+        if w > 0.0 && h > 0.0 {
+            vb_w = w
+            vb_h = h
+            has_vb = true
+        }
+    }
+    if !has_vb {
+        return
+    }
+    let _ = state
+    if tb.ua && tag_bbox_active(tb) {
+        let img_pb = bbox_transform_rect((0.0, 0.0, sx, sy), bbox_ctm)
+        tag_expand_bbox(mut tb, img_pb.0, img_pb.1, img_pb.2, img_pb.3)
+    }
+    let ctx = SvgCtx { css: [], defs: [] }
+    psvg_collect_meta(xml, body_start, xml.len(), mut ctx)
+    let scx = sx / vb_w
+    let scy = sy / vb_h
+    let vb_to_box = SemMat { a: scx, b: 0.0, c: 0.0, d: scy, e: (0.0 - vb_x) * scx, f: (0.0 - vb_y) * scy }
+    let root_ctm = sem_mul(vb_to_box, eff_ctm)
+    let root_style = psvg_resolve_elem_style(psvg_default_style(), root_attrs.view_of(), ctx)
+    let _ = psvg_walk_render(xml, body_start, xml.len(), root_style, root_ctm, ctx, mut b, mut st, mut fs, mut sem, fonts, false)
+}
