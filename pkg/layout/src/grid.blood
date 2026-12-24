@@ -3896,6 +3896,15 @@ priv fn grd_text_advance_pt(t: frame.TextItem) -> f64 {
     adv
 }
 
+priv fn grd_is_ws_only_text(s: str) -> bool {
+    if s.is_empty() { return true }
+    for c in s.chars() {
+        let cp: u32 = c
+        if cp != ' ' && cp != '\t' && cp != '\n' && cp != '\r' { return false }
+    }
+    true
+}
+
 priv fn grd_merge_frame_texts(move f: frame.Frame, book: FontBook) -> frame.Frame {
     let out = frame.Frame.new(f.size)
     out.baseline = f.baseline
@@ -3907,7 +3916,7 @@ priv fn grd_merge_frame_texts(move f: frame.Frame, book: FontBook) -> frame.Fram
         let item = items[i].1.clone()
         match item {
             .Text(ti) => {
-                if book.has_math(ti.font_index) {
+                if book.has_math(ti.font_index) || grd_is_ws_only_text(ti.text) {
                     out.push(pos, .Text(ti))
                     i += 1u64
                     continue
@@ -3927,7 +3936,7 @@ priv fn grd_merge_frame_texts(move f: frame.Frame, book: FontBook) -> frame.Fram
                             let nx0 = npos.x.to_pt()
                             let nx1 = nx0 + grd_text_advance_pt(nt.clone())
                             let adjacent = (nx0 <= max_x + max_gap) && (nx1 >= min_x - max_gap)
-                            if same_y && adjacent && grd_text_same_style(ti.clone(), nt.clone()) {
+                            if same_y && adjacent && !grd_is_ws_only_text(nt.text) && grd_text_same_style(ti.clone(), nt.clone()) {
                                 if nx0 < min_x { min_x = nx0 }
                                 if nx1 > max_x { max_x = nx1 }
                                 run.push((npos, nt))
@@ -4051,15 +4060,204 @@ priv fn grd_remap_inner_tag_loc(cell_loc: u64, inner_loc: u64) -> u64 {
     0x2000000000000000u64 | (h & 0x1FFFFFFFFFFFFFFFu64)
 }
 
+priv fn grd_cell_has_realize_val(v: library.Value, depth: u64) -> bool {
+    if depth > 24u64 { return false }
+    match v {
+        .Content(c) => grd_cell_needs_realize(c, depth + 1u64)
+        .Array(items) => {
+            for it in items {
+                if grd_cell_has_realize_val(it, depth + 1u64) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn grd_cell_needs_realize(c: library.Content, depth: u64) -> bool {
+    if depth > 24u64 { return false }
+    if c.elem == .TagElem { return false }
+    match c.elem {
+        .ContextElem | .CounterUpdateElem | .CounterDisplayElem | .StateUpdateElem
+        | .CiteElem | .CiteGroup | .RefElem | .HeadingElem | .LayoutElem
+        | .MetadataElem | .FootnoteElem | .BibliographyElem | .OutlineElem => return true
+        _ => {}
+    }
+    if c.elem == .StyledElem {
+        match c.field("styles") {
+            .Some(.Styles(st)) => {
+                for si in st.items {
+                    if si is .Recipe(_) { return true }
+                }
+            }
+            _ => {}
+        }
+    }
+    for fv in c.fields {
+        if grd_cell_has_realize_val(fv.1, depth + 1u64) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn grd_cell_realize_has_recipe(styles: realize.StyleChain, content: library.Content) -> bool {
+    if !grd_styles_has_recipes(styles) {
+        return false
+    }
+    if grd_strip_irrelevant_recipes(styles, content) is .Some(_) {
+        return false
+    }
+    true
+}
+
+priv fn grd_cell_intro_for_ns(prev_intro: library.Introspector, tag_ns: u64) -> library.Introspector {
+    if tag_ns == 0u64 || prev_intro.is_empty {
+        return prev_intro.clone()
+    }
+    let ns_locs: Map<u64, bool> = Map.new<u64, bool>()
+    let k: u64 = 1u64
+    while k < 64u64 {
+        ns_locs.insert(grd_remap_inner_tag_loc(tag_ns, k), true)
+        k += 1u64
+    }
+    let elems: Vec<library.IntroElem> = Vec.with_capacity(prev_intro.elems.len())
+    for ie in prev_intro.elems {
+        let keep = ie.loc == tag_ns || (ns_locs.lookup(ie.loc) is .Some(_))
+        let nc = if keep { ie.content.clone() } else { ie.content.clone().spanned(syntax.Span.detached()) }
+        elems.push(library.IntroElem {
+            loc: ie.loc
+            content: nc
+            page: ie.page
+            x: ie.x
+            y: ie.y
+            range_start: ie.range_start
+            range_end: ie.range_end
+        })
+    }
+    library.Introspector.from_elems(move elems, prev_intro.pages_meta.clone())
+}
+
+priv fn grd_realize_cell_pairs_kc(
+    content: library.Content,
+    styles: realize.StyleChain,
+    tag_ns: u64,
+    book: FontBook,
+    mut kc: InlKernCache,
+) -> Result<Vec<realize.Pair>, library.SourceError> {
+    let w_opt = kc.world.clone()
+    let needs = grd_cell_needs_realize(content, 0u64)
+    let has_rec = grd_cell_realize_has_recipe(styles, content)
+    if w_opt is .Some(w) && (needs || has_rec) {
+        let prev_intro = match kc.prev_intro.clone() {
+            .Some(b) => b.get()
+            .None => library.Introspector.empty()
+        }
+        let mcache_map = match kc.measure_cache.clone() {
+            .Some(b) => b.get()
+            .None => Map.new<str, library.MeasureResult>()
+        }
+        let body_use = content.clone()
+        let realize_intro = prev_intro.clone()
+        if tag_ns != 0u64 && !prev_intro.is_empty && prev_intro.loc_to_idx.lookup(tag_ns) is .Some(_) {
+            body_use.set_field("__measure_here", .Int(tag_ns.to_i64()))
+            realize_intro = grd_cell_intro_for_ns(prev_intro.clone(), tag_ns)
+        }
+        let mtry: u64 = 0u64
+        while mtry < 16u64 {
+            let (rr, _, _) = realize.realize_with_world_introspector(
+                .LayoutFragment,
+                body_use.clone(),
+                styles.clone(),
+                w.clone(),
+                realize_intro.clone(),
+                .Some(Box.new(mcache_map.clone())),
+            )
+            match rr {
+                .Ok(ro) => {
+                    if !ro.measure_misses.is_empty() {
+                        let added_new = false
+                        for req in ro.measure_misses {
+                            if !(mcache_map.lookup(req.key.clone()) is .Some(_)) {
+                                let mr = flw_eval_measure_request(
+                                    req.clone(),
+                                    w.clone(),
+                                    prev_intro.clone(),
+                                    mcache_map.clone(),
+                                    book.clone(),
+                                    mut kc,
+                                )
+                                mcache_map.insert(req.key.clone(), mr)
+                                added_new = true
+                            }
+                        }
+                        if added_new {
+                            kc.measure_cache = .Some(Box.new(mcache_map.clone()))
+                            mtry += 1u64
+                            continue
+                        }
+                    }
+                    if ro.introspected || needs {
+                        kc.grid_introspected = true
+                    }
+                    return .Ok(ro.pairs)
+                }
+                .Err(e) => return .Err(e)
+            }
+        }
+    }
+    realize.realize_content(.LayoutFragment, content.clone(), styles)
+}
+
+priv fn grd_realize_cell_for_measure_kc(
+    content: library.Content,
+    styles: realize.StyleChain,
+    tag_ns: u64,
+    book: FontBook,
+    mut kc: InlKernCache,
+) -> library.Content {
+    let w_opt = kc.world.clone()
+    let needs = grd_cell_needs_realize(content, 0u64)
+    let has_rec = grd_cell_realize_has_recipe(styles, content)
+    if !(w_opt is .Some(_)) || (!needs && !has_rec) {
+        return content.clone()
+    }
+    match grd_realize_cell_pairs_kc(content.clone(), styles.clone(), tag_ns, book, mut kc) {
+        .Ok(pairs) => {
+            let base_d = styles.depth()
+            let parts: Vec<library.Content> = []
+            for rp in pairs {
+                if rp.content.elem == .TagElem {
+                    continue
+                }
+                let delta = rp.styles.suffix(base_d)
+                if delta.is_empty() {
+                    parts.push(rp.content.clone())
+                } else {
+                    parts.push(library.Content.styled(rp.content.clone(), move delta))
+                }
+            }
+            if parts.is_empty() {
+                library.Content.empty()
+            } else if parts.len() == 1u64 {
+                parts[0].clone()
+            } else {
+                library.Content.sequence(move parts).spanned(content.span)
+            }
+        }
+        .Err(_) => content.clone()
+    }
+}
+
 priv fn grd_cell_tag_allowed(c: library.Content) -> bool {
     match c.elem {
         .LinkElem | .DirectLinkElem => match c.field("dest") {
             .Some(.Str(s)) => !s.starts_with("#__id_cite_")
             _ => true
         }
-        .CounterUpdateElem | .StateUpdateElem
-        | .MetadataElem | .CiteElem | .HeadingElem | .FootnoteElem | .PlaceElem
-        | .RefElem => true
+        .CounterUpdateElem | .CounterDisplayElem | .StateUpdateElem
+        | .ContextElem | .MetadataElem | .CiteElem | .CiteGroup | .HeadingElem
+        | .FootnoteElem | .PlaceElem | .RefElem => true
         _ => false
     }
 }
@@ -4075,7 +4273,27 @@ priv fn grd_collect_pieces_regions_ext(
     suppress_first_par_indent: bool,
     tag_ns: u64,
 ) -> Result<Vec<FlowPiece>, library.SourceError> {
-    let pairs = realize.realize_content(.LayoutFragment, content.clone(), styles)?
+    let kc = inl_kern_cache_new()
+    grd_collect_pieces_regions_ext_kc(content, styles, width, first_height, height, book, emit_tags, suppress_first_par_indent, tag_ns, mut kc)
+}
+
+priv fn grd_collect_pieces_regions_ext_kc(
+    content: library.Content,
+    styles: realize.StyleChain,
+    width: library.Abs,
+    first_height: library.Abs,
+    height: library.Abs,
+    book: FontBook,
+    emit_tags: bool,
+    suppress_first_par_indent: bool,
+    tag_ns: u64,
+    mut kc: InlKernCache,
+) -> Result<Vec<FlowPiece>, library.SourceError> {
+    let pairs = if emit_tags {
+        grd_realize_cell_pairs_kc(content.clone(), styles, tag_ns, book, mut kc)?
+    } else {
+        realize.realize_content(.LayoutFragment, content.clone(), styles)?
+    }
     let out: Vec<FlowPiece> = []
     let group: Vec<library.Content> = []
     let group_open_tags: Vec<u64> = []
@@ -4097,7 +4315,7 @@ priv fn grd_collect_pieces_regions_ext(
         if emit_tags && pair.content.elem == .TagElem {
             let t_kind = tag_kind(pair.content.clone())
             let raw_loc = realize.tag_loc(pair.content.clone()) ?? 0u64
-            let t_loc = if tag_ns != 0u64 { grd_remap_inner_tag_loc(tag_ns, raw_loc) } else { raw_loc }
+            let t_loc = if tag_ns != 0u64 && raw_loc < 0x2000000000000000u64 { grd_remap_inner_tag_loc(tag_ns, raw_loc) } else { raw_loc }
             let loc_key = "$t_loc"
             let la = pi
             while la < np && pairs[la].content.elem == .TagElem {
@@ -4120,6 +4338,12 @@ priv fn grd_collect_pieces_regions_ext(
             let tag_c = pair.content.clone()
             if tag_ns != 0u64 {
                 tag_c.set_field("loc", .Int(t_loc.to_i64()))
+                if t_kind == "start" {
+                    match realize.tag_content(tag_c.clone()) {
+                        .Some(rc) => tag_c.set_field("content", .Content(rc.located(t_loc)))
+                        .None => {}
+                    }
+                }
             }
             let found_idx: Option<u64> = .None
             if t_kind != "start" && !group_open_tags.is_empty() {
@@ -4167,9 +4391,9 @@ priv fn grd_collect_pieces_regions_ext(
                 grd_push_inline_pieces(mut out, gc, gs, width, book)?
             }
             if t_kind == "start" {
-                let real_content = match realize.tag_content(pair.content.clone()) {
+                let real_content = match realize.tag_content(tag_c.clone()) {
                     .Some(c) => c
-                    .None => if la < np { pairs[la].content.clone() } else { library.Content.empty() }
+                    .None => if la < np { pairs[la].content.clone().located(t_loc) } else { library.Content.empty().located(t_loc) }
                 }
                 let info = tag_info_from(t_loc, real_content)
                 open_tags.insert(loc_key, info.clone())
@@ -4229,7 +4453,7 @@ priv fn grd_collect_pieces_regions_ext(
                 && first_height.to_pt() != height.to_pt() {
                 used_first = true
                 let before = resolve_par_spacing(pstyles.clone())
-                let pieces = grd_layout_grid_regions(pair.content.clone(), pstyles, width, first_height, height, book)?
+                let pieces = grd_layout_grid_regions_kc(pair.content.clone(), pstyles, width, first_height, height, book, mut kc)?
                 for pp in move pieces {
                     let mut_pp = pp
                     mut_pp.before = before.clone()
@@ -4242,6 +4466,25 @@ priv fn grd_collect_pieces_regions_ext(
                     }
                     out.push(move mut_pp)
                 }
+            } else if pair.content.elem == .LayoutElem && kc.world is .Some(w) {
+                match pair.content.field("func") {
+                    .Some(.Func(lf)) => {
+                        let prev_intro = match kc.prev_intro.clone() {
+                            .Some(b) => b.get()
+                            .None => library.Introspector.empty()
+                        }
+                        let mcache = match kc.measure_cache.clone() {
+                            .Some(b) => b.get()
+                            .None => Map.new<str, library.MeasureResult>()
+                        }
+                        kc.grid_introspected = true
+                        match flw_eval_layout_call(w, prev_intro, mcache, lf, width, height, pstyles, pair.content.span) {
+                            .Some(nc) => flw_collect_into_kc(mut out, nc, pstyles, width, height, book, mut kc)?
+                            .None => {}
+                        }
+                    }
+                    _ => {}
+                }
             } else {
                 let pc_use = pair.content.clone()
                 let ps_use = pstyles
@@ -4251,7 +4494,7 @@ priv fn grd_collect_pieces_regions_ext(
                         pc_use.set_field("first-line-indent", .Length(library.Length.zero()))
                     }
                 }
-                collect_into(mut out, pc_use, ps_use, width, height, book)?
+                flw_collect_into_kc(mut out, pc_use, ps_use, width, height, book, mut kc)?
             }
         }
     }
@@ -4389,11 +4632,11 @@ priv fn grd_layout_cell_frame(
     book: FontBook,
     tag_ns: u64,
 ) -> Result<frame.Frame, library.SourceError> {
-    let r = grd_layout_cell_frame_pieces(content, styles, width, height, final_h, align_x, book, tag_ns)?
-    .Ok(r.0)
+    let kc = inl_kern_cache_new()
+    grd_layout_cell_frame_kc(content, styles, width, height, final_h, align_x, book, tag_ns, mut kc)
 }
 
-priv fn grd_layout_cell_frame_pieces(
+priv fn grd_layout_cell_frame_kc(
     content: library.Content,
     styles: realize.StyleChain,
     width: library.Abs,
@@ -4402,11 +4645,95 @@ priv fn grd_layout_cell_frame_pieces(
     align_x: library.HAlign,
     book: FontBook,
     tag_ns: u64,
+    mut kc: InlKernCache,
+) -> Result<frame.Frame, library.SourceError> {
+    let r = grd_layout_cell_frame_pieces_kc(content, styles, width, height, final_h, align_x, book, tag_ns, mut kc)?
+    .Ok(r.0)
+}
+
+priv fn grd_remap_frame_tag_locs(move f: frame.Frame, tag_ns: u64) -> frame.Frame {
+    if tag_ns == 0u64 { return f }
+    let out = frame.Frame.new(f.size)
+    out.baseline = f.baseline
+    let entries: Vec<(str, library.Content)> = []
+    for te in f.tag_entries {
+        let old_loc = flw_parse_u64(te.0)
+        if old_loc != 0u64 && old_loc < 0x2000000000000000u64 {
+            let nl = grd_remap_inner_tag_loc(tag_ns, old_loc + 0x1000000u64)
+            entries.push(("$nl", te.1.clone().located(nl)))
+        } else {
+            entries.push(te.clone())
+        }
+    }
+    out.tag_entries = entries
+    for it in f.items {
+        match it.1 {
+            .Link(sz, url) => {
+                if url.starts_with("@@TGS|") {
+                    let parts = std.text.split(url, "|")
+                    if parts.len() >= 5u64 {
+                        let old_loc = flw_parse_u64(parts[1])
+                        let nl = if old_loc != 0u64 && old_loc < 0x2000000000000000u64 { grd_remap_inner_tag_loc(tag_ns, old_loc + 0x1000000u64) } else { old_loc }
+                        let b = std.text.Builder.new()
+                        b.push_str("@@TGS|")
+                        b.push_u64(nl)
+                        for pi in 2..parts.len() {
+                            b.push_byte('|')
+                            b.push_str(parts[pi])
+                        }
+                        out.items.push((it.0, .Link(sz, b.finish())))
+                        continue
+                    }
+                } else if url.starts_with("@@TGE|") {
+                    let parts = std.text.split(url, "|")
+                    if parts.len() >= 4u64 {
+                        let old_loc = flw_parse_u64(parts[1])
+                        let nl = if old_loc != 0u64 && old_loc < 0x2000000000000000u64 { grd_remap_inner_tag_loc(tag_ns, old_loc + 0x1000000u64) } else { old_loc }
+                        let b = std.text.Builder.new()
+                        b.push_str("@@TGE|")
+                        b.push_u64(nl)
+                        for pi in 2..parts.len() {
+                            b.push_byte('|')
+                            b.push_str(parts[pi])
+                        }
+                        out.items.push((it.0, .Link(sz, b.finish())))
+                        continue
+                    }
+                }
+                out.items.push((it.0, .Link(sz, url.clone())))
+            }
+            .Group(g) => {
+                let ng = frame.GroupItem {
+                    frame: grd_remap_frame_tag_locs(g.frame.clone(), tag_ns)
+                    transform: g.transform
+                    clip: g.clip.clone()
+                    label: g.label.clone()
+                    parent_loc: g.parent_loc
+                    parent_inherit: g.parent_inherit
+                }
+                out.items.push((it.0, .Group(ng)))
+            }
+            other => out.items.push((it.0, other.clone()))
+        }
+    }
+    out
+}
+
+priv fn grd_layout_cell_frame_pieces_kc(
+    content: library.Content,
+    styles: realize.StyleChain,
+    width: library.Abs,
+    height: library.Abs,
+    final_h: Option<library.Abs>,
+    align_x: library.HAlign,
+    book: FontBook,
+    tag_ns: u64,
+    mut kc: InlKernCache,
 ) -> Result<(frame.Frame, Vec<FlowPiece>), library.SourceError> {
     let pieces = if tag_ns != 0u64 {
-        grd_collect_pieces_regions_ext(content, styles, width, height, height, book, true, false, tag_ns)?
+        grd_collect_pieces_regions_ext_kc(content, styles, width, height, height, book, true, false, tag_ns, mut kc)?
     } else {
-        grd_collect_pieces_h(content, styles, width, height, book)?
+        grd_collect_pieces_regions_ext_kc(content, styles, width, height, height, book, false, false, 0u64, mut kc)?
     }
     let items = flw_build_region_items(pieces.clone(), false)
     let used_no_fr = library.Abs.zero()
@@ -4430,15 +4757,69 @@ priv fn grd_layout_cell_frame_pieces(
             }
         }
     }
-    let fr_space_raw = if fr_sum > 0.0 && out_h.raw > used_no_fr.raw {
-        out_h.raw - used_no_fr.raw
+    let top_floats: Vec<(u64, FlwFloatItem)> = []
+    let bot_floats: Vec<(u64, FlwFloatItem)> = []
+    let top_float_h = library.Abs.zero()
+    let bot_float_h = library.Abs.zero()
+    let has_normal_flow = used_no_fr.raw > 0.0 || fr_sum > 0.0
+    for pi_f in 0..pieces.len() {
+        match pieces[pi_f].flw_float.clone() {
+            .Some(fl_raw) => {
+                let fl = flw_layout_float_for_scope(fl_raw, width, height, book.clone())
+                let is_bot = match fl.align_y {
+                    .Some(.Bottom) => true
+                    _ => false
+                }
+                let use_clear = has_normal_flow || (if is_bot { !bot_floats.is_empty() } else { !top_floats.is_empty() })
+                let clear = if use_clear { fl.clearance } else { library.Abs.zero() }
+                let add_h = fl.frame.size.y.add(clear)
+                if is_bot {
+                    bot_float_h = bot_float_h.add(add_h)
+                    bot_floats.push((pi_f, fl))
+                } else {
+                    top_float_h = top_float_h.add(add_h)
+                    top_floats.push((pi_f, fl))
+                }
+            }
+            .None => {}
+        }
+    }
+    if final_h is .None && (top_float_h.raw > 0.0 || bot_float_h.raw > 0.0) {
+        let with_floats = out_h.add(top_float_h).add(bot_float_h)
+        if height.to_pt() < 1.0e8 && with_floats.raw > height.raw && !has_normal_flow {
+            out_h = height
+        } else {
+            out_h = with_floats
+        }
+    }
+    let fr_space_raw = if fr_sum > 0.0 && out_h.raw > used_no_fr.add(top_float_h).add(bot_float_h).raw {
+        out_h.raw - used_no_fr.add(top_float_h).add(bot_float_h).raw
     } else {
         0.0
     }
     let out = frame.Frame.new(frame.Size.new(width, out_h))
-    let y = library.Abs.zero()
+    let y = top_float_h
     let first_piece = true
     let pending_end_tags: Vec<TagItem> = []
+    if !top_floats.is_empty() {
+        let fy = library.Abs.zero()
+        for pair_f in top_floats {
+            let pf_idx = pair_f.0
+            let fl = pair_f.1
+            let p_f = pieces[pf_idx].clone()
+            let fx = align_offset_x(fl.align_x, width, fl.frame.size.x)
+            for ts in p_f.tags_start.clone() {
+                out.push_tag_start(frame.Point.new(fx, fy), ts.loc, ts.elem_name.clone(), ts.introspectable, ts.tagged, ts.content.clone())
+            }
+            let fh = fl.frame.size.y
+            let ff = grd_remap_frame_tag_locs(fl.frame.clone(), tag_ns)
+            out.push_frame(frame.Point.new(fx, fy), move ff)
+            for te in p_f.tags_end.clone() {
+                out.push_tag_end(frame.Point.new(fx, fy.add(fh)), te.loc, te.introspectable, te.tagged)
+            }
+            fy = fy.add(fh).add(fl.clearance)
+        }
+    }
     for it in items {
         match it {
             .Abs(v, _) => y = y.add(v)
@@ -4555,6 +4936,26 @@ priv fn grd_layout_cell_frame_pieces(
             out.push_tag_end(frame.Point.new(library.Abs.zero(), y), te.loc, te.introspectable, te.tagged)
         }
     }
+    if !bot_floats.is_empty() {
+        let by = out_h
+        for pair_f in bot_floats {
+            let pf_idx = pair_f.0
+            let fl = pair_f.1
+            let p_f = pieces[pf_idx].clone()
+            let fh = fl.frame.size.y
+            by = by.sub(fh)
+            let fx = align_offset_x(fl.align_x, width, fl.frame.size.x)
+            for ts in p_f.tags_start.clone() {
+                out.push_tag_start(frame.Point.new(fx, by), ts.loc, ts.elem_name.clone(), ts.introspectable, ts.tagged, ts.content.clone())
+            }
+            let ff = grd_remap_frame_tag_locs(fl.frame.clone(), tag_ns)
+            out.push_frame(frame.Point.new(fx, by), move ff)
+            for te in p_f.tags_end.clone() {
+                out.push_tag_end(frame.Point.new(fx, by.add(fh)), te.loc, te.introspectable, te.tagged)
+            }
+            by = by.sub(fl.clearance)
+        }
+    }
     .Ok((out, pieces))
 }
 
@@ -4609,6 +5010,7 @@ priv fn grd_wrap_cell_frame(
     }
     if emit_tags {
         let tc = if tag_loc == m.tag_loc { m.tag_cell.clone() } else { m.tag_cell.clone().located(tag_loc) }
+        if is_repeated { tc.set_field("__is_repeated", .Bool(true)) }
         let shift = frame.Point.new(m.inset.left, inner_y)
         let no_shift = shift.x.raw == 0.0 && shift.y.raw == 0.0
         cell_frame.push_tag_start(frame.Point.zero(), tag_loc, "cell", true, true, tc)
@@ -4648,6 +5050,7 @@ priv fn grd_wrap_frag_tags(
     out.baseline = fr.baseline
     if is_first {
         let tc = if tag_loc == m.tag_loc { m.tag_cell.clone() } else { m.tag_cell.clone().located(tag_loc) }
+        if is_repeated { tc.set_field("__is_repeated", .Bool(true)) }
         out.push_tag_start(frame.Point.zero(), tag_loc, "cell", true, true, tc)
         out.push_tag_end(frame.Point.zero(), tag_loc, true, true)
     }
@@ -4763,8 +5166,28 @@ priv fn grd_call_show_func(
     content: library.Content,
     span: syntax.Span,
 ) -> Result<library.Content, library.SourceError> {
-    let world = eval.EvalWorld.from_text("")
-    let scopes = library.Scopes.new(.None)
+    let kc = inl_kern_cache_new()
+    grd_call_show_func_kc(func, content, span, kc)
+}
+
+priv fn grd_call_show_func_kc(
+    func: library.Func,
+    content: library.Content,
+    span: syntax.Span,
+    kc: InlKernCache,
+) -> Result<library.Content, library.SourceError> {
+    let world = match kc.world.clone() {
+        .Some(w) => {
+            let ww = w
+            ww.introspector = kc.prev_intro.clone()
+            ww.measure_cache = kc.measure_cache.clone()
+            ww
+        }
+        .None => eval.EvalWorld.from_text("")
+    }
+    let std_scope = library.std_library_scope_with_inputs(world.inputs.clone())
+    let math_scope = library.math_library_scope()
+    let scopes = library.Scopes.new_with_math(.Some(std_scope), .Some(math_scope))
     let ctx = library.Context.empty()
     let vm = eval.Vm.new(move world, move scopes, move ctx, library.Sink.new(), [], 0)
     let args = library.Args.from_values(span, [.Content(content.clone())])
@@ -4835,6 +5258,15 @@ priv fn grd_prepare_cell(
     cell_elem: library.Content,
     base_styles: realize.StyleChain,
 ) -> Result<(library.Content, realize.StyleChain, bool), library.SourceError> {
+    let kc = inl_kern_cache_new()
+    grd_prepare_cell_kc(cell_elem, base_styles, kc)
+}
+
+priv fn grd_prepare_cell_kc(
+    cell_elem: library.Content,
+    base_styles: realize.StyleChain,
+    kc: InlKernCache,
+) -> Result<(library.Content, realize.StyleChain, bool), library.SourceError> {
     let cell_id = cell_elem.elem
     let stripped = grd_strip_irrelevant_recipes(base_styles, cell_elem)
     let base_use = match stripped {
@@ -4889,7 +5321,7 @@ priv fn grd_prepare_cell(
                     match recipe.transform {
                         .Content(c) => return .Ok((c.clone(), full.clone(), false))
                         .Func(func) => {
-                            let out = grd_call_show_func(func, pre2.clone(), recipe.span)?
+                            let out = grd_call_show_func_kc(func, pre2.clone(), recipe.span, kc)?
                             let unw = grd_unwrap_styled(out.clone(), full.clone())
                             if unw.0.elem == cell_id {
                                 let body = grd_resolve_opt_content(unw.0.clone(), unw.1.clone(), "body") ?? library.Content.empty()
@@ -5140,6 +5572,8 @@ priv struct GrdFragCursor {
     idx: u64
     piece_off: library.Abs
     hit_break: bool
+    blk_idx: u64
+    blk_used_h: library.Abs
 }
 
 priv fn grd_slice_rect_shape(sh: frame.Shape, pos_y: library.Abs, start: library.Abs, end: library.Abs) -> Option<(library.Abs, frame.Shape)> {
@@ -5324,6 +5758,11 @@ priv fn grd_build_fragment_frame_opt(
     let y = library.Abs.zero()
     let started = false
     let first_bl_set = false
+    let prev_sp = false
+    let prev_sp_val = library.Abs.zero()
+    let prev_sp_weak: u8 = 255u8
+    let pending_sp = library.Abs.zero()
+    let deferred_starts: Vec<(u64, Vec<TagItem>)> = []
     let fr_marks: Vec<(u64, f64)> = []
     let fr_sum = 0.0
     let n = cur.pieces.len()
@@ -5338,21 +5777,75 @@ priv fn grd_build_fragment_frame_opt(
             continue
         }
         if p.flw_tag_only {
+            if !p.tags_start.is_empty() && p.tags_end.is_empty() {
+                deferred_starts.push((cur.idx, p.tags_start.clone()))
+                cur.idx += 1u64
+                continue
+            }
+            let tag_y = y.add(pending_sp)
+            if !deferred_starts.is_empty() {
+                for ds in deferred_starts.clone() {
+                    for ts in ds.1 {
+                        inner.push_tag_start(frame.Point.new(library.Abs.zero(), tag_y), ts.loc, ts.elem_name.clone(), ts.introspectable, ts.tagged, ts.content.clone())
+                    }
+                }
+                deferred_starts.clear()
+            }
             for ts in p.tags_start.clone() {
-                inner.push_tag_start(frame.Point.new(library.Abs.zero(), y), ts.loc, ts.elem_name.clone(), ts.introspectable, ts.tagged, ts.content.clone())
+                inner.push_tag_start(frame.Point.new(library.Abs.zero(), tag_y), ts.loc, ts.elem_name.clone(), ts.introspectable, ts.tagged, ts.content.clone())
             }
             for te in p.tags_end.clone() {
-                inner.push_tag_end(frame.Point.new(library.Abs.zero(), y), te.loc, te.introspectable, te.tagged)
+                inner.push_tag_end(frame.Point.new(library.Abs.zero(), tag_y), te.loc, te.introspectable, te.tagged)
             }
             cur.idx += 1u64
             continue
         }
         if p.place is .Some(pi) {
+            if !deferred_starts.is_empty() {
+                let tag_y = y.add(pending_sp)
+                for ds in deferred_starts.clone() {
+                    for ts in ds.1 {
+                        inner.push_tag_start(frame.Point.new(library.Abs.zero(), tag_y), ts.loc, ts.elem_name.clone(), ts.introspectable, ts.tagged, ts.content.clone())
+                    }
+                }
+                deferred_starts.clear()
+            }
             let pos = grd_place_at(pi.clone(), inner_w, inner_cap, y)
             let pf = pi.frame.clone()
             inner.push_frame(pos, move pf)
             cur.idx += 1u64
             continue
+        }
+        if p.flw_float is .Some(fl_raw) {
+            let fl = flw_layout_float_for_scope(fl_raw, inner_w, inner_cap, book.clone())
+            let clear = if started { fl.clearance } else { library.Abs.zero() }
+            let fh = fl.frame.size.y
+            let need_f = fh.add(clear)
+            if y.add(need_f).to_pt() <= inner_cap.to_pt() + 0.001 || (!started && inner_cap.to_pt() <= 0.001) {
+                if !deferred_starts.is_empty() {
+                    let tag_y = y.add(pending_sp)
+                    for ds in deferred_starts.clone() {
+                        for ts in ds.1 {
+                            inner.push_tag_start(frame.Point.new(library.Abs.zero(), tag_y), ts.loc, ts.elem_name.clone(), ts.introspectable, ts.tagged, ts.content.clone())
+                        }
+                    }
+                    deferred_starts.clear()
+                }
+                let fx = align_offset_x(fl.align_x, inner_w, fl.frame.size.x)
+                let fy = match fl.align_y {
+                    .Some(.Bottom) => abs_sub_clamp(inner_cap, fh)
+                    _ => if started { y.add(clear) } else { library.Abs.zero() }
+                }
+                inner.push_frame(frame.Point.new(fx, fy), fl.frame.clone())
+                if !(fl.align_y is .Some(.Bottom)) {
+                    let ny = fy.add(fh)
+                    if ny.to_pt() > y.to_pt() { y = ny }
+                }
+                started = true
+                cur.idx += 1u64
+                continue
+            }
+            break
         }
         if p.spacing {
             if p.fr > 0.0 {
@@ -5361,9 +5854,28 @@ priv fn grd_build_fragment_frame_opt(
                 cur.idx += 1u64
                 continue
             }
-            if p.before.to_pt() > 0.0 {
-                if started && y.add(p.before).to_pt() <= inner_cap.to_pt() + 0.001 {
-                    y = y.add(p.before)
+            if p.before.to_pt() > 0.0 && started {
+                if p.before_weak == 0u8 || !prev_sp {
+                    if p.before_weak >= 1u8 {
+                        if y.add(pending_sp).add(p.before).to_pt() <= inner_cap.to_pt() + 0.001 {
+                            pending_sp = pending_sp.add(p.before)
+                            prev_sp = true
+                            prev_sp_val = p.before
+                            prev_sp_weak = p.before_weak
+                        }
+                    } else if y.add(pending_sp).add(p.before).to_pt() <= inner_cap.to_pt() + 0.001 {
+                        y = y.add(pending_sp).add(p.before)
+                        pending_sp = library.Abs.zero()
+                        prev_sp = false
+                        prev_sp_weak = 255u8
+                    }
+                } else if p.before_weak < prev_sp_weak || (p.before_weak == prev_sp_weak && p.before.to_pt() > prev_sp_val.to_pt()) {
+                    let delta = p.before.sub(prev_sp_val)
+                    if y.add(pending_sp).add(delta).to_pt() <= inner_cap.to_pt() + 0.001 {
+                        pending_sp = pending_sp.add(delta)
+                        prev_sp_val = p.before
+                        prev_sp_weak = p.before_weak
+                    }
                 }
             }
             cur.idx += 1u64
@@ -5372,8 +5884,73 @@ priv fn grd_build_fragment_frame_opt(
         let f = p.frame.clone()
         let total_h = f.size.y
         let rem_h = total_h.sub(cur.piece_off)
-        let gap = if started { p.before } else { library.Abs.zero() }
+        let gap = if !started {
+            library.Abs.zero()
+        } else if prev_sp && p.before_weak >= 1u8 {
+            if p.before_weak < prev_sp_weak {
+                pending_sp.add(p.before.sub(prev_sp_val))
+            } else if p.before_weak == prev_sp_weak {
+                pending_sp.add(abs_sub_clamp(p.before, prev_sp_val))
+            } else {
+                pending_sp
+            }
+        } else {
+            pending_sp.add(p.before)
+        }
         let need = y.add(gap).add(rem_h)
+        match p.flw_block.clone() {
+            .Some(blk_spec) => {
+                let mid_blk = cur.blk_idx > 0u64 || cur.blk_used_h.to_pt() > 0.001
+                if mid_blk || need.to_pt() > inner_cap.to_pt() + 0.001 {
+                    if started && y.add(gap).to_pt() >= inner_cap.to_pt() - 0.001 {
+                        break
+                    }
+                    let rem_for_blk = abs_sub_clamp(inner_cap, y.add(gap))
+                    let blk_at_top = !started && (allow_overflow_shape || next_cap is .None)
+                    let blk_res = flw_split_block_chunk(blk_spec, cur.blk_idx, rem_for_blk, cur.blk_idx == 0u64, cur.blk_used_h, blk_at_top)
+                    match blk_res.0 {
+                        .Some(sf) => {
+                            if gap.to_pt() != 0.0 { y = y.add(gap) }
+                            pending_sp = library.Abs.zero()
+                            if !deferred_starts.is_empty() {
+                                for ds in deferred_starts.clone() {
+                                    for ts in ds.1 {
+                                        inner.push_tag_start(frame.Point.new(library.Abs.zero(), y), ts.loc, ts.elem_name.clone(), ts.introspectable, ts.tagged, ts.content.clone())
+                                    }
+                                }
+                                deferred_starts.clear()
+                            }
+                            let sf_h = sf.size.y
+                            let extra_x = grd_align_extra_x_frame(m.align_x, inner_w, sf.clone())
+                            if !first_bl_set {
+                                inner.baseline = match sf.baseline { .Some(b) => .Some(y.add(b)), .None => .None }
+                                first_bl_set = true
+                            }
+                            inner.push_frame(frame.Point.new(extra_x, y), move sf)
+                            y = y.add(sf_h)
+                            started = true
+                            prev_sp = false
+                            prev_sp_weak = 255u8
+                            if blk_res.3 {
+                                cur.idx += 1u64
+                                cur.piece_off = library.Abs.zero()
+                                cur.blk_idx = 0u64
+                                cur.blk_used_h = library.Abs.zero()
+                                continue
+                            } else {
+                                cur.blk_idx = blk_res.1
+                                cur.blk_used_h = blk_res.2
+                                break
+                            }
+                        }
+                        .None => {
+                            break
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
         if cur.piece_off.to_pt() <= 0.001 {
             let nd0 = grd_line_need_height(cur.pieces.clone(), cur.idx, rem_h)
             let need_req = nd0.0
@@ -5390,6 +5967,15 @@ priv fn grd_build_fragment_frame_opt(
         }
         if need.to_pt() <= inner_cap.to_pt() + 0.001 {
             if gap.to_pt() > 0.0 { y = y.add(gap) }
+            pending_sp = library.Abs.zero()
+            if !deferred_starts.is_empty() {
+                for ds in deferred_starts.clone() {
+                    for ts in ds.1 {
+                        inner.push_tag_start(frame.Point.new(library.Abs.zero(), y), ts.loc, ts.elem_name.clone(), ts.introspectable, ts.tagged, ts.content.clone())
+                    }
+                }
+                deferred_starts.clear()
+            }
             let extra_x = grd_align_extra_x_frame(m.align_x, inner_w, f.clone())
             if cur.piece_off.to_pt() > 0.001 {
                 let sl = grd_slice_frame(f.clone(), cur.piece_off, total_h, rem_h)
@@ -5410,7 +5996,11 @@ priv fn grd_build_fragment_frame_opt(
             y = y.add(rem_h)
             cur.idx += 1u64
             cur.piece_off = library.Abs.zero()
+            cur.blk_idx = 0u64
+            cur.blk_used_h = library.Abs.zero()
             started = true
+            prev_sp = false
+            prev_sp_weak = 255u8
             continue
         }
         // Doesn't fit. If nothing placed yet, either skip/overflow unbreakable shapes or clip.
@@ -5418,12 +6008,25 @@ priv fn grd_build_fragment_frame_opt(
             if cur.piece_off.to_pt() <= 0.001 && grd_piece_is_unbreakable_shape(p.clone()) {
                 if allow_overflow_shape || next_cap is .None {
                     if gap.to_pt() > 0.0 { y = y.add(gap) }
+                    pending_sp = library.Abs.zero()
+                    if !deferred_starts.is_empty() {
+                        for ds in deferred_starts.clone() {
+                            for ts in ds.1 {
+                                inner.push_tag_start(frame.Point.new(library.Abs.zero(), y), ts.loc, ts.elem_name.clone(), ts.introspectable, ts.tagged, ts.content.clone())
+                            }
+                        }
+                        deferred_starts.clear()
+                    }
                     let extra_x = grd_align_extra_x_frame(m.align_x, inner_w, f.clone())
                     inner.push_frame(frame.Point.new(extra_x, y), move f)
                     y = y.add(rem_h)
                     cur.idx += 1u64
                     cur.piece_off = library.Abs.zero()
+                    cur.blk_idx = 0u64
+                    cur.blk_used_h = library.Abs.zero()
                     started = true
+                    prev_sp = false
+                    prev_sp_weak = 255u8
                     continue
                 }
                 break
@@ -5436,6 +6039,14 @@ priv fn grd_build_fragment_frame_opt(
                     break
                 }
                 let slm = if grd_frame_has_group(sl.clone()) { move sl } else { grd_merge_frame_texts(move sl, book) }
+                if !deferred_starts.is_empty() {
+                    for ds in deferred_starts.clone() {
+                        for ts in ds.1 {
+                            inner.push_tag_start(frame.Point.new(library.Abs.zero(), y), ts.loc, ts.elem_name.clone(), ts.introspectable, ts.tagged, ts.content.clone())
+                        }
+                    }
+                    deferred_starts.clear()
+                }
                 inner.push_frame(frame.Point.new(library.Abs.zero(), y), move slm)
                 y = y.add(take)
                 cur.piece_off = cur.piece_off.add(take)
@@ -5444,9 +6055,23 @@ priv fn grd_build_fragment_frame_opt(
                     cur.piece_off = library.Abs.zero()
                 }
                 started = true
+                prev_sp = false
+                prev_sp_weak = 255u8
             }
         }
         break
+    }
+    if !deferred_starts.is_empty() {
+        if cur.idx < n && !cur.hit_break {
+            cur.idx = deferred_starts[0].0
+        } else {
+            let tag_y = y.add(pending_sp)
+            for ds in deferred_starts.clone() {
+                for ts in ds.1 {
+                    inner.push_tag_start(frame.Point.new(library.Abs.zero(), tag_y), ts.loc, ts.elem_name.clone(), ts.introspectable, ts.tagged, ts.content.clone())
+                }
+            }
+        }
     }
     if fr_sum > 0.0 && next_cap is .Some(_) && inner_cap.to_pt() > y.to_pt() + 0.001 && !inner.items.is_empty() {
         let rem_raw = inner_cap.raw - y.raw
@@ -5482,7 +6107,7 @@ priv fn grd_build_fragment_frame_opt(
 }
 
 priv fn grd_cursor_done(c: GrdFragCursor) -> bool {
-    c.idx >= c.pieces.len() && c.piece_off.to_pt() <= 0.001
+    c.idx >= c.pieces.len() && c.piece_off.to_pt() <= 0.001 && c.blk_idx == 0u64 && c.blk_used_h.to_pt() <= 0.001
 }
 
 priv struct GrdPodMeasure {
@@ -5500,11 +6125,11 @@ priv fn grd_cursor_for_meta(m: GrdCellMeta, book: FontBook) -> GrdFragCursor {
     if ps.is_empty() {
         ps.push(FlowPiece.new(m.frame.clone(), library.Abs.zero()))
     }
-    GrdFragCursor { ci: 0u64, pieces: ps, idx: 0u64, piece_off: library.Abs.zero(), hit_break: false }
+    GrdFragCursor { ci: 0u64, pieces: ps, idx: 0u64, piece_off: library.Abs.zero(), hit_break: false, blk_idx: 0u64, blk_used_h: library.Abs.zero() }
 }
 
 priv fn grd_measure_cell_pod(m: GrdCellMeta, pieces: Vec<FlowPiece>, pod: Vec<library.Abs>, book: FontBook) -> GrdPodMeasure {
-    let cur = GrdFragCursor { ci: 0u64, pieces: pieces.clone(), idx: 0u64, piece_off: library.Abs.zero(), hit_break: false }
+    let cur = GrdFragCursor { ci: 0u64, pieces: pieces.clone(), idx: 0u64, piece_off: library.Abs.zero(), hit_break: false, blk_idx: 0u64, blk_used_h: library.Abs.zero() }
     let sizes: Vec<library.Abs> = []
     let first_empty = false
     let later_nonempty = false
@@ -5515,6 +6140,8 @@ priv fn grd_measure_cell_pod(m: GrdCellMeta, pieces: Vec<FlowPiece>, pod: Vec<li
         let hi = if hi0.to_pt() < 0.0 { library.Abs.zero() } else { hi0 }
         let before_idx = cur.idx
         let before_off = cur.piece_off.to_pt()
+        let before_blk_idx = cur.blk_idx
+        let before_blk_used = cur.blk_used_h.to_pt()
         let next_cap: Option<library.Abs> = if i + 1u64 < pod.len() {
             let nh0 = pod[i + 1u64]
             let nh = if nh0.to_pt() < 0.0 { library.Abs.zero() } else { nh0 }
@@ -5523,7 +6150,7 @@ priv fn grd_measure_cell_pod(m: GrdCellMeta, pieces: Vec<FlowPiece>, pod: Vec<li
             .None
         }
         let pair = grd_build_fragment_frame_opt(cur, m, hi, next_cap, i > 0u64, book)
-        let moved = pair.1.idx != before_idx || pair.1.piece_off.to_pt() != before_off
+        let moved = pair.1.idx != before_idx || pair.1.piece_off.to_pt() != before_off || pair.1.blk_idx != before_blk_idx || pair.1.blk_used_h.to_pt() != before_blk_used
         if moved { progressed = true }
         let done = grd_cursor_done(pair.1)
         let broke = pair.1.hit_break
@@ -6218,13 +6845,13 @@ priv fn grd_pager_row_cells(p: GrdPager, y: u64) -> Vec<u64> {
 priv fn grd_pager_init_cursors(p: GrdPager, y: u64, book: FontBook) -> Vec<GrdFragCursor> {
     let cursors: Vec<GrdFragCursor> = []
     for ci in grd_pager_row_cells(p, y) {
-        cursors.push(GrdFragCursor { ci, pieces: p.meta_pieces[ci].clone(), idx: 0u64, piece_off: library.Abs.zero(), hit_break: false })
+        cursors.push(GrdFragCursor { ci, pieces: p.meta_pieces[ci].clone(), idx: 0u64, piece_off: library.Abs.zero(), hit_break: false, blk_idx: 0u64, blk_used_h: library.Abs.zero() })
     }
     cursors
 }
 
 priv fn grd_pager_init_cursor_one(p: GrdPager, ci: u64, book: FontBook) -> GrdFragCursor {
-    GrdFragCursor { ci, pieces: p.meta_pieces[ci].clone(), idx: 0u64, piece_off: library.Abs.zero(), hit_break: false }
+    GrdFragCursor { ci, pieces: p.meta_pieces[ci].clone(), idx: 0u64, piece_off: library.Abs.zero(), hit_break: false, blk_idx: 0u64, blk_used_h: library.Abs.zero() }
 }
 
 priv fn grd_pager_push_split_row(
@@ -6294,7 +6921,57 @@ priv fn grd_pager_may_progress_with_repeats(p: GrdPager) -> bool {
     p.could_progress || p.remaining_h.to_pt() != p.initial_after_repeats.to_pt()
 }
 
-priv fn grd_pager_layout_footer(mut p: GrdPager, footer: GrdFooterInfo, is_being_repeated: bool) {
+priv fn grd_pager_compute_footer_height(
+    p: GrdPager,
+    f: GrdFooterInfo,
+    reg_idx: u64,
+    mut kc: InlKernCache,
+) -> library.Abs {
+    let fh = library.Abs.zero()
+    let y0 = f.start
+    while y0 < grd_nru(p.d) {
+        let rh = grd_pager_row_height_at(p, y0)
+        if f.repeat && kc.world is .Some(_) && (p.d.row_specs[y0] is .Auto) {
+            let row_cells = grd_pager_row_cells(p, y0)
+            let any_realized = false
+            for ci in row_cells.clone() {
+                let m = p.metas[ci]
+                if grd_cell_needs_realize(m.body, 0u64) || grd_cell_realize_has_recipe(m.styles, m.body) {
+                    any_realized = true
+                    break
+                }
+            }
+            if any_realized {
+                let max_h = library.Abs.zero()
+                for ci in row_cells {
+                    let m = p.metas[ci]
+                    let ch = m.height_natural
+                    if grd_cell_needs_realize(m.body, 0u64) || grd_cell_realize_has_recipe(m.styles, m.body) {
+                        let cell = p.d.cells[ci]
+                        let row_loc = grd_cell_tag_loc(syntax.Span.into_raw(p.d.table_content.span), syntax.Span.into_raw(cell.content.span), cell.col, cell.row, 1u64 + reg_idx, p.d.is_table)
+                        let has_prev = match kc.prev_intro.clone() {
+                            .Some(b) => b.view().loc_to_idx.lookup(row_loc) is .Some(_)
+                            .None => false
+                        }
+                        if has_prev {
+                            match grd_layout_cell_frame_kc(m.body.clone(), m.styles, m.inner_w, m.measure_h, .None, m.align_x, p.book, row_loc, mut kc) {
+                                .Ok(rf) => { ch = rf.size.y.add(m.inset.vertical()) }
+                                .Err(_) => {}
+                            }
+                        }
+                    }
+                    if ch.raw > max_h.raw { max_h = ch }
+                }
+                rh = max_h
+            }
+        }
+        fh = fh.add(rh)
+        y0 += 1u64
+    }
+    fh
+}
+
+priv fn grd_pager_layout_footer(mut p: GrdPager, footer: GrdFooterInfo, is_being_repeated: bool, mut kc: InlKernCache) {
     p.remaining_h = p.remaining_h.add(p.footer_height)
     let footer_len = grd_nru(p.d) - footer.start
     p.unbreakable_rows_left += footer_len
@@ -6302,16 +6979,48 @@ priv fn grd_pager_layout_footer(mut p: GrdPager, footer: GrdFooterInfo, is_being
     let old_rep = p.is_being_repeated
     p.in_active_repeatable = footer.repeat
     p.is_being_repeated = is_being_repeated
+    let cur_reg = p.regions.len()
     let y = footer.start
     while y < grd_nru(p.d) {
-        grd_pager_layout_row(mut p, y, 0u64)
+        if is_being_repeated && footer.repeat && kc.world is .Some(_) {
+            let row_cells = grd_pager_row_cells(p, y)
+            let any_realized = false
+            for ci in row_cells.clone() {
+                let m = p.metas[ci]
+                if grd_cell_needs_realize(m.body, 0u64) || grd_cell_realize_has_recipe(m.styles, m.body) {
+                    any_realized = true
+                    break
+                }
+            }
+            if any_realized && p.d.row_specs[y] is .Auto {
+                let max_h = library.Abs.zero()
+                for ci in row_cells {
+                    let m = p.metas[ci]
+                    let ch = m.height_natural
+                    if grd_cell_needs_realize(m.body, 0u64) || grd_cell_realize_has_recipe(m.styles, m.body) {
+                        let cell = p.d.cells[ci]
+                        let row_loc = grd_cell_tag_loc(syntax.Span.into_raw(p.d.table_content.span), syntax.Span.into_raw(cell.content.span), cell.col, cell.row, 1u64 + cur_reg, p.d.is_table)
+                        match grd_layout_cell_frame_kc(m.body.clone(), m.styles, m.inner_w, m.measure_h, .None, m.align_x, p.book, row_loc, mut kc) {
+                            .Ok(rf) => { ch = rf.size.y.add(m.inset.vertical()) }
+                            .Err(_) => {}
+                        }
+                    }
+                    if ch.raw > max_h.raw { max_h = ch }
+                }
+                grd_pager_push_row(mut p, y, max_h, true, false, 0.0)
+                if p.unbreakable_rows_left > 0u64 { p.unbreakable_rows_left -= 1u64 }
+                y += 1u64
+                continue
+            }
+        }
+        grd_pager_layout_row(mut p, y, 0u64, mut kc)
         y += 1u64
     }
     p.in_active_repeatable = old_in
     p.is_being_repeated = old_rep
 }
 
-priv fn grd_pager_finish_region(mut p: GrdPager, last: bool) -> Result<(), library.SourceError> {
+priv fn grd_pager_finish_region(mut p: GrdPager, last: bool, mut kc: InlKernCache) -> Result<(), library.SourceError> {
     // Orphan prevention.
     match p.lrows_orphan_snapshot.clone() {
         .Some(snap) => {
@@ -6370,7 +7079,7 @@ priv fn grd_pager_finish_region(mut p: GrdPager, last: bool) -> Result<(), libra
                     }
                     if all_before {
                         p.laid_out_footer_start = Option.Some(f.start)
-                        grd_pager_layout_footer(mut p, f.clone(), true)
+                        grd_pager_layout_footer(mut p, f.clone(), true, mut kc)
                     }
                 }
             }
@@ -6517,7 +7226,13 @@ priv fn grd_pager_finish_region(mut p: GrdPager, last: bool) -> Result<(), libra
                     // Split body content across region heights if multiple regions.
                     let span_h = h_k
                     let inner_h = abs_sub_clamp(span_h, m.inset.vertical())
-                    let fr = p.final_frames[ci].clone()
+                    let span_dis = if span.is_being_repeated { 1u64 + reg_idx } else { 0u64 }
+                    let span_loc = grd_cell_tag_loc(syntax.Span.into_raw(p.d.table_content.span), syntax.Span.into_raw(cell.content.span), cell.col, cell.row, span_dis, p.d.is_table)
+                    let fr = if span.is_being_repeated && kc.world is .Some(_) && (grd_cell_needs_realize(m.body, 0u64) || grd_cell_realize_has_recipe(m.styles, m.body)) {
+                        grd_layout_cell_frame_kc(m.body.clone(), m.styles, m.inner_w, m.measure_h, .None, m.align_x, p.book, span_loc, mut kc)?
+                    } else {
+                        p.final_frames[ci].clone()
+                    }
                     let ucol = if p.d.has_gutter { 2u64 * cell.col } else { cell.col }
                     let cell_x = if p.d.is_rtl {
                         p.total_w.sub(p.col_xs[ucol]).sub(m.span_w).add(p.x_offset)
@@ -6525,8 +7240,6 @@ priv fn grd_pager_finish_region(mut p: GrdPager, last: bool) -> Result<(), libra
                         p.col_xs[ucol]
                     }
                     let top_extra = if k == 0u64 { span.dy } else { p.regions[reg_idx].repeated_height }
-                    let span_dis = if span.is_being_repeated { 1u64 + reg_idx } else { 0u64 }
-                    let span_loc = grd_cell_tag_loc(syntax.Span.into_raw(p.d.table_content.span), syntax.Span.into_raw(cell.content.span), cell.col, cell.row, span_dis, p.d.is_table)
                     let cell_frame = grd_wrap_cell_frame(m.clone(), span_h, move fr, span_loc, k == 0u64, nheights == 1u64, span.is_being_repeated)
                     // Append to target region cells.
                     let idx_r = reg_idx
@@ -6571,15 +7284,19 @@ priv fn grd_pager_finish_region(mut p: GrdPager, last: bool) -> Result<(), libra
                 for ci in row.cells.clone() {
                     let cell = p.d.cells[ci].clone()
                     let m = p.metas[ci].clone().clone()
-                    let fr = p.final_frames[ci].clone()
+                    let row_dis = if row.is_being_repeated { 1u64 + current_region } else { 0u64 }
+                    let row_loc = grd_cell_tag_loc(syntax.Span.into_raw(p.d.table_content.span), syntax.Span.into_raw(cell.content.span), cell.col, cell.row, row_dis, p.d.is_table)
+                    let fr = if row.is_being_repeated && kc.world is .Some(_) && (grd_cell_needs_realize(m.body, 0u64) || grd_cell_realize_has_recipe(m.styles, m.body)) {
+                        grd_layout_cell_frame_kc(m.body.clone(), m.styles, m.inner_w, m.measure_h, .None, m.align_x, p.book, row_loc, mut kc)?
+                    } else {
+                        p.final_frames[ci].clone()
+                    }
                     let ucol = if p.d.has_gutter { 2u64 * cell.col } else { cell.col }
                     let cell_x = if p.d.is_rtl {
                         p.total_w.sub(p.col_xs[ucol]).sub(m.span_w).add(p.x_offset)
                     } else {
                         p.col_xs[ucol]
                     }
-                    let row_dis = if row.is_being_repeated { 1u64 + current_region } else { 0u64 }
-                    let row_loc = grd_cell_tag_loc(syntax.Span.into_raw(p.d.table_content.span), syntax.Span.into_raw(cell.content.span), cell.col, cell.row, row_dis, p.d.is_table)
                     let cell_frame = grd_wrap_cell_frame(m, height, move fr, row_loc, true, true, row.is_being_repeated)
                     grd_push_frame_keep_sign(mut row_frame, frame.Point.new(cell_x, library.Abs.zero()), move cell_frame)
                     row_cell_count += 1u64
@@ -6609,12 +7326,7 @@ priv fn grd_pager_finish_region(mut p: GrdPager, last: bool) -> Result<(), libra
         match p.footer.clone() {
             .Some(f) => {
                 if f.repeat {
-                    let fh = library.Abs.zero()
-                    let y0 = f.start
-                    while y0 < grd_nru(p.d) {
-                        fh = fh.add(grd_pager_row_height_at(p, y0))
-                        y0 += 1u64
-                    }
+                    let fh = grd_pager_compute_footer_height(p, f, p.regions.len(), mut kc)
                     p.footer_height = fh
                     p.remaining_h = p.remaining_h.sub(fh)
                 }
@@ -6624,13 +7336,13 @@ priv fn grd_pager_finish_region(mut p: GrdPager, last: bool) -> Result<(), libra
         p.initial_after_repeats = p.remaining_h
         // Layout active headers if any.
         if !p.repeating_headers.is_empty() || !p.pending_headers.is_empty() {
-            grd_pager_layout_active_headers(mut p)?
+            grd_pager_layout_active_headers(mut p, mut kc)?
         }
     }
     .Ok(())
 }
 
-priv fn grd_pager_layout_header_rows(mut p: GrdPager, header: GrdHeaderInfo, as_short_lived: bool, is_being_repeated: bool) -> library.Abs {
+priv fn grd_pager_layout_header_rows(mut p: GrdPager, header: GrdHeaderInfo, as_short_lived: bool, is_being_repeated: bool, mut kc: InlKernCache) -> library.Abs {
     let old_in = p.in_active_repeatable
     let old_rep = p.is_being_repeated
     p.in_active_repeatable = !as_short_lived
@@ -6639,7 +7351,7 @@ priv fn grd_pager_layout_header_rows(mut p: GrdPager, header: GrdHeaderInfo, as_
     let y = header.start
     while y < header.end {
         let h0 = grd_pager_row_height_at(p, y)
-        grd_pager_layout_row(mut p, y, 0u64)
+        grd_pager_layout_row(mut p, y, 0u64, mut kc)
         mut_total = mut_total.add(h0)
         y += 1u64
     }
@@ -6648,7 +7360,7 @@ priv fn grd_pager_layout_header_rows(mut p: GrdPager, header: GrdHeaderInfo, as_
     mut_total
 }
 
-priv fn grd_pager_layout_active_headers(mut p: GrdPager) -> Result<(), library.SourceError> {
+priv fn grd_pager_layout_active_headers(mut p: GrdPager, mut kc: InlKernCache) -> Result<(), library.SourceError> {
     let disambiguator = p.regions.len()
     // Simulate header height.
     let total_h = library.Abs.zero()
@@ -6656,7 +7368,7 @@ priv fn grd_pager_layout_active_headers(mut p: GrdPager) -> Result<(), library.S
     for h in p.pending_headers.clone() { total_h = total_h.add(grd_pager_header_height(p, h)) }
     let skipped = false
     while p.unbreakable_rows_left == 0u64 && p.remaining_h.to_pt() < total_h.to_pt() && grd_pager_may_progress_with_repeats(p) {
-        grd_pager_finish_region(mut p, false)?
+        grd_pager_finish_region(mut p, false, mut kc)?
         skipped = true
         if p.remaining_h.to_pt() == p.initial_after_repeats.to_pt() && p.repeating_headers.is_empty() && p.pending_headers.is_empty() { break }
     }
@@ -6680,7 +7392,7 @@ priv fn grd_pager_layout_active_headers(mut p: GrdPager) -> Result<(), library.S
     let ri = 0u64
     while ri < p.repeating_headers.len() {
         let h = p.repeating_headers[ri].clone()
-        let hh = grd_pager_layout_header_rows(mut p, h, false, true)
+        let hh = grd_pager_layout_header_rows(mut p, h, false, true, mut kc)
         p.repeating_header_height = p.repeating_header_height.add(hh)
         p.repeating_header_heights.push(hh)
         ri += 1u64
@@ -6693,7 +7405,7 @@ priv fn grd_pager_layout_active_headers(mut p: GrdPager) -> Result<(), library.S
             p.initial_after_repeats = p.remaining_h
             has_non_repeated = true
         }
-        let hh = grd_pager_layout_header_rows(mut p, h, false, false)
+        let hh = grd_pager_layout_header_rows(mut p, h, false, false, mut kc)
         if h.repeat {
             p.repeating_header_height = p.repeating_header_height.add(hh)
             p.repeating_header_heights.push(hh)
@@ -6722,11 +7434,12 @@ priv fn grd_pager_layout_new_headers(
     mut p: GrdPager,
     headers: Vec<GrdHeaderInfo>,
     short_lived: bool,
+    mut kc: InlKernCache,
 ) -> Result<bool, library.SourceError> {
     let header_h = library.Abs.zero()
     for h in headers.clone() { header_h = header_h.add(grd_pager_header_height(p, h.clone())) }
     while p.unbreakable_rows_left == 0u64 && p.remaining_h.to_pt() < header_h.to_pt() && grd_pager_may_progress_with_repeats(p) {
-        grd_pager_finish_region(mut p, false)?
+        grd_pager_finish_region(mut p, false, mut kc)?
     }
     let should_snapshot = !short_lived && p.lrows_orphan_snapshot is .None && grd_pager_may_progress_with_repeats(p)
     if should_snapshot {
@@ -6737,7 +7450,7 @@ priv fn grd_pager_layout_new_headers(
     for h in headers.clone() { count += h.end - h.start }
     p.unbreakable_rows_left += count
     for h in headers.clone() {
-        let hh = grd_pager_layout_header_rows(mut p, h.clone(), false, false)
+        let hh = grd_pager_layout_header_rows(mut p, h.clone(), false, false, mut kc)
         if !short_lived && h.repeat {
             p.repeating_header_height = p.repeating_header_height.add(hh)
             p.repeating_header_heights.push(hh)
@@ -6751,7 +7464,7 @@ priv fn grd_pager_layout_new_headers(
     .Ok(should_snapshot)
 }
 
-priv fn grd_pager_place_new_headers(mut p: GrdPager, mut consecutive_count: u64) -> Result<(), library.SourceError> {
+priv fn grd_pager_place_new_headers(mut p: GrdPager, mut consecutive_count: u64, mut kc: InlKernCache) -> Result<(), library.SourceError> {
     // Determine how many consecutive headers starting at upcoming_idx to process.
     let start_idx = p.upcoming_idx
     let count = p.headers.len() - start_idx
@@ -6789,9 +7502,9 @@ priv fn grd_pager_place_new_headers(mut p: GrdPager, mut consecutive_count: u64)
     let last_short = consecutive[consecutive.len() - 1u64].short_lived
     if last_short {
         grd_pager_flush_orphans(mut p)
-        grd_pager_layout_new_headers(mut p, consecutive, true)?
+        grd_pager_layout_new_headers(mut p, consecutive, true, mut kc)?
     } else {
-        let snap = grd_pager_layout_new_headers(mut p, consecutive.clone(), false)?
+        let snap = grd_pager_layout_new_headers(mut p, consecutive.clone(), false, mut kc)?
         p.pending_headers = consecutive
         if !snap {
             grd_pager_flush_orphans(mut p)
@@ -6800,10 +7513,10 @@ priv fn grd_pager_place_new_headers(mut p: GrdPager, mut consecutive_count: u64)
     .Ok(())
 }
 
-priv fn grd_pager_layout_row(mut p: GrdPager, y: u64, disambiguator: u64) {
+priv fn grd_pager_layout_row(mut p: GrdPager, y: u64, disambiguator: u64, mut kc: InlKernCache) {
     let is_content_row = !(p.d.has_gutter && y % 2u64 == 1u64)
     if p.unbreakable_rows_left == 0u64 && p.remaining_h.to_pt() <= 0.001 && is_content_row && grd_pager_may_progress_with_repeats(p) {
-        let r = grd_pager_finish_region(mut p, false)
+        let r = grd_pager_finish_region(mut p, false, mut kc)
         if r is .Err(_) {}
     }
     if is_content_row {
@@ -6851,7 +7564,7 @@ priv fn grd_pager_layout_row(mut p: GrdPager, y: u64, disambiguator: u64) {
                     group_h = group_h.add(grd_pager_row_height_at(p, yy))
                 }
                 while p.remaining_h.to_pt() < group_h.to_pt() && grd_pager_may_progress_with_repeats(p) {
-                    let r = grd_pager_finish_region(mut p, false)
+                    let r = grd_pager_finish_region(mut p, false, mut kc)
                     if r is .Err(_) { break }
                 }
                 p.unbreakable_rows_left = amount
@@ -6869,7 +7582,7 @@ priv fn grd_pager_layout_row(mut p: GrdPager, y: u64, disambiguator: u64) {
                 let breakable = p.unbreakable_rows_left == 0u64 && !grd_row_in_unbreakable(p.d, y)
                 if p.remaining_h.to_pt() < -0.001 {
                     if p.unbreakable_rows_left == 0u64 && !p.lrows.is_empty() && grd_pager_may_progress_with_repeats(p) {
-                        let r = grd_pager_finish_region(mut p, false)
+                        let r = grd_pager_finish_region(mut p, false, mut kc)
                         if r is .Err(_) {}
                     } else {
                         grd_pager_push_row(mut p, y, height, true, false, 0.0)
@@ -6879,7 +7592,7 @@ priv fn grd_pager_layout_row(mut p: GrdPager, y: u64, disambiguator: u64) {
                 }
                 if !breakable {
                     while p.unbreakable_rows_left == 0u64 && height.to_pt() > p.remaining_h.to_pt() + 0.001 && grd_pager_may_progress_with_repeats(p) && !p.lrows.is_empty() {
-                        let r = grd_pager_finish_region(mut p, false)
+                        let r = grd_pager_finish_region(mut p, false, mut kc)
                         if r is .Err(_) { break }
                     }
                     grd_pager_push_row(mut p, y, height, true, false, 0.0)
@@ -6895,7 +7608,7 @@ priv fn grd_pager_layout_row(mut p: GrdPager, y: u64, disambiguator: u64) {
                         && height.to_pt() <= p.initial_after_repeats.to_pt() + 0.001
                         && !p.lrows.is_empty()
                         && grd_pager_may_progress_with_repeats(p) {
-                        let r = grd_pager_finish_region(mut p, false)
+                        let r = grd_pager_finish_region(mut p, false, mut kc)
                         if r is .Err(_) {}
                     }
                     let effective_page_cap = p.next_region_h.to_pt() - p.repeating_header_height.to_pt() - p.footer_height.to_pt()
@@ -6911,7 +7624,7 @@ priv fn grd_pager_layout_row(mut p: GrdPager, y: u64, disambiguator: u64) {
                                 let next_cap = abs_sub_clamp(library.Abs.pt(effective_page_cap), m_n.inset.vertical())
                                 if next_cap.to_pt() > 0.001 {
                                     let fh_use = if first_cap.to_pt() > 0.001 { first_cap } else { next_cap }
-                                    match grd_collect_pieces_regions(m_n.body.clone(), m_n.styles, m_n.inner_w, fh_use, next_cap, p.book) {
+                                    match grd_collect_pieces_regions_ext_kc(m_n.body.clone(), m_n.styles, m_n.inner_w, fh_use, next_cap, p.book, true, false, m_n.tag_loc, mut kc) {
                                         .Ok(np) => {
                                             if !np.is_empty() {
                                                 p.meta_pieces[ci] = np
@@ -6928,6 +7641,7 @@ priv fn grd_pager_layout_row(mut p: GrdPager, y: u64, disambiguator: u64) {
                         for c in grd_pager_init_cursors(p, y, p.book) {
                             for piece in c.pieces {
                                 if !piece.break_before && !piece.spacing && piece.place is .None
+                                    && piece.flw_block is .None
                                     && piece.frame.size.y.to_pt() > effective_page_cap + 0.001
                                     && grd_frame_has_text(piece.frame.clone()) {
                                     pieces_fit = false
@@ -6946,7 +7660,7 @@ priv fn grd_pager_layout_row(mut p: GrdPager, y: u64, disambiguator: u64) {
                         mut_sizes = Option.Some(sz)
                     } else {
                         // The first region would be empty for a cell; skip it and remeasure.
-                        let r = grd_pager_finish_region(mut p, false)
+                        let r = grd_pager_finish_region(mut p, false, mut kc)
                         if r is .Err(_) {}
                         let res2 = grd_measure_auto_row(p, y, true, false, p.book)
                         if res2 is .Some(sz2) { mut_sizes = Option.Some(sz2) }
@@ -6968,7 +7682,7 @@ priv fn grd_pager_layout_row(mut p: GrdPager, y: u64, disambiguator: u64) {
                                 let cell_idxs = grd_pager_row_cells(p, y)
                                 let cursors: Vec<GrdFragCursor> = []
                                 for ci in cell_idxs.clone() {
-                                    cursors.push(GrdFragCursor { ci, pieces: p.meta_pieces[ci].clone(), idx: 0u64, piece_off: library.Abs.zero(), hit_break: false })
+                                    cursors.push(GrdFragCursor { ci, pieces: p.meta_pieces[ci].clone(), idx: 0u64, piece_off: library.Abs.zero(), hit_break: false, blk_idx: 0u64, blk_used_h: library.Abs.zero() })
                                 }
                                 let ri = 0u64
                                 while ri < len {
@@ -6989,7 +7703,7 @@ priv fn grd_pager_layout_row(mut p: GrdPager, y: u64, disambiguator: u64) {
                                     let is_last = ri + 1u64 == len
                                     grd_pager_push_split_row(mut p, y, sizes[ri], is_last, move frames)
                                     if !is_last {
-                                        let r = grd_pager_finish_region(mut p, false)
+                                        let r = grd_pager_finish_region(mut p, false, mut kc)
                                         if r is .Err(_) { break }
                                     }
                                     ri += 1u64
@@ -7013,7 +7727,7 @@ priv fn grd_pager_layout_row(mut p: GrdPager, y: u64, disambiguator: u64) {
                 let height = val_abs(other, p.region_h, p.fs) ?? library.Abs.zero()
                 let h = height
                 while p.unbreakable_rows_left == 0u64 && p.remaining_h.to_pt() < h.to_pt() && grd_pager_may_progress_with_repeats(p) {
-                    let r = grd_pager_finish_region(mut p, false)
+                    let r = grd_pager_finish_region(mut p, false, mut kc)
                     if r is .Err(_) { break }
                     if p.d.has_gutter && y % 2u64 == 1u64 {
                         return
@@ -7026,16 +7740,14 @@ priv fn grd_pager_layout_row(mut p: GrdPager, y: u64, disambiguator: u64) {
     if p.unbreakable_rows_left > 0u64 { p.unbreakable_rows_left -= 1u64 }
 }
 
-priv fn grd_pager_run(mut p: GrdPager) -> Result<Vec<FlowPiece>, library.SourceError> {
+priv fn grd_pager_run(mut p: GrdPager, mut kc: InlKernCache) -> Result<Vec<FlowPiece>, library.SourceError> {
     let nru = grd_nru(p.d)
     // Initial footer preparation.
     p.remaining_h = p.region_h
     match p.footer.clone() {
         .Some(f) => {
             if f.repeat {
-                let fh = library.Abs.zero()
-                let y0 = f.start
-                while y0 < nru { fh = fh.add(grd_pager_row_height_at(p, y0)); y0 += 1u64 }
+                let fh = grd_pager_compute_footer_height(p, f, 0u64, mut kc)
                 p.footer_height = fh
                 p.remaining_h = p.remaining_h.sub(fh)
                 p.initial_after_repeats = p.remaining_h
@@ -7074,9 +7786,9 @@ priv fn grd_pager_run(mut p: GrdPager) -> Result<Vec<FlowPiece>, library.SourceE
             let last_short = consecutive[consecutive.len() - 1u64].short_lived
             if last_short {
                 grd_pager_flush_orphans(mut p)
-                grd_pager_layout_new_headers(mut p, consecutive, true)?
+                grd_pager_layout_new_headers(mut p, consecutive, true, mut kc)?
             } else {
-                let snap = grd_pager_layout_new_headers(mut p, consecutive.clone(), false)?
+                let snap = grd_pager_layout_new_headers(mut p, consecutive.clone(), false, mut kc)?
                 p.pending_headers = consecutive
                 if !snap { grd_pager_flush_orphans(mut p) }
             }
@@ -7088,7 +7800,7 @@ priv fn grd_pager_run(mut p: GrdPager) -> Result<Vec<FlowPiece>, library.SourceE
             .Some(f) => {
                 if f.repeat && y >= f.start {
                     if y == f.start {
-                        grd_pager_layout_footer(mut p, f.clone(), false)
+                        grd_pager_layout_footer(mut p, f.clone(), false, mut kc)
                         grd_pager_flush_orphans(mut p)
                     }
                     y = f.end
@@ -7098,12 +7810,12 @@ priv fn grd_pager_run(mut p: GrdPager) -> Result<Vec<FlowPiece>, library.SourceE
             .None => {}
         }
         // Normal row.
-        grd_pager_layout_row(mut p, y, 0u64)
+        grd_pager_layout_row(mut p, y, 0u64, mut kc)
         // Flush orphans after successful row (unless row was header).
         grd_pager_flush_orphans(mut p)
         y += 1u64
     }
-    grd_pager_finish_region(mut p, true)?
+    grd_pager_finish_region(mut p, true, mut kc)?
     // Layout any leftover rowspans.
     for si in 0..p.rowspans.len() {
         let span = p.rowspans[si].clone()
@@ -7311,7 +8023,19 @@ priv fn grd_layout_grid(
     height: library.Abs,
     book: FontBook,
 ) -> Result<Vec<FlowPiece>, library.SourceError> {
-    grd_layout_grid_regions(content, styles, width, height, height, book)
+    let kc = inl_kern_cache_new()
+    grd_layout_grid_regions_kc(content, styles, width, height, height, book, mut kc)
+}
+
+priv fn grd_layout_grid_kc(
+    content: library.Content,
+    styles: realize.StyleChain,
+    width: library.Abs,
+    height: library.Abs,
+    book: FontBook,
+    mut kc: InlKernCache,
+) -> Result<Vec<FlowPiece>, library.SourceError> {
+    grd_layout_grid_regions_kc(content, styles, width, height, height, book, mut kc)
 }
 
 priv fn grd_layout_grid_regions(
@@ -7321,6 +8045,19 @@ priv fn grd_layout_grid_regions(
     first_height: library.Abs,
     height: library.Abs,
     book: FontBook,
+) -> Result<Vec<FlowPiece>, library.SourceError> {
+    let kc = inl_kern_cache_new()
+    grd_layout_grid_regions_kc(content, styles, width, first_height, height, book, mut kc)
+}
+
+priv fn grd_layout_grid_regions_kc(
+    content: library.Content,
+    styles: realize.StyleChain,
+    width: library.Abs,
+    first_height: library.Abs,
+    height: library.Abs,
+    book: FontBook,
+    mut kc: InlKernCache,
 ) -> Result<Vec<FlowPiece>, library.SourceError> {
     let d = grd_resolve_grid(content.clone(), styles)
     let fs = grd_resolve_font_size(styles)
@@ -7427,7 +8164,7 @@ priv fn grd_layout_grid_regions(
         pre_cell.set_field("inset", grd_sidesabs_to_value(inset_pre.clone()))
         pre_cell.set_field("stroke", grd_sides_stroke_to_value(cell.sides, fs))
         pre_cell.set_field("breakable", .Bool(grd_cell_breakable(d, cell)))
-        let prep_pre = grd_prepare_cell(pre_cell, cell.styles)?
+        let prep_pre = grd_prepare_cell_kc(pre_cell, cell.styles, kc)?
         let body_pre = grd_expand_nested_cells(prep_pre.0, prep_pre.1.clone(), 0u64)?
         pre_bodies.push(body_pre)
         pre_styles.push(prep_pre.1.clone())
@@ -7469,7 +8206,8 @@ priv fn grd_layout_grid_regions(
                 for kk in pux..x {
                     covered = covered.add(rcols[kk])
                 }
-                let body = pre_bodies[ci].clone()
+                let pre_tag_loc = grd_cell_tag_loc(syntax.Span.into_raw(d.table_content.span), syntax.Span.into_raw(cell.content.span), cell.col, cell.row, 0u64, d.is_table)
+                let body = grd_realize_cell_for_measure_kc(pre_bodies[ci].clone(), pre_styles[ci].clone(), pre_tag_loc, book, mut kc)
                 let extra = if pre_builtin[ci] { pre_insets[ci].horizontal() } else { library.Abs.zero() }
                 let avail_body = if pre_builtin[ci] { available.sub(pre_insets[ci].horizontal()) } else { available }
                 let avail_body_clamped = if avail_body.raw < 0.0 { library.Abs.zero() } else { avail_body }
@@ -7579,7 +8317,7 @@ priv fn grd_layout_grid_regions(
             pre_cell.set_field("inset", grd_sidesabs_to_value(inset_res))
             pre_cell.set_field("stroke", grd_sides_stroke_to_value(cell.sides, fs))
             pre_cell.set_field("breakable", .Bool(grd_cell_breakable(d, cell)))
-            let prep = grd_prepare_cell(pre_cell, cell.styles)?
+            let prep = grd_prepare_cell_kc(pre_cell, cell.styles, kc)?
             full_styles = prep.1.clone()
             builtin_cell = prep.2
             body_exp = grd_expand_nested_cells(prep.0, full_styles, 0u64)?
@@ -7615,7 +8353,7 @@ priv fn grd_layout_grid_regions(
             let hh1 = default_region_height(styles).sub(inset.vertical())
             if hh1.to_pt() < 0.0 { library.Abs.zero() } else { hh1 }
         }
-        let built0 = grd_layout_cell_frame_pieces(body.clone(), layout_styles, inner_w, measure_h, .None, align_x, book, tag_loc)?
+        let built0 = grd_layout_cell_frame_pieces_kc(body.clone(), layout_styles, inner_w, measure_h, .None, align_x, book, tag_loc, mut kc)?
         let frame0 = built0.0
         let pieces0 = built0.1
         let height_natural = frame0.size.y.add(inset.vertical())
@@ -7759,7 +8497,7 @@ priv fn grd_layout_grid_regions(
         let f2 = if full_h.to_pt() == m.measure_h.to_pt() {
             m.frame.clone()
         } else {
-            grd_layout_cell_frame(m.body.clone(), m.styles, m.inner_w, full_h, .None, m.align_x, book, m.tag_loc)?
+            grd_layout_cell_frame_kc(m.body.clone(), m.styles, m.inner_w, full_h, .None, m.align_x, book, m.tag_loc, mut kc)?
         }
         final_frames.push(f2)
     }
@@ -7826,7 +8564,7 @@ priv fn grd_layout_grid_regions(
             emitted_split_locs: []
             book: FontBook { faces: book.faces.clone() }
         }
-        return grd_pager_run(mut pager)
+        return grd_pager_run(mut pager, mut kc)
     }
     let out_frame = frame.Frame.new(frame.Size.new(total_w, total_h))
     let x_offset = library.Abs.zero()
@@ -8056,8 +8794,7 @@ pub fn layout_grid_elem_h_kc(
     book: FontBook,
     mut kc: InlKernCache,
 ) -> Result<Vec<FlowPiece>, library.SourceError> {
-    let _ = kc.expand
-    grd_layout_grid(content, styles, width, height, book)
+    grd_layout_grid_kc(content, styles, width, height, book, mut kc)
 }
 
 priv fn grd_old_layout_grid_elem_h(
@@ -9307,8 +10044,13 @@ pub fn layout_figure_elem(
     book: FontBook,
 ) -> Result<Vec<FlowPiece>, library.SourceError> {
     let fs = grd_resolve_font_size(styles)
+    let is_breakable = match grd_sv(styles, .BlockElem, "breakable") {
+        .Some(.Bool(b)) => b
+        _ => false
+    }
     let body = grd_resolve_opt_content(content, styles, "body") ?? library.Content.empty()
-    let body_styles = if grd_body_has_table_or_grid(body.clone()) {
+    let has_grid_body = grd_body_has_table_or_grid(body.clone())
+    let body_styles = if has_grid_body {
         styles
     } else {
         chain_prop(
@@ -9318,7 +10060,16 @@ pub fn layout_figure_elem(
             .Dyn(.Alignment(library.Alignment.start())),
         )
     }
-    let body_pieces = collect_pieces(body, body_styles, width, book)?
+    let body_pieces = if is_breakable && has_grid_body {
+        let rh = flw_page_area_height(styles)
+        if body.elem == .TableElem || body.elem == .GridElem {
+            layout_grid_elem_h(body.clone(), body_styles, width, rh, book)?
+        } else {
+            collect_pieces(body.clone(), body_styles, width, book)?
+        }
+    } else {
+        collect_pieces(body, body_styles, width, book)?
+    }
     let caption_opt = grd_resolve_opt_content(content, styles, "caption")
     let gap = match grd_cv(content, styles, "gap") {
         .Some(v) => val_abs(v, width, fs) ?? library.Abs.pt(0.65 * fs.to_pt())
@@ -9340,6 +10091,58 @@ pub fn layout_figure_elem(
             Option.Some((cf, position_top))
         }
         .None => .None
+    }
+    if is_breakable && body_pieces.len() > 1u64 {
+        let align = resolve_h_align(styles)
+        let cap_ref_b: Option<(frame.Frame, bool)> = caption
+        let (cap_frame, has_cap, position_top) = match cap_ref_b {
+            .Some((cf, top)) => {
+                let has = cf.size.x.to_pt() > 0.0 || cf.size.y.to_pt() > 0.0
+                (cf, has, top)
+            }
+            .None => (frame.Frame.zero(), false, false)
+        }
+        let non_break_idxs: Vec<u64> = []
+        for bi in 0..body_pieces.len() {
+            if !body_pieces[bi].break_before && !body_pieces[bi].spacing {
+                non_break_idxs.push(bi)
+            }
+        }
+        let out_b: Vec<FlowPiece> = []
+        let first_nb = if non_break_idxs.is_empty() { 0u64 } else { non_break_idxs[0] }
+        let last_nb = if non_break_idxs.is_empty() { 0u64 } else { non_break_idxs[non_break_idxs.len() - 1u64] }
+        for bi in 0..body_pieces.len() {
+            let bp = body_pieces[bi].clone()
+            if bp.break_before || bp.spacing {
+                out_b.push(bp)
+                continue
+            }
+            let bf = bp.frame
+            let bw = bf.size.x
+            let bh = bf.size.y
+            let attach_cap = has_cap && (if position_top { bi == first_nb } else { bi == last_nb })
+            let fg_w = if has_cap { abs_min(width, abs_max(bw, cap_frame.size.x)) } else { bw }
+            let fg_h = if attach_cap { bh.add(gap).add(cap_frame.size.y) } else { bh }
+            let fg = frame.Frame.new(frame.Size.new(fg_w, fg_h))
+            if attach_cap && position_top {
+                let cx = align_offset_x(align, fg_w, cap_frame.size.x)
+                fg.push_frame(frame.Point.new(cx, library.Abs.zero()), wrap_hard_frame(cap_frame.clone()))
+                let bx = align_offset_x(align, fg_w, bw)
+                fg.push_frame(frame.Point.new(bx, cap_frame.size.y.add(gap)), bf)
+            } else if attach_cap {
+                let bx = align_offset_x(align, fg_w, bw)
+                fg.push_frame(frame.Point.new(bx, library.Abs.zero()), bf)
+                let cx = align_offset_x(align, fg_w, cap_frame.size.x)
+                fg.push_frame(frame.Point.new(cx, bh.add(gap)), wrap_hard_frame(cap_frame.clone()))
+            } else {
+                let bx = align_offset_x(align, fg_w, bw)
+                fg.push_frame(frame.Point.new(bx, library.Abs.zero()), bf)
+            }
+            let aligned_fg = align_block_frame(wrap_hard_frame(fg), styles, width)
+            let before = if bi == first_nb { grd_resolve_par_spacing(styles) } else { bp.before }
+            out_b.push(FlowPiece.new(move aligned_fg, before))
+        }
+        return .Ok(out_b)
     }
     let (body_frame, has_body) = grd_figure_body_frame(body_pieces)
     let body_w = body_frame.size.x
