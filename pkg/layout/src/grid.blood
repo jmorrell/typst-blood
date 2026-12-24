@@ -1482,6 +1482,10 @@ priv fn measure_natural_width(
         let body = grd_resolve_opt_content(content, styles, "body") ?? library.Content.empty()
         return measure_natural_width(body, styles, available, book)
     }
+    if content.elem == .PlaceElem && grd_resolve_bool_field(content, styles, "float", false) {
+        let body = grd_resolve_opt_content(content, styles, "body") ?? library.Content.empty()
+        return measure_natural_width(body, styles, available, book)
+    }
     grd_measure_pieces_width(content, styles, available, book)
 }
 
@@ -4124,7 +4128,10 @@ priv fn grd_cell_intro_for_ns(prev_intro: library.Introspector, tag_ns: u64) -> 
     let elems: Vec<library.IntroElem> = Vec.with_capacity(prev_intro.elems.len())
     for ie in prev_intro.elems {
         let keep = ie.loc == tag_ns || (ns_locs.lookup(ie.loc) is .Some(_))
-        let nc = if keep { ie.content.clone() } else { ie.content.clone().spanned(syntax.Span.detached()) }
+        let nc = ie.content.clone()
+        if !keep {
+            nc.span = syntax.Span.detached()
+        }
         elems.push(library.IntroElem {
             loc: ie.loc
             content: nc
@@ -4207,6 +4214,76 @@ priv fn grd_realize_cell_pairs_kc(
         }
     }
     realize.realize_content(.LayoutFragment, content.clone(), styles)
+}
+
+priv fn grd_expand_layout_for_measure_kc(
+    content: library.Content,
+    styles: realize.StyleChain,
+    avail_w: library.Abs,
+    measure_h: library.Abs,
+    mut kc: InlKernCache,
+) -> library.Content {
+    if content.elem == .LayoutElem && kc.world is .Some(w) {
+        match content.field("func") {
+            .Some(.Func(lf)) => {
+                let prev_intro = match kc.prev_intro.clone() {
+                    .Some(b) => b.get()
+                    .None => library.Introspector.empty()
+                }
+                let mcache = match kc.measure_cache.clone() {
+                    .Some(b) => b.get()
+                    .None => Map.new<str, library.MeasureResult>()
+                }
+                match flw_eval_layout_call(w, prev_intro, mcache, lf, avail_w, measure_h, styles, content.span) {
+                    .Some(nc) => return nc
+                    .None => return content.clone()
+                }
+            }
+            _ => return content.clone()
+        }
+    }
+    if content.elem == .StyledElem {
+        match content.field("child") {
+            .Some(.Content(ch)) => {
+                let local = match content.field("styles") {
+                    .Some(.Styles(st)) => st
+                    _ => library.Styles.new()
+                }
+                let nc = grd_expand_layout_for_measure_kc(ch.clone(), styles.chain(local), avail_w, measure_h, mut kc)
+                let out = content.clone()
+                out.set_field("child", .Content(nc.clone()))
+                return out
+            }
+            _ => return content.clone().clone()
+        }
+    }
+    if content.elem == .SequenceElem {
+        match content.field("children") {
+            .Some(.Array(items)) => {
+                let changed = false
+                let out_items: Vec<library.Value> = Vec.with_capacity(items.len())
+                for it in items {
+                    match it.clone() {
+                        .Content(ch) => {
+                            let nc = grd_expand_layout_for_measure_kc(ch.clone(), styles.clone(), avail_w, measure_h, mut kc)
+                            if nc.elem != ch.elem || nc.fields.len() != ch.fields.len() {
+                                changed = true
+                            }
+                            out_items.push(.Content(nc.clone()))
+                        }
+                        other => out_items.push(other)
+                    }
+                }
+                if changed {
+                    let out = content.clone()
+                    out.set_field("children", .Array(move out_items))
+                    return out
+                }
+            }
+            _ => {}
+        }
+    }
+    content.clone()
 }
 
 priv fn grd_realize_cell_for_measure_kc(
@@ -4719,6 +4796,29 @@ priv fn grd_remap_frame_tag_locs(move f: frame.Frame, tag_ns: u64) -> frame.Fram
     out
 }
 
+priv fn grd_float_place_loc(pieces: Vec<FlowPiece>, pf_idx: u64) -> u64 {
+    if pf_idx == 0u64 {
+        return 0u64
+    }
+    let k = pf_idx
+    while k > 0u64 {
+        k -= 1u64
+        let prev = pieces[k].clone()
+        if !prev.flw_tag_only {
+            return 0u64
+        }
+        let ti = prev.tags_start.len()
+        while ti > 0u64 {
+            ti -= 1u64
+            let ts = prev.tags_start[ti].clone()
+            if ts.elem_name == "place" {
+                return ts.loc
+            }
+        }
+    }
+    0u64
+}
+
 priv fn grd_layout_cell_frame_pieces_kc(
     content: library.Content,
     styles: realize.StyleChain,
@@ -4813,7 +4913,15 @@ priv fn grd_layout_cell_frame_pieces_kc(
             }
             let fh = fl.frame.size.y
             let ff = grd_remap_frame_tag_locs(fl.frame.clone(), tag_ns)
-            out.push_frame(frame.Point.new(fx, fy), move ff)
+            let place_loc = grd_float_place_loc(pieces.clone(), pf_idx)
+            if place_loc != 0u64 && !ff.items.is_empty() {
+                let g = frame.GroupItem.new(move ff, frame.Transform.identity(), .None)
+                g.parent_loc = .Some(place_loc)
+                g.parent_inherit = true
+                out.items.push((frame.Point.new(fx, fy), .Group(move g)))
+            } else {
+                out.push_frame(frame.Point.new(fx, fy), move ff)
+            }
             for te in p_f.tags_end.clone() {
                 out.push_tag_end(frame.Point.new(fx, fy.add(fh)), te.loc, te.introspectable, te.tagged)
             }
@@ -4949,7 +5057,15 @@ priv fn grd_layout_cell_frame_pieces_kc(
                 out.push_tag_start(frame.Point.new(fx, by), ts.loc, ts.elem_name.clone(), ts.introspectable, ts.tagged, ts.content.clone())
             }
             let ff = grd_remap_frame_tag_locs(fl.frame.clone(), tag_ns)
-            out.push_frame(frame.Point.new(fx, by), move ff)
+            let place_loc = grd_float_place_loc(pieces.clone(), pf_idx)
+            if place_loc != 0u64 && !ff.items.is_empty() {
+                let g = frame.GroupItem.new(move ff, frame.Transform.identity(), .None)
+                g.parent_loc = .Some(place_loc)
+                g.parent_inherit = true
+                out.items.push((frame.Point.new(fx, by), .Group(move g)))
+            } else {
+                out.push_frame(frame.Point.new(fx, by), move ff)
+            }
             for te in p_f.tags_end.clone() {
                 out.push_tag_end(frame.Point.new(fx, by.add(fh)), te.loc, te.introspectable, te.tagged)
             }
@@ -4978,6 +5094,10 @@ priv struct GrdCellMeta {
 @overflow(wrap)
 priv fn grd_hash_mix(h: u64, v: u64) -> u64 {
     (h ^ v) * 0x100000001b3u64
+}
+
+priv fn grd_table_id(c: library.Content) -> u64 {
+    c.location ?? syntax.Span.into_raw(c.span)
 }
 
 @overflow(wrap)
@@ -6948,7 +7068,7 @@ priv fn grd_pager_compute_footer_height(
                     let ch = m.height_natural
                     if grd_cell_needs_realize(m.body, 0u64) || grd_cell_realize_has_recipe(m.styles, m.body) {
                         let cell = p.d.cells[ci]
-                        let row_loc = grd_cell_tag_loc(syntax.Span.into_raw(p.d.table_content.span), syntax.Span.into_raw(cell.content.span), cell.col, cell.row, 1u64 + reg_idx, p.d.is_table)
+                        let row_loc = grd_cell_tag_loc(grd_table_id(p.d.table_content), syntax.Span.into_raw(cell.content.span), cell.col, cell.row, 1u64 + reg_idx, p.d.is_table)
                         let has_prev = match kc.prev_intro.clone() {
                             .Some(b) => b.view().loc_to_idx.lookup(row_loc) is .Some(_)
                             .None => false
@@ -6999,7 +7119,7 @@ priv fn grd_pager_layout_footer(mut p: GrdPager, footer: GrdFooterInfo, is_being
                     let ch = m.height_natural
                     if grd_cell_needs_realize(m.body, 0u64) || grd_cell_realize_has_recipe(m.styles, m.body) {
                         let cell = p.d.cells[ci]
-                        let row_loc = grd_cell_tag_loc(syntax.Span.into_raw(p.d.table_content.span), syntax.Span.into_raw(cell.content.span), cell.col, cell.row, 1u64 + cur_reg, p.d.is_table)
+                        let row_loc = grd_cell_tag_loc(grd_table_id(p.d.table_content), syntax.Span.into_raw(cell.content.span), cell.col, cell.row, 1u64 + cur_reg, p.d.is_table)
                         match grd_layout_cell_frame_kc(m.body.clone(), m.styles, m.inner_w, m.measure_h, .None, m.align_x, p.book, row_loc, mut kc) {
                             .Ok(rf) => { ch = rf.size.y.add(m.inset.vertical()) }
                             .Err(_) => {}
@@ -7209,7 +7329,7 @@ priv fn grd_pager_finish_region(mut p: GrdPager, last: bool, mut kc: InlKernCach
                         let old_cells = p.regions[reg_idx].cells.clone()
                         let new_cells = old_cells
                         let span_dis = if span.is_being_repeated { 1u64 + reg_idx } else { 0u64 }
-                        let span_loc = grd_cell_tag_loc(syntax.Span.into_raw(p.d.table_content.span), syntax.Span.into_raw(cell.content.span), cell.col, cell.row, span_dis, p.d.is_table)
+                        let span_loc = grd_cell_tag_loc(grd_table_id(p.d.table_content), syntax.Span.into_raw(cell.content.span), cell.col, cell.row, span_dis, p.d.is_table)
                         let wrapped_fr = grd_wrap_frag_tags(m.clone(), move fr, span_loc, k == 0u64, span.is_being_repeated)
                         new_cells.push(.Span(frame.Point.new(cx, top_extra), wrapped_fr))
                         p.regions[reg_idx].cells = new_cells
@@ -7227,7 +7347,7 @@ priv fn grd_pager_finish_region(mut p: GrdPager, last: bool, mut kc: InlKernCach
                     let span_h = h_k
                     let inner_h = abs_sub_clamp(span_h, m.inset.vertical())
                     let span_dis = if span.is_being_repeated { 1u64 + reg_idx } else { 0u64 }
-                    let span_loc = grd_cell_tag_loc(syntax.Span.into_raw(p.d.table_content.span), syntax.Span.into_raw(cell.content.span), cell.col, cell.row, span_dis, p.d.is_table)
+                    let span_loc = grd_cell_tag_loc(grd_table_id(p.d.table_content), syntax.Span.into_raw(cell.content.span), cell.col, cell.row, span_dis, p.d.is_table)
                     let fr = if span.is_being_repeated && kc.world is .Some(_) && (grd_cell_needs_realize(m.body, 0u64) || grd_cell_realize_has_recipe(m.styles, m.body)) {
                         grd_layout_cell_frame_kc(m.body.clone(), m.styles, m.inner_w, m.measure_h, .None, m.align_x, p.book, span_loc, mut kc)?
                     } else {
@@ -7271,7 +7391,7 @@ priv fn grd_pager_finish_region(mut p: GrdPager, last: bool, mut kc: InlKernCach
                         p.col_xs[ucol]
                     }
                     let row_dis = if row.is_being_repeated { 1u64 + current_region } else { 0u64 }
-                    let row_loc = grd_cell_tag_loc(syntax.Span.into_raw(p.d.table_content.span), syntax.Span.into_raw(cell.content.span), cell.col, cell.row, row_dis, p.d.is_table)
+                    let row_loc = grd_cell_tag_loc(grd_table_id(p.d.table_content), syntax.Span.into_raw(cell.content.span), cell.col, cell.row, row_dis, p.d.is_table)
                     let is_first_frag = !grd_has_u64(p.emitted_split_locs.clone(), row_loc)
                     if is_first_frag {
                         p.emitted_split_locs.push(row_loc)
@@ -7285,7 +7405,7 @@ priv fn grd_pager_finish_region(mut p: GrdPager, last: bool, mut kc: InlKernCach
                     let cell = p.d.cells[ci].clone()
                     let m = p.metas[ci].clone().clone()
                     let row_dis = if row.is_being_repeated { 1u64 + current_region } else { 0u64 }
-                    let row_loc = grd_cell_tag_loc(syntax.Span.into_raw(p.d.table_content.span), syntax.Span.into_raw(cell.content.span), cell.col, cell.row, row_dis, p.d.is_table)
+                    let row_loc = grd_cell_tag_loc(grd_table_id(p.d.table_content), syntax.Span.into_raw(cell.content.span), cell.col, cell.row, row_dis, p.d.is_table)
                     let fr = if row.is_being_repeated && kc.world is .Some(_) && (grd_cell_needs_realize(m.body, 0u64) || grd_cell_realize_has_recipe(m.styles, m.body)) {
                         grd_layout_cell_frame_kc(m.body.clone(), m.styles, m.inner_w, m.measure_h, .None, m.align_x, p.book, row_loc, mut kc)?
                     } else {
@@ -7848,7 +7968,7 @@ priv fn grd_pager_run(mut p: GrdPager, mut kc: InlKernCache) -> Result<Vec<FlowP
                     p.col_xs[ucol]
                 }
                 let span_dis = if span.is_being_repeated { 1u64 + reg_idx } else { 0u64 }
-                let span_loc = grd_cell_tag_loc(syntax.Span.into_raw(p.d.table_content.span), syntax.Span.into_raw(cell.content.span), cell.col, cell.row, span_dis, p.d.is_table)
+                let span_loc = grd_cell_tag_loc(grd_table_id(p.d.table_content), syntax.Span.into_raw(cell.content.span), cell.col, cell.row, span_dis, p.d.is_table)
                 let wrapped_fr = grd_wrap_frag_tags(m.clone(), move preview.0, span_loc, k == 0u64, span.is_being_repeated)
                 p.regions[reg_idx].cells.push(.Span(frame.Point.new(cx, top_extra), wrapped_fr))
                 cur = preview.1
@@ -7866,7 +7986,7 @@ priv fn grd_pager_run(mut p: GrdPager, mut kc: InlKernCache) -> Result<Vec<FlowP
             p.col_xs[ucol]
         }
         let span_dis = if span.is_being_repeated { 1u64 + span.first_region } else { 0u64 }
-        let span_loc = grd_cell_tag_loc(syntax.Span.into_raw(p.d.table_content.span), syntax.Span.into_raw(cell.content.span), cell.col, cell.row, span_dis, p.d.is_table)
+        let span_loc = grd_cell_tag_loc(grd_table_id(p.d.table_content), syntax.Span.into_raw(cell.content.span), cell.col, cell.row, span_dis, p.d.is_table)
         let cell_frame = grd_wrap_cell_frame(m, h0, move fr, span_loc, true, true, span.is_being_repeated)
         if span.first_region < p.regions.len() {
             p.regions[span.first_region].cells.push(.Span(frame.Point.new(cell_x, span.dy), cell_frame))
@@ -8206,11 +8326,23 @@ priv fn grd_layout_grid_regions_kc(
                 for kk in pux..x {
                     covered = covered.add(rcols[kk])
                 }
-                let pre_tag_loc = grd_cell_tag_loc(syntax.Span.into_raw(d.table_content.span), syntax.Span.into_raw(cell.content.span), cell.col, cell.row, 0u64, d.is_table)
+                let pre_tag_loc = grd_cell_tag_loc(grd_table_id(d.table_content), syntax.Span.into_raw(cell.content.span), cell.col, cell.row, 0u64, d.is_table)
                 let body = grd_realize_cell_for_measure_kc(pre_bodies[ci].clone(), pre_styles[ci].clone(), pre_tag_loc, book, mut kc)
-                let extra = if pre_builtin[ci] { pre_insets[ci].horizontal() } else { library.Abs.zero() }
+                let puy_pre = if d.has_gutter { 2u64 * cell.row } else { cell.row }
+                let pre_mh = if grd_row_in_unbreakable(d, puy_pre) {
+                    library.Abs.zero()
+                } else if puy_pre < nru {
+                    match d.row_specs[puy_pre].clone() {
+                        .Auto | .Fraction(_) => if height.to_pt() < 1.0e8 { abs_sub_clamp(height, pre_insets[ci].vertical()) } else { library.Abs.pt(1.0e9) }
+                        other => abs_sub_clamp(grd_val_abs(other, height, fs, height.to_pt() >= 1.0e8) ?? library.Abs.zero(), pre_insets[ci].vertical())
+                    }
+                } else {
+                    library.Abs.pt(1.0e9)
+                }
                 let avail_body = if pre_builtin[ci] { available.sub(pre_insets[ci].horizontal()) } else { available }
                 let avail_body_clamped = if avail_body.raw < 0.0 { library.Abs.zero() } else { avail_body }
+                body = grd_expand_layout_for_measure_kc(body, pre_styles[ci].clone(), avail_body_clamped, pre_mh, mut kc)
+                let extra = if pre_builtin[ci] { pre_insets[ci].horizontal() } else { library.Abs.zero() }
                 let w0 = measure_natural_width(body, pre_styles[ci].clone(), avail_body_clamped, book)
                 let w = w0.add(extra).sub(covered)
                 if w.raw > resolved.raw { resolved = w }
@@ -8301,7 +8433,7 @@ priv fn grd_layout_grid_regions_kc(
             && inset_res.bottom.raw == pre_insets[ci].bottom.raw
             && library.Value.eq_val(align_stored.clone(), pre_aligns[ci].clone())
             && library.Value.eq_val(grd_paint_opt_to_value(fill_res.clone()), grd_paint_opt_to_value(pre_fills[ci].clone()))
-        let tag_loc = grd_cell_tag_loc(syntax.Span.into_raw(d.table_content.span), syntax.Span.into_raw(cell.content.span), cell.col, cell.row, 0u64, d.is_table)
+        let tag_loc = grd_cell_tag_loc(grd_table_id(d.table_content), syntax.Span.into_raw(cell.content.span), cell.col, cell.row, 0u64, d.is_table)
         let tag_cell = grd_build_tag_cell(d, cell, inset_res.clone(), align_stored.clone(), fill_res.clone(), fs, tag_loc)
         let body_exp = library.Content.empty()
         let full_styles = cell.styles.clone()
@@ -8488,9 +8620,13 @@ priv fn grd_layout_grid_regions_kc(
         let unbreakable = grd_row_in_unbreakable(d, puy)
             || grd_row_covered_by_unbreakable_cell(d, puy)
         let cell_break_for_h = grd_cell_breakable(d, cell)
-        let full_h = if parent_spec_auto && !unbreakable && height.to_pt() < 1.0e8 && (er == 1u64 || cell_break_for_h) {
-            let hh = height.sub(m.inset.vertical())
-            if hh.to_pt() < 0.0 { library.Abs.zero() } else { hh }
+        let full_h = if parent_spec_auto && !unbreakable && (er == 1u64 || cell_break_for_h) {
+            if height.to_pt() < 1.0e8 {
+                let hh = height.sub(m.inset.vertical())
+                if hh.to_pt() < 0.0 { library.Abs.zero() } else { hh }
+            } else {
+                m.measure_h
+            }
         } else {
             inner_h
         }
