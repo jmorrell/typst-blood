@@ -58,6 +58,7 @@ pub struct TextStyle {
     pub dir_kind: u8 = 0u8
     pub src_tag: u64 = 0u64
     pub shift_kind: u8 = 0u8
+    pub variations: Vec<(u32, f32)> = []
     pub shift_typo: bool = true
     pub shift_size_abs: Option<library.Abs> = .None
     pub shift_bl_abs: Option<library.Abs> = .None
@@ -1220,6 +1221,7 @@ priv fn inl_build_text_style(
         .Some(.Dyn(.Dir(d))) => if d == .RTL { 1u8 } else { 0u8 }
         _ => 2u8
     }
+    let variations = inl_resolve_style_variations(has_c, c, styles)
     TextStyle {
         families, font_covers_kind, font_covers_pat, size, weight,
         italic: style_kind != 0u8,
@@ -1238,7 +1240,7 @@ priv fn inl_build_text_style(
         just_space_max_rel: jsmaxr, just_space_max_pt: jsmaxp,
         just_track_min_pt: jtmin, just_track_max_pt: jtmax,
         hyph_cost_scale, runt_cost_scale, cjk_latin_spacing,
-        dir_kind,
+        dir_kind, variations,
     }
 }
 
@@ -1717,6 +1719,7 @@ pub struct ShapedWord {
     pub adj_r: Vec<f64> = []
     pub is_just: Vec<bool> = []
     pub hyphenate: bool = false
+    pub variations: Vec<(u32, f32)> = []
 }
 
 priv struct SpaceToken {
@@ -1745,6 +1748,7 @@ priv struct SpaceToken {
     dir_kind: u8
     lang: str = ""
     region_code: Option<str> = .None
+    variations: Vec<(u32, f32)> = []
     link_dest: str
     link_id: u64 = 0u64
 }
@@ -2047,6 +2051,183 @@ priv fn inl_shape_lang(style: TextStyle) -> str {
     b.finish()
 }
 
+priv fn inl_clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn inl_var_eq(a: [(u32, f32)], b: [(u32, f32)]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i].0 != b[i].0 || a[i].1 != b[i].1 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn inl_parse_tag_u32(s: str) -> Option<u32> {
+    if s.len() != 4u64 { return .None }
+    let b0 = s.byte(0u64).to_u32()
+    let b1 = s.byte(1u64).to_u32()
+    let b2 = s.byte(2u64).to_u32()
+    let b3 = s.byte(3u64).to_u32()
+    .Some((b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3)
+}
+
+priv fn inl_resolve_style_variations(has_c: bool, c: library.Content, styles: realize.StyleChain) -> Vec<(u32, f32)> {
+    let entries = styles.entries()
+    let raw: Vec<(u32, f32)> = []
+    let i = entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        match entries[i].clone() {
+            .Property { elem: .TextElem, field: "variations", value: .Dict(d), .. } => {
+                for pair in d.entries {
+                    if inl_parse_tag_u32(pair.0.clone()) is .Some(tag) {
+                        match pair.1 {
+                            .Int(n) => raw.push((tag, n.to_f32()))
+                            .Float(fv) => raw.push((tag, fv.to_f32()))
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if has_c {
+        match c.field("variations") {
+            .Some(.Dict(d)) => {
+                for pair in d.entries {
+                    if inl_parse_tag_u32(pair.0.clone()) is .Some(tag) {
+                        match pair.1 {
+                            .Int(n) => raw.push((tag, n.to_f32()))
+                            .Float(fv) => raw.push((tag, fv.to_f32()))
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    raw
+}
+
+priv fn inl_normalize_variations(raw: Vec<(u32, f32)>) -> Vec<(u32, f32)> {
+    if raw.len() <= 1u64 {
+        return raw.clone()
+    }
+    let n = raw.len()
+    let arr = raw.clone()
+    let i: u64 = 1u64
+    while i < n {
+        let key = arr[i]
+        let j = i
+        while j > 0u64 && arr[j - 1u64].0 > key.0 {
+            arr[j] = arr[j - 1u64]
+            j -= 1u64
+        }
+        arr[j] = key
+        i += 1u64
+    }
+    let out: Vec<(u32, f32)> = []
+    let k: u64 = 0u64
+    while k < n {
+        let item = arr[k]
+        while k + 1u64 < n && arr[k + 1u64].0 == item.0 {
+            k += 1u64
+            item = arr[k]
+        }
+        out.push(item)
+        k += 1u64
+    }
+    out
+}
+
+priv fn inl_resolve_face_variations(face: otf.Face, style: TextStyle) -> (Vec<(u32, f32)>, Vec<i16>) {
+    let .Some(axes) = face.variation_axes() else {
+        return ([], [])
+    }
+    let ital_ax: Option<otf.VariationAxis> = .None
+    let slnt_ax: Option<otf.VariationAxis> = .None
+    let wdth_ax: Option<otf.VariationAxis> = .None
+    let wght_ax: Option<otf.VariationAxis> = .None
+    let opsz_ax: Option<otf.VariationAxis> = .None
+    for ax in axes {
+        if ax.tag == 0x6974616Cu32 { ital_ax = .Some(ax) }
+        else if ax.tag == 0x736C6E74u32 { slnt_ax = .Some(ax) }
+        else if ax.tag == 0x77647468u32 { wdth_ax = .Some(ax) }
+        else if ax.tag == 0x77676874u32 { wght_ax = .Some(ax) }
+        else if ax.tag == 0x6F70737Au32 { opsz_ax = .Some(ax) }
+    }
+    let raw: Vec<(u32, f32)> = []
+    if style.style_kind == 1u8 {
+        match ital_ax {
+            .Some(ax) => {
+                let v = if ax.max_value < 1.0f32 { ax.max_value } else { 1.0f32 }
+                raw.push((ax.tag, inl_clamp_f32(v, ax.min_value, ax.max_value)))
+            }
+            .None => match slnt_ax {
+                .Some(ax) => {
+                    if ax.min_value < 0.0f32 {
+                        raw.push((ax.tag, ax.min_value))
+                    } else if ax.max_value > 0.0f32 {
+                        raw.push((ax.tag, ax.max_value))
+                    }
+                }
+                .None => {}
+            }
+        }
+    } else if style.style_kind == 2u8 {
+        match slnt_ax {
+            .Some(ax) => {
+                if ax.min_value < 0.0f32 {
+                    raw.push((ax.tag, ax.min_value))
+                } else if ax.max_value > 0.0f32 {
+                    raw.push((ax.tag, ax.max_value))
+                }
+            }
+            .None => match ital_ax {
+                .Some(ax) => {
+                    let v = if ax.max_value < 1.0f32 { ax.max_value } else { 1.0f32 }
+                    raw.push((ax.tag, inl_clamp_f32(v, ax.min_value, ax.max_value)))
+                }
+                .None => {}
+            }
+        }
+    }
+    match wdth_ax {
+        .Some(ax) => raw.push((ax.tag, inl_clamp_f32(style.stretch.to_f32() / 10.0f32, ax.min_value, ax.max_value)))
+        .None => {}
+    }
+    match wght_ax {
+        .Some(ax) => raw.push((ax.tag, inl_clamp_f32(style.weight.to_f32(), ax.min_value, ax.max_value)))
+        .None => {}
+    }
+    match opsz_ax {
+        .Some(ax) => raw.push((ax.tag, inl_clamp_f32(style.size.to_pt().to_f32(), ax.min_value, ax.max_value)))
+        .None => {}
+    }
+    for cv in style.variations {
+        raw.push(cv)
+    }
+    let vars = inl_normalize_variations(raw)
+    if vars.is_empty() {
+        return ([], [])
+    }
+    let coords: Vec<i16> = match otf.VarFace.parse(face.data, face.face_index) {
+        .Some(vf) => {
+            for vp in vars {
+                let _ = vf.set_variation(vp.0, vp.1)
+            }
+            vf.coords
+        }
+        .None => []
+    }
+    (vars, coords)
+}
+
 priv fn inl_shape_run_into(
     mut glyphs: Vec<frame.TextGlyph>,
     face: otf.Face,
@@ -2055,6 +2236,20 @@ priv fn inl_shape_run_into(
     run_end: u64,
     style: TextStyle,
     rtl: bool,
+) -> library.Abs {
+    let dummy_vars: Vec<(u32, f32)> = []
+    inl_shape_run_var_into(mut glyphs, face, full_text, run_start, run_end, style, rtl, mut dummy_vars)
+}
+
+priv fn inl_shape_run_var_into(
+    mut glyphs: Vec<frame.TextGlyph>,
+    face: otf.Face,
+    full_text: str,
+    run_start: u64,
+    run_end: u64,
+    style: TextStyle,
+    rtl: bool,
+    mut out_vars: Vec<(u32, f32)>,
 ) -> library.Abs {
     let units = face.units_per_em().to_f64()
     let upem = if units > 0.0 { units } else { 1000.0 }
@@ -2066,8 +2261,12 @@ priv fn inl_shape_run_into(
         inl_add_arabic_joining(mut opts, sub_text)
     }
     let dir: u8 = if rtl { shape.SHP_DIR_RTL } else { shape.SHP_DIR_LTR }
-    let empty_coords: [i16] = []
-    let shaped = shape.shape_full(face, empty_coords, sub_text, dir, opts.script_tag, opts.script_tag, inl_shape_lang(style), opts.features.view_of(), shape.SHP_BUF_FLAG_REMOVE_DEFAULT_IGNORABLES, shape.SHP_CLUSTER_MONOTONE_GRAPHEMES)
+    let (resolved_vars, resolved_coords) = inl_resolve_face_variations(face, style)
+    out_vars.clear()
+    for vp in resolved_vars {
+        out_vars.push(vp)
+    }
+    let shaped = shape.shape_full(face, resolved_coords.view_of(), sub_text, dir, opts.script_tag, opts.script_tag, inl_shape_lang(style), opts.features.view_of(), shape.SHP_BUF_FLAG_REMOVE_DEFAULT_IGNORABLES, shape.SHP_CLUSTER_MONOTONE_GRAPHEMES)
     let n = shaped.len()
     if n == 0u64 {
         return library.Abs.zero()
@@ -2606,7 +2805,8 @@ priv fn inl_shape_word_runs(move text: str, style: TextStyle, book: FontBook) ->
                         run_style.baseline_pt = style.baseline_pt - sh_voff_pt
                     }
                     let glyphs: Vec<frame.TextGlyph> = []
-                    let width = inl_shape_run_into(mut glyphs, face, sub_text.clone(), sstart, send, run_style.clone(), srtl)
+                    let run_vars: Vec<(u32, f32)> = []
+                    let width = inl_shape_run_var_into(mut glyphs, face, sub_text.clone(), sstart, send, run_style.clone(), srtl, mut run_vars)
                     if glyphs.is_empty() {
                         if inl_has_bidi_control(seg_str.clone()) {
                             if !out.is_empty() {
@@ -2678,6 +2878,7 @@ priv fn inl_shape_word_runs(move text: str, style: TextStyle, book: FontBook) ->
                         region_code: style.region_code.clone()
                         link_dest: style.link_dest.clone()
                         link_id: style.link_id
+                        variations: run_vars
                     })
                 }
             }
@@ -2713,17 +2914,18 @@ pub fn shape_word(move text: str, style: TextStyle, book: FontBook) -> ShapedWor
             .Some(face) => {
                 let glyphs: Vec<frame.TextGlyph> = []
                 let width = library.Abs.zero()
+                let sw_vars: Vec<(u32, f32)> = []
                 if inl_str_has_non_ascii(text) {
                     let runs = textbreak.bidi_runs(text)
                     if runs.is_empty() {
-                        width = width.add(inl_shape_run_into(mut glyphs, face, text, 0u64, text.len(), style.clone(), false))
+                        width = width.add(inl_shape_run_var_into(mut glyphs, face, text, 0u64, text.len(), style.clone(), false, mut sw_vars))
                     } else {
                         for run in runs {
-                            width = width.add(inl_shape_run_into(mut glyphs, face, text, run.start, run.end, style.clone(), run.rtl))
+                            width = width.add(inl_shape_run_var_into(mut glyphs, face, text, run.start, run.end, style.clone(), run.rtl, mut sw_vars))
                         }
                     }
                 } else {
-                    width = width.add(inl_shape_run_into(mut glyphs, face, text, 0u64, text.len(), style.clone(), false))
+                    width = width.add(inl_shape_run_var_into(mut glyphs, face, text, 0u64, text.len(), style.clone(), false, mut sw_vars))
                 }
                 ShapedWord {
                     text
@@ -2747,6 +2949,7 @@ pub fn shape_word(move text: str, style: TextStyle, book: FontBook) -> ShapedWor
                     dir_kind: style.dir_kind
                     link_dest: style.link_dest.clone()
                     link_id: style.link_id
+                    variations: sw_vars
                 }
             }
             .None => synthesize_word(move text, style, ascent0, descent0)
@@ -2893,6 +3096,7 @@ priv fn make_space_token(style: TextStyle, book: FontBook, style_id: u64) -> Spa
         dir_kind: sp_style.dir_kind
         lang: sp_style.lang.clone()
         region_code: sp_style.region_code.clone()
+        variations: sw.variations.clone()
         link_dest: sp_style.link_dest.clone()
         link_id: sp_style.link_id
     }
@@ -4296,6 +4500,7 @@ priv fn style_same_text(a: TextStyle, b: TextStyle) -> bool {
     for i in 0..a.raw_features.len() {
         if a.raw_features[i].0 != b.raw_features[i].0 || a.raw_features[i].1 != b.raw_features[i].1 { return false }
     }
+    if !inl_var_eq(a.variations.view_of(), b.variations.view_of()) { return false }
     if a.families.len() != b.families.len() { return false }
     for i in 0..a.families.len() {
         if a.families[i] != b.families[i] { return false }
@@ -4653,6 +4858,7 @@ priv fn inl_is_plain_ascii_alnum(s: str) -> bool {
 
 priv fn inl_is_cacheable_word_style(style: TextStyle) -> bool {
     if !inl_is_default_kern_style(style) { return false }
+    if !style.variations.is_empty() { return false }
     if style.shift_kind != 0u8 || style.script_tag != 0u32 { return false }
     if style.top_edge_kind != 1u8 || style.bottom_edge_kind != 1u8 { return false }
     if style.tracking_pt != 0.0 || style.spacing_rel != 1.0 || style.spacing_abs_pt != 0.0 { return false }
@@ -4661,6 +4867,17 @@ priv fn inl_is_cacheable_word_style(style: TextStyle) -> bool {
         if ck != 0u8 { return false }
     }
     true
+}
+
+priv fn inl_style_is_var_face(style: TextStyle, book: FontBook) -> bool {
+    if !style.variations.is_empty() { return true }
+    match inl_select_family_variant(book, style.families.clone(), style.weight, style.style_kind, style.stretch) {
+        .Some(fi) => match book.face_at(fi) {
+            .Some(fc) => fc.is_variable()
+            .None => false
+        }
+        .None => false
+    }
 }
 
 priv fn inl_word_style_prefix(style: TextStyle) -> str {
@@ -4773,7 +4990,7 @@ priv fn inl_flush_chunk_bp_kc(
     segs: Vec<WordSeg>,
     mut kc: InlKernCache,
 ) {
-    let ws_ok = !book.is_empty() && inl_is_cacheable_word_style(style)
+    let ws_ok = !book.is_empty() && inl_is_cacheable_word_style(style) && !inl_style_is_var_face(style, book)
     let ws_prefix = if ws_ok { inl_word_style_prefix(style) } else { "" }
     inl_flush_chunk_bp_kcp(mut tokens, ptext, chunk_start, chunk_end, style, book, segs, ws_ok, ws_prefix, mut kc)
 }
@@ -4973,7 +5190,7 @@ priv fn inl_flush_pending_word_kc(
     segs: Vec<WordSeg>,
     mut kc: InlKernCache,
 ) {
-    let ws_ok = !book.is_empty() && inl_is_cacheable_word_style(style)
+    let ws_ok = !book.is_empty() && inl_is_cacheable_word_style(style) && !inl_style_is_var_face(style, book)
     let ws_prefix = if ws_ok { inl_word_style_prefix(style) } else { "" }
     inl_flush_pending_word_kcp(mut tokens, move ptext, style, book, segs, ws_ok, ws_prefix, mut kc)
 }
@@ -5625,7 +5842,7 @@ priv fn inl_kern_cache_new() -> InlKernCache {
 }
 
 priv fn inl_make_space_cached(style: TextStyle, book: FontBook, style_id: u64, mut kc: InlKernCache) -> SpaceToken {
-    if !book.is_empty() && inl_is_cacheable_word_style(style) {
+    if !book.is_empty() && inl_is_cacheable_word_style(style) && !inl_style_is_var_face(style, book) {
         let sk = inl_word_style_key(style, " ")
         match kc.spaces.get_view(sk) {
             .Some(entry) if entry.0 == style.size.raw => {
@@ -5668,6 +5885,7 @@ priv fn inl_is_default_kern_style(base: TextStyle) -> bool {
         && !base.slashed_zero
         && !base.fractions
         && base.raw_features.is_empty()
+        && base.variations.is_empty()
 }
 
 priv fn inl_kern_key_ex(fidx: u32, script: str, lang: str, reg: Option<str>, txt: str) -> str {
@@ -6373,6 +6591,32 @@ priv fn inl_paint_same_run(a: library.Paint, b: library.Paint, item_eq: bool) ->
     }
 }
 
+priv fn inl_paint_as_decoration(p: library.Paint) -> library.Paint {
+    match p {
+        .Color(c) => .Color(c)
+        .Gradient(gb) => {
+            let g = gb.get()
+            let ng = match g {
+                .Linear { stops, angle, space, relative: _, anti_alias } => library.Gradient.Linear {
+                    stops, angle, space, relative: .Some(.Parent), anti_alias
+                }
+                .Radial { stops, center, radius, focal_center, focal_radius, space, relative: _, anti_alias } => library.Gradient.Radial {
+                    stops, center, radius, focal_center, focal_radius, space, relative: .Some(.Parent), anti_alias
+                }
+                .Conic { stops, angle, center, space, relative: _, anti_alias } => library.Gradient.Conic {
+                    stops, angle, center, space, relative: .Some(.Parent), anti_alias
+                }
+            }
+            .Gradient(Box.new(ng))
+        }
+        .Tiling(tb) => {
+            let t = tb.get()
+            t.relative = .Some(.Parent)
+            .Tiling(Box.new(t))
+        }
+    }
+}
+
 priv fn inl_emit_deco_for_run(
     mut f: frame.Frame,
     run_idx: u64,
@@ -6496,7 +6740,7 @@ priv fn inl_emit_deco_for_run(
             .Some(mut_s) => {
                 let st_out = mut_s
                 if st_out.paint is .None {
-                    st_out.paint = .Some(fill.clone())
+                    st_out.paint = .Some(inl_paint_as_decoration(fill.clone()))
                 }
                 st_out.thickness = match st_out.thickness {
                     .Some(l) => .Some(library.Length.from_abs(l.at(size)))
@@ -6504,7 +6748,7 @@ priv fn inl_emit_deco_for_run(
                 }
                 shp_complete_stroke(move st_out)
             }
-            .None => default_stroke(fill.clone(), library.Abs.from_raw(size.raw * thick_em))
+            .None => default_stroke(inl_paint_as_decoration(fill.clone()), library.Abs.from_raw(size.raw * thick_em))
         }
         let gap_pad = library.Abs.from_raw(size.raw * 0.08)
         let min_w = library.Abs.from_raw(size.raw * 0.162)
@@ -6582,6 +6826,7 @@ priv fn push_text_group(
     move glyphs: Vec<frame.TextGlyph>,
     lang: str,
     region_code: Option<str>,
+    variations: Vec<(u32, f32)>,
 ) {
     let tb = std.text.Builder.new()
     for w in words {
@@ -6598,6 +6843,7 @@ priv fn push_text_group(
     )
     item.lang = lang.clone()
     item.region_code = region_code.clone()
+    item.variations = variations.clone()
     f.push_text(frame.Point.new(start, ascent), move item)
 }
 
@@ -6677,6 +6923,7 @@ priv fn inl_flush_group(
     decos: Vec<InlDeco>,
     deco_size: library.Abs,
     book: FontBook,
+    variations: Vec<(u32, f32)>,
 ) {
     if hide || glyphs.is_empty() {
         return
@@ -6685,7 +6932,7 @@ priv fn inl_flush_group(
     let has_hl = (deco_flags & INL_DECO_HIGHLIGHT) != 0u8
     let glyphs_deco = if deco_flags != 0u8 { glyphs.clone() } else { [] }
     let ti_idx = f.items.len()
-    push_text_group(mut f, start, y_base, font_index, size, fill.clone(), stroke.clone(), move words, move glyphs, lang, region_code)
+    push_text_group(mut f, start, y_base, font_index, size, fill.clone(), stroke.clone(), move words, move glyphs, lang, region_code, variations)
     inl_attach_text_tilings(mut f, ti_idx, fill.clone(), stroke, size, book)
     if has_hl {
         inl_emit_deco_for_run(mut f, run_idx, decos.clone(), start, run_w, y_base, font_index, size, fill.clone(), glyphs_deco.view_of(), book, true)
@@ -6708,6 +6955,7 @@ priv fn inl_bidi_flush_group(
     lang: str,
     region_code: Option<str>,
     hide: bool,
+    variations: Vec<(u32, f32)>,
 ) {
     if hide || glyphs.is_empty() || words.is_empty() {
         return
@@ -6723,6 +6971,7 @@ priv fn inl_bidi_flush_group(
     let item = frame.TextItem.new(font_index, size, fill, .None, move txt, move glyphs)
     item.lang = lang.clone()
     item.region_code = region_code.clone()
+    item.variations = variations.clone()
     placed.push((key, pos, .Text(move item)))
 }
 
@@ -6752,6 +7001,7 @@ priv fn inl_bidi_space_group(
     let item = frame.TextItem.new(sp.font_index, sp.size, sp.fill.clone(), .None, " ".clone(), move gs)
     item.lang = lang.clone()
     item.region_code = region_code.clone()
+    item.variations = sp.variations.clone()
     let wrapper = frame.Frame.zero()
     wrapper.push_text(frame.Point.new(bx, y_base), move item)
     placed.push((key, frame.Point.zero(), .Group(frame.GroupItem.new(move wrapper, frame.Transform.identity(), .None))))
@@ -7583,7 +7833,7 @@ priv fn inl_render_line_ext_sp(
     if repeat_word is .Some(rw) {
         let rwords: Vec<str> = ["-".clone()]
         let rglyphs = rw.glyphs.clone()
-        inl_flush_group(mut f, x, ascent, rw.width, rw.font_index, rw.size, rw.fill.clone(), .None, move rwords, move rglyphs, base.lang.clone(), base.region_code.clone(), false, 0u8, [], rw.size, book)
+        inl_flush_group(mut f, x, ascent, rw.width, rw.font_index, rw.size, rw.fill.clone(), .None, move rwords, move rglyphs, base.lang.clone(), base.region_code.clone(), false, 0u8, [], rw.size, book, rw.variations.clone())
         x = x.add(rw.width)
     }
     let vis_order = inl_reorder_line_indices(tokens, start, render_end, para_dir)
@@ -7635,6 +7885,7 @@ priv fn inl_render_line_ext_sp(
         let g_dir_kind: u8 = 2u8
         let g_lang: str = base.lang.clone()
         let g_region_code: Option<str> = base.region_code.clone()
+        let g_vars: Vec<(u32, f32)> = []
         let g_last_word = false
         let g_last_is_word = false
         let g_script: str = ""
@@ -7660,6 +7911,7 @@ priv fn inl_render_line_ext_sp(
                             && g_link == sw.link_dest
                             && g_dir_kind == sw.dir_kind
                             && g_lang == sw.lang
+                            && inl_var_eq(g_vars.view_of(), sw.variations.view_of())
                             && inl_script_compatible(g_script.clone(), sw.script.clone())
                             && !(g_last_word && !inl_is_generic_script(g_script.clone()) && !inl_is_generic_script(sw.script.clone()))
                             && !(g_last_is_word && j != g_last_key + 1u64 && g_last_key != j + 1u64)
@@ -7674,26 +7926,30 @@ priv fn inl_render_line_ext_sp(
                                 }
                                 let mut_flush = !is_ws
                                 if is_ws {
-                                    // A whitespace-only run between two LTR-script words
-                                    // is emitted as an empty group upstream.
+                                    // A whitespace-only run between LTR words, explicit-dir runs,
+                                    // or same-font styled tokens (e.g. raw) is emitted as a standalone
+                                    // group upstream.
                                     let pv = oi
                                     while pv > 0u64 {
                                         pv -= 1u64
                                         let pj = vis_order[pv]
                                         match tokens[pj] {
                                             .Word(pw) => {
-                                                if !inl_is_generic_script(pw.script.clone()) && !inl_script_is_rtl(pw.script.clone()) {
+                                                if pw.font_index == g_font
+                                                    || (!inl_is_generic_script(pw.script.clone()) && !inl_script_is_rtl(pw.script.clone()))
+                                                    || pw.dir_kind != 2u8
+                                                {
                                                     mut_flush = true
                                                 }
                                                 break
                                             }
-                                            .Space(_) => {}
+                                            .Space(_) | .Tag { .. } => {}
                                             _ => { break }
                                         }
                                     }
                                 }
                                 if mut_flush {
-                                    inl_bidi_flush_group(mut placed, g_key, frame.Point.new(g_x, g_y), g_font, g_size, g_fill.clone(), g_words.clone(), g_glyphs.clone(), g_lang.clone(), g_region_code.clone(), g_hide)
+                                    inl_bidi_flush_group(mut placed, g_key, frame.Point.new(g_x, g_y), g_font, g_size, g_fill.clone(), g_words.clone(), g_glyphs.clone(), g_lang.clone(), g_region_code.clone(), g_hide, g_vars.clone())
                                 }
                                 g_words.clear()
                                 g_glyphs.clear()
@@ -7713,6 +7969,7 @@ priv fn inl_render_line_ext_sp(
                             g_dir_kind = sw.dir_kind
                             g_lang = sw.lang.clone()
                             g_region_code = sw.region_code.clone()
+                            g_vars = sw.variations.clone()
                             g_script = sw.script.clone()
                             g_last_word = !inl_is_generic_script(sw.script.clone())
                             g_last_key = j
@@ -7761,7 +8018,7 @@ priv fn inl_render_line_ext_sp(
                             sp.advance
                         }
                         if rtl_space_sep {
-                            inl_bidi_flush_group(mut placed, g_key, frame.Point.new(g_x, g_y), g_font, g_size, g_fill.clone(), g_words.clone(), g_glyphs.clone(), g_lang.clone(), g_region_code.clone(), g_hide)
+                            inl_bidi_flush_group(mut placed, g_key, frame.Point.new(g_x, g_y), g_font, g_size, g_fill.clone(), g_words.clone(), g_glyphs.clone(), g_lang.clone(), g_region_code.clone(), g_hide, g_vars.clone())
                             g_words.clear()
                             g_glyphs.clear()
                             g_text_len = 0u64
@@ -7779,6 +8036,7 @@ priv fn inl_render_line_ext_sp(
                                 && g_link == sp.link_dest
                                 && g_dir_kind == sp.dir_kind
                                 && g_lang == sp.lang
+                                && inl_var_eq(g_vars.view_of(), sp.variations.view_of())
                             if same {
                                 if j < g_key { g_key = j }
                                 let base_idx = g_text_len
@@ -7796,7 +8054,7 @@ priv fn inl_render_line_ext_sp(
                                 ))
                                 g_last_word = false
                             } else {
-                                inl_bidi_flush_group(mut placed, g_key, frame.Point.new(g_x, g_y), g_font, g_size, g_fill.clone(), g_words.clone(), g_glyphs.clone(), g_lang.clone(), g_region_code.clone(), g_hide)
+                                inl_bidi_flush_group(mut placed, g_key, frame.Point.new(g_x, g_y), g_font, g_size, g_fill.clone(), g_words.clone(), g_glyphs.clone(), g_lang.clone(), g_region_code.clone(), g_hide, g_vars.clone())
                                 g_words.clear()
                                 g_glyphs.clear()
                                 g_text_len = 0u64
@@ -7818,6 +8076,7 @@ priv fn inl_render_line_ext_sp(
                             g_dir_kind = sp.dir_kind
                             g_lang = sp.lang.clone()
                             g_region_code = sp.region_code.clone()
+                            g_vars = sp.variations.clone()
                             g_script = "".clone()
                             g_last_word = false
                             g_words.push(" ".clone())
@@ -7850,7 +8109,7 @@ priv fn inl_render_line_ext_sp(
                                         }
                                         break
                                     }
-                                    .Space(_) | .Penalty { .. } => {}
+                                    .Space(_) | .Penalty { .. } | .Tag { .. } => {}
                                     _ => { break }
                                 }
                             }
@@ -7872,6 +8131,7 @@ priv fn inl_render_line_ext_sp(
                                 g_dir_kind = sp.dir_kind
                                 g_lang = sp.lang.clone()
                                 g_region_code = sp.region_code.clone()
+                                g_vars = sp.variations.clone()
                                 g_script = "".clone()
                                 g_last_word = false
                                 g_words.push(" ".clone())
@@ -7900,7 +8160,7 @@ priv fn inl_render_line_ext_sp(
                                         }
                                         break
                                     }
-                                    .Space(_) | .Penalty { .. } => {}
+                                    .Space(_) | .Penalty { .. } | .Tag { .. } => {}
                                     _ => { break }
                                 }
                             }
@@ -7913,7 +8173,7 @@ priv fn inl_render_line_ext_sp(
                 }
                 .HSpace { width: hw, fr, .. } => {
                     if g_have {
-                        inl_bidi_flush_group(mut placed, g_key, frame.Point.new(g_x, g_y), g_font, g_size, g_fill.clone(), g_words.clone(), g_glyphs.clone(), g_lang.clone(), g_region_code.clone(), g_hide)
+                        inl_bidi_flush_group(mut placed, g_key, frame.Point.new(g_x, g_y), g_font, g_size, g_fill.clone(), g_words.clone(), g_glyphs.clone(), g_lang.clone(), g_region_code.clone(), g_hide, g_vars.clone())
                         g_words.clear()
                         g_glyphs.clear()
                         g_text_len = 0u64
@@ -7927,7 +8187,7 @@ priv fn inl_render_line_ext_sp(
                 }
                 .FrameToken { frame: child, ascent: fa, width: fw, hide, fr_spec, .. } => {
                     if g_have {
-                        inl_bidi_flush_group(mut placed, g_key, frame.Point.new(g_x, g_y), g_font, g_size, g_fill.clone(), g_words.clone(), g_glyphs.clone(), g_lang.clone(), g_region_code.clone(), g_hide)
+                        inl_bidi_flush_group(mut placed, g_key, frame.Point.new(g_x, g_y), g_font, g_size, g_fill.clone(), g_words.clone(), g_glyphs.clone(), g_lang.clone(), g_region_code.clone(), g_hide, g_vars.clone())
                         g_words.clear()
                         g_glyphs.clear()
                         g_text_len = 0u64
@@ -7954,7 +8214,7 @@ priv fn inl_render_line_ext_sp(
                 }
                 .Tag { is_start, item } => {
                     if g_have {
-                        inl_bidi_flush_group(mut placed, g_key, frame.Point.new(g_x, g_y), g_font, g_size, g_fill.clone(), g_words.clone(), g_glyphs.clone(), g_lang.clone(), g_region_code.clone(), g_hide)
+                        inl_bidi_flush_group(mut placed, g_key, frame.Point.new(g_x, g_y), g_font, g_size, g_fill.clone(), g_words.clone(), g_glyphs.clone(), g_lang.clone(), g_region_code.clone(), g_hide, g_vars.clone())
                         g_words.clear()
                         g_glyphs.clear()
                         g_text_len = 0u64
@@ -7967,7 +8227,7 @@ priv fn inl_render_line_ext_sp(
             }
         }
         if g_have {
-            inl_bidi_flush_group(mut placed, g_key, frame.Point.new(g_x, g_y), g_font, g_size, g_fill.clone(), g_words.clone(), g_glyphs.clone(), g_lang.clone(), g_region_code.clone(), g_hide)
+            inl_bidi_flush_group(mut placed, g_key, frame.Point.new(g_x, g_y), g_font, g_size, g_fill.clone(), g_words.clone(), g_glyphs.clone(), g_lang.clone(), g_region_code.clone(), g_hide, g_vars.clone())
         }
         if hyph_word is .Some(hw) {
             let hitem = frame.TextItem.new(hw.font_index, hw.size, hw.fill.clone(), .None, std.text.from_scalar(0xADu32), hw.glyphs.clone())
@@ -8017,6 +8277,7 @@ priv fn inl_render_line_ext_sp(
     let group_baseline_pt = 0.0
     let group_item_id: u64 = 0u64
     let group_link_id: u64 = 0u64
+    let group_vars: Vec<(u32, f32)> = []
     let group_words: Vec<str> = []
     let group_glyphs: Vec<frame.TextGlyph> = []
     let no_lead_space = false
@@ -8034,7 +8295,7 @@ priv fn inl_render_line_ext_sp(
                         if has_group {
                             let flush_g = group_glyphs.clone()
                             let flush_w = std.mem.replace(mut group_words, [])
-                            inl_flush_group(mut f, group_start, group_y, group_w, group_font, group_size, group_fill.clone(), group_stroke.clone(), move flush_w, move flush_g, base.lang.clone(), base.region_code.clone(), group_hide, group_deco, group_decos.clone(), group_deco_size, book)
+                            inl_flush_group(mut f, group_start, group_y, group_w, group_font, group_size, group_fill.clone(), group_stroke.clone(), move flush_w, move flush_g, base.lang.clone(), base.region_code.clone(), group_hide, group_deco, group_decos.clone(), group_deco_size, book, group_vars.clone())
                             x = x.add(group_w)
                             group_glyphs.clear()
                             group_text_len = 0u64
@@ -8063,12 +8324,13 @@ priv fn inl_render_line_ext_sp(
                     && group_baseline_pt == sw.baseline_pt
                     && group_item_id == sw.item_id
                     && group_link_id == sw.link_id
+                    && inl_var_eq(group_vars.view_of(), sw.variations.view_of())
                     && inl_paint_same_run(group_fill.clone(), sw.fill.clone(), group_item_id == sw.item_id)
                 if !sw.text.is_empty() {
                     if !same && has_group {
                         let flush_g = group_glyphs.clone()
                         let flush_w = std.mem.replace(mut group_words, [])
-                        inl_flush_group(mut f, group_start, group_y, group_w, group_font, group_size, group_fill.clone(), group_stroke.clone(), move flush_w, move flush_g, base.lang.clone(), base.region_code.clone(), group_hide, group_deco, group_decos.clone(), group_deco_size, book)
+                        inl_flush_group(mut f, group_start, group_y, group_w, group_font, group_size, group_fill.clone(), group_stroke.clone(), move flush_w, move flush_g, base.lang.clone(), base.region_code.clone(), group_hide, group_deco, group_decos.clone(), group_deco_size, book, group_vars.clone())
                         x = x.add(group_w)
                         group_glyphs.clear()
                         group_text_len = 0u64
@@ -8094,6 +8356,7 @@ priv fn inl_render_line_ext_sp(
                         group_baseline_pt = sw.baseline_pt
                         group_item_id = sw.item_id
                         group_link_id = sw.link_id
+                        group_vars = sw.variations.clone()
                         group_text_len = 0u64
                     }
                     group_words.push(sw.text.clone())
@@ -8216,11 +8479,12 @@ priv fn inl_render_line_ext_sp(
                     && group_baseline_pt == sp.baseline_pt
                     && group_item_id == sp.item_id
                     && group_link_id == sp.link_id
+                    && inl_var_eq(group_vars.view_of(), sp.variations.view_of())
                     && inl_paint_same_run(group_fill.clone(), sp.fill.clone(), group_item_id == sp.item_id)
                 if !space_same && has_group {
                     let flush_g = group_glyphs.clone()
                     let flush_w = std.mem.replace(mut group_words, [])
-                    inl_flush_group(mut f, group_start, group_y, group_w, group_font, group_size, group_fill.clone(), group_stroke.clone(), move flush_w, move flush_g, base.lang.clone(), base.region_code.clone(), group_hide, group_deco, group_decos.clone(), group_deco_size, book)
+                    inl_flush_group(mut f, group_start, group_y, group_w, group_font, group_size, group_fill.clone(), group_stroke.clone(), move flush_w, move flush_g, base.lang.clone(), base.region_code.clone(), group_hide, group_deco, group_decos.clone(), group_deco_size, book, group_vars.clone())
                     x = x.add(group_w)
                     group_glyphs.clear()
                     group_text_len = 0u64
@@ -8261,6 +8525,7 @@ priv fn inl_render_line_ext_sp(
                     group_baseline_pt = sp.baseline_pt
                     group_item_id = sp.item_id
                     group_link_id = sp.link_id
+                    group_vars = sp.variations.clone()
                     group_text_len = 1u64
                     group_words.push(" ".clone())
                     group_glyphs.push(frame.TextGlyph.new(
@@ -8283,7 +8548,7 @@ priv fn inl_render_line_ext_sp(
                 if has_group {
                     let flush_g = group_glyphs.clone()
                     let flush_w = std.mem.replace(mut group_words, [])
-                    inl_flush_group(mut f, group_start, group_y, group_w, group_font, group_size, group_fill.clone(), group_stroke.clone(), move flush_w, move flush_g, base.lang.clone(), base.region_code.clone(), group_hide, group_deco, group_decos.clone(), group_deco_size, book)
+                    inl_flush_group(mut f, group_start, group_y, group_w, group_font, group_size, group_fill.clone(), group_stroke.clone(), move flush_w, move flush_g, base.lang.clone(), base.region_code.clone(), group_hide, group_deco, group_decos.clone(), group_deco_size, book, group_vars.clone())
                     x = x.add(group_w)
                     group_glyphs.clear()
                     group_text_len = 0u64
@@ -8302,7 +8567,7 @@ priv fn inl_render_line_ext_sp(
                 if has_group {
                     let flush_g = group_glyphs.clone()
                     let flush_w = std.mem.replace(mut group_words, [])
-                    inl_flush_group(mut f, group_start, group_y, group_w, group_font, group_size, group_fill.clone(), group_stroke.clone(), move flush_w, move flush_g, base.lang.clone(), base.region_code.clone(), group_hide, group_deco, group_decos.clone(), group_deco_size, book)
+                    inl_flush_group(mut f, group_start, group_y, group_w, group_font, group_size, group_fill.clone(), group_stroke.clone(), move flush_w, move flush_g, base.lang.clone(), base.region_code.clone(), group_hide, group_deco, group_decos.clone(), group_deco_size, book, group_vars.clone())
                     x = x.add(group_w)
                     group_glyphs.clear()
                     group_text_len = 0u64
@@ -8332,7 +8597,7 @@ priv fn inl_render_line_ext_sp(
                     if has_group {
                         let flush_g = group_glyphs.clone()
                         let flush_w = std.mem.replace(mut group_words, [])
-                        inl_flush_group(mut f, group_start, group_y, group_w, group_font, group_size, group_fill.clone(), group_stroke.clone(), move flush_w, move flush_g, base.lang.clone(), base.region_code.clone(), group_hide, group_deco, group_decos.clone(), group_deco_size, book)
+                        inl_flush_group(mut f, group_start, group_y, group_w, group_font, group_size, group_fill.clone(), group_stroke.clone(), move flush_w, move flush_g, base.lang.clone(), base.region_code.clone(), group_hide, group_deco, group_decos.clone(), group_deco_size, book, group_vars.clone())
                         x = x.add(group_w)
                         group_glyphs.clear()
                         group_text_len = 0u64
@@ -8352,7 +8617,7 @@ priv fn inl_render_line_ext_sp(
         if has_group {
             let flush_g = group_glyphs.clone()
             let flush_w = std.mem.replace(mut group_words, [])
-            inl_flush_group(mut f, group_start, group_y, group_w, group_font, group_size, group_fill.clone(), group_stroke.clone(), move flush_w, move flush_g, base.lang.clone(), base.region_code.clone(), group_hide, group_deco, group_decos.clone(), group_deco_size, book)
+            inl_flush_group(mut f, group_start, group_y, group_w, group_font, group_size, group_fill.clone(), group_stroke.clone(), move flush_w, move flush_g, base.lang.clone(), base.region_code.clone(), group_hide, group_deco, group_decos.clone(), group_deco_size, book, group_vars.clone())
             x = x.add(group_w)
             group_glyphs.clear()
             group_text_len = 0u64
@@ -8365,7 +8630,7 @@ priv fn inl_render_line_ext_sp(
             inl_push_link_box(mut f, link_start, x.sub(link_start), height, base.leading, link_cur.clone())
         }
         let hframe = frame.Frame.zero()
-        inl_flush_group(mut hframe, x, ascent, hw.width, hw.font_index, hw.size, hw.fill.clone(), .None, move hwords, move hglyphs, base.lang.clone(), base.region_code.clone(), false, 0u8, [], hw.size, book)
+        inl_flush_group(mut hframe, x, ascent, hw.width, hw.font_index, hw.size, hw.fill.clone(), .None, move hwords, move hglyphs, base.lang.clone(), base.region_code.clone(), false, 0u8, [], hw.size, book, hw.variations.clone())
         f.items.push((frame.Point.zero(), .Group(frame.GroupItem.new(move hframe, frame.Transform.identity(), .None))))
         if !link_cur.is_empty() {
             inl_push_link_box(mut f, x, hw.width, height, base.leading, link_cur.clone())
@@ -8376,7 +8641,7 @@ priv fn inl_render_line_ext_sp(
     if has_group && !group_glyphs.is_empty() {
         let flush_g = group_glyphs
         let flush_w = std.mem.replace(mut group_words, [])
-        inl_flush_group(mut f, group_start, group_y, group_w, group_font, group_size, group_fill.clone(), group_stroke.clone(), move flush_w, move flush_g, base.lang.clone(), base.region_code.clone(), group_hide, group_deco, group_decos.clone(), group_deco_size, book)
+        inl_flush_group(mut f, group_start, group_y, group_w, group_font, group_size, group_fill.clone(), group_stroke.clone(), move flush_w, move flush_g, base.lang.clone(), base.region_code.clone(), group_hide, group_deco, group_decos.clone(), group_deco_size, book, group_vars.clone())
         x = x.add(group_w)
     }
     if !link_cur.is_empty() {
@@ -8403,7 +8668,7 @@ priv fn inl_push_trailing_space(mut f: frame.Frame, sp: SpaceToken, x_end: libra
         sp.span_raw,
         sp.span_off,
     )]
-    push_text_group(mut f, x_end, y_end, sp.font_index, sp.size, sp.fill.clone(), .None, [" ".clone()], move glyphs, base.lang.clone(), base.region_code.clone())
+    push_text_group(mut f, x_end, y_end, sp.font_index, sp.size, sp.fill.clone(), .None, [" ".clone()], move glyphs, base.lang.clone(), base.region_code.clone(), sp.variations.clone())
 }
 
 priv fn render_line(
@@ -9434,6 +9699,7 @@ pub fn layout_text_line(
         )
         item.lang = base.lang.clone()
         item.region_code = base.region_code.clone()
+        item.variations = sw.variations.clone()
         f.push_text(frame.Point.new(library.Abs.zero(), sw.ascent), move item)
     }
     f
@@ -9491,6 +9757,7 @@ pub fn layout_text_line_math(
         )
         item.lang = base.lang.clone()
         item.region_code = base.region_code.clone()
+        item.variations = sw.variations.clone()
         f.push_text(frame.Point.new(library.Abs.zero(), sw.ascent), move item)
     }
     f
