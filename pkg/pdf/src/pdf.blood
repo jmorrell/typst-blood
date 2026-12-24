@@ -1922,6 +1922,19 @@ priv fn render_frame_pdf(
                         let mk = tag_mcid_key(tb.page_idx, mcid)
                         tb.mcid_text.insert(mk, text.text.clone())
                         tb.last_mcid_key = .Some(mk)
+                        if tb.enabled {
+                            let (tx0, toy) = sem_apply(eff_ctm, 0.0, 0.0)
+                            let adv_pt: f64 = 0.0
+                            for gg in text.glyphs {
+                                adv_pt += gg.x_advance.at(text.size).to_pt()
+                            }
+                            let tx1 = tx0 + adv_pt
+                            let tlo = if tx0 < tx1 { tx0 } else { tx1 }
+                            let thi = if tx0 > tx1 { tx0 } else { tx1 }
+                            tb.mcid_text_boxes.push(TagMcidBox {
+                                page_idx: tb.page_idx, mcid, x0: tlo, x1: thi, baseline_y: toy, text: text.text.clone()
+                            })
+                        }
                         b.push_str("/Span << /MCID ")
                         b.push_u64(mcid)
                         match tb.text_lang {
@@ -1948,8 +1961,9 @@ priv fn render_frame_pdf(
                 if dest.starts_with("@@TGS|") {
                     let parts = std.text.split(dest, "|")
                     let loc_s = if parts.len() > 1u64 { parts[1] } else { "0" }
+                    let elem_name = if parts.len() > 2u64 { parts[2] } else { "" }
                     let tagged = if parts.len() > 4u64 { parts[4] == "1" } else { true }
-                    tag_open(mut tb, pdf_parse_u64(loc_s), tagged)
+                    tag_open(mut tb, pdf_parse_u64(loc_s), elem_name, tagged)
                 } else if dest.starts_with("@@TGE|") {
                     let parts = std.text.split(dest, "|")
                     let loc_s = if parts.len() > 1u64 { parts[1] } else { "0" }
@@ -1967,6 +1981,11 @@ priv fn render_frame_pdf(
                     let miny = min4(p0y, p1y, p2y, p3y)
                     let maxy = max4(p0y, p1y, p2y, p3y)
                     let mut_annot_contents = tag_annot_alt(dest)
+                    if tb.enabled && dest == "@@LOC|fn" {
+                        tb.fn_rects.push(TagFnRect {
+                            page_idx: tb.page_idx, x0: minx, y0: miny, x1: maxx, y1: maxy
+                        })
+                    }
                     if dest.starts_with("#") {
                         match tag_find_link_alt(tb, dest) {
                             .Some(a) => { mut_annot_contents = a }
@@ -2079,7 +2098,7 @@ priv fn pdf_obj_set(mut o: PdfObjects, num: u64, move body: Vec<u8>) {
 }
 
 priv fn pdf_tag_builder_disabled() -> TagBuilder {
-    TagBuilder.new(false, "en", Map.new(), false, Map.new())
+    TagBuilder.new(false, "en", Map.new(), Map.new(), false, Map.new(), Map.new())
 }
 
 priv fn pdf_sem_builder_new() -> SemBuilder {
@@ -2460,7 +2479,7 @@ priv fn pdf_plain_text(c: library.Content) -> str {
 
 priv fn pdf_plain_text_into(c: library.Content, mut out: std.text.Builder) {
     match c.elem {
-        .TextElem | .SymbolElem => {
+        .TextElem | .SymbolElem | .RawElem => {
             match c.field("text") {
                 .Some(.Str(s)) => out.push_str(s),
                 _ => {}
@@ -2541,6 +2560,7 @@ priv struct DocStructure {
 
 priv struct StructureScan {
     contents: Map<u64, library.Content>,
+    contents_by_key: Map<str, library.Content>,
     headings: Vec<OutlineHeading>,
     dests: Vec<NamedDest>,
     all_dests: Vec<NamedDest>,
@@ -2556,6 +2576,7 @@ priv struct StructureScan {
 priv fn structure_scan_new() -> StructureScan {
     StructureScan {
         contents: Map.new<u64, library.Content>()
+        contents_by_key: Map.new<str, library.Content>()
         headings: Vec.with_capacity(0u64)
         dests: Vec.with_capacity(0u64)
         all_dests: Vec.with_capacity(0u64)
@@ -2571,8 +2592,18 @@ priv fn structure_scan_new() -> StructureScan {
 
 priv fn structure_collect_contents(f: frame.Frame, mut sc: StructureScan) {
     for te in f.tag_entries {
+        let key_loc = pdf_parse_u64(te.0)
+        if key_loc != 0u64 {
+            sc.contents.insert(key_loc, te.1.clone())
+            sc.contents_by_key.insert("${key_loc}|${te.1.elem.name()}", te.1.clone())
+        }
         match te.1.location {
-            .Some(loc) => sc.contents.insert(loc, te.1.clone()),
+            .Some(loc) => {
+                if loc != key_loc {
+                    sc.contents.insert(loc, te.1.clone())
+                    sc.contents_by_key.insert("${loc}|${te.1.elem.name()}", te.1.clone())
+                }
+            }
             .None => {}
         }
     }
@@ -2684,10 +2715,14 @@ priv fn structure_handle_marker(
     }
     let parts = std.text.split(url, "|")
     let loc_s = if parts.len() > 1u64 { parts[1].clone() } else { "0".clone() }
+    let elem_name = if parts.len() > 2u64 { parts[2].clone() } else { "".clone() }
     let loc = pdf_parse_u64(loc_s)
-    let content = match sc.contents.get_cloned(loc) {
+    let content = match sc.contents_by_key.get_cloned("${loc}|${elem_name}") {
         .Some(c) => c
-        .None => return
+        .None => match sc.contents.get_cloned(loc) {
+            .Some(c) => c
+            .None => return
+        }
     }
     let (lx, ly) = structure_marker_world(state, pos)
     let dest_x = lx
@@ -2839,14 +2874,26 @@ priv fn structure_scan_frame(
                 if url.starts_with("@@TGS|") {
                     let parts = std.text.split(url, "|")
                     let loc_s = if parts.len() > 1u64 { parts[1].clone() } else { "0" }
+                    let elem_name = if parts.len() > 2u64 { parts[2].clone() } else { "" }
                     let loc = pdf_parse_u64(loc_s)
-                    let num_pfx: Option<str> = match sc.contents.get_view(loc) {
+                    let cv_opt = sc.contents_by_key.get_cloned("${loc}|${elem_name}")
+                    let num_pfx: Option<str> = match cv_opt {
                         .Some(cv) if cv.elem == .HeadingElem => {
                             let bt: str = match cv.field("body") {
                                 .Some(.Content(b)) => pdf_plain_text(b)
                                 _ => ""
                             }
                             structure_heading_number_prefix(f.items.view_of(), i + 1u64, loc_s, bt)
+                        }
+                        .None => match sc.contents.get_view(loc) {
+                            .Some(cv) if cv.elem == .HeadingElem => {
+                                let bt: str = match cv.field("body") {
+                                    .Some(.Content(b)) => pdf_plain_text(b)
+                                    _ => ""
+                                }
+                                structure_heading_number_prefix(f.items.view_of(), i + 1u64, loc_s, bt)
+                            }
+                            _ => .None
                         }
                         _ => .None
                     }
@@ -3099,12 +3146,31 @@ priv struct TagNode {
     kids: Vec<TagKid>
 }
 
+priv struct TagMcidBox {
+    page_idx: u64
+    mcid: u64
+    x0: f64
+    x1: f64
+    baseline_y: f64
+    text: str
+}
+
+priv struct TagFnRect {
+    page_idx: u64
+    x0: f64
+    y0: f64
+    x1: f64
+    y1: f64
+}
+
 priv struct TagBuilder {
     enabled: bool
     doc_lang: str
     nodes: Vec<TagNode>
     stack: Vec<u64>
     contents: Map<u64, library.Content>
+    contents_by_key: Map<str, library.Content>
+    node_contents: Map<u64, library.Content>
     parents_of: Map<u64, Vec<u64>>
     labelled: Map<str, u64>
     page_idx: u64
@@ -3115,6 +3181,9 @@ priv struct TagBuilder {
     mcid_bbox: Map<u64, (f64, f64, f64, f64)>
     last_mcid_key: Option<u64>
     loc_page: Map<u64, u64>
+    loc_dests: Map<u64, NamedDest>
+    mcid_text_boxes: Vec<TagMcidBox>
+    fn_rects: Vec<TagFnRect>
 }
 
 priv fn tag_record_parent(mut parents_of: Map<u64, Vec<u64>>, child: u64, parent: u64) {
@@ -3281,7 +3350,15 @@ priv fn tag_loc_contains(tb: TagBuilder, ploc: u64, loc: u64) -> bool {
     false
 }
 
-priv fn TagBuilder.new(enabled: bool, doc_lang: str, move contents: Map<u64, library.Content>, ua: bool, move loc_page: Map<u64, u64>) -> TagBuilder {
+priv fn TagBuilder.new(
+    enabled: bool,
+    doc_lang: str,
+    move contents: Map<u64, library.Content>,
+    move contents_by_key: Map<str, library.Content>,
+    ua: bool,
+    move loc_page: Map<u64, u64>,
+    move loc_dests: Map<u64, NamedDest>,
+) -> TagBuilder {
     let nodes: Vec<TagNode> = []
     nodes.push(TagNode {
         tag: "Document".clone()
@@ -3316,6 +3393,8 @@ priv fn TagBuilder.new(enabled: bool, doc_lang: str, move contents: Map<u64, lib
         nodes
         stack: Vec.with_capacity(0u64)
         contents
+        contents_by_key
+        node_contents: Map.new<u64, library.Content>()
         parents_of
         labelled
         page_idx: 0u64
@@ -3326,6 +3405,9 @@ priv fn TagBuilder.new(enabled: bool, doc_lang: str, move contents: Map<u64, lib
         mcid_bbox: Map.new<u64, (f64, f64, f64, f64)>()
         last_mcid_key: .None
         loc_page
+        loc_dests
+        mcid_text_boxes: []
+        fn_rects: []
     }
 }
 
@@ -3420,12 +3502,18 @@ priv fn tag_deep_empty_inline(tb: TagBuilder, idx: u64, depth: u64) -> Option<u6
     .Some(idx)
 }
 
-priv fn tag_node_text(tb: TagBuilder, idx: u64) -> str {
-    let loc = tb.nodes[idx].loc
-    if loc == 0u64 {
-        return "".clone()
+priv fn tag_get_node_content(tb: TagBuilder, idx: u64) -> Option<library.Content> {
+    match tb.node_contents.get_cloned(idx) {
+        .Some(c) => .Some(c)
+        .None => {
+            let loc = tb.nodes[idx].loc
+            if loc == 0u64 { .None } else { tb.contents.get_cloned(loc) }
+        }
     }
-    match tb.contents.get_cloned(loc) {
+}
+
+priv fn tag_node_text(tb: TagBuilder, idx: u64) -> str {
+    match tag_get_node_content(tb, idx) {
         .Some(c) => pdf_plain_text(c),
         .None => "".clone()
     }
@@ -3819,6 +3907,7 @@ priv fn tag_name_for(c: library.Content) -> Option<str> {
         .RawElem => .Some("Code".clone())
         .RawLine => .Some("P".clone())
         .EquationElem => .Some("Formula".clone())
+        .GridElem | .GridCell => .Some("Div".clone())
         .TableElem => .Some("Table".clone())
         .TableCell => {
             match c.field("kind") {
@@ -3844,7 +3933,6 @@ priv fn tag_name_for(c: library.Content) -> Option<str> {
         .BibliographyElem => .Some("BibEntry".clone())
         .OutlineElem => .Some("TOC".clone())
         .OutlineEntry => .Some("TOCI".clone())
-        .RefElem => .Some("Link".clone())
         .LinkMarker | .LinkElem => .Some("Link".clone())
         .ImageElem => .Some("Figure".clone())
         .TextUnderlineElem | .TextOverlineElem | .StrikeElem | .HighlightElem | .SubElem | .SuperElem => .Some("Span".clone())
@@ -4154,21 +4242,35 @@ priv fn tag_make_node(c: library.Content, parent: u64, loc: u64, tb: TagBuilder)
                         match tag_find_labelled(tb, label.clone()) {
                             .Some(target) => {
                                 if target.elem == .HeadingElem {
+                                    let body_norm = tag_alt_nbsp_to_space(pdf_plain_text(c.clone()))
                                     let numbered = match target.field("numbering") {
                                         .Some(.None) | .None => false,
                                         _ => true
                                     }
-                                    if numbered {
+                                    if body_norm.starts_with("page ") || body_norm.starts_with("p. ") {
+                                        attrs.push(("__alt", body_norm))
+                                    } else if numbered {
                                         let nums = match target.field("numbers") {
                                             .Some(.Str(n)) if !n.is_empty() => tag_trim_numbering(n.clone()),
                                             _ => "".clone()
+                                        }
+                                        if nums.is_empty() {
+                                            if target.location is .Some(tloc) {
+                                                if tb.loc_dests.lookup(tloc) is .Some(nd) {
+                                                    let dn = nd.name
+                                                    if (try dn.find(" \u{201C}")).ok() is .Some(sp) {
+                                                        let pv: view str = dn[0u64..sp]
+                                                        nums = tag_trim_numbering(pv.to_owned())
+                                                    }
+                                                }
+                                            }
                                         }
                                         if !nums.is_empty() {
                                             attrs.push(("__alt", "Section $nums".clone()))
                                         } else {
                                             attrs.push(("__alt", "Section 1".clone()))
                                         }
-                                    } else {
+                                    } else if !body_norm.is_empty() {
                                         attrs.push(("__alt", "Section, page 1".clone()))
                                     }
                                 } else if target.elem == .FigureElem || target.elem == .TableElem
@@ -4233,7 +4335,7 @@ priv fn tag_div_wraps_table(tb: TagBuilder, ni: u64) -> bool {
     if tb.nodes[ni].tag != "Div" || tb.nodes[ni].loc == 0u64 {
         return false
     }
-    match tb.contents.get_view(tb.nodes[ni].loc) {
+    match tag_get_node_content(tb, ni) {
         .Some(c) if c.elem == .FigureElem => {
             match c.field("body") {
                 .Some(.Content(bc)) => {
@@ -4313,13 +4415,16 @@ priv fn tag_add_leaf(mut tb: TagBuilder) -> Option<u64> {
     .Some(mcid)
 }
 
-priv fn tag_open(mut tb: TagBuilder, loc: u64, tagged: bool) {
+priv fn tag_open(mut tb: TagBuilder, loc: u64, elem_name: str, tagged: bool) {
     if !tb.enabled {
         return
     }
-    let c = match tb.contents.get_cloned(loc) {
+    let c = match tb.contents_by_key.get_cloned("${loc}|${elem_name}") {
         .Some(v) => v
-        .None => return
+        .None => match tb.contents.get_cloned(loc) {
+            .Some(v) => v
+            .None => return
+        }
     }
     if !tagged && c.elem != .LinkElem {
         return
@@ -4327,15 +4432,29 @@ priv fn tag_open(mut tb: TagBuilder, loc: u64, tagged: bool) {
     if tag_name_for(c.clone()) is .None {
         return
     }
-    let in_art = tag_in_artifact(tb)
     while !tb.stack.is_empty() {
         let top = tb.stack[tb.stack.len() - 1u64]
+        if tb.nodes[top].tag != "Artifact" || c.elem != .ParElem {
+            break
+        }
         let ploc = tb.nodes[top].loc
         if tag_loc_contains(tb, ploc, loc) {
             break
         }
+        let pop_hide = match tb.node_contents.get_cloned(top) {
+            .Some(ac) if ac.elem == .HideElem => {
+                let pt = pdf_plain_text(c.clone()).trim()
+                let at = pdf_plain_text(ac)
+                pt.is_empty() || !at.contains(pt)
+            }
+            _ => false
+        }
+        if !pop_hide {
+            break
+        }
         try { let _ = tb.stack.pop()? } catch { _ => {} }
     }
+    let in_art = tag_in_artifact(tb)
     let parent = if tb.stack.is_empty() { 0u64 } else { tb.stack[tb.stack.len() - 1u64] }
     if c.elem == .RawLine {
         let is_block_code = tb.nodes[parent].tag == "Code"
@@ -4385,6 +4504,7 @@ priv fn tag_open(mut tb: TagBuilder, loc: u64, tagged: bool) {
                 kids: Vec.with_capacity(0u64)
             })
             let idx = first_idx + j
+            tb.node_contents.insert(idx, c.clone())
             if j == 0u64 {
                 let skip = in_art || tb.nodes[idx].tag == "Artifact"
                 if !in_art && tb.nodes[idx].tag != "Artifact" {
@@ -4405,6 +4525,7 @@ priv fn tag_open(mut tb: TagBuilder, loc: u64, tagged: bool) {
     let idx = tb.nodes.len()
     let new_node = tag_make_node(c.clone(), parent, loc, tb)
     tb.nodes.push(new_node)
+    tb.node_contents.insert(idx, c)
     if !in_art && name != "Artifact" {
         tb.nodes[parent].kids.push(TagKid.Node(idx))
     }
@@ -4416,10 +4537,12 @@ priv fn tag_close(mut tb: TagBuilder, loc: u64) {
         return
     }
     let found: Option<u64> = .None
-    for i in 0..tb.stack.len() {
-        let ni = tb.stack[i]
+    let si_rev = tb.stack.len()
+    while si_rev > 0u64 {
+        si_rev -= 1u64
+        let ni = tb.stack[si_rev]
         if tb.nodes[ni].loc == loc {
-            found = .Some(i)
+            found = .Some(si_rev)
             break
         }
     }
@@ -4909,6 +5032,649 @@ priv fn tag_synth_list_items(
     }
 }
 
+priv fn tag_content_has_elem(c: library.Content, target: library.ElemId) -> bool {
+    if c.elem == target {
+        return true
+    }
+    for pair in c.fields {
+        match pair.1 {
+            .Content(ch) => {
+                if tag_content_has_elem(ch, target) { return true }
+            }
+            .Array(items) => {
+                for it in items {
+                    if it is .Content(ch) {
+                        if tag_content_has_elem(ch, target) { return true }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn tag_wrap_lbl_in_p(mut tb: TagBuilder, idx: u64, depth: u64) {
+    if depth > 64u64 {
+        return
+    }
+    let kids = tb.nodes[idx].kids.clone()
+    if tb.nodes[idx].tag == "Lbl" && !kids.is_empty() {
+        let all_leaves = true
+        for k in kids {
+            if k is .Node(_) { all_leaves = false; break }
+        }
+        if all_leaves {
+            let pidx = tb.nodes.len()
+            tb.nodes.push(TagNode {
+                tag: "P"
+                loc: 0u64
+                lang: .None
+                title: .None
+                list_numbering: .None
+                attrs: []
+                is_text_attr: false
+                bbox: .None
+                parent: .Some(idx)
+                kids
+            })
+            tb.nodes[idx].kids = [TagKid.Node(pidx)]
+            return
+        }
+    }
+    for k in kids {
+        if k is .Node(ci) {
+            tag_wrap_lbl_in_p(mut tb, ci, depth + 1u64)
+        }
+    }
+}
+
+priv fn tag_is_bib_label(s: str) -> bool {
+    let t = s.trim()
+    if t.len() < 3u64 || t.byte(0u64) != '[' || t.byte(t.len() - 1u64) != ']' {
+        return false
+    }
+    let i: u64 = 1u64
+    while i + 1u64 < t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn tag_find_content_parent(tb: TagBuilder, idx: u64, target_pg: u64, target_mc: u64, depth: u64) -> Option<(u64, u64)> {
+    if depth > 64u64 {
+        return .None
+    }
+    let kids = tb.nodes[idx].kids
+    for ki in 0..kids.len() {
+        match kids[ki] {
+            .Content(pg, mc) | .ContentLang(pg, mc, _) => {
+                if pg == target_pg && mc == target_mc {
+                    return .Some((idx, ki))
+                }
+            }
+            .Node(ci) => {
+                if tag_find_content_parent(tb, ci, target_pg, target_mc, depth + 1u64) is .Some(found) {
+                    return .Some(found)
+                }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn tag_find_node_parent(tb: TagBuilder, idx: u64, target_ni: u64, depth: u64) -> Option<(u64, u64)> {
+    if depth > 64u64 {
+        return .None
+    }
+    let kids = tb.nodes[idx].kids
+    for ki in 0..kids.len() {
+        if kids[ki] is .Node(ci) {
+            if ci == target_ni {
+                return .Some((idx, ki))
+            }
+            if tag_find_node_parent(tb, ci, target_ni, depth + 1u64) is .Some(found) {
+                return .Some(found)
+            }
+        }
+    }
+    .None
+}
+
+priv fn tag_build_footnotes(mut tb: TagBuilder) {
+    if tb.fn_rects.len() < 2u64 {
+        return
+    }
+    for rk in tb.nodes[0u64].kids {
+        if rk is .Node(ni) && tb.nodes[ni].tag == "Note" {
+            return
+        }
+    }
+    let fn_marks: Vec<(u64, u64, str)> = []
+    for fr in tb.fn_rects.clone() {
+        for bx in tb.mcid_text_boxes.clone() {
+            if bx.page_idx == fr.page_idx
+                && bx.baseline_y >= fr.y0 - 0.5 && bx.baseline_y <= fr.y1 + 0.5
+                && bx.x1 > fr.x0 + 0.05 && bx.x0 < fr.x1 - 0.05
+                && !bx.text.trim().is_empty() {
+                fn_marks.push((bx.page_idx, bx.mcid, bx.text.trim()))
+                break
+            }
+        }
+    }
+    if fn_marks.len() < 2u64 {
+        return
+    }
+    let order: Vec<str> = []
+    let groups: Map<str, Vec<(u64, u64)>> = Map.new<str, Vec<(u64, u64)>>()
+    for fm in fn_marks {
+        if groups.get_view(fm.2) is .Some(_) {
+            match groups.get_cloned(fm.2) {
+                .Some(v) => {
+                    v.push((fm.0, fm.1))
+                    groups.insert(fm.2.clone(), v)
+                }
+                .None => {}
+            }
+        } else {
+            order.push(fm.2.clone())
+            groups.insert(fm.2.clone(), [(fm.0, fm.1)])
+        }
+    }
+    for mk in order {
+        let marks = match groups.get_cloned(mk) {
+            .Some(v) if v.len() >= 2u64 => v
+            _ => continue
+        }
+        let entry_pg = marks[marks.len() - 1u64].0
+        let entry_mc = marks[marks.len() - 1u64].1
+        // Find the Link node holding entry_mc.
+        let .Some((entry_link_ni, _)) = tag_find_content_parent(tb, 0u64, entry_pg, entry_mc, 0u64) else { continue }
+        if tb.nodes[entry_link_ni].tag != "Link" {
+            continue
+        }
+        // Locate the entry link container at root (either its own P wrapper or inside P).
+        let rkids = tb.nodes[0u64].kids.clone()
+        let link_in_own_p = false
+        let link_pos_in_p: u64 = 0u64
+        let entry_root_pos: Option<u64> = .None
+        for ri in 0..rkids.len() {
+            if rkids[ri] is .Node(rpi) && tb.nodes[rpi].tag == "P" {
+                let pks = tb.nodes[rpi].kids
+                for pk_i in 0..pks.len() {
+                    if pks[pk_i] is .Node(lki) && lki == entry_link_ni {
+                        link_in_own_p = pks.len() == 1u64
+                        link_pos_in_p = pk_i
+                        entry_root_pos = .Some(ri)
+                        break
+                    }
+                }
+                if entry_root_pos is .Some(_) {
+                    break
+                }
+            }
+        }
+        let .Some(epos) = entry_root_pos else { continue }
+        let body_kids: Vec<TagKid> = []
+        let note_lang: Option<str> = .None
+        let remove_next_root_p = false
+        let body_inline_in_p = false
+        if rkids[epos] is .Node(rpi) {
+            let pks = tb.nodes[rpi].kids.clone()
+            if link_pos_in_p + 1u64 < pks.len() {
+                body_inline_in_p = true
+                for bk_i in (link_pos_in_p + 1u64)..pks.len() {
+                    match pks[bk_i].clone() {
+                        .ContentLang(pg, mc, lg) => {
+                            if lg != tb.doc_lang {
+                                note_lang = .Some(lg)
+                            }
+                            body_kids.push(TagKid.Content(pg, mc))
+                        }
+                        other => body_kids.push(other),
+                    }
+                }
+            }
+        }
+        if !body_inline_in_p {
+            if epos + 1u64 >= rkids.len() {
+                continue
+            }
+            if rkids[epos + 1u64] is .Node(bpi) && tb.nodes[bpi].tag == "P" {
+                remove_next_root_p = true
+                for bk in tb.nodes[bpi].kids.clone() {
+                    match bk.clone() {
+                        .ContentLang(pg, mc, lg) => {
+                            if lg != tb.doc_lang {
+                                note_lang = .Some(lg)
+                            }
+                            body_kids.push(TagKid.Content(pg, mc))
+                        }
+                        other => body_kids.push(other),
+                    }
+                }
+                if tb.nodes[bpi].lang.clone() is .Some(plg) && plg != tb.doc_lang {
+                    note_lang = .Some(plg)
+                }
+            } else {
+                continue
+            }
+        }
+        if body_kids.is_empty() {
+            continue
+        }
+        // Build Note node with Id, optional Lang, Lbl -> Link -> Span(2.975, 5.100) -> entry_mc, and body.
+        let note_idx = tb.nodes.len()
+        let elbl_idx = note_idx + 1u64
+        let elk_idx = note_idx + 2u64
+        let esp_idx = note_idx + 3u64
+        let elbl_lang: Option<str> = if note_lang is .Some(_) { .Some(tb.doc_lang.clone()) } else { .None }
+        let note_kids: Vec<TagKid> = [TagKid.Node(elbl_idx)]
+        for bk in body_kids { note_kids.push(bk.clone()) }
+        tb.nodes.push(TagNode {
+            tag: "Note", loc: 0u64, lang: note_lang, title: .None, list_numbering: .None,
+            attrs: [("Id", "\"Note $mk\"")], is_text_attr: false, bbox: .None, parent: .Some(0u64),
+            kids: note_kids,
+        })
+        tb.nodes.push(TagNode {
+            tag: "Lbl", loc: 0u64, lang: elbl_lang, title: .None, list_numbering: .None,
+            attrs: [], is_text_attr: false, bbox: .None, parent: .Some(note_idx),
+            kids: [TagKid.Node(elk_idx)],
+        })
+        tb.nodes.push(TagNode {
+            tag: "Link", loc: 0u64, lang: .None, title: .None, list_numbering: .None,
+            attrs: [], is_text_attr: false, bbox: .None, parent: .Some(elbl_idx),
+            kids: [TagKid.Node(esp_idx), TagKid.Annotation(entry_pg, "", mk.clone())],
+        })
+        tb.nodes.push(TagNode {
+            tag: "Span", loc: 0u64, lang: .None, title: .None, list_numbering: .None,
+            attrs: [("BaselineShift", tag_fmt_width7(2.975)), ("LineHeight", tag_fmt_width7(5.1))],
+            is_text_attr: false, bbox: .None, parent: .Some(elk_idx),
+            kids: [TagKid.Content(entry_pg, entry_mc)],
+        })
+        // Remove entry link (and body P) from root.
+        if !link_in_own_p {
+            if rkids[epos] is .Node(rpi) {
+                let pks = tb.nodes[rpi].kids.clone()
+                pks.truncate(link_pos_in_p)
+                tb.nodes[rpi].kids = pks
+            }
+        }
+        let new_root: Vec<TagKid> = []
+        for ri in 0..rkids.len() {
+            if (link_in_own_p && ri == epos) || (remove_next_root_p && ri == epos + 1u64) {
+                continue
+            }
+            new_root.push(rkids[ri].clone())
+        }
+        tb.nodes[0u64].kids = new_root
+        // Replace each inline ref mark with Lbl -> Link -> Span(3.500, 6.000) -> ref_mc (+ Note after first).
+        let placed_note = false
+        let mi: u64 = 0u64
+        while mi + 1u64 < marks.len() {
+            let rm_pg = marks[mi].0
+            let rm_mc = marks[mi].1
+            mi += 1u64
+            let .Some((parent_ni, kid_pos)) = tag_find_content_parent(tb, 0u64, rm_pg, rm_mc, 0u64) else { continue }
+            let deco_attr: Option<str> = tag_attr_find(tb.nodes[parent_ni], "TextDecorationType")
+            let sp_attrs: Vec<(str, str)> = [("BaselineShift", tag_fmt_width7(3.5)), ("LineHeight", tag_fmt_width7(6.0))]
+            if deco_attr.clone() is .Some(dt) {
+                sp_attrs.push(("TextDecorationType", dt))
+            }
+            let rlbl_idx = tb.nodes.len()
+            let rlk_idx = rlbl_idx + 1u64
+            let rsp_idx = rlbl_idx + 2u64
+            tb.nodes.push(TagNode {
+                tag: "Lbl", loc: 0u64, lang: .None, title: .None, list_numbering: .None,
+                attrs: [], is_text_attr: false, bbox: .None, parent: .Some(parent_ni),
+                kids: [TagKid.Node(rlk_idx)],
+            })
+            tb.nodes.push(TagNode {
+                tag: "Link", loc: 0u64, lang: .None, title: .None, list_numbering: .None,
+                attrs: [], is_text_attr: false, bbox: .None, parent: .Some(rlbl_idx),
+                kids: [TagKid.Node(rsp_idx), TagKid.Annotation(rm_pg, "", "Footnote $mk")],
+            })
+            tb.nodes.push(TagNode {
+                tag: "Span", loc: 0u64, lang: .None, title: .None, list_numbering: .None,
+                attrs: sp_attrs, is_text_attr: false, bbox: .None, parent: .Some(rlk_idx),
+                kids: [TagKid.Content(rm_pg, rm_mc)],
+            })
+            let pkids = tb.nodes[parent_ni].kids.clone()
+            if tb.nodes[parent_ni].tag == "Span" && deco_attr is .Some(_) {
+                if tag_find_node_parent(tb, 0u64, parent_ni, 0u64) is .Some((gp_ni, gp_pos)) {
+                    let before: Vec<TagKid> = []
+                    let after: Vec<TagKid> = []
+                    for ki in 0..pkids.len() {
+                        if ki < kid_pos { before.push(pkids[ki].clone()) }
+                        else if ki > kid_pos { after.push(pkids[ki].clone()) }
+                    }
+                    let gp_kids = tb.nodes[gp_ni].kids.clone()
+                    let gp_out: Vec<TagKid> = []
+                    for gi in 0..gp_kids.len() {
+                        if gi == gp_pos {
+                            if !before.is_empty() {
+                                tb.nodes[parent_ni].kids = before.clone()
+                                gp_out.push(TagKid.Node(parent_ni))
+                            }
+                            tb.nodes[rlbl_idx].parent = .Some(gp_ni)
+                            gp_out.push(TagKid.Node(rlbl_idx))
+                            if !placed_note {
+                                tb.nodes[note_idx].parent = .Some(gp_ni)
+                                gp_out.push(TagKid.Node(note_idx))
+                                placed_note = true
+                            }
+                            if !after.is_empty() {
+                                let sp2_idx = tb.nodes.len()
+                                tb.nodes.push(TagNode {
+                                    tag: tb.nodes[parent_ni].tag.clone(), loc: 0u64,
+                                    lang: tb.nodes[parent_ni].lang.clone(), title: .None,
+                                    list_numbering: .None, attrs: tb.nodes[parent_ni].attrs.clone(),
+                                    is_text_attr: tb.nodes[parent_ni].is_text_attr, bbox: .None,
+                                    parent: .Some(gp_ni), kids: after.clone(),
+                                })
+                                gp_out.push(TagKid.Node(sp2_idx))
+                            }
+                        } else {
+                            gp_out.push(gp_kids[gi].clone())
+                        }
+                    }
+                    tb.nodes[gp_ni].kids = gp_out
+                    continue
+                }
+            }
+            let pout: Vec<TagKid> = []
+            for ki in 0..pkids.len() {
+                if ki == kid_pos {
+                    pout.push(TagKid.Node(rlbl_idx))
+                    if !placed_note {
+                        tb.nodes[note_idx].parent = .Some(parent_ni)
+                        pout.push(TagKid.Node(note_idx))
+                        placed_note = true
+                    }
+                } else {
+                    pout.push(pkids[ki].clone())
+                }
+            }
+            tb.nodes[parent_ni].kids = pout
+        }
+        if !placed_note {
+            tb.nodes[0u64].kids.push(TagKid.Node(note_idx))
+        }
+    }
+}
+
+priv fn tag_build_bib_list(mut tb: TagBuilder) {
+    let has_bib = false
+    tb.contents.for_each { _, c => {
+        if c.elem == .BibliographyElem {
+            has_bib = true
+        }
+    }}
+    if !has_bib {
+        return
+    }
+    let rkids = tb.nodes[0u64].kids.clone()
+    let out: Vec<TagKid> = []
+    let i: u64 = 0u64
+    while i < rkids.len() {
+        out.push(rkids[i].clone())
+        let is_bib_h = match rkids[i] {
+            .Node(hi) => match tb.nodes[hi].title {
+                .Some(t) => t == "Bibliography" || t == "References"
+                .None => false
+            }
+            _ => false
+        }
+        i += 1u64
+        if !is_bib_h {
+            continue
+        }
+        // Check if following root P nodes form numbered [N] bibliography entries.
+        let j = i
+        let is_p_bib_label = if j < rkids.len() {
+            match rkids[j] {
+                .Node(pi) if tb.nodes[pi].tag == "P" && tb.nodes[pi].kids.len() == 1u64 => {
+                    match tb.nodes[pi].kids[0u64] {
+                        .Content(pg, mc) => tag_is_bib_label(tb.mcid_text.get_cloned(tag_mcid_key(pg, mc)) ?? "")
+                        _ => false
+                    }
+                }
+                _ => false
+            }
+        } else {
+            false
+        }
+        if !is_p_bib_label {
+            // Also handle bibliography's internal 2-column GridElem converted to Div -> [Div([Span("[N]")]), Div([Span(body...)])].
+            let div_handled = false
+            if j < rkids.len() {
+                if rkids[j] is .Node(gi) && tb.nodes[gi].tag == "Div" {
+                    let gk = tb.nodes[gi].kids.clone()
+                    let first_lbl: Option<(u64, u64, str)> = if gk.len() >= 2u64 {
+                        match gk[0u64] {
+                            .Node(d0) if tb.nodes[d0].tag == "Div" && tb.nodes[d0].kids.len() == 1u64 => {
+                                match tb.nodes[d0].kids[0u64] {
+                                    .Node(s0) if tb.nodes[s0].tag == "Span" && tb.nodes[s0].kids.len() == 1u64 => {
+                                        match tb.nodes[s0].kids[0u64] {
+                                            .Content(pg, mc) | .ContentLang(pg, mc, _) => {
+                                                let txt = (tb.mcid_text.get_cloned(tag_mcid_key(pg, mc)) ?? "").trim()
+                                                if tag_is_bib_label(txt) { .Some((pg, mc, txt)) } else { .None }
+                                            }
+                                            _ => .None
+                                        }
+                                    }
+                                    _ => .None
+                                }
+                            }
+                            _ => .None
+                        }
+                    } else {
+                        .None
+                    }
+                    if first_lbl is .Some(_) {
+                        let l_idx = tb.nodes.len()
+                        tb.nodes.push(TagNode {
+                            tag: "L", loc: 0u64, lang: .None, title: .None,
+                            list_numbering: .Some("Decimal"), attrs: [], is_text_attr: false,
+                            bbox: .None, parent: .Some(0u64), kids: [],
+                        })
+                        let l_kids: Vec<TagKid> = []
+                        let p_i: u64 = 0u64
+                        while p_i < gk.len() {
+                            let lbl_info: Option<(u64, u64, str)> = match gk[p_i] {
+                                .Node(d0) if tb.nodes[d0].tag == "Div" && tb.nodes[d0].kids.len() == 1u64 => {
+                                    match tb.nodes[d0].kids[0u64] {
+                                        .Node(s0) if tb.nodes[s0].tag == "Span" && tb.nodes[s0].kids.len() == 1u64 => {
+                                            match tb.nodes[s0].kids[0u64] {
+                                                .Content(pg, mc) | .ContentLang(pg, mc, _) => {
+                                                    let txt = (tb.mcid_text.get_cloned(tag_mcid_key(pg, mc)) ?? "").trim()
+                                                    if tag_is_bib_label(txt) { .Some((pg, mc, txt)) } else { .None }
+                                                }
+                                                _ => .None
+                                            }
+                                        }
+                                        _ => .None
+                                    }
+                                }
+                                _ => .None
+                            }
+                            let .Some((lpg, lmc, ltxt)) = lbl_info else { break }
+                            p_i += 1u64
+                            let body_kids: Vec<TagKid> = []
+                            while p_i < gk.len() {
+                                let is_next_lbl = match gk[p_i] {
+                                    .Node(d0) if tb.nodes[d0].tag == "Div" && tb.nodes[d0].kids.len() == 1u64 => {
+                                        match tb.nodes[d0].kids[0u64] {
+                                            .Node(s0) if tb.nodes[s0].tag == "Span" && tb.nodes[s0].kids.len() == 1u64 => {
+                                                match tb.nodes[s0].kids[0u64] {
+                                                    .Content(pg, mc) | .ContentLang(pg, mc, _) => {
+                                                        tag_is_bib_label(tb.mcid_text.get_cloned(tag_mcid_key(pg, mc)) ?? "")
+                                                    }
+                                                    _ => false
+                                                }
+                                            }
+                                            _ => false
+                                        }
+                                    }
+                                    _ => false
+                                }
+                                if is_next_lbl { break }
+                                if gk[p_i] is .Node(bd) && tb.nodes[bd].tag == "Div" {
+                                    for bdk in tb.nodes[bd].kids.clone() {
+                                        if bdk is .Node(bs) && tb.nodes[bs].tag == "Span" {
+                                            for bk in tb.nodes[bs].kids.clone() {
+                                                match bk.clone() {
+                                                    .ContentLang(pg, mc, lg) if lg == tb.doc_lang => body_kids.push(TagKid.Content(pg, mc)),
+                                                    other => body_kids.push(other),
+                                                }
+                                            }
+                                        } else {
+                                            body_kids.push(bdk.clone())
+                                        }
+                                    }
+                                }
+                                p_i += 1u64
+                            }
+                            let li_idx = tb.nodes.len()
+                            let lbl_idx = li_idx + 1u64
+                            let lk_idx = li_idx + 2u64
+                            let lbody_idx = li_idx + 3u64
+                            let be_idx = li_idx + 4u64
+                            tb.nodes.push(TagNode {
+                                tag: "LI", loc: 0u64, lang: .None, title: .None, list_numbering: .None,
+                                attrs: [], is_text_attr: false, bbox: .None, parent: .Some(l_idx),
+                                kids: [TagKid.Node(lbl_idx), TagKid.Node(lbody_idx)],
+                            })
+                            tb.nodes.push(TagNode {
+                                tag: "Lbl", loc: 0u64, lang: .None, title: .None, list_numbering: .None,
+                                attrs: [], is_text_attr: false, bbox: .None, parent: .Some(li_idx),
+                                kids: [TagKid.Node(lk_idx)],
+                            })
+                            tb.nodes.push(TagNode {
+                                tag: "Link", loc: 0u64, lang: .None, title: .None, list_numbering: .None,
+                                attrs: [], is_text_attr: false, bbox: .None, parent: .Some(lbl_idx),
+                                kids: [TagKid.Content(lpg, lmc), TagKid.Annotation(lpg, "", ltxt)],
+                            })
+                            tb.nodes.push(TagNode {
+                                tag: "LBody", loc: 0u64, lang: .None, title: .None, list_numbering: .None,
+                                attrs: [], is_text_attr: false, bbox: .None, parent: .Some(li_idx),
+                                kids: [TagKid.Node(be_idx)],
+                            })
+                            tb.nodes.push(TagNode {
+                                tag: "BibEntry", loc: 0u64, lang: .None, title: .None, list_numbering: .None,
+                                attrs: [], is_text_attr: false, bbox: .None, parent: .Some(lbody_idx),
+                                kids: body_kids,
+                            })
+                            l_kids.push(TagKid.Node(li_idx))
+                        }
+                        if !l_kids.is_empty() {
+                            tb.nodes[l_idx].kids = l_kids
+                            out.push(TagKid.Node(l_idx))
+                            i = j + 1u64
+                            div_handled = true
+                        }
+                    }
+                }
+            }
+            let _ = div_handled
+            continue
+        }
+        let l_idx = tb.nodes.len()
+        tb.nodes.push(TagNode {
+            tag: "L"
+            loc: 0u64
+            lang: .None
+            title: .None
+            list_numbering: .Some("Decimal")
+            attrs: []
+            is_text_attr: false
+            bbox: .None
+            parent: .Some(0u64)
+            kids: []
+        })
+        let l_kids: Vec<TagKid> = []
+        while j < rkids.len() {
+            let lbl_info: Option<(u64, u64, str)> = match rkids[j] {
+                .Node(pi) if tb.nodes[pi].tag == "P" && tb.nodes[pi].kids.len() == 1u64 => {
+                    match tb.nodes[pi].kids[0u64] {
+                        .Content(pg, mc) => {
+                            let txt = (tb.mcid_text.get_cloned(tag_mcid_key(pg, mc)) ?? "").trim()
+                            if tag_is_bib_label(txt) { .Some((pg, mc, txt)) } else { .None }
+                        }
+                        _ => .None
+                    }
+                }
+                _ => .None
+            }
+            let .Some((lpg, lmc, ltxt)) = lbl_info else { break }
+            j += 1u64
+            let body_kids: Vec<TagKid> = []
+            while j < rkids.len() {
+                let stop = match rkids[j] {
+                    .Node(pi) if tb.nodes[pi].tag == "P" => {
+                        if tb.nodes[pi].kids.len() == 1u64 {
+                            match tb.nodes[pi].kids[0u64] {
+                                .Content(pg, mc) => tag_is_bib_label(tb.mcid_text.get_cloned(tag_mcid_key(pg, mc)) ?? "")
+                                _ => false
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    _ => true
+                }
+                if stop { break }
+                if rkids[j] is .Node(bpi) {
+                    for bk in tb.nodes[bpi].kids.clone() {
+                        body_kids.push(bk.clone())
+                    }
+                }
+                j += 1u64
+            }
+            let li_idx = tb.nodes.len()
+            let lbl_idx = li_idx + 1u64
+            let lk_idx = li_idx + 2u64
+            let lbody_idx = li_idx + 3u64
+            let be_idx = li_idx + 4u64
+            tb.nodes.push(TagNode {
+                tag: "LI", loc: 0u64, lang: .None, title: .None, list_numbering: .None,
+                attrs: [], is_text_attr: false, bbox: .None, parent: .Some(l_idx),
+                kids: [TagKid.Node(lbl_idx), TagKid.Node(lbody_idx)],
+            })
+            tb.nodes.push(TagNode {
+                tag: "Lbl", loc: 0u64, lang: .None, title: .None, list_numbering: .None,
+                attrs: [], is_text_attr: false, bbox: .None, parent: .Some(li_idx),
+                kids: [TagKid.Node(lk_idx)],
+            })
+            tb.nodes.push(TagNode {
+                tag: "Link", loc: 0u64, lang: .None, title: .None, list_numbering: .None,
+                attrs: [], is_text_attr: false, bbox: .None, parent: .Some(lbl_idx),
+                kids: [TagKid.Content(lpg, lmc), TagKid.Annotation(lpg, "", ltxt)],
+            })
+            tb.nodes.push(TagNode {
+                tag: "LBody", loc: 0u64, lang: .None, title: .None, list_numbering: .None,
+                attrs: [], is_text_attr: false, bbox: .None, parent: .Some(li_idx),
+                kids: [TagKid.Node(be_idx)],
+            })
+            tb.nodes.push(TagNode {
+                tag: "BibEntry", loc: 0u64, lang: .None, title: .None, list_numbering: .None,
+                attrs: [], is_text_attr: false, bbox: .None, parent: .Some(lbody_idx),
+                kids: body_kids,
+            })
+            l_kids.push(TagKid.Node(li_idx))
+        }
+        tb.nodes[l_idx].kids = l_kids
+        out.push(TagKid.Node(l_idx))
+        i = j
+    }
+    tb.nodes[0u64].kids = out
+}
+
 priv fn tag_synth_terms(mut tb: TagBuilder) {
     let total = tb.nodes.len()
     let ni: u64 = 0u64
@@ -4916,7 +5682,7 @@ priv fn tag_synth_terms(mut tb: TagBuilder) {
         if tb.nodes[ni].tag == "L" && tb.nodes[ni].list_numbering is .Some(ln) {
             let is_terms = ln == "None"
             if is_terms {
-                let c_opt = tb.contents.get_cloned(tb.nodes[ni].loc)
+                let c_opt = tag_get_node_content(tb, ni)
                 match c_opt {
                     .Some(c) => {
                         if c.elem == .TermsElem {
@@ -4982,63 +5748,110 @@ priv fn tag_synth_terms(mut tb: TagBuilder) {
                                             mut_body_kids.push(bk.clone())
                                         }
                                     }
-                                    let lbl_content = match k_label.clone() {
-                                        .ContentLang(pi, mc, lg) => TagKid.ContentLang(pi, mc, lg.clone()),
-                                        .Content(pi, mc) => TagKid.ContentLang(pi, mc, tb.doc_lang.clone()),
-                                        _ => k_label.clone()
+                                    let already_strong = match k_label.clone() {
+                                        .Node(sni) => tb.nodes[sni].tag == "Strong"
+                                        _ => false
                                     }
                                     let li_idx = tb.nodes.len()
                                     let lbl_idx = li_idx + 1u64
-                                    let strong_idx = li_idx + 2u64
-                                    let body_idx = li_idx + 3u64
-                                    tb.nodes.push(TagNode {
-                                        tag: "LI".clone()
-                                        loc: 0u64
-                                        lang: .None
-                                        title: .None
-                                        list_numbering: .None
-                                        attrs: Vec.with_capacity(0u64)
-                                        is_text_attr: false
-                                        bbox: .None
-                                        parent: .Some(ni)
-                                        kids: [TagKid.Node(lbl_idx), TagKid.Node(body_idx)]
-                                    })
-                                    tb.nodes.push(TagNode {
-                                        tag: "Lbl".clone()
-                                        loc: 0u64
-                                        lang: .None
-                                        title: .None
-                                        list_numbering: .None
-                                        attrs: Vec.with_capacity(0u64)
-                                        is_text_attr: false
-                                        bbox: .None
-                                        parent: .Some(li_idx)
-                                        kids: [TagKid.Node(strong_idx)]
-                                    })
-                                    tb.nodes.push(TagNode {
-                                        tag: "Strong".clone()
-                                        loc: 0u64
-                                        lang: .None
-                                        title: .None
-                                        list_numbering: .None
-                                        attrs: Vec.with_capacity(0u64)
-                                        is_text_attr: true
-                                        bbox: .None
-                                        parent: .Some(lbl_idx)
-                                        kids: [lbl_content.clone()]
-                                    })
-                                    tb.nodes.push(TagNode {
-                                        tag: "LBody".clone()
-                                        loc: 0u64
-                                        lang: .None
-                                        title: .None
-                                        list_numbering: .None
-                                        attrs: Vec.with_capacity(0u64)
-                                        is_text_attr: false
-                                        bbox: .None
-                                        parent: .Some(li_idx)
-                                        kids: mut_body_kids
-                                    })
+                                    if already_strong {
+                                        let body_idx = li_idx + 2u64
+                                        tb.nodes.push(TagNode {
+                                            tag: "LI".clone()
+                                            loc: 0u64
+                                            lang: .None
+                                            title: .None
+                                            list_numbering: .None
+                                            attrs: Vec.with_capacity(0u64)
+                                            is_text_attr: false
+                                            bbox: .None
+                                            parent: .Some(ni)
+                                            kids: [TagKid.Node(lbl_idx), TagKid.Node(body_idx)]
+                                        })
+                                        tb.nodes.push(TagNode {
+                                            tag: "Lbl".clone()
+                                            loc: 0u64
+                                            lang: .None
+                                            title: .None
+                                            list_numbering: .None
+                                            attrs: Vec.with_capacity(0u64)
+                                            is_text_attr: false
+                                            bbox: .None
+                                            parent: .Some(li_idx)
+                                            kids: [k_label.clone()]
+                                        })
+                                        if k_label is .Node(sni) {
+                                            tb.nodes[sni].parent = .Some(lbl_idx)
+                                        }
+                                        tb.nodes.push(TagNode {
+                                            tag: "LBody".clone()
+                                            loc: 0u64
+                                            lang: .None
+                                            title: .None
+                                            list_numbering: .None
+                                            attrs: Vec.with_capacity(0u64)
+                                            is_text_attr: false
+                                            bbox: .None
+                                            parent: .Some(li_idx)
+                                            kids: mut_body_kids
+                                        })
+                                    } else {
+                                        let lbl_content = match k_label.clone() {
+                                            .ContentLang(pi, mc, lg) => TagKid.ContentLang(pi, mc, lg.clone()),
+                                            .Content(pi, mc) => TagKid.ContentLang(pi, mc, tb.doc_lang.clone()),
+                                            _ => k_label.clone()
+                                        }
+                                        let strong_idx = li_idx + 2u64
+                                        let body_idx = li_idx + 3u64
+                                        tb.nodes.push(TagNode {
+                                            tag: "LI".clone()
+                                            loc: 0u64
+                                            lang: .None
+                                            title: .None
+                                            list_numbering: .None
+                                            attrs: Vec.with_capacity(0u64)
+                                            is_text_attr: false
+                                            bbox: .None
+                                            parent: .Some(ni)
+                                            kids: [TagKid.Node(lbl_idx), TagKid.Node(body_idx)]
+                                        })
+                                        tb.nodes.push(TagNode {
+                                            tag: "Lbl".clone()
+                                            loc: 0u64
+                                            lang: .None
+                                            title: .None
+                                            list_numbering: .None
+                                            attrs: Vec.with_capacity(0u64)
+                                            is_text_attr: false
+                                            bbox: .None
+                                            parent: .Some(li_idx)
+                                            kids: [TagKid.Node(strong_idx)]
+                                        })
+                                        tb.nodes.push(TagNode {
+                                            tag: "Strong".clone()
+                                            loc: 0u64
+                                            lang: .None
+                                            title: .None
+                                            list_numbering: .None
+                                            attrs: Vec.with_capacity(0u64)
+                                            is_text_attr: true
+                                            bbox: .None
+                                            parent: .Some(lbl_idx)
+                                            kids: [lbl_content.clone()]
+                                        })
+                                        tb.nodes.push(TagNode {
+                                            tag: "LBody".clone()
+                                            loc: 0u64
+                                            lang: .None
+                                            title: .None
+                                            list_numbering: .None
+                                            attrs: Vec.with_capacity(0u64)
+                                            is_text_attr: false
+                                            bbox: .None
+                                            parent: .Some(li_idx)
+                                            kids: mut_body_kids
+                                        })
+                                    }
                                     newkids.push(TagKid.Node(li_idx))
                                 }
                                 tb.nodes[ni].kids = newkids
@@ -5058,7 +5871,7 @@ priv fn tag_synth_terms(mut tb: TagBuilder) {
                     }
                 }
                 if has_only_content {
-                    match tb.contents.get_cloned(tb.nodes[ni].loc) {
+                    match tag_get_node_content(tb, ni) {
                         .Some(c) if c.elem == .ListElem || c.elem == .EnumElem => {
                             let items: Vec<library.Content> = []
                             match c.field("children") {
@@ -5083,6 +5896,23 @@ priv fn tag_synth_terms(mut tb: TagBuilder) {
                                 tag_synth_list_items(mut tb, ni, items.view_of(), oldkids.view_of(), mut kpos, mut newkids, tight)
                                 if kpos == oldkids.len() && !newkids.is_empty() {
                                     tb.nodes[ni].kids = newkids
+                                    let wrap_lbl = match c.field("marker") {
+                                        .Some(.Array(arr)) => {
+                                            let found_l = false
+                                            for mv in arr {
+                                                if mv is .Content(mc) && tag_content_has_elem(mc, .LayoutElem) {
+                                                    found_l = true
+                                                    break
+                                                }
+                                            }
+                                            found_l
+                                        }
+                                        .Some(.Content(mc)) => tag_content_has_elem(mc, .LayoutElem)
+                                        _ => false
+                                    }
+                                    if wrap_lbl {
+                                        tag_wrap_lbl_in_p(mut tb, ni, 0u64)
+                                    }
                                 }
                             }
                         }
@@ -5476,7 +6306,7 @@ priv fn tag_build_tables(mut tb: TagBuilder) {
     while ti < nn {
         if tb.nodes[ti].tag == "Table" {
             table_idx += 1u64
-            let c_opt = tb.contents.get_cloned(tb.nodes[ti].loc)
+            let c_opt = tag_get_node_content(tb, ti)
             if c_opt is .None {
                 ti += 1u64
                 continue
@@ -6266,7 +7096,7 @@ priv fn tag_build_figures(mut tb: TagBuilder) {
     let fi: u64 = 0u64
     while fi < nn {
         if tb.nodes[fi].tag == "Div" && tb.nodes[fi].loc != 0u64 {
-            let c_opt = tb.contents.get_cloned(tb.nodes[fi].loc)
+            let c_opt = tag_get_node_content(tb, fi)
             if c_opt is .Some(c) && c.elem == .FigureElem {
                 let cap_opt = c.field("caption")
                 if cap_opt is .Some(.Content(main_cap)) {
@@ -6643,7 +7473,7 @@ priv fn tag_build_raw_blocks(mut tb: TagBuilder) {
                 }
             }
             if all_leaves && tb.nodes[ni].loc != 0u64 {
-                if tb.contents.get_cloned(tb.nodes[ni].loc) is .Some(c) {
+                if tag_get_node_content(tb, ni) is .Some(c) {
                     if tag_unwrap_raw(c) is .Some(raw_c) {
                         if raw_c.field("text") is .Some(.Str(raw_text)) {
                             let lines = std.text.split(raw_text, "\n")
@@ -6709,10 +7539,540 @@ priv fn tag_build_raw_blocks(mut tb: TagBuilder) {
     }
 }
 
+priv fn tag_flatten_kids_into(mut tb: TagBuilder, kids: [TagKid], mut out: Vec<TagKid>, depth: u64) {
+    if depth > 64u64 {
+        return
+    }
+    for k in kids {
+        match k {
+            .Node(ci) => {
+                if tb.nodes[ci].tag == "Artifact" {
+                    continue
+                }
+                if tb.nodes[ci].tag == "Link" {
+                    let lk_old = tb.nodes[ci].kids.clone()
+                    let lk_out: Vec<TagKid> = []
+                    tag_flatten_kids_into(mut tb, lk_old.view_of(), mut lk_out, depth + 1u64)
+                    for lk in lk_out {
+                        if lk is .Node(gci) {
+                            tb.nodes[gci].parent = .Some(ci)
+                        }
+                    }
+                    tb.nodes[ci].kids = lk_out
+                    out.push(TagKid.Node(ci))
+                } else {
+                    let sub_old = tb.nodes[ci].kids.clone()
+                    tag_flatten_kids_into(mut tb, sub_old.view_of(), mut out, depth + 1u64)
+                }
+            }
+            other => out.push(other.clone())
+        }
+    }
+}
+
+priv fn tag_flatten_alt(mut tb: TagBuilder) {
+    let total = tb.nodes.len()
+    let ni: u64 = 0u64
+    while ni < total {
+        if tag_attr_find(tb.nodes[ni], "Alt") is .Some(_) {
+            let oldkids = tb.nodes[ni].kids.clone()
+            let out: Vec<TagKid> = []
+            tag_flatten_kids_into(mut tb, oldkids.view_of(), mut out, 0u64)
+            for k in out {
+                if k is .Node(ci) {
+                    tb.nodes[ci].parent = .Some(ni)
+                }
+            }
+            tb.nodes[ni].kids = out
+        }
+        ni += 1u64
+    }
+}
+
+priv struct TagGridSeg {
+    tag: str
+    attrs: Vec<(str, str)>
+    emit_lang: bool
+    norm: str
+    off: u64
+    kids: Vec<TagKid>
+}
+
+priv struct TagGridCell {
+    x: u64
+    y: u64
+    colspan: u64
+    rowspan: u64
+    segs: Vec<TagGridSeg>
+}
+
+priv fn tag_grid_collect_children(items: [library.Value], mut out: Vec<library.Content>) {
+    for it in items {
+        match it {
+            .Content(ch) => {
+                let cu = tag_unwrap_styled(ch.clone())
+                if cu.elem == .GridHLine || cu.elem == .GridVLine {
+                    continue
+                }
+                if cu.elem == .GridHeader || cu.elem == .GridFooter {
+                    match cu.field("children") {
+                        .Some(.Array(arr)) => tag_grid_collect_children(arr.view_of(), mut out),
+                        _ => {}
+                    }
+                } else {
+                    out.push(cu)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn tag_grid_split_pars(c: library.Content, mut cur: Vec<library.Content>, mut out: Vec<Vec<library.Content>>) {
+    if c.elem == .ParbreakElem {
+        if !cur.is_empty() {
+            let taken = std.mem.replace(mut cur, [])
+            out.push(taken)
+        }
+        return
+    }
+    if c.elem == .SequenceElem {
+        match c.to_sequence_children() {
+            .Some(arr) => {
+                for it in arr {
+                    if it is .Content(ch) {
+                        tag_grid_split_pars(ch, mut cur, mut out)
+                    }
+                }
+                return
+            }
+            .None => {}
+        }
+    }
+    cur.push(c.clone())
+}
+
+priv fn tag_grid_segs_from_seq(items: [library.Value], mut segs: Vec<TagGridSeg>) {
+    let par_buf: Vec<library.Content> = []
+    let flush_par = false
+    for it in items {
+        if it is .Content(ch) {
+            let cu = tag_unwrap_styled(ch.clone())
+            if cu.elem == .ParbreakElem {
+                flush_par = true
+            } else if cu.elem == .PlaceElem {
+                if !par_buf.is_empty() {
+                    let b = std.text.Builder.new()
+                    for pc in par_buf { b.push_str(pdf_plain_text(pc)) }
+                    let n = tag_norm_text(b.finish())
+                    if !n.is_empty() {
+                        segs.push(TagGridSeg { tag: "P", attrs: [], emit_lang: false, norm: n, off: 0u64, kids: [] })
+                    }
+                    par_buf.clear()
+                }
+                match cu.field("body") {
+                    .Some(.Content(pb)) => tag_grid_build_segs(pb, mut segs),
+                    _ => {}
+                }
+            } else {
+                let _ = flush_par
+                par_buf.push(ch.clone())
+            }
+        }
+    }
+    if !par_buf.is_empty() {
+        let b = std.text.Builder.new()
+        for pc in par_buf { b.push_str(pdf_plain_text(pc)) }
+        let n = tag_norm_text(b.finish())
+        if !n.is_empty() {
+            segs.push(TagGridSeg { tag: "P", attrs: [], emit_lang: false, norm: n, off: 0u64, kids: [] })
+        }
+    }
+}
+
+priv fn tag_grid_build_segs(body: library.Content, mut segs: Vec<TagGridSeg>) {
+    let bu = tag_unwrap_styled(body.clone())
+    while bu.elem == .SequenceElem {
+        match bu.to_sequence_children() {
+            .Some(arr) => {
+                let only: Option<library.Content> = .None
+                let cnt: u64 = 0u64
+                for it in arr {
+                    if it is .Content(ch) {
+                        if ch.elem == .SpaceElem { continue }
+                        only = .Some(ch.clone())
+                        cnt += 1u64
+                    }
+                }
+                if cnt == 1u64 {
+                    if only is .Some(o) {
+                        bu = tag_unwrap_styled(o)
+                        continue
+                    }
+                }
+                break
+            }
+            .None => break
+        }
+    }
+    let norm_all = tag_norm_text(pdf_plain_text(bu.clone()))
+    if norm_all.is_empty() {
+        return
+    }
+    if bu.elem == .RawElem {
+        segs.push(TagGridSeg { tag: "Code", attrs: [("Placement", "Block")], emit_lang: false, norm: norm_all, off: 0u64, kids: [] })
+        return
+    }
+    if bu.elem == .StrongElem {
+        segs.push(TagGridSeg { tag: "Strong", attrs: [("Placement", "Block")], emit_lang: true, norm: norm_all, off: 0u64, kids: [] })
+        return
+    }
+    if bu.elem == .EmphElem {
+        segs.push(TagGridSeg { tag: "Em", attrs: [("Placement", "Block")], emit_lang: true, norm: norm_all, off: 0u64, kids: [] })
+        return
+    }
+    if bu.elem == .TextUnderlineElem || bu.elem == .TextOverlineElem || bu.elem == .StrikeElem {
+        let dtype = match bu.elem {
+            .TextUnderlineElem => "Underline",
+            .TextOverlineElem => "Overline",
+            _ => "LineThrough"
+        }
+        segs.push(TagGridSeg {
+            tag: "Span",
+            attrs: [("Placement", "Block"), ("TextDecorationType", dtype)],
+            emit_lang: true,
+            norm: norm_all,
+            off: 0u64,
+            kids: [],
+        })
+        return
+    }
+    if bu.elem == .PlaceElem {
+        match bu.field("body") {
+            .Some(.Content(pb)) => tag_grid_build_segs(pb, mut segs),
+            _ => {}
+        }
+        return
+    }
+    if bu.elem == .SequenceElem {
+        match bu.to_sequence_children() {
+            .Some(arr) => {
+                let has_place = false
+                for it in arr {
+                    if it is .Content(ch) {
+                        if tag_unwrap_styled(ch.clone()).elem == .PlaceElem {
+                            has_place = true
+                            break
+                        }
+                    }
+                }
+                if has_place {
+                    tag_grid_segs_from_seq(arr.view_of(), mut segs)
+                    return
+                }
+            }
+            .None => {}
+        }
+    }
+    if pdf_content_has_parbreak(bu.clone()) {
+        let cur: Vec<library.Content> = []
+        let pars: Vec<Vec<library.Content>> = []
+        tag_grid_split_pars(bu, mut cur, mut pars)
+        if !cur.is_empty() {
+            pars.push(cur)
+        }
+        for p in pars {
+            let b = std.text.Builder.new()
+            for pc in p { b.push_str(pdf_plain_text(pc)) }
+            let n = tag_norm_text(b.finish())
+            if !n.is_empty() {
+                segs.push(TagGridSeg { tag: "P", attrs: [], emit_lang: false, norm: n, off: 0u64, kids: [] })
+            }
+        }
+        return
+    }
+    segs.push(TagGridSeg { tag: "Span", attrs: [("Placement", "Block")], emit_lang: false, norm: norm_all, off: 0u64, kids: [] })
+}
+
+priv fn tag_build_grids(mut tb: TagBuilder) {
+    let nn = tb.nodes.len()
+    let gi: u64 = 0u64
+    while gi < nn {
+        if tb.nodes[gi].tag == "Div" {
+            let c_opt = tag_get_node_content(tb, gi)
+            if c_opt is .Some(c) && c.elem == .GridElem {
+                let cols = match c.field("columns") {
+                    .Some(.Array(arr)) => if arr.len() > 0u64 { arr.len() } else { 1u64 }
+                    .Some(.Int(n)) => if n > 0i64 { n.to_u64() } else { 1u64 }
+                    _ => 1u64
+                }
+                let raw_cells: Vec<library.Content> = []
+                match c.field("children") {
+                    .Some(.Array(arr)) => tag_grid_collect_children(arr.view_of(), mut raw_cells),
+                    _ => {}
+                }
+                if !raw_cells.is_empty() {
+                    let occupied: Map<u64, u64> = Map.new<u64, u64>()
+                    let cells: Vec<TagGridCell> = []
+                    let cursor_row: u64 = 0u64
+                    let cursor_lin: u64 = 0u64
+                    for cc in raw_cells {
+                        let is_gc = cc.elem == .GridCell
+                        let xopt: Option<u64> = if is_gc { tag_u64_field(cc.clone(), "x") } else { Option.None }
+                        let yopt: Option<u64> = if is_gc { tag_u64_field(cc.clone(), "y") } else { Option.None }
+                        let cs0 = if is_gc { tag_u64_field(cc.clone(), "colspan") ?? 1u64 } else { 1u64 }
+                        let rs0 = if is_gc { tag_u64_field(cc.clone(), "rowspan") ?? 1u64 } else { 1u64 }
+                        let cs = if cs0 < 1u64 { 1u64 } else { cs0 }
+                        let rs = if rs0 < 1u64 { 1u64 } else { rs0 }
+                        let x: u64 = 0u64
+                        let y: u64 = 0u64
+                        match (xopt, yopt) {
+                            (.None, .None) => {
+                                let pos = cursor_lin
+                                while occupied.contains(tag_cell_key(pos % cols, pos / cols)) {
+                                    pos += 1u64
+                                }
+                                x = pos % cols
+                                y = pos / cols
+                                cursor_lin = if cs == cols { pos + cs * rs } else { pos + cs }
+                                cursor_row = y
+                            }
+                            (.Some(cx), .None) => {
+                                let rr = cursor_row
+                                while occupied.contains(tag_cell_key(cx, rr)) { rr += 1u64 }
+                                x = cx; y = rr; cursor_row = y; cursor_lin = y * cols + x + 1u64
+                            }
+                            (.None, .Some(cy)) => {
+                                let ccx = 0u64
+                                while ccx < cols && occupied.contains(tag_cell_key(ccx, cy)) { ccx += 1u64 }
+                                x = ccx; y = cy; cursor_row = y; cursor_lin = y * cols + x + 1u64
+                            }
+                            (.Some(cx), .Some(cy)) => {
+                                x = cx; y = cy; cursor_row = y; cursor_lin = y * cols + x + 1u64
+                            }
+                        }
+                        for ro in 0..rs {
+                            for co in 0..cs {
+                                occupied.insert(tag_cell_key(x + co, y + ro), 1u64)
+                            }
+                        }
+                        let body = if is_gc {
+                            match cc.field("body") {
+                                .Some(.Content(b)) => b
+                                _ => library.Content.empty()
+                            }
+                        } else {
+                            cc
+                        }
+                        let segs: Vec<TagGridSeg> = []
+                        tag_grid_build_segs(body, mut segs)
+                        if !segs.is_empty() {
+                            cells.push(TagGridCell { x, y, colspan: cs, rowspan: rs, segs })
+                        }
+                    }
+                    // Sort cells in row-major (y, x) order.
+                    let i_s: u64 = 0u64
+                    while i_s + 1u64 < cells.len() {
+                        let j_s = i_s + 1u64
+                        while j_s < cells.len() {
+                            let swap = cells[j_s].y < cells[i_s].y || (cells[j_s].y == cells[i_s].y && cells[j_s].x < cells[i_s].x)
+                            if swap {
+                                let tmp = cells[i_s].clone()
+                                cells[i_s] = cells[j_s].clone()
+                                cells[j_s] = tmp
+                            }
+                            j_s += 1u64
+                        }
+                        i_s += 1u64
+                    }
+                    // Accept both raw content leaves and inline tag nodes (e.g. Code, Span, Strong).
+                    let leaves: Vec<TagKid> = []
+                    let flat_ok = true
+                    for k in tb.nodes[gi].kids {
+                        match k {
+                            .Content(_, _) | .ContentLang(_, _, _) | .ContentAlt(_, _, _) => leaves.push(k.clone()),
+                            .Node(ci) => {
+                                let t = tb.nodes[ci].tag
+                                if t == "Code" || t == "Span" || t == "Strong" || t == "Em" || t == "Link" || t == "Formula" {
+                                    leaves.push(k.clone())
+                                } else {
+                                    flat_ok = false
+                                    break
+                                }
+                            }
+                            _ => { flat_ok = false; break }
+                        }
+                    }
+                    if flat_ok && !leaves.is_empty() && !cells.is_empty() {
+                        // Compute median/unique x0 per leaf to disambiguate identical-text columns.
+                        let leaf_x0: Vec<f64> = Vec.with_capacity(leaves.len())
+                        let min_lx = 999999.0
+                        let max_lx = 0.0
+                        let have_lx = false
+                        for lf in leaves {
+                            let lx = -1.0
+                            match lf {
+                                .Content(pi, mc) | .ContentLang(pi, mc, _) | .ContentAlt(pi, mc, _) => {
+                                    if tb.mcid_bbox.lookup(tag_mcid_key(pi, mc)) is .Some(bb) {
+                                        lx = bb.0
+                                        if !have_lx || bb.0 < min_lx { min_lx = bb.0 }
+                                        if !have_lx || bb.0 > max_lx { max_lx = bb.0 }
+                                        have_lx = true
+                                    }
+                                }
+                                _ => {}
+                            }
+                            leaf_x0.push(lx)
+                        }
+                        let col_mid = (min_lx + max_lx) * 0.5
+                        let all_ok = true
+                        let last_ci: u64 = 0u64
+                        for li in 0..leaves.len() {
+                            let lf = leaves[li].clone()
+                            let kn = tag_kid_norm_text(tb, lf.clone(), 0u64)
+                            if kn.is_empty() {
+                                continue
+                            }
+                            // Find candidate cells whose current segment matches kn.
+                            let cands: Vec<(u64, u64)> = []
+                            for ci in 0..cells.len() {
+                                let si: u64 = 0u64
+                                while si < cells[ci].segs.len() && cells[ci].segs[si].off >= cells[ci].segs[si].norm.len() {
+                                    si += 1u64
+                                }
+                                if si < cells[ci].segs.len() && tag_norm_match_at(cells[ci].segs[si].norm, cells[ci].segs[si].off, kn) {
+                                    cands.push((ci, si))
+                                }
+                            }
+                            if cands.is_empty() {
+                                all_ok = false
+                                break
+                            }
+                            let pick_idx: u64 = 0u64
+                            if cands.len() > 1u64 {
+                                // Prefer exact full-segment match (e.g. "c" matches cell "c", not "code").
+                                let best_found = false
+                                for cd_i in 0..cands.len() {
+                                    let (cci, csi) = cands[cd_i]
+                                    if cells[cci].segs[csi].off == 0u64 && cells[cci].segs[csi].norm == kn {
+                                        pick_idx = cd_i
+                                        best_found = true
+                                        break
+                                    }
+                                }
+                                // Otherwise prefer exact column side for identical-text 2-col broken grids.
+                                if !best_found {
+                                    let lx = leaf_x0[li]
+                                    if have_lx && max_lx - min_lx > 10.0 && lx >= 0.0 && cols == 2u64 {
+                                        let want_x: u64 = if lx <= col_mid { 0u64 } else { 1u64 }
+                                        for cd_i in 0..cands.len() {
+                                            if cells[cands[cd_i].0].x == want_x {
+                                                pick_idx = cd_i
+                                                best_found = true
+                                                break
+                                            }
+                                        }
+                                    }
+                                }
+                                if !best_found {
+                                    // Otherwise prefer continuing the active cell if it matches.
+                                    for cd_i in 0..cands.len() {
+                                        if cands[cd_i].0 == last_ci && cells[cands[cd_i].0].segs[cands[cd_i].1].off > 0u64 {
+                                            pick_idx = cd_i
+                                            best_found = true
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                            let (ci, si) = cands[pick_idx]
+                            cells[ci].segs[si].kids.push(lf)
+                            cells[ci].segs[si].off += kn.len()
+                            last_ci = ci
+                        }
+                        if all_ok {
+                            let new_grid_kids: Vec<TagKid> = []
+                            for cell in cells {
+                                let cell_kids: Vec<TagKid> = []
+                                let div_idx = tb.nodes.len()
+                                tb.nodes.push(TagNode {
+                                    tag: "Div"
+                                    loc: 0u64
+                                    lang: .None
+                                    title: .None
+                                    list_numbering: .None
+                                    attrs: []
+                                    is_text_attr: false
+                                    bbox: .None
+                                    parent: .Some(gi)
+                                    kids: []
+                                })
+                                for seg in cell.segs {
+                                    if seg.kids.is_empty() {
+                                        continue
+                                    }
+                                    if seg.kids.len() == 1u64 {
+                                        if seg.kids[0u64].clone() is .Node(eni) {
+                                            let en_tag = tb.nodes[eni].tag
+                                            if en_tag == seg.tag || (seg.tag == "Span" && (en_tag == "Span" || en_tag == "Code" || en_tag == "Strong" || en_tag == "Em")) {
+                                                tb.nodes[eni].parent = .Some(div_idx)
+                                                if tag_attr_find(tb.nodes[eni], "Placement") is .None {
+                                                    let new_attrs: Vec<(str, str)> = [("Placement", "Block")]
+                                                    for ap in tb.nodes[eni].attrs.clone() {
+                                                        new_attrs.push(ap.clone())
+                                                    }
+                                                    tb.nodes[eni].attrs = new_attrs
+                                                }
+                                                cell_kids.push(TagKid.Node(eni))
+                                                continue
+                                            }
+                                        }
+                                    }
+                                    let emit_lg = seg.emit_lang || (seg.tag == "Span" && seg.kids.len() > 1u64)
+                                    let skids: Vec<TagKid> = []
+                                    for sk in seg.kids {
+                                        if emit_lg {
+                                            match sk.clone() {
+                                                .Content(pi, mc) => skids.push(TagKid.ContentLang(pi, mc, tb.doc_lang.clone())),
+                                                other => skids.push(other),
+                                            }
+                                        } else {
+                                            skids.push(sk.clone())
+                                        }
+                                    }
+                                    let sidx = tb.nodes.len()
+                                    tb.nodes.push(TagNode {
+                                        tag: seg.tag.clone()
+                                        loc: 0u64
+                                        lang: .None
+                                        title: .None
+                                        list_numbering: .None
+                                        attrs: seg.attrs.clone()
+                                        is_text_attr: false
+                                        bbox: .None
+                                        parent: .Some(div_idx)
+                                        kids: skids
+                                    })
+                                    cell_kids.push(TagKid.Node(sidx))
+                                }
+                                tb.nodes[div_idx].kids = cell_kids
+                                new_grid_kids.push(TagKid.Node(div_idx))
+                            }
+                            tb.nodes[gi].kids = new_grid_kids
+                        }
+                    }
+                }
+            }
+        }
+        gi += 1u64
+    }
+}
+
 priv fn tag_normalize(mut tb: TagBuilder) {
     if !tb.enabled {
         return
     }
+    tag_flatten_alt(mut tb)
     tag_synth_terms(mut tb)
     if tb.ua {
         let nn = tb.nodes.len()
@@ -6742,6 +8102,7 @@ priv fn tag_normalize(mut tb: TagBuilder) {
         }
     }
     tag_build_tables(mut tb)
+    tag_build_grids(mut tb)
     tag_build_figures(mut tb)
     tag_build_raw_blocks(mut tb)
     let total = tb.nodes.len()
@@ -6759,7 +8120,8 @@ priv fn tag_normalize(mut tb: TagBuilder) {
                             match kids[mut_next].clone() {
                                 .Node(cj) => {
                                     let tj = tb.nodes[cj].tag.clone()
-                                    let inline = tj == "Strong" || tj == "Em" || tj == "Span" || tj == "Link" || tj == "Code" || tj == "Formula" || tj == "Reference"
+                                    let is_blk = tag_attr_find(tb.nodes[cj], "Placement") is .Some("Block")
+                                    let inline = !is_blk && (tj == "Strong" || tj == "Em" || tj == "Span" || tj == "Link" || tj == "Code" || tj == "Formula" || tj == "Reference")
                                     if tj == "P" && mut_last_inline {
                                         let ckids = tb.nodes[cj].kids.clone()
                                         for kk in ckids {
@@ -6803,6 +8165,32 @@ priv fn tag_normalize(mut tb: TagBuilder) {
     tag_prune_empty_inlines(mut tb)
     tag_wrap_blockquotes(mut tb)
     tag_fix_duplicate_order(mut tb)
+    // Hoist H1 title emitted inside TOC out right before TOC.
+    let rkids_toc0 = tb.nodes[0u64].kids.clone()
+    let ho_out: Vec<TagKid> = []
+    for rk in rkids_toc0 {
+        if rk is .Node(ti) && tb.nodes[ti].tag == "TOC" {
+            let tkids = tb.nodes[ti].kids.clone()
+            let kept: Vec<TagKid> = []
+            let moved_h = false
+            for tk in tkids {
+                if !moved_h && tk is .Node(hi) && tb.nodes[hi].tag == "H1" {
+                    tb.nodes[hi].parent = .Some(0u64)
+                    ho_out.push(TagKid.Node(hi))
+                    moved_h = true
+                } else {
+                    kept.push(tk.clone())
+                }
+            }
+            if moved_h {
+                tb.nodes[ti].kids = kept
+            }
+            ho_out.push(TagKid.Node(ti))
+        } else {
+            ho_out.push(rk.clone())
+        }
+    }
+    tb.nodes[0u64].kids = ho_out
     // Swap empty TOC immediately followed by its auto-generated H1 title.
     let rkids_toc = tb.nodes[0u64].kids.clone()
     let ti: u64 = 0u64
@@ -6873,6 +8261,8 @@ priv fn tag_normalize(mut tb: TagBuilder) {
         ri += 1u64
     }
     tb.nodes[0u64].kids = outkids
+    tag_build_bib_list(mut tb)
+    tag_build_footnotes(mut tb)
     // Omit empty weak P nodes (outside Code blocks), mirroring upstream resolve/mod.rs.
     let total_p = tb.nodes.len()
     let pni: u64 = 0u64
@@ -6907,33 +8297,44 @@ priv fn tag_normalize(mut tb: TagBuilder) {
 priv fn collect_tag_info_frame(
     f: frame.Frame,
     mut contents: Map<u64, library.Content>,
+    mut contents_by_key: Map<str, library.Content>,
     mut pages: Map<u64, u64>,
     page_no: u64,
 ) {
     for te in f.tag_entries {
+        let key_loc = pdf_parse_u64(te.0)
+        if key_loc != 0u64 {
+            contents.insert(key_loc, te.1.clone())
+            contents_by_key.insert("${key_loc}|${te.1.elem.name()}", te.1.clone())
+            pages.insert(key_loc, page_no)
+        }
         match te.1.location {
             .Some(loc) => {
-                contents.insert(loc, te.1.clone())
-                pages.insert(loc, page_no)
+                if loc != key_loc {
+                    contents.insert(loc, te.1.clone())
+                    contents_by_key.insert("${loc}|${te.1.elem.name()}", te.1.clone())
+                    pages.insert(loc, page_no)
+                }
             }
             .None => {}
         }
     }
     for entry in f.items {
         match entry.1 {
-            .Group(g) => collect_tag_info_frame(g.frame, mut contents, mut pages, page_no),
+            .Group(g) => collect_tag_info_frame(g.frame, mut contents, mut contents_by_key, mut pages, page_no),
             _ => {}
         }
     }
 }
 
-priv fn collect_tag_info(doc: frame.PagedDocument) -> (Map<u64, library.Content>, Map<u64, u64>) {
+priv fn collect_tag_info(doc: frame.PagedDocument) -> (Map<u64, library.Content>, Map<str, library.Content>, Map<u64, u64>) {
     let contents: Map<u64, library.Content> = Map.new<u64, library.Content>()
+    let contents_by_key: Map<str, library.Content> = Map.new<str, library.Content>()
     let pages: Map<u64, u64> = Map.new<u64, u64>()
     for page in doc.pages {
-        collect_tag_info_frame(page.frame, mut contents, mut pages, page.number)
+        collect_tag_info_frame(page.frame, mut contents, mut contents_by_key, mut pages, page.number)
     }
-    (contents, pages)
+    (contents, contents_by_key, pages)
 }
 
 
@@ -7709,14 +9110,12 @@ priv fn pdf_collect_sl_links(
                         let line_cap_h = cap_h
                         if got_line {
                             let best_cap = 0.0
-                            let best_sz = 0.0
                             for t in texts {
-                                if std.f64.abs(t.baseline_y - line_base_y) < 0.25 && t.size_pt >= best_sz {
-                                    best_sz = t.size_pt
+                                if std.f64.abs(t.baseline_y - line_base_y) < 0.25 && t.cap_h > best_cap {
                                     best_cap = t.cap_h
                                 }
                             }
-                            if best_sz > 0.0 {
+                            if best_cap > 0.0 {
                                 line_cap_h = best_cap
                             }
                         }
@@ -7820,6 +9219,71 @@ priv fn pdf_collect_page_min_x(
     (min_x, has_x)
 }
 
+priv fn pdf_extract_author_year(marker: str) -> Option<(str, str)> {
+    let t = marker.trim()
+    if t.is_empty() || t.byte(0u64) == '[' {
+        return .None
+    }
+    let w_end: u64 = 0u64
+    while w_end < t.len() {
+        let b = t.byte(w_end)
+        if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '-' {
+            w_end += 1u64
+        } else {
+            break
+        }
+    }
+    if w_end < 2u64 {
+        return .None
+    }
+    let wv: view str = t[0u64..w_end]
+    let author = wv.to_owned()
+    let yr: str = "".clone()
+    let yi: u64 = 0u64
+    while yi + 4u64 <= t.len() {
+        let ok = true
+        for d in 0..4u64 {
+            let b = t.byte(yi + d)
+            if b < '0' || b > '9' { ok = false; break }
+        }
+        if ok && (t.byte(yi) == '1' || t.byte(yi) == '2') {
+            let yv: view str = t[yi..(yi + 4u64)]
+            yr = yv.to_owned()
+            break
+        }
+        yi += 1u64
+    }
+    .Some((author, yr))
+}
+
+priv fn pdf_find_bib_target_by_text(
+    page_texts: [Vec<SpecialLinkText>],
+    page_hs: [f64],
+    marker: str,
+) -> Option<(u64, f64, f64)> {
+    let (author, yr) = pdf_extract_author_year(marker)?
+    let seen_bib = false
+    for p in 0..page_texts.len() {
+        let ts = page_texts[p].view_of()
+        for t in ts {
+            let txt = t.text.trim()
+            if txt == "Bibliography" || txt == "References" {
+                seen_bib = true
+                continue
+            }
+            if seen_bib && t.text.starts_with(author) {
+                if yr.is_empty() || t.text.contains(yr) {
+                    let ph = page_hs[p]
+                    let ty = t.baseline_y + 10.0
+                    if ty > ph { ty = ph }
+                    return .Some((p, t.x0, ty))
+                }
+            }
+        }
+    }
+    .None
+}
+
 priv fn pdf_resolve_special_links(
     doc: frame.PagedDocument,
     fonts: [otf.Face],
@@ -7833,6 +9297,7 @@ priv fn pdf_resolve_special_links(
     }
     let page_hs: Vec<f64> = Vec.with_capacity(doc.pages.len())
     let page_min_xs: Vec<f64> = Vec.with_capacity(doc.pages.len())
+    let page_texts: Vec<Vec<SpecialLinkText>> = Vec.with_capacity(doc.pages.len())
     let p: u64 = 0u64
     while p < doc.pages.len() {
         let ph0 = q_f32(doc.pages[p].frame.size.y.to_pt())
@@ -7844,6 +9309,7 @@ priv fn pdf_resolve_special_links(
         pdf_collect_sl_texts(doc.pages[p].frame, frame.Transform.identity(), root_h, fonts, mut texts)
         let link_idx: u64 = 0u64
         pdf_collect_sl_links(doc.pages[p].frame, frame.Transform.identity(), root_h, p, 999999.0, mut link_idx, texts.view_of(), mut recs)
+        page_texts.push(texts)
         p += 1u64
     }
     let out: Map<u64, SpecialLinkResolved> = Map.new<u64, SpecialLinkResolved>()
@@ -7962,11 +9428,12 @@ priv fn pdf_resolve_special_links(
         let r = recs[m]
         if r.uri.starts_with("#__id_bib_") {
             let contents_opt: Option<str> = if !r.marker.is_empty() {
-                .Some(tag_alt_nbsp_to_space(r.marker.clone()))
+                .Some(r.marker.clone())
             } else {
                 .None
             }
             let target_opt: Option<(u64, f64, f64)> = .Some((0u64, 0.0, page0_h))
+            let matched = false
             if pdf_bib_num_from_uri(r.uri) is .Some(num) {
                 if bib_entries.lookup(num) is .Some(ei) {
                     let e = recs[ei]
@@ -7974,6 +9441,12 @@ priv fn pdf_resolve_special_links(
                     let ey = e.line_baseline_y + e.text_cap_h + 10.0
                     if ey > eph { ey = eph }
                     target_opt = .Some((e.page_idx, e.x0, ey))
+                    matched = true
+                }
+            }
+            if !matched {
+                if pdf_find_bib_target_by_text(page_texts.view_of(), page_hs.view_of(), r.marker) is .Some(t) {
+                    target_opt = .Some(t)
                 }
             }
             out.insert(
@@ -8049,8 +9522,8 @@ pub fn export_pdf_analyzed(
 ) -> PdfExportResult {
     let n = doc.pages.len()
     let structure = scan_document_structure(doc)
-    let (tag_contents, tag_pages) = collect_tag_info(doc)
-    let tb = TagBuilder.new(opts.tagged, opts.lang.clone(), move tag_contents, opts.pdfua_part is .Some(_), move tag_pages)
+    let (tag_contents, tag_contents_by_key, tag_pages) = collect_tag_info(doc)
+    let tb = TagBuilder.new(opts.tagged, opts.lang.clone(), move tag_contents, move tag_contents_by_key, opts.pdfua_part is .Some(_), move tag_pages, structure.loc_dests.clone())
     // Compute page labels (needed both for catalog and semantic report).
     let lbl_nums = std.bytes.Bytes.new()
     let lbl_count: u64 = 0u64
