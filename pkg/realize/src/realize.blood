@@ -661,7 +661,14 @@ priv fn rz_split_pb_body(mut s: State, c: library.Content, styles: StyleChain, d
         return out
     }
     if rz_is_inline_quote(c) && rz_wrapper_has_parbreak(c, depth) {
-        let q = mdl_eval_quote(mut s, c.clone(), styles.clone())
+        let qc = c.clone()
+        match qc.field("body") {
+            .Some(.Content(qb)) => {
+                qc.set_field("body", .Content(rz_trim_content_edge_spaces(qb, true, true)))
+            }
+            _ => {}
+        }
+        let q = mdl_eval_quote(mut s, qc, styles.clone())
         return rz_split_pb_body(mut s, q, styles, depth + 1u64)
     }
     if rz_is_pb_splittable_wrapper(c.elem) && rz_wrapper_has_parbreak(c, depth) {
@@ -1943,7 +1950,7 @@ priv fn verdict(s: State, content: library.Content, styles: StyleChain) -> Optio
         step = .Some(ShowStep.BuiltinTitle)
     } else if step is .None && content.elem == .AssetElem && s.world is .Some(_) && in_layout {
         step = .Some(ShowStep.BuiltinAsset)
-    } else if step is .None && in_layout && content.elem == .HideElem && !content.has("__hide_leaf") && (match content.field("body") { .Some(.Content(b)) => rz_content_has_list_or_enum(b, 0u64), _ => false }) {
+    } else if step is .None && in_layout && content.elem == .HideElem && !content.has("__hide_leaf") && (match content.field("body") { .Some(.Content(b)) => rz_hide_needs_realize(b, 0u64), _ => false }) {
         step = .Some(ShowStep.BuiltinHide)
     } else if step is .None && content.elem == .DocumentElem {
         step = .Some(ShowStep.BuiltinDocument)
@@ -2070,6 +2077,37 @@ priv fn expr_apply_caption_rule(
 
 /// Realize the figure numbering and apply caption show rules to the caption
 /// body while keeping the `FigureElem` for the layout layer.
+priv fn rz_hide_needs_realize(c: library.Content, depth: u64) -> bool {
+    if depth > 16u64 {
+        return false
+    }
+    if c.elem == .ListElem || c.elem == .EnumElem || c.elem == .ListItem || c.elem == .EnumItem
+        || c.elem == .BibliographyElem || c.elem == .CiteElem || c.elem == .CiteGroup || c.elem == .RefElem
+    {
+        return true
+    }
+    if c.elem == .StyledElem {
+        return match c.field("child") {
+            .Some(.Content(ch)) => rz_hide_needs_realize(ch, depth + 1u64)
+            _ => false
+        }
+    }
+    if c.elem == .SequenceElem {
+        return match c.to_sequence_children() {
+            .Some(items) => {
+                for it in items {
+                    if it is .Content(ch) && rz_hide_needs_realize(ch, depth + 1u64) {
+                        return true
+                    }
+                }
+                false
+            }
+            .None => false
+        }
+    }
+    false
+}
+
 priv fn rz_content_has_list_or_enum(c: library.Content, depth: u64) -> bool {
     if depth > 16u64 {
         return false
@@ -2378,9 +2416,12 @@ priv fn expr_value_length(v: library.Value) -> Option<library.Length> {
 
 priv fn expr_styles_rtl(full: StyleChain) -> bool {
     match full.resolve_prop(.TextElem, "dir") {
-        .Some(.Str(d)) => d == "rtl",
+        .Some(.Str(d)) if d != "auto" => d == "rtl",
         .Some(.Dyn(.Dir(d))) => d == .RTL,
-        _ => false
+        _ => match full.resolve_prop(.TextElem, "lang") {
+            .Some(.Str(l)) => l == "ar" || l == "he" || l == "fa" || l == "ur",
+            _ => false
+        }
     }
 }
 
@@ -4591,7 +4632,9 @@ priv fn finish(mut s: State) -> Result<(), library.SourceError> {
         }
     }
 
-    if s.kind == .LayoutPar || s.kind == .Math {
+    if s.kind == .LayoutPar {
+        collapse_spaces_par(mut s.sink, 0)
+    } else if s.kind == .Math {
         collapse_spaces(mut s.sink, 0)
     }
 
@@ -5195,7 +5238,12 @@ priv fn styled_with_map(content: library.Content, styles: library.Styles) -> lib
 }
 
 priv fn finish_par(mut s: State, start: u64) -> Result<(), library.SourceError> {
-    collapse_spaces(mut s.sink, start)
+    let in_layout = s.measure_cache is .Some(_) || !s.introspector.is_empty
+    if in_layout {
+        collapse_spaces_par(mut s.sink, start)
+    } else {
+        collapse_spaces(mut s.sink, start)
+    }
     let elems = slice_from(s.sink.view_of(), start)
     let span = select_span(elems)
     if s.par_depth > 64u64 {
@@ -5380,6 +5428,27 @@ priv fn style_list_item(item: library.Content, rule: RuleId, local: library.Styl
     out
 }
 
+priv fn split_hidden_suffix(suffix: library.Styles) -> (bool, library.Styles) {
+    let hidden = false
+    for it in suffix.items {
+        match it {
+            .Property { elem: .HideElem, field: "hidden", value: .Bool(b), .. } => hidden = b
+            _ => {}
+        }
+    }
+    if !hidden {
+        return (false, suffix.clone())
+    }
+    let kept: Vec<library.Style> = Vec.with_capacity(suffix.items.len())
+    for it in suffix.items {
+        match it {
+            .Property { elem: .HideElem, field: "hidden", .. } => {}
+            other => kept.push(other.clone())
+        }
+    }
+    (true, library.Styles { items: kept })
+}
+
 priv fn repack(elems: Vec<Pair>) -> (library.Content, StyleChain) {
     let trunk_opt = trunk_from_pairs(elems.view_of())
     let trunk_chain = match trunk_opt {
@@ -5396,18 +5465,29 @@ priv fn repack(elems: Vec<Pair>) -> (library.Content, StyleChain) {
             j += 1
         }
         let suffix = chain.suffix(depth)
-        if suffix.is_empty() {
+        let sp = split_hidden_suffix(suffix)
+        let is_hid = sp.0
+        let clean_suffix = sp.1
+        if !is_hid && clean_suffix.is_empty() {
             for k in i..j {
                 seq.push(elems[k].content.clone())
             }
-        } else if j == i + 1 {
-            seq.push(styled_with_map(elems[i].content.clone(), suffix))
         } else {
-            let children: Vec<library.Content> = []
-            for k in i..j {
-                children.push(elems[k].content.clone())
+            let inner = if j == i + 1 {
+                elems[i].content.clone()
+            } else {
+                let children: Vec<library.Content> = []
+                for k in i..j {
+                    children.push(elems[k].content.clone())
+                }
+                library.Content.sequence(move children)
             }
-            seq.push(styled_with_map(library.Content.sequence(move children), suffix))
+            let wrapped = styled_with_map(inner, clean_suffix)
+            if is_hid {
+                let dsp = select_span(elems)
+                wrapped = library.Content.elem(.HideElem, [("body", .Content(wrapped)), ("__hide_leaf", .Bool(true))], dsp)
+            }
+            seq.push(wrapped)
         }
         i = j
     }
