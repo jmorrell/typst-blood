@@ -463,6 +463,214 @@ priv fn list_elem_for(rule: RuleId) -> library.ElemId {
     }
 }
 
+priv fn rz_is_pb_splittable_wrapper(elem: library.ElemId) -> bool {
+    match elem {
+        .LinkElem | .DirectLinkElem | .EmphElem | .StrongElem
+        | .SubElem | .SuperElem | .HighlightElem | .SmallcapsElem
+        | .TextUnderlineElem | .TextOverlineElem | .StrikeElem | .HideElem => true
+        _ => false
+    }
+}
+
+priv fn rz_is_inline_quote(c: library.Content) -> bool {
+    if c.elem != .QuoteElem {
+        return false
+    }
+    match c.field("block") {
+        .Some(.Bool(true)) => false
+        _ => true
+    }
+}
+
+priv fn rz_wrapper_has_parbreak(c: library.Content, depth: u64) -> bool {
+    if depth >= 16u64 {
+        return false
+    }
+    if c.elem == .ParbreakElem {
+        return true
+    }
+    if c.elem == .SequenceElem {
+        match c.to_sequence_children() {
+            .Some(items) => {
+                for it in items {
+                    if it is .Content(ch) && rz_wrapper_has_parbreak(ch, depth + 1u64) {
+                        return true
+                    }
+                }
+            }
+            .None => {}
+        }
+        return false
+    }
+    if c.elem == .StyledElem {
+        return match c.field("child") {
+            .Some(.Content(ch)) => rz_wrapper_has_parbreak(ch, depth + 1u64)
+            _ => false
+        }
+    }
+    if rz_is_pb_splittable_wrapper(c.elem) || rz_is_inline_quote(c) {
+        return match c.field("body") {
+            .Some(.Content(b)) => rz_wrapper_has_parbreak(b, depth + 1u64)
+            _ => false
+        }
+    }
+    false
+}
+
+priv fn rz_seq_or_empty(move parts: Vec<library.Content>, span: syntax.Span) -> library.Content {
+    if parts.is_empty() {
+        library.Content.empty()
+    } else if parts.len() == 1u64 {
+        parts[0u64].clone()
+    } else {
+        library.Content.sequence(move parts).spanned(span)
+    }
+}
+
+priv fn rz_trim_edge_spaces(move parts: Vec<library.Content>) -> Vec<library.Content> {
+    let start: u64 = 0u64
+    let end: u64 = parts.len()
+    while start < end && parts[start].elem == .SpaceElem {
+        start += 1u64
+    }
+    while end > start && parts[end - 1u64].elem == .SpaceElem {
+        end -= 1u64
+    }
+    if start == 0u64 && end == parts.len() {
+        return parts
+    }
+    let out: Vec<library.Content> = Vec.with_capacity(end - start)
+    for i in start..end {
+        out.push(parts[i].clone())
+    }
+    out
+}
+
+priv fn rz_trim_content_edge_spaces(c: library.Content) -> library.Content {
+    if c.elem == .SpaceElem {
+        return library.Content.empty()
+    }
+    if c.elem == .SequenceElem {
+        match c.to_sequence_children() {
+            .Some(items) => {
+                let parts: Vec<library.Content> = Vec.with_capacity(items.len())
+                for it in items {
+                    if it is .Content(ch) {
+                        parts.push(ch.clone())
+                    }
+                }
+                let trimmed = rz_trim_edge_spaces(move parts)
+                return rz_seq_or_empty(move trimmed, c.span)
+            }
+            .None => return c.clone()
+        }
+    }
+    c.clone()
+}
+
+priv fn rz_wrap_pb_seg(wrapper: library.Content, move seg: library.Content) -> library.Content {
+    let trimmed = rz_trim_content_edge_spaces(seg)
+    if trimmed.is_empty() {
+        return library.Content.empty()
+    }
+    let out = wrapper.clone()
+    out.location = .None
+    out.set_field("body", .Content(move trimmed))
+    out.set_field("__pb_split", .Bool(true))
+    out
+}
+
+priv fn rz_split_pb_body(mut s: State, c: library.Content, styles: StyleChain, depth: u64) -> Vec<library.Content> {
+    if depth >= 16u64 {
+        return [c.clone()]
+    }
+    if c.elem == .ParbreakElem {
+        return [library.Content.empty(), library.Content.empty()]
+    }
+    if c.elem == .SequenceElem {
+        match c.to_sequence_children() {
+            .Some(items) => {
+                let segs: Vec<library.Content> = []
+                let cur: Vec<library.Content> = []
+                for it in items {
+                    if it is .Content(ch) {
+                        let sub = rz_split_pb_body(mut s, ch, styles.clone(), depth + 1u64)
+                        if sub.len() == 1u64 {
+                            if !sub[0u64].is_empty() {
+                                cur.push(sub[0u64].clone())
+                            }
+                        } else if sub.len() > 1u64 {
+                            if !sub[0u64].is_empty() {
+                                cur.push(sub[0u64].clone())
+                            }
+                            segs.push(rz_seq_or_empty(std.mem.replace(mut cur, []), c.span))
+                            for mi in 1u64..(sub.len() - 1u64) {
+                                segs.push(sub[mi].clone())
+                            }
+                            let last = sub[sub.len() - 1u64].clone()
+                            if !last.is_empty() {
+                                cur.push(last)
+                            }
+                        }
+                    }
+                }
+                segs.push(rz_seq_or_empty(std.mem.replace(mut cur, []), c.span))
+                if segs.len() > 1u64 {
+                    for si in 0..segs.len() {
+                        segs[si] = rz_trim_content_edge_spaces(segs[si].clone())
+                    }
+                }
+                return segs
+            }
+            .None => return [c.clone()]
+        }
+    }
+    if c.elem == .StyledElem {
+        let local = match c.field("styles") {
+            .Some(.Styles(st)) => st
+            _ => library.Styles.new()
+        }
+        let child = match c.field("child") {
+            .Some(.Content(ch)) => ch
+            _ => library.Content.empty()
+        }
+        if !rz_wrapper_has_parbreak(child.clone(), depth + 1u64) {
+            return [c.clone()]
+        }
+        let sub_styles = styles.chain(local.clone())
+        let sub = rz_split_pb_body(mut s, child, sub_styles, depth + 1u64)
+        let out: Vec<library.Content> = Vec.with_capacity(sub.len())
+        for seg in sub {
+            if seg.is_empty() {
+                out.push(library.Content.empty())
+            } else {
+                out.push(library.Content.styled(seg.clone(), local.clone()))
+            }
+        }
+        return out
+    }
+    if rz_is_inline_quote(c) && rz_wrapper_has_parbreak(c, depth) {
+        let q = mdl_eval_quote(mut s, c.clone(), styles.clone())
+        return rz_split_pb_body(mut s, q, styles, depth + 1u64)
+    }
+    if rz_is_pb_splittable_wrapper(c.elem) && rz_wrapper_has_parbreak(c, depth) {
+        let body = match c.field("body") {
+            .Some(.Content(b)) => b
+            _ => return [c.clone()]
+        }
+        let sub = rz_split_pb_body(mut s, body, styles, depth + 1u64)
+        if sub.len() <= 1u64 {
+            return [c.clone()]
+        }
+        let out: Vec<library.Content> = Vec.with_capacity(sub.len())
+        for seg in sub {
+            out.push(rz_wrap_pb_seg(c.clone(), seg.clone()))
+        }
+        return out
+    }
+    [c.clone()]
+}
+
 priv fn rz_wraps_par_elem(c: library.Content, depth: u64) -> bool {
     if depth >= 8u64 { return false }
     if c.elem == .ParElem || c.elem == .BlockElem
@@ -629,6 +837,21 @@ priv fn visit(mut s: State, content0: library.Content, styles: StyleChain) -> Re
         return .Ok(())
     }
     let in_layout = s.measure_cache is .Some(_) || !s.introspector.is_empty
+    if in_layout && s.kind != .HtmlDocument && s.kind != .HtmlFragment && s.kind != .LayoutPar && s.kind != .Math && !content.has("__pb_split") && rz_is_pb_splittable_wrapper(content.elem) && rz_wrapper_has_parbreak(content, 0u64) {
+        let segs = rz_split_pb_body(mut s, content.clone(), styles.clone(), 0u64)
+        if segs.len() > 1u64 {
+            for si in 0..segs.len() {
+                if si > 0u64 {
+                    visit(mut s, library.Content.elem(.ParbreakElem, [], content.span), styles.clone())?
+                }
+                let seg_c = segs[si].clone()
+                if !seg_c.is_empty() {
+                    visit(mut s, seg_c, styles.clone())?
+                }
+            }
+            return .Ok(())
+        }
+    }
     if in_layout && s.kind != .Math && content.elem == .EquationElem && !content.has("__eq_number") {
         let is_block = match content.field("block") {
             .Some(.Bool(b)) => b,
@@ -719,7 +942,7 @@ priv fn rz_is_container_elem(elem: library.ElemId) -> bool {
     elem == .BlockElem || elem == .BoxElem || elem == .RectElem || elem == .PadElem
         || elem == .AlignElem || elem == .StackElem || elem == .SquareElem
         || elem == .EllipseElem || elem == .CircleElem || elem == .HideElem
-        || elem == .TableElem
+        || elem == .TableElem || elem == .ArtifactElem || elem == .FootnoteElem
 }
 
 priv fn rz_has_realizable_descendant(c: library.Content, depth: u64) -> bool {
@@ -1129,7 +1352,8 @@ priv fn rz_realize_container_body(
     match out.field("body") {
         .Some(.Content(body)) if rz_has_realizable_descendant(body, 0u64) => {
             out.set_field("__inner_realized", .Bool(true))
-            let rbody = rz_realize_subcontent_ex(mut s, body, inner_styles, .LayoutFragment, true, true)?
+            let sub_kind: RealizationKind = if out.elem == .FootnoteElem { .LayoutPar } else { .LayoutFragment }
+            let rbody = rz_realize_subcontent_ex(mut s, body, inner_styles, sub_kind, true, true)?
             out.set_field("body", .Content(rbody))
             .Ok(out)
         }
@@ -1429,6 +1653,8 @@ priv fn verdict(s: State, content: library.Content, styles: StyleChain) -> Optio
         step = .Some(ShowStep.BuiltinTerms)
     } else if step is .None && content.elem == .TitleElem && s.world is .Some(_) && in_layout {
         step = .Some(ShowStep.BuiltinTitle)
+    } else if step is .None && content.elem == .AssetElem && s.world is .Some(_) && in_layout {
+        step = .Some(ShowStep.BuiltinAsset)
     } else if step is .None && content.elem == .DocumentElem {
         step = .Some(ShowStep.BuiltinDocument)
     }
@@ -1475,6 +1701,7 @@ priv enum ShowStep {
     BuiltinTitle
     BuiltinLinkBlock
     BuiltinBounds
+    BuiltinAsset
     BuiltinDocument
 }
 
@@ -1807,6 +2034,13 @@ priv fn expr_wrap_terms(content_in: library.Content, full: StyleChain, with_vele
             _ => library.Content.empty()
         }
         let desc_segs = expr_split_parbreaks(desc)
+        let term_segs = expr_split_parbreaks(term)
+        if term_segs.len() > 1u64 {
+            for ti_i in 0..term_segs.len() {
+                term_segs[ti_i] = rz_trim_content_edge_spaces(term_segs[ti_i].clone())
+            }
+        }
+        let paras: Vec<library.Content> = []
         let parts: Vec<library.Content> = []
         if !hanging.is_zero() {
             parts.push(library.Content.elem(
@@ -1815,11 +2049,34 @@ priv fn expr_wrap_terms(content_in: library.Content, full: StyleChain, with_vele
                 span
             ))
         }
-        parts.push(library.Content.elem(
-            .StrongElem,
-            [("body", .Content(term))],
-            span
-        ))
+        if term_segs.len() > 1u64 {
+            let first_term_parts = std.mem.replace(mut parts, [])
+            first_term_parts.push(library.Content.elem(
+                .StrongElem,
+                [("body", .Content(term_segs[0u64].clone()))],
+                span
+            ))
+            paras.push(library.Content.elem(.ParElem, [("body", .Content(library.Content.sequence(first_term_parts).spanned(ti.span)))], ti.span))
+            for ti_i in 1u64..(term_segs.len() - 1u64) {
+                let mid = library.Content.elem(
+                    .StrongElem,
+                    [("body", .Content(term_segs[ti_i].clone()))],
+                    span
+                )
+                paras.push(library.Content.elem(.ParElem, [("body", .Content(mid))], ti.span))
+            }
+            parts.push(library.Content.elem(
+                .StrongElem,
+                [("body", .Content(term_segs[term_segs.len() - 1u64].clone()))],
+                span
+            ))
+        } else {
+            parts.push(library.Content.elem(
+                .StrongElem,
+                [("body", .Content(term))],
+                span
+            ))
+        }
         parts.push(separator.clone())
         let first_extras: Vec<library.Content> = []
         if !desc_segs.is_empty() {
@@ -1834,7 +2091,6 @@ priv fn expr_wrap_terms(content_in: library.Content, full: StyleChain, with_vele
             }
         }
         let first_body = library.Content.sequence(parts).spanned(ti.span)
-        let paras: Vec<library.Content> = []
         paras.push(library.Content.elem(.ParElem, [("body", .Content(first_body))], ti.span))
         for fe in move first_extras {
             paras.push(move fe)
@@ -2604,6 +2860,12 @@ priv fn visit_show_rules(mut s: State, content: library.Content, styles: StyleCh
                 _ => {}
             }
             output.set_field("__bounds_realized", .Bool(true))
+        }
+        .Some(.BuiltinAsset) => {
+            let diag = library.err_at(output.span, "assets are only supported in the bundle target")
+                .with_hint("try enabling the bundle target")
+            s.delayed.push(move diag)
+            output = library.Content.empty()
         }
         .Some(.BuiltinDocument) => {
             let diag = library.err_at(output.span, "cannot construct a document")
