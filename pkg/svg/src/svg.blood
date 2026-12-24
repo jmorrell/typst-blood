@@ -65,9 +65,48 @@ priv struct GlyphKey {
     var_hash: u64
 }
 
+@derive(Copy)
+priv struct FontMeta {
+    init: bool
+    has_hash: bool
+    hash: utils.Hash128
+    units_per_em: f64
+    face_index: u32
+    has_outline: bool
+    is_simple_outline: bool
+    // 0 = uninit, 1 = glyf, 2 = cff, 3 = cff2, 4 = none
+    outline_kind: u8
+    glyf_off: u64
+    glyf_len: u64
+    gvar_checked: bool
+}
+
+priv fn FontMeta.new() -> FontMeta {
+    FontMeta {
+        init: false
+        has_hash: false
+        hash: utils.Hash128 { lo: 0u64, hi: 0u64 }
+        units_per_em: 0.0
+        face_index: 0u32
+        has_outline: false
+        is_simple_outline: false
+        outline_kind: 0u8
+        glyf_off: 0u64
+        glyf_len: 0u64
+        gvar_checked: false
+    }
+}
+
 priv struct Renderer {
     fonts: [otf.Face]
-    font_hashes: Vec<utils.Hash128>
+    font_meta: Vec<FontMeta>
+    font_outline_flags: Map<u64, bool>
+    font_locas: Map<u32, Option<otf.Loca>>
+    font_cffs: Map<u32, Option<otf.Cff>>
+    font_fast_cffs: Vec<FastCff>
+    img_lens: Vec<u64>
+    img_hashes: Vec<utils.Hash128>
+    img_b64s: Vec<str>
     glyphs: Vec<GlyphDef>
     glyph_map: Map<GlyphKey, u64>
     // Matches upstream `typst-svg`'s `std::mem::take(&mut self.glyphs)` in
@@ -89,13 +128,22 @@ priv struct Renderer {
 }
 
 priv fn Renderer.new(fonts: [otf.Face]) -> Renderer {
-    let fh: Vec<utils.Hash128> = Vec.with_capacity(fonts.len())
+    let fm: Vec<FontMeta> = Vec.with_capacity(fonts.len())
+    let fcf: Vec<FastCff> = Vec.with_capacity(fonts.len())
     for _ in 0..fonts.len() {
-        fh.push(utils.Hash128 { lo: 0u64, hi: 0u64 })
+        fm.push(FontMeta.new())
+        fcf.push(fcff_invalid())
     }
     Renderer {
         fonts
-        font_hashes: fh
+        font_meta: fm
+        font_outline_flags: Map.new<u64, bool>()
+        font_locas: Map.new<u32, Option<otf.Loca>>()
+        font_cffs: Map.new<u32, Option<otf.Cff>>()
+        font_fast_cffs: fcf
+        img_lens: Vec.with_capacity(0u64)
+        img_hashes: Vec.with_capacity(0u64)
+        img_b64s: Vec.with_capacity(0u64)
         glyphs: Vec.with_capacity(0u64)
         glyph_map: Map.new<GlyphKey, u64>()
         glyphs_taken: false
@@ -114,56 +162,195 @@ priv fn Renderer.new(fonts: [otf.Face]) -> Renderer {
     }
 }
 
-@derive(Copy)
-priv struct SvgSip13 {
-    v0: u64
-    v1: u64
-    v2: u64
-    v3: u64
-    tail: u64
-    ntail: u64
-    length: u64
-}
-
-@overflow(wrap)
-priv fn svg_sip_round(mut h: SvgSip13) {
-    h.v0 = h.v0 + h.v1
-    h.v1 = std.u64.rotate_left(h.v1, 13u64)
-    h.v1 ^= h.v0
-    h.v0 = std.u64.rotate_left(h.v0, 32u64)
-    h.v2 = h.v2 + h.v3
-    h.v3 = std.u64.rotate_left(h.v3, 16u64)
-    h.v3 ^= h.v2
-    h.v0 = h.v0 + h.v3
-    h.v3 = std.u64.rotate_left(h.v3, 21u64)
-    h.v3 ^= h.v0
-    h.v2 = h.v2 + h.v1
-    h.v1 = std.u64.rotate_left(h.v1, 17u64)
-    h.v1 ^= h.v2
-    h.v2 = std.u64.rotate_left(h.v2, 32u64)
-}
-
-@overflow(wrap)
-priv fn svg_sip_compress(mut h: SvgSip13, m: u64) {
-    h.v3 ^= m
-    svg_sip_round(mut h)
-    h.v0 ^= m
-}
-
-@overflow(wrap)
-priv fn font_data_hash(face: otf.Face) -> utils.Hash128 {
-    let bytes = face.data
-    let n = bytes.len()
-    let h = SvgSip13 {
-        v0: 0x736f_6d65_7073_6575u64
-        v1: 0x646f_7261_6e64_6f83u64
-        v2: 0x6c79_6765_6e65_7261u64
-        v3: 0x7465_6462_7974_6573u64
-        tail: 0u64
-        ntail: 0u64
-        length: 8u64 + n
+priv fn ensure_font_meta(mut r: Renderer, fi: u64) {
+    if r.font_meta[fi].init {
+        return
     }
-    svg_sip_compress(mut h, n)
+    let has_outline = r.fonts[fi].has_table(otf.TAG_GLYF)
+        || r.fonts[fi].has_table(otf.TAG_CFF)
+        || r.fonts[fi].has_table(otf.TAG_CFF2)
+    let has_color = r.fonts[fi].has_table(otf.TAG_CBLC)
+        || r.fonts[fi].has_table(otf.TAG_COLR)
+        || r.fonts[fi].has_table(otf.TAG_SVG)
+    r.font_meta[fi].units_per_em = r.fonts[fi].units_per_em().to_f64()
+    r.font_meta[fi].face_index = r.fonts[fi].face_index
+    r.font_meta[fi].has_outline = has_outline
+    r.font_meta[fi].is_simple_outline = has_outline && !has_color
+    r.font_meta[fi].init = true
+}
+
+priv fn ensure_font_hash(mut r: Renderer, fi: u64) -> utils.Hash128 {
+    if !r.font_meta[fi].has_hash {
+        let computed = font_data_hash(r.fonts[fi])
+        r.font_meta[fi].hash = computed
+        r.font_meta[fi].has_hash = true
+    }
+    r.font_meta[fi].hash
+}
+
+priv fn should_outline_cached(mut r: Renderer, fi: u64, gid: u16) -> bool {
+    ensure_font_meta(mut r, fi)
+    if r.font_meta[fi].is_simple_outline {
+        return true
+    }
+    if !r.font_meta[fi].has_outline {
+        return false
+    }
+    let k = (fi << 16u64) | gid.to_u64()
+    if r.font_outline_flags.lookup(k) is .Some(v) {
+        return v
+    }
+    let res = svg_should_outline(r.fonts[fi], gid)
+    r.font_outline_flags.insert(k, res)
+    res
+}
+
+priv fn parse_cff2_opt(face: otf.Face) -> Option<otf.Cff2Table> {
+    let data = face.table(otf.TAG_CFF2)?
+    otf.parse_cff2(data)
+}
+
+priv fn ensure_font_outline_slot(
+    mut fm: FontMeta,
+    mut fcf: FastCff,
+    mut locas: Map<u32, Option<otf.Loca>>,
+    mut cffs: Map<u32, Option<otf.Cff>>,
+    fi: u32,
+    face: otf.Face,
+) {
+    if fm.outline_kind != 0u8 {
+        return
+    }
+    if face.find_record(otf.TAG_GLYF) is .Some(rec) {
+        let off = rec.offset.to_u64()
+        let len = rec.len.to_u64()
+        if face.head() is .Some(head) {
+            if face.table(otf.TAG_LOCA) is .Some(loca_data) {
+                if face.maxp() is .Some(maxp) {
+                    if otf.parse_loca(loca_data, maxp.num_glyphs, head.index_to_loc_format) is .Some(loca) {
+                        locas.insert(fi, .Some(move loca))
+                        fm.glyf_off = off
+                        fm.glyf_len = len
+                        fm.outline_kind = 1u8
+                        return
+                    }
+                }
+            }
+        }
+        fm.outline_kind = 4u8
+        return
+    }
+    if face.find_record(otf.TAG_CFF) is .Some(rec) {
+        let off = rec.offset.to_u64()
+        let len = rec.len.to_u64()
+        if otf.slice_at(face.data, off, len) is .Some(cff_data) {
+            if fast_cff_parse(off, len, cff_data) is .Some(parsed) {
+                fcf = parsed
+                fm.outline_kind = 5u8
+                return
+            }
+        }
+        if face.cff() is .Some(cff) {
+            cffs.insert(fi, .Some(move cff))
+            fm.outline_kind = 2u8
+            return
+        }
+    }
+    if face.has_table(otf.TAG_CFF2) {
+        fm.outline_kind = 3u8
+        return
+    }
+    fm.outline_kind = 4u8
+}
+
+priv fn ensure_font_outline(mut r: Renderer, fi: u64) {
+    if r.font_meta[fi].outline_kind != 0u8 {
+        return
+    }
+    ensure_font_outline_slot(
+        mut r.font_meta[fi],
+        mut r.font_fast_cffs[fi],
+        mut r.font_locas,
+        mut r.font_cffs,
+        fi.to_u32(),
+        r.fonts[fi],
+    )
+}
+
+priv fn outline_cff_fallback(mut r: Renderer, fi: u64, gid: u16) -> Option<otf.GlyphOutline> {
+    let fi32 = fi.to_u32()
+    if !(r.font_cffs.get_view(fi32) is .Some(_)) {
+        if r.fonts[fi].cff() is .Some(cff) {
+            r.font_cffs.insert(fi32, .Some(move cff))
+        } else {
+            r.font_cffs.insert(fi32, Option.None)
+        }
+    }
+    if r.font_cffs.get_view(fi32) is .Some(.Some(cff)) {
+        return cff.outline_glyph(gid)
+    }
+    .None
+}
+
+priv fn outline_glyph_cached(
+    mut r: Renderer,
+    fi: u64,
+    gid: u16,
+    variations: [(u32, f32)],
+) -> Option<otf.GlyphOutline> {
+    ensure_font_outline(mut r, fi)
+    let fi32 = fi.to_u32()
+    let kind = r.font_meta[fi].outline_kind
+    if variations.is_empty() || kind == 5u8 || kind == 2u8 {
+        if kind == 5u8 {
+            let fc = r.font_fast_cffs[fi]
+            if otf.slice_at(r.fonts[fi].data, fc.cff_off, fc.cff_len) is .Some(cff_data) {
+                match fast_cff_outline(fc, cff_data, gid) {
+                    .Outlined(o) => return .Some(o)
+                    .Empty => return .None
+                    .Fallback => return outline_cff_fallback(mut r, fi, gid)
+                }
+            }
+            return .None
+        }
+        if kind == 1u8 {
+            let glyf = otf.slice_at(r.fonts[fi].data, r.font_meta[fi].glyf_off, r.font_meta[fi].glyf_len)?
+            if r.font_locas.get_view(fi32) is .Some(.Some(loca)) {
+                return otf.outline_tt_glyph(glyf, loca, gid)
+            }
+            return .None
+        }
+        if kind == 2u8 {
+            if r.font_cffs.get_view(fi32) is .Some(.Some(cff)) {
+                return cff.outline_glyph(gid)
+            }
+            return .None
+        }
+        if kind == 3u8 {
+            if parse_cff2_opt(r.fonts[fi]) is .Some(cff2) {
+                return cff2.outline_glyph([], gid)
+            }
+            return .None
+        }
+        return .None
+    }
+    r.fonts[fi].outline_glyph_var(gid, variations)
+}
+
+@overflow(wrap)
+priv fn svg_bytes_hash(bytes: [u8]) -> utils.Hash128 {
+    let n = bytes.len()
+    let length: u64 = 8u64 + n
+    let v0: u64 = 0x736f_6d65_7073_6575u64
+    let v1: u64 = 0x646f_7261_6e64_6f83u64
+    let v2: u64 = 0x6c79_6765_6e65_7261u64
+    let v3: u64 = 0x7465_6462_7974_6573u64
+    v3 ^= n
+    v0 += v1; v1 = std.u64.rotate_left(v1, 13u64); v1 ^= v0; v0 = std.u64.rotate_left(v0, 32u64)
+    v2 += v3; v3 = std.u64.rotate_left(v3, 16u64); v3 ^= v2
+    v0 += v3; v3 = std.u64.rotate_left(v3, 21u64); v3 ^= v0
+    v2 += v1; v1 = std.u64.rotate_left(v1, 17u64); v1 ^= v2; v2 = std.u64.rotate_left(v2, 32u64)
+    v0 ^= n
     let i: u64 = 0u64
     while i + 8u64 <= n {
         let m = bytes[i].to_u64()
@@ -174,7 +361,12 @@ priv fn font_data_hash(face: otf.Face) -> utils.Hash128 {
             | (bytes[i + 5u64].to_u64() << 40u64)
             | (bytes[i + 6u64].to_u64() << 48u64)
             | (bytes[i + 7u64].to_u64() << 56u64)
-        svg_sip_compress(mut h, m)
+        v3 ^= m
+        v0 += v1; v1 = std.u64.rotate_left(v1, 13u64); v1 ^= v0; v0 = std.u64.rotate_left(v0, 32u64)
+        v2 += v3; v3 = std.u64.rotate_left(v3, 16u64); v3 ^= v2
+        v0 += v3; v3 = std.u64.rotate_left(v3, 21u64); v3 ^= v0
+        v2 += v1; v1 = std.u64.rotate_left(v1, 17u64); v1 ^= v2; v2 = std.u64.rotate_left(v2, 32u64)
+        v0 ^= m
         i += 8u64
     }
     let tail: u64 = 0u64
@@ -184,19 +376,46 @@ priv fn font_data_hash(face: otf.Face) -> utils.Hash128 {
         shift += 8u64
         i += 1u64
     }
-    let b: u64 = ((h.length & 0xffu64) << 56u64) | tail
-    svg_sip_compress(mut h, b)
-    h.v2 ^= 0xeeu64
-    svg_sip_round(mut h)
-    svg_sip_round(mut h)
-    svg_sip_round(mut h)
-    let h1 = h.v0 ^ h.v1 ^ h.v2 ^ h.v3
-    h.v1 ^= 0xddu64
-    svg_sip_round(mut h)
-    svg_sip_round(mut h)
-    svg_sip_round(mut h)
-    let h2 = h.v0 ^ h.v1 ^ h.v2 ^ h.v3
+    let b: u64 = ((length & 0xffu64) << 56u64) | tail
+    v3 ^= b
+    v0 += v1; v1 = std.u64.rotate_left(v1, 13u64); v1 ^= v0; v0 = std.u64.rotate_left(v0, 32u64)
+    v2 += v3; v3 = std.u64.rotate_left(v3, 16u64); v3 ^= v2
+    v0 += v3; v3 = std.u64.rotate_left(v3, 21u64); v3 ^= v0
+    v2 += v1; v1 = std.u64.rotate_left(v1, 17u64); v1 ^= v2; v2 = std.u64.rotate_left(v2, 32u64)
+    v0 ^= b
+    v2 ^= 0xeeu64
+    v0 += v1; v1 = std.u64.rotate_left(v1, 13u64); v1 ^= v0; v0 = std.u64.rotate_left(v0, 32u64)
+    v2 += v3; v3 = std.u64.rotate_left(v3, 16u64); v3 ^= v2
+    v0 += v3; v3 = std.u64.rotate_left(v3, 21u64); v3 ^= v0
+    v2 += v1; v1 = std.u64.rotate_left(v1, 17u64); v1 ^= v2; v2 = std.u64.rotate_left(v2, 32u64)
+    v0 += v1; v1 = std.u64.rotate_left(v1, 13u64); v1 ^= v0; v0 = std.u64.rotate_left(v0, 32u64)
+    v2 += v3; v3 = std.u64.rotate_left(v3, 16u64); v3 ^= v2
+    v0 += v3; v3 = std.u64.rotate_left(v3, 21u64); v3 ^= v0
+    v2 += v1; v1 = std.u64.rotate_left(v1, 17u64); v1 ^= v2; v2 = std.u64.rotate_left(v2, 32u64)
+    v0 += v1; v1 = std.u64.rotate_left(v1, 13u64); v1 ^= v0; v0 = std.u64.rotate_left(v0, 32u64)
+    v2 += v3; v3 = std.u64.rotate_left(v3, 16u64); v3 ^= v2
+    v0 += v3; v3 = std.u64.rotate_left(v3, 21u64); v3 ^= v0
+    v2 += v1; v1 = std.u64.rotate_left(v1, 17u64); v1 ^= v2; v2 = std.u64.rotate_left(v2, 32u64)
+    let h1 = v0 ^ v1 ^ v2 ^ v3
+    v1 ^= 0xddu64
+    v0 += v1; v1 = std.u64.rotate_left(v1, 13u64); v1 ^= v0; v0 = std.u64.rotate_left(v0, 32u64)
+    v2 += v3; v3 = std.u64.rotate_left(v3, 16u64); v3 ^= v2
+    v0 += v3; v3 = std.u64.rotate_left(v3, 21u64); v3 ^= v0
+    v2 += v1; v1 = std.u64.rotate_left(v1, 17u64); v1 ^= v2; v2 = std.u64.rotate_left(v2, 32u64)
+    v0 += v1; v1 = std.u64.rotate_left(v1, 13u64); v1 ^= v0; v0 = std.u64.rotate_left(v0, 32u64)
+    v2 += v3; v3 = std.u64.rotate_left(v3, 16u64); v3 ^= v2
+    v0 += v3; v3 = std.u64.rotate_left(v3, 21u64); v3 ^= v0
+    v2 += v1; v1 = std.u64.rotate_left(v1, 17u64); v1 ^= v2; v2 = std.u64.rotate_left(v2, 32u64)
+    v0 += v1; v1 = std.u64.rotate_left(v1, 13u64); v1 ^= v0; v0 = std.u64.rotate_left(v0, 32u64)
+    v2 += v3; v3 = std.u64.rotate_left(v3, 16u64); v3 ^= v2
+    v0 += v3; v3 = std.u64.rotate_left(v3, 21u64); v3 ^= v0
+    v2 += v1; v1 = std.u64.rotate_left(v1, 17u64); v1 ^= v2; v2 = std.u64.rotate_left(v2, 32u64)
+    let h2 = v0 ^ v1 ^ v2 ^ v3
     utils.Hash128 { lo: h1, hi: h2 }
+}
+
+priv fn font_data_hash(face: otf.Face) -> utils.Hash128 {
+    svg_bytes_hash(face.data)
 }
 
 priv struct State {
@@ -577,29 +796,38 @@ priv fn svg_conic_sub_key(
     utils.SipHasher13.finish128(h)
 }
 
-priv fn intern_glyph(
+priv fn intern_glyph_prehashed(
     mut r: Renderer,
     font_index: u32,
+    fi: u64,
     gid: u16,
     scale: f64,
+    scale_bits: u64,
+    var_hash: u64,
     variations: [(u32, f32)],
 ) -> Option<u64> {
-    let key = GlyphKey { font_index, gid, scale_bits: std.f64.to_bits(scale), is_image: false, var_hash: var_key_hash(variations) }
+    let key = GlyphKey { font_index, gid, scale_bits, is_image: false, var_hash }
     if r.glyph_map.lookup(key) is .Some(idx) {
+        if idx == 0xFFFF_FFFF_FFFF_FFFFu64 {
+            return .None
+        }
         return .Some(idx)
     }
-    let fi = font_index.to_u64()
     if fi >= r.fonts.len() {
         return .None
     }
-    let path = outline_to_path_var(r.fonts[fi], gid, scale, variations)?
-    if r.font_hashes[fi].lo == 0u64 && r.font_hashes[fi].hi == 0u64 {
-        let computed = font_data_hash(r.fonts[fi])
-        r.font_hashes[fi] = computed
+    let glyph_opt = outline_glyph_cached(mut r, fi, gid, variations)
+    let glyph = match glyph_opt {
+        .Some(g) => g
+        .None => {
+            r.glyph_map.insert(key, 0xFFFF_FFFF_FFFF_FFFFu64)
+            return .None
+        }
     }
-    let fh = r.font_hashes[fi]
+    let path = outline_cmds_to_path(glyph.path.view_of(), scale)
+    let fh = ensure_font_hash(mut r, fi)
     let prefix: str = if r.glyphs_taken { "\x00" } else { "g" }
-    let id = hex_id(prefix, hash_glyph_key(fh, r.fonts[fi].face_index, variations, gid, scale))
+    let id = hex_id(prefix, hash_glyph_key(fh, r.font_meta[fi].face_index, variations, gid, scale))
     let idx = r.glyphs.len()
     r.glyph_map.insert(key, idx)
     r.glyphs.push(GlyphDef { id, path, font_index, gid, scale, frame: .None })
@@ -614,20 +842,25 @@ priv fn intern_image_glyph(
 ) -> Option<u64> {
     let key = GlyphKey { font_index, gid, scale_bits: 0u64, is_image: true, var_hash: var_key_hash(variations) }
     if r.glyph_map.lookup(key) is .Some(idx) {
+        if idx == 0xFFFF_FFFF_FFFF_FFFFu64 {
+            return .None
+        }
         return .Some(idx)
     }
     let fi = font_index.to_u64()
     if fi >= r.fonts.len() {
         return .None
     }
-    let gf = svg_glyph_frame(r.fonts[fi], gid)?
-    if r.font_hashes[fi].lo == 0u64 && r.font_hashes[fi].hi == 0u64 {
-        let computed = font_data_hash(r.fonts[fi])
-        r.font_hashes[fi] = computed
+    let gf = match svg_glyph_frame(r.fonts[fi], gid) {
+        .Some(f) => f
+        .None => {
+            r.glyph_map.insert(key, 0xFFFF_FFFF_FFFF_FFFFu64)
+            return .None
+        }
     }
-    let fh = r.font_hashes[fi]
+    let fh = ensure_font_hash(mut r, fi)
     let prefix: str = if r.glyphs_taken { "\x00" } else { "g" }
-    let id = hex_id(prefix, hash_image_glyph_key(fh, r.fonts[fi].face_index, variations, gid))
+    let id = hex_id(prefix, hash_image_glyph_key(fh, r.font_meta[fi].face_index, variations, gid))
     let idx = r.glyphs.len()
     r.glyph_map.insert(key, idx)
     r.glyphs.push(GlyphDef { id, path: "", font_index, gid, scale: 1.0, frame: .Some(gf) })
@@ -1898,7 +2131,7 @@ priv fn render_shape(mut r: Renderer, mut d: Doc, state: State, shape: frame.Sha
         .Some(fill) => {
             match fill {
                 .Color(c) => {
-                    d.attr("fill", color_hex(c))
+                    d.attr_raw("fill", color_hex(c))
                     match shape.fill_rule {
                         .NonZero => d.out.push_str(" fill-rule=\"nonzero\"")
                         .EvenOdd => d.out.push_str(" fill-rule=\"evenodd\"")
@@ -1949,7 +2182,7 @@ priv fn render_shape(mut r: Renderer, mut d: Doc, state: State, shape: frame.Sha
         d.attr_transform("transform", state.transform)
     }
     let path = convert_geometry(shape.geometry)
-    d.attr("d", path)
+    d.attr_raw("d", path)
     d.end_empty()
 }
 
@@ -1990,18 +2223,24 @@ priv fn render_text(mut r: Renderer, mut d: Doc, state: State, text: frame.TextI
     }
     let need_aspect = fill_is_grad || stroke_is_grad
     let fi = font_index.to_u64()
-    let units: f64 = if fi < r.fonts.len() {
-        r.fonts[fi].units_per_em().to_f64()
+    let has_font = fi < r.fonts.len()
+    let units: f64 = if has_font {
+        ensure_font_meta(mut r, fi)
+        r.font_meta[fi].units_per_em
     } else {
         0.0
     }
     if units > 0.0 {
         let scale = size.to_pt() / units
         let vars = text.variations.view_of()
+        let simple_outline = r.font_meta[fi].is_simple_outline
+        let scale_bits = std.f64.to_bits(scale)
+        let vh = var_key_hash(vars)
         for g in text.glyphs {
             let x_off = x.add(g.x_offset.at(size))
             let y_off = y.add(g.y_offset.at(size))
-            if fi < r.fonts.len() && !svg_should_outline(r.fonts[fi], g.id) {
+            let use_image = !simple_outline && !should_outline_cached(mut r, fi, g.id)
+            if use_image {
                 if intern_image_glyph(mut r, font_index, g.id, vars) is .Some(gi) {
                     if !emitted {
                         d.end_open()
@@ -2016,19 +2255,31 @@ priv fn render_text(mut r: Renderer, mut d: Doc, state: State, text: frame.TextI
                     d.attr_transform("transform", ts)
                     d.end_empty()
                 }
-            } else if intern_glyph(mut r, font_index, g.id, scale, vars) is .Some(gi) {
+            } else if intern_glyph_prehashed(mut r, font_index, fi, g.id, scale, scale_bits, vh, vars) is .Some(gi) {
                 if !emitted {
                     d.end_open()
                     emitted = true
                 }
-                d.open("use")
-                d.out.push_str(" xlink:href=\"#")
+                if d.pretty {
+                    d.open("use")
+                    d.out.push_str(" xlink:href=\"#")
+                } else {
+                    d.out.push_str("<use xlink:href=\"#")
+                }
                 d.out.push_str(r.glyphs[gi].id)
-                d.out.push_str("\" x=\"")
-                push_num(mut d.out, x_off.to_pt())
-                d.out.push_str("\" y=\"")
-                push_num(mut d.out, y_off.to_pt())
-                d.out.push_byte('"')
+                if x_off.raw == 0.0 {
+                    d.out.push_str("\" x=\"0")
+                } else {
+                    d.out.push_str("\" x=\"")
+                    push_num(mut d.out, x_off.to_pt())
+                }
+                if y_off.raw == 0.0 {
+                    d.out.push_str("\" y=\"0\"")
+                } else {
+                    d.out.push_str("\" y=\"")
+                    push_num(mut d.out, y_off.to_pt())
+                    d.out.push_byte('"')
+                }
                 if fill_is_color {
                     d.out.push_str(" fill=\"")
                     d.out.push_str(fill_color_hex)
@@ -2039,11 +2290,10 @@ priv fn render_text(mut r: Renderer, mut d: Doc, state: State, text: frame.TextI
                 } else {
                     text_state
                 }
-                let aspect: f64 = if need_aspect && fi < r.fonts.len() {
-                    let bb_opt = if vars.is_empty() {
-                        r.fonts[fi].glyph_bbox(g.id)
-                    } else {
-                        r.fonts[fi].glyph_bbox_var(g.id, vars)
+                let aspect: f64 = if need_aspect {
+                    let bb_opt: Option<otf.Rect> = match outline_glyph_cached(mut r, fi, g.id, vars) {
+                        .Some(o) => .Some(o.bbox)
+                        .None => .None
                     }
                     match bb_opt {
                         .Some(bb) => {
@@ -2117,7 +2367,7 @@ priv fn render_frame_item(mut r: Renderer, mut d: Doc, st: State, item: frame.Fr
         .Text(text) => render_text(mut r, mut d, st, text)
         .Shape(shape) => render_shape(mut r, mut d, st, shape)
         .Image(img) => {
-            svg_render_image_elem(mut d, st.transform, img.mime, img.data.view_of(), img.size, img.scaling)
+            svg_render_image_elem_cached(mut r, mut d, st.transform, img.mime, img.data.view_of(), img.size, img.scaling)
         }
         .Link(size, dest) => {
             if !dest.starts_with("@@TG") {
@@ -2331,7 +2581,7 @@ priv fn write_defs(mut r: Renderer, mut d: Doc) {
         let i: u64 = 0u64
         while i < r.glyphs.len() {
             d.open("symbol")
-            d.attr("id", r.glyphs[i].id)
+            d.attr_raw("id", r.glyphs[i].id)
             d.out.push_str(" overflow=\"visible\"")
             d.end_open()
             match r.glyphs[i].frame.clone() {
@@ -2342,7 +2592,7 @@ priv fn write_defs(mut r: Renderer, mut d: Doc) {
                             library.Abs.pt(gf.pos_y),
                         )
                         let sz = frame.Size.new(library.Abs.pt(gf.size_x), library.Abs.pt(gf.size_y))
-                        svg_render_image_elem(mut d, ts, gf.mime, gf.data.view_of(), sz, 0u8)
+                        svg_render_image_elem_cached(mut r, mut d, ts, gf.mime, gf.data.view_of(), sz, 0u8)
                     } else {
                         let pb = std.text.Builder.new()
                         pb.push_str("M 0 0v ")
@@ -2353,24 +2603,24 @@ priv fn write_defs(mut r: Renderer, mut d: Doc) {
                         push_num(mut pb, 0.0 - gf.size_y)
                         pb.push_str("Z ")
                         d.open("path")
-                        d.attr("fill", "none")
-                        d.attr("stroke", "#000000")
+                        d.attr_raw("fill", "none")
+                        d.attr_raw("stroke", "#000000")
                         d.attr_num("stroke-width", gf.stroke_w)
-                        d.attr("stroke-linecap", "butt")
-                        d.attr("stroke-linejoin", "miter")
+                        d.attr_raw("stroke-linecap", "butt")
+                        d.attr_raw("stroke-linejoin", "miter")
                         d.attr_num("stroke-miterlimit", 4.0)
                         let ts = frame.Transform.translate(
                             library.Abs.pt(gf.pos_x),
                             library.Abs.pt(gf.pos_y),
                         )
                         d.attr_transform("transform", ts)
-                        d.attr("d", pb.finish())
+                        d.attr_raw("d", pb.finish())
                         d.end_empty()
                     }
                 }
                 .None => {
                     d.open("path")
-                    d.attr("d", r.glyphs[i].path)
+                    d.attr_raw("d", r.glyphs[i].path)
                     d.end_empty()
                 }
             }
@@ -2684,8 +2934,14 @@ priv fn export_svg_merged_inner(
     pretty: bool,
 ) -> str {
     let r = Renderer.new(fonts)
-    let d = if pretty { Doc.new() } else { Doc.new_compact() }
     let n = doc.pages.len()
+    let cap: u64 = if n <= 1u64 {
+        4096u64
+    } else {
+        let est = n * 262144u64
+        if est > 16777216u64 { 16777216u64 } else { est }
+    }
+    let d = if pretty { Doc.new_with_capacity(cap) } else { Doc.new_compact_with_capacity(cap) }
     let gaps: f64 = if n > 0u64 { (n - 1u64).to_f64() } else { 0.0 }
     let total_x: f64 = 0.0
     let total_y: f64 = gaps * padding.to_pt()
@@ -2764,7 +3020,13 @@ priv const SVG_B64_CHARS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstu
 /// Encode raw bytes as standard Base64 (RFC 4648 with `=` padding).
 pub fn svg_base64_encode(data: [u8]) -> str {
     let n = data.len()
-    let out = std.text.Builder.new()
+    let out = std.text.Builder.with_capacity(((n + 2u64) / 3u64) * 4u64)
+    svg_push_base64(mut out, data)
+    out.finish()
+}
+
+priv fn svg_push_base64(mut out: std.text.Builder, data: [u8]) {
+    let n = data.len()
     let i: u64 = 0u64
     while i + 3u64 <= n {
         let b0 = data[i].to_u32()
@@ -2790,7 +3052,6 @@ pub fn svg_base64_encode(data: [u8]) -> str {
         out.push_byte(SVG_B64_CHARS.byte(((triple >> 6u32) & 0x3Fu32).to_u64()))
         out.push_byte('=')
     }
-    out.finish()
 }
 
 /// Map image scaling mode (`0 = auto`, `1 = smooth`, `2 = pixelated`) to CSS
@@ -2805,6 +3066,61 @@ pub fn svg_image_rendering(scaling: u8) -> Option<str> {
     }
 }
 
+priv fn svg_write_image_attrs(
+    mut d: Doc,
+    size: frame.Size,
+    scaling: u8,
+) {
+    d.attr_num("width", size.x.to_pt())
+    d.attr_num("height", size.y.to_pt())
+    d.attr_raw("preserveAspectRatio", "none")
+    if svg_image_rendering(scaling) is .Some(val) {
+        d.out.push_str(" style=\"image-rendering: ")
+        d.out.push_str(val)
+        d.out.push_byte('"')
+    }
+    d.end_empty()
+}
+
+priv fn svg_render_image_elem_cached(
+    mut r: Renderer,
+    mut d: Doc,
+    transform: frame.Transform,
+    mime: str,
+    data: [u8],
+    size: frame.Size,
+    scaling: u8,
+) {
+    let n = data.len()
+    let h = svg_bytes_hash(data)
+    d.open("image")
+    if !transform.is_identity() {
+        d.attr_transform("transform", transform)
+    }
+    d.out.push_str(" xlink:href=\"data:")
+    push_escaped(mut d.out, mime)
+    d.out.push_str(";base64,")
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < r.img_lens.len() {
+        if r.img_lens[i] == n && hash128_eq(r.img_hashes[i], h) {
+            d.out.push_str(r.img_b64s[i])
+            found = true
+            break
+        }
+        i += 1u64
+    }
+    if !found {
+        let b64 = svg_base64_encode(data)
+        d.out.push_str(b64)
+        r.img_lens.push(n)
+        r.img_hashes.push(h)
+        r.img_b64s.push(b64)
+    }
+    d.out.push_byte('"')
+    svg_write_image_attrs(mut d, size, scaling)
+}
+
 /// Emit an SVG `<image>` element matching `typst-svg/src/image.rs::render_image`.
 pub fn svg_render_image_elem(
     mut d: Doc,
@@ -2814,26 +3130,16 @@ pub fn svg_render_image_elem(
     size: frame.Size,
     scaling: u8,
 ) {
-    let url = std.text.Builder.new()
-    url.push_str("data:")
-    url.push_str(mime)
-    url.push_str(";base64,")
-    url.push_str(svg_base64_encode(data))
     d.open("image")
     if !transform.is_identity() {
-        d.attr("transform", transform_str(transform))
+        d.attr_transform("transform", transform)
     }
-    d.attr("xlink:href", url.finish())
-    d.attr_num("width", size.x.to_pt())
-    d.attr_num("height", size.y.to_pt())
-    d.attr("preserveAspectRatio", "none")
-    if svg_image_rendering(scaling) is .Some(val) {
-        let style = std.text.Builder.new()
-        style.push_str("image-rendering: ")
-        style.push_str(val)
-        d.attr("style", style.finish())
-    }
-    d.end_empty()
+    d.out.push_str(" xlink:href=\"data:")
+    push_escaped(mut d.out, mime)
+    d.out.push_str(";base64,")
+    svg_push_base64(mut d.out, data)
+    d.out.push_byte('"')
+    svg_write_image_attrs(mut d, size, scaling)
 }
 
 /// Compute a tiling definition dedup ID matching `typst-svg/src/paint.rs::push_tiling`

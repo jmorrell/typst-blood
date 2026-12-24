@@ -1,0 +1,900 @@
+namespace svg
+
+// Zero-copy CFF1 outline reader for SVG export.
+// Reads INDEX entries and executes Type 2 charstrings directly from `cff_data`
+// without allocating per-string/per-subr/per-charstring `Vec<u8>` buffers or
+// cloning `local_subrs` on every glyph. Falls back cleanly to `otf.parse_cff`
+// for CID-keyed fonts, `seac` composites, or unexpected inputs.
+
+@derive(Copy)
+priv struct FastCffIndex {
+    count: u32
+    offset_size: u8
+    offsets_at: u64
+    data_start: u64
+    data_len: u64
+}
+
+priv fn fcff_empty_index() -> FastCffIndex {
+    FastCffIndex {
+        count: 0u32
+        offset_size: 0u8
+        offsets_at: 0u64
+        data_start: 0u64
+        data_len: 0u64
+    }
+}
+
+@derive(Copy)
+priv struct FastCff {
+    valid: bool
+    cff_off: u64
+    cff_len: u64
+    global_subrs: FastCffIndex
+    local_subrs: FastCffIndex
+    char_strings: FastCffIndex
+}
+
+priv fn fcff_invalid() -> FastCff {
+    FastCff {
+        valid: false
+        cff_off: 0u64
+        cff_len: 0u64
+        global_subrs: fcff_empty_index()
+        local_subrs: fcff_empty_index()
+        char_strings: fcff_empty_index()
+    }
+}
+
+priv enum FastCffOutline {
+    Outlined(otf.GlyphOutline)
+    Empty
+    Fallback
+}
+
+priv fn fcff_read_u16(data: [u8], pos: u64) -> Option<u16> {
+    if pos + 2u64 > data.len() {
+        return .None
+    }
+    .Some((data[pos].to_u16() << 8u16) | data[pos + 1u64].to_u16())
+}
+
+priv fn fcff_read_i16(data: [u8], pos: u64) -> Option<i16> {
+    .Some(fcff_read_u16(data, pos)?.to_i16())
+}
+
+priv fn fcff_read_u32(data: [u8], pos: u64) -> Option<u32> {
+    if pos + 4u64 > data.len() {
+        return .None
+    }
+    .Some(
+        (data[pos].to_u32() << 24u32)
+            | (data[pos + 1u64].to_u32() << 16u32)
+            | (data[pos + 2u64].to_u32() << 8u32)
+            | data[pos + 3u64].to_u32(),
+    )
+}
+
+priv fn fcff_read_i32(data: [u8], pos: u64) -> Option<i32> {
+    .Some(fcff_read_u32(data, pos)?.to_i32())
+}
+
+priv fn fcff_read_var_offset(data: [u8], pos: u64, size: u8) -> Option<u32> {
+    if size == 1u8 {
+        if pos >= data.len() { return .None }
+        return .Some(data[pos].to_u32())
+    }
+    if size == 2u8 {
+        return .Some(fcff_read_u16(data, pos)?.to_u32())
+    }
+    if size == 3u8 {
+        if pos + 3u64 > data.len() { return .None }
+        return .Some(
+            (data[pos].to_u32() << 16u32)
+                | (data[pos + 1u64].to_u32() << 8u32)
+                | data[pos + 2u64].to_u32(),
+        )
+    }
+    if size == 4u8 {
+        return fcff_read_u32(data, pos)
+    }
+    .None
+}
+
+priv fn fcff_read_index(data: [u8], at: u64) -> Option<(FastCffIndex, u64)> {
+    let count16 = fcff_read_u16(data, at)?
+    if count16 == 0u16 {
+        return .Some((fcff_empty_index(), at + 2u64))
+    }
+    if at + 3u64 > data.len() {
+        return .None
+    }
+    let offset_size = data[at + 2u64]
+    if offset_size < 1u8 || offset_size > 4u8 {
+        return .None
+    }
+    let count = count16.to_u64()
+    let offsets_count = count + 1u64
+    let offsets_at = at + 3u64
+    let offsets_len = offsets_count * offset_size.to_u64()
+    if offsets_at > data.len() || offsets_len > data.len() - offsets_at {
+        return .None
+    }
+    let last_raw = fcff_read_var_offset(data, offsets_at + count * offset_size.to_u64(), offset_size)?
+    if last_raw == 0u32 {
+        return .None
+    }
+    let data_start = offsets_at + offsets_len
+    let data_len = (last_raw - 1u32).to_u64()
+    if data_start > data.len() || data_len > data.len() - data_start {
+        return .None
+    }
+    .Some((
+        FastCffIndex {
+            count: count16.to_u32()
+            offset_size
+            offsets_at
+            data_start
+            data_len
+        },
+        data_start + data_len,
+    ))
+}
+
+priv fn fcff_index_slice(data: [u8], idx: FastCffIndex, i: u64) -> Option<[u8]> {
+    if i >= idx.count.to_u64() {
+        return .None
+    }
+    let osz = idx.offset_size.to_u64()
+    let a_raw = fcff_read_var_offset(data, idx.offsets_at + i * osz, idx.offset_size)?
+    let b_raw = fcff_read_var_offset(data, idx.offsets_at + (i + 1u64) * osz, idx.offset_size)?
+    if a_raw == 0u32 || b_raw < a_raw {
+        return .None
+    }
+    let a = (a_raw - 1u32).to_u64()
+    let b = (b_raw - 1u32).to_u64()
+    if b > idx.data_len {
+        return .None
+    }
+    otf.slice_at(data, idx.data_start + a, b - a)
+}
+
+priv fn fcff_skip_float(data: [u8], pos: u64) -> Option<u64> {
+    let p = pos + 1u64
+    while p < data.len() {
+        let byte = data[p]
+        p += 1u64
+        if ((byte >> 4u8) & 0x0Fu8) == 15u8 || (byte & 0x0Fu8) == 15u8 {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+priv fn fcff_read_dict_num(data: [u8], pos: u64) -> Option<(i64, bool, u64)> {
+    if pos >= data.len() {
+        return .None
+    }
+    let b0 = data[pos]
+    if b0 == 28u8 {
+        let n = fcff_read_i16(data, pos + 1u64)?
+        return .Some((n.to_i64(), true, pos + 3u64))
+    }
+    if b0 == 29u8 {
+        let n = fcff_read_i32(data, pos + 1u64)?
+        return .Some((n.to_i64(), true, pos + 5u64))
+    }
+    if b0 == 30u8 {
+        let p = fcff_skip_float(data, pos)?
+        return .Some((0i64, false, p))
+    }
+    if b0 >= 32u8 && b0 <= 246u8 {
+        return .Some((b0.to_i64() - 139i64, true, pos + 1u64))
+    }
+    if b0 >= 247u8 && b0 <= 250u8 {
+        if pos + 1u64 >= data.len() { return .None }
+        let b1 = data[pos + 1u64]
+        let n = (b0.to_i64() - 247i64) * 256i64 + b1.to_i64() + 108i64
+        return .Some((n, true, pos + 2u64))
+    }
+    if b0 >= 251u8 && b0 <= 254u8 {
+        if pos + 1u64 >= data.len() { return .None }
+        let b1 = data[pos + 1u64]
+        let n = (0i64 - (b0.to_i64() - 251i64)) * 256i64 - b1.to_i64() - 108i64
+        return .Some((n, true, pos + 2u64))
+    }
+    .None
+}
+
+priv fn fcff_parse_top(data: [u8]) -> Option<(u64, bool, u64, u64, bool)> {
+    let pos: u64 = 0u64
+    let cs_off: u64 = 0u64
+    let has_priv = false
+    let priv_off: u64 = 0u64
+    let priv_sz: u64 = 0u64
+    let has_ros = false
+    let ops: Vec<i64> = Vec.with_capacity(8u64)
+    let ops_int: Vec<bool> = Vec.with_capacity(8u64)
+    while pos < data.len() {
+        ops.clear()
+        ops_int.clear()
+        while pos < data.len() {
+            let b = data[pos]
+            if b <= 27u8 || b == 31u8 || b == 255u8 {
+                pos += 1u64
+                let op: u16 = if b == 12u8 {
+                    if pos >= data.len() { return .None }
+                    let b2 = data[pos]
+                    pos += 1u64
+                    1200u16 + b2.to_u16()
+                } else {
+                    b.to_u16()
+                }
+                if op == 17u16 {
+                    if ops.len() >= 1u64 && ops_int[0] && ops[0] >= 0i64 {
+                        cs_off = ops[0].to_u64()
+                    }
+                } else if op == 18u16 {
+                    if ops.len() >= 2u64 && ops_int[0] && ops_int[1] && ops[0] >= 0i64 && ops[1] >= 0i64 {
+                        priv_sz = ops[0].to_u64()
+                        priv_off = ops[1].to_u64()
+                        has_priv = true
+                    }
+                } else if op == 1230u16 {
+                    has_ros = true
+                }
+                break
+            } else {
+                let (v, is_int, np) = fcff_read_dict_num(data, pos)?
+                ops.push(v)
+                ops_int.push(is_int)
+                pos = np
+            }
+        }
+    }
+    .Some((cs_off, has_priv, priv_off, priv_sz, has_ros))
+}
+
+priv fn fcff_parse_private_subrs(data: [u8]) -> Option<Option<u64>> {
+    let pos: u64 = 0u64
+    let subrs_off: Option<u64> = .None
+    let ops: Vec<i64> = Vec.with_capacity(8u64)
+    let ops_int: Vec<bool> = Vec.with_capacity(8u64)
+    while pos < data.len() {
+        ops.clear()
+        ops_int.clear()
+        while pos < data.len() {
+            let b = data[pos]
+            if b <= 27u8 || b == 31u8 || b == 255u8 {
+                pos += 1u64
+                let op: u16 = if b == 12u8 {
+                    if pos >= data.len() { return .None }
+                    let b2 = data[pos]
+                    pos += 1u64
+                    1200u16 + b2.to_u16()
+                } else {
+                    b.to_u16()
+                }
+                if op == 19u16 {
+                    if ops.len() >= 1u64 && ops_int[0] && ops[0] >= 0i64 {
+                        subrs_off = .Some(ops[0].to_u64())
+                    }
+                }
+                break
+            } else {
+                let (v, is_int, np) = fcff_read_dict_num(data, pos)?
+                ops.push(v)
+                ops_int.push(is_int)
+                pos = np
+            }
+        }
+    }
+    .Some(subrs_off)
+}
+
+priv fn fast_cff_parse(cff_off: u64, cff_len: u64, data: [u8]) -> Option<FastCff> {
+    if data.len() < 4u64 || data[0] != 1u8 {
+        return .None
+    }
+    let header_size = data[2].to_u64()
+    let start_pos: u64 = if header_size > 4u64 { header_size } else { 4u64 }
+    let (_, after_name) = fcff_read_index(data, start_pos)?
+    let (top_idx, after_top) = fcff_read_index(data, after_name)?
+    if top_idx.count == 0u32 {
+        return .None
+    }
+    let top_slice = fcff_index_slice(data, top_idx, 0u64)?
+    let (cs_off, has_priv, priv_off, priv_sz, has_ros) = fcff_parse_top(top_slice)?
+    if has_ros || cs_off == 0u64 {
+        return .None
+    }
+    let (_, after_strings) = fcff_read_index(data, after_top)?
+    let (global_subrs, _) = fcff_read_index(data, after_strings)?
+    let (char_strings, _) = fcff_read_index(data, cs_off)?
+    if char_strings.count == 0u32 {
+        return .None
+    }
+    let local_subrs = fcff_empty_index()
+    if has_priv {
+        let pslice = otf.slice_at(data, priv_off, priv_sz)?
+        if fcff_parse_private_subrs(pslice)? is .Some(soff) {
+            let (lidx, _) = fcff_read_index(data, priv_off + soff)?
+            local_subrs = lidx
+        }
+    }
+    .Some(FastCff {
+        valid: true
+        cff_off
+        cff_len
+        global_subrs
+        local_subrs
+        char_strings
+    })
+}
+
+priv struct FastCffState {
+    x: f32
+    y: f32
+    stack: Vec<f32>
+    path: Vec<otf.PathCmd>
+    bbox_min_x: f32
+    bbox_min_y: f32
+    bbox_max_x: f32
+    bbox_max_y: f32
+    has_width: bool
+    has_move_to: bool
+    is_first_move_to: bool
+    stems_len: u32
+    has_endchar: bool
+    has_seac: bool
+    need_fallback: bool
+}
+
+priv fn fcff_bbox_extend(mut st: FastCffState, x: f32, y: f32) {
+    st.bbox_min_x = std.f32.min(st.bbox_min_x, x)
+    st.bbox_min_y = std.f32.min(st.bbox_min_y, y)
+    st.bbox_max_x = std.f32.max(st.bbox_max_x, x)
+    st.bbox_max_y = std.f32.max(st.bbox_max_y, y)
+}
+
+priv fn fcff_emit_move(mut st: FastCffState, x: f32, y: f32) {
+    fcff_bbox_extend(mut st, x, y)
+    st.path.push(.MoveTo { x, y })
+}
+
+priv fn fcff_emit_line(mut st: FastCffState, x: f32, y: f32) {
+    fcff_bbox_extend(mut st, x, y)
+    st.path.push(.LineTo { x, y })
+}
+
+priv fn fcff_emit_curve(mut st: FastCffState, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+    fcff_bbox_extend(mut st, x1, y1)
+    fcff_bbox_extend(mut st, x2, y2)
+    fcff_bbox_extend(mut st, x, y)
+    st.path.push(.CurveTo { x1, y1, x2, y2, x, y })
+}
+
+priv fn fcff_push(mut st: FastCffState, v: f32) -> bool {
+    if st.stack.len() >= 513u64 {
+        return false
+    }
+    st.stack.push(v)
+    true
+}
+
+priv fn fcff_pop(mut st: FastCffState) -> f32 {
+    let n = st.stack.len()
+    let v = st.stack[n - 1u64]
+    st.stack.truncate(n - 1u64)
+    v
+}
+
+priv fn fcff_subr_bias(len: u64) -> i32 {
+    if len < 1240u64 {
+        107i32
+    } else if len < 33900u64 {
+        1131i32
+    } else {
+        32768i32
+    }
+}
+
+priv fn fcff_f32_to_i16(v: f32) -> Option<i16> {
+    if !(v >= -2147483648.0f32 && v < 2147483648.0f32) {
+        return .None
+    }
+    let n = v.to_i32()
+    if n < -32768i32 || n > 32767i32 {
+        return .None
+    }
+    .Some(n.to_i16())
+}
+
+priv fn fcff_exec(fc: FastCff, cff_data: [u8], data: [u8], depth: u8, mut st: FastCffState) -> bool {
+    let pos: u64 = 0u64
+    let dlen = data.len()
+    while pos < dlen {
+        let op = data[pos]
+        pos += 1u64
+        if op == 0u8 || op == 2u8 || op == 9u8 || op == 13u8 || op == 15u8 || op == 16u8 || op == 17u8 {
+            return false
+        } else if op == 1u8 || op == 3u8 || op == 18u8 || op == 23u8 {
+            let len0 = st.stack.len()
+            let len: u64 = if len0 % 2u64 != 0u64 && !st.has_width {
+                st.has_width = true
+                len0 - 1u64
+            } else {
+                len0
+            }
+            st.stems_len += (len / 2u64).to_u32()
+            st.stack.clear()
+        } else if op == 4u8 {
+            let off: u64 = if st.stack.len() == 2u64 {
+                if !st.has_width { st.has_width = true }
+                1u64
+            } else {
+                0u64
+            }
+            if st.stack.len() != off + 1u64 { return false }
+            if st.is_first_move_to { st.is_first_move_to = false } else { st.path.push(.Close) }
+            st.has_move_to = true
+            st.y += st.stack[off]
+            let px = st.x
+            let py = st.y
+            fcff_emit_move(mut st, px, py)
+            st.stack.clear()
+        } else if op == 5u8 {
+            if !st.has_move_to || st.stack.len() % 2u64 != 0u64 { return false }
+            let i: u64 = 0u64
+            while i < st.stack.len() {
+                st.x += st.stack[i]
+                st.y += st.stack[i + 1u64]
+                let px = st.x
+                let py = st.y
+                fcff_emit_line(mut st, px, py)
+                i += 2u64
+            }
+            st.stack.clear()
+        } else if op == 6u8 {
+            if !st.has_move_to || st.stack.len() == 0u64 { return false }
+            let i: u64 = 0u64
+            while i < st.stack.len() {
+                st.x += st.stack[i]
+                i += 1u64
+                let px = st.x
+                let py = st.y
+                fcff_emit_line(mut st, px, py)
+                if i == st.stack.len() { break }
+                st.y += st.stack[i]
+                i += 1u64
+                let px2 = st.x
+                let py2 = st.y
+                fcff_emit_line(mut st, px2, py2)
+            }
+            st.stack.clear()
+        } else if op == 7u8 {
+            if !st.has_move_to || st.stack.len() == 0u64 { return false }
+            let i: u64 = 0u64
+            while i < st.stack.len() {
+                st.y += st.stack[i]
+                i += 1u64
+                let px = st.x
+                let py = st.y
+                fcff_emit_line(mut st, px, py)
+                if i == st.stack.len() { break }
+                st.x += st.stack[i]
+                i += 1u64
+                let px2 = st.x
+                let py2 = st.y
+                fcff_emit_line(mut st, px2, py2)
+            }
+            st.stack.clear()
+        } else if op == 8u8 {
+            if !st.has_move_to || st.stack.len() % 6u64 != 0u64 { return false }
+            let i: u64 = 0u64
+            while i < st.stack.len() {
+                let x1 = st.x + st.stack[i]
+                let y1 = st.y + st.stack[i + 1u64]
+                let x2 = x1 + st.stack[i + 2u64]
+                let y2 = y1 + st.stack[i + 3u64]
+                st.x = x2 + st.stack[i + 4u64]
+                st.y = y2 + st.stack[i + 5u64]
+                let nx = st.x
+                let ny = st.y
+                fcff_emit_curve(mut st, x1, y1, x2, y2, nx, ny)
+                i += 6u64
+            }
+            st.stack.clear()
+        } else if op == 10u8 || op == 29u8 {
+            if st.stack.is_empty() || depth >= 10u8 { return false }
+            let raw = fcff_pop(mut st)
+            let sidx = if op == 29u8 { fc.global_subrs } else { fc.local_subrs }
+            let sub_len = sidx.count.to_u64()
+            let idx32 = raw.to_i32() + fcff_subr_bias(sub_len)
+            if idx32 < 0i32 { return false }
+            let idxu = idx32.to_u32().to_u64()
+            let sub_slice = match fcff_index_slice(cff_data, sidx, idxu) {
+                .Some(s) => s
+                .None => return false
+            }
+            if !fcff_exec(fc, cff_data, sub_slice, depth + 1u8, mut st) {
+                return false
+            }
+            if st.has_endchar && !st.has_seac {
+                if pos < dlen { return false }
+                break
+            }
+        } else if op == 11u8 {
+            break
+        } else if op == 14u8 {
+            let slen = st.stack.len()
+            if slen == 4u64 || (!st.has_width && slen == 5u64) {
+                st.need_fallback = true
+                return false
+            } else if slen == 1u64 && !st.has_width {
+                st.has_width = true
+                let _ = fcff_pop(mut st)
+            }
+            if !st.is_first_move_to {
+                st.is_first_move_to = true
+                st.path.push(.Close)
+            }
+            if pos < dlen { return false }
+            st.has_endchar = true
+            break
+        } else if op == 19u8 || op == 20u8 {
+            let len0 = st.stack.len()
+            st.stack.clear()
+            let len: u64 = if len0 % 2u64 != 0u64 {
+                if !st.has_width { st.has_width = true }
+                len0 - 1u64
+            } else {
+                len0
+            }
+            st.stems_len += (len / 2u64).to_u32()
+            let nbytes = ((st.stems_len + 7u32) / 8u32).to_u64()
+            if pos + nbytes > dlen { return false }
+            pos += nbytes
+        } else if op == 21u8 {
+            let off: u64 = if st.stack.len() == 3u64 {
+                if !st.has_width { st.has_width = true }
+                1u64
+            } else {
+                0u64
+            }
+            if st.stack.len() != off + 2u64 { return false }
+            if st.is_first_move_to { st.is_first_move_to = false } else { st.path.push(.Close) }
+            st.has_move_to = true
+            st.x += st.stack[off]
+            st.y += st.stack[off + 1u64]
+            let px = st.x
+            let py = st.y
+            fcff_emit_move(mut st, px, py)
+            st.stack.clear()
+        } else if op == 22u8 {
+            let off: u64 = if st.stack.len() == 2u64 {
+                if !st.has_width { st.has_width = true }
+                1u64
+            } else {
+                0u64
+            }
+            if st.stack.len() != off + 1u64 { return false }
+            if st.is_first_move_to { st.is_first_move_to = false } else { st.path.push(.Close) }
+            st.has_move_to = true
+            st.x += st.stack[off]
+            let px = st.x
+            let py = st.y
+            fcff_emit_move(mut st, px, py)
+            st.stack.clear()
+        } else if op == 24u8 {
+            if !st.has_move_to || st.stack.len() < 8u64 || (st.stack.len() - 2u64) % 6u64 != 0u64 {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < st.stack.len() - 2u64 {
+                let x1 = st.x + st.stack[i]
+                let y1 = st.y + st.stack[i + 1u64]
+                let x2 = x1 + st.stack[i + 2u64]
+                let y2 = y1 + st.stack[i + 3u64]
+                st.x = x2 + st.stack[i + 4u64]
+                st.y = y2 + st.stack[i + 5u64]
+                let nx = st.x
+                let ny = st.y
+                fcff_emit_curve(mut st, x1, y1, x2, y2, nx, ny)
+                i += 6u64
+            }
+            st.x += st.stack[i]
+            st.y += st.stack[i + 1u64]
+            let px = st.x
+            let py = st.y
+            fcff_emit_line(mut st, px, py)
+            st.stack.clear()
+        } else if op == 25u8 {
+            if !st.has_move_to || st.stack.len() < 8u64 || (st.stack.len() - 6u64) % 2u64 != 0u64 {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < st.stack.len() - 6u64 {
+                st.x += st.stack[i]
+                st.y += st.stack[i + 1u64]
+                let px = st.x
+                let py = st.y
+                fcff_emit_line(mut st, px, py)
+                i += 2u64
+            }
+            let x1 = st.x + st.stack[i]
+            let y1 = st.y + st.stack[i + 1u64]
+            let x2 = x1 + st.stack[i + 2u64]
+            let y2 = y1 + st.stack[i + 3u64]
+            st.x = x2 + st.stack[i + 4u64]
+            st.y = y2 + st.stack[i + 5u64]
+            let nx = st.x
+            let ny = st.y
+            fcff_emit_curve(mut st, x1, y1, x2, y2, nx, ny)
+            st.stack.clear()
+        } else if op == 26u8 {
+            if !st.has_move_to { return false }
+            let start: u64 = 0u64
+            if st.stack.len() % 2u64 != 0u64 {
+                st.x += st.stack[0]
+                start = 1u64
+            }
+            if (st.stack.len() - start) % 4u64 != 0u64 { return false }
+            let i: u64 = start
+            while i < st.stack.len() {
+                let x1 = st.x
+                let y1 = st.y + st.stack[i]
+                let x2 = x1 + st.stack[i + 1u64]
+                let y2 = y1 + st.stack[i + 2u64]
+                st.x = x2
+                st.y = y2 + st.stack[i + 3u64]
+                let nx = st.x
+                let ny = st.y
+                fcff_emit_curve(mut st, x1, y1, x2, y2, nx, ny)
+                i += 4u64
+            }
+            st.stack.clear()
+        } else if op == 27u8 {
+            if !st.has_move_to { return false }
+            let start: u64 = 0u64
+            if st.stack.len() % 2u64 != 0u64 {
+                st.y += st.stack[0]
+                start = 1u64
+            }
+            if (st.stack.len() - start) % 4u64 != 0u64 { return false }
+            let i: u64 = start
+            while i < st.stack.len() {
+                let x1 = st.x + st.stack[i]
+                let y1 = st.y
+                let x2 = x1 + st.stack[i + 1u64]
+                let y2 = y1 + st.stack[i + 2u64]
+                st.x = x2 + st.stack[i + 3u64]
+                st.y = y2
+                let nx = st.x
+                let ny = st.y
+                fcff_emit_curve(mut st, x1, y1, x2, y2, nx, ny)
+                i += 4u64
+            }
+            st.stack.clear()
+        } else if op == 28u8 {
+            let n = match fcff_read_i16(data, pos) {
+                .Some(v) => v
+                .None => return false
+            }
+            pos += 2u64
+            if !fcff_push(mut st, n.to_f32()) { return false }
+        } else if op == 30u8 {
+            if !st.has_move_to || st.stack.len() < 4u64 { return false }
+            st.stack.reverse()
+            while st.stack.len() > 0u64 {
+                if st.stack.len() < 4u64 { return false }
+                let x1 = st.x
+                let y1 = st.y + fcff_pop(mut st)
+                let x2 = x1 + fcff_pop(mut st)
+                let y2 = y1 + fcff_pop(mut st)
+                st.x = x2 + fcff_pop(mut st)
+                st.y = y2
+                if st.stack.len() == 1u64 { st.y += fcff_pop(mut st) }
+                let nx = st.x
+                let ny = st.y
+                fcff_emit_curve(mut st, x1, y1, x2, y2, nx, ny)
+                if st.stack.len() == 0u64 { break }
+                if st.stack.len() < 4u64 { return false }
+                let x1b = st.x + fcff_pop(mut st)
+                let y1b = st.y
+                let x2b = x1b + fcff_pop(mut st)
+                let y2b = y1b + fcff_pop(mut st)
+                st.y = y2b + fcff_pop(mut st)
+                st.x = x2b
+                if st.stack.len() == 1u64 { st.x += fcff_pop(mut st) }
+                let nx2 = st.x
+                let ny2 = st.y
+                fcff_emit_curve(mut st, x1b, y1b, x2b, y2b, nx2, ny2)
+            }
+        } else if op == 31u8 {
+            if !st.has_move_to || st.stack.len() < 4u64 { return false }
+            st.stack.reverse()
+            while st.stack.len() > 0u64 {
+                if st.stack.len() < 4u64 { return false }
+                let x1 = st.x + fcff_pop(mut st)
+                let y1 = st.y
+                let x2 = x1 + fcff_pop(mut st)
+                let y2 = y1 + fcff_pop(mut st)
+                st.y = y2 + fcff_pop(mut st)
+                st.x = x2
+                if st.stack.len() == 1u64 { st.x += fcff_pop(mut st) }
+                let nx = st.x
+                let ny = st.y
+                fcff_emit_curve(mut st, x1, y1, x2, y2, nx, ny)
+                if st.stack.len() == 0u64 { break }
+                if st.stack.len() < 4u64 { return false }
+                let x1b = st.x
+                let y1b = st.y + fcff_pop(mut st)
+                let x2b = x1b + fcff_pop(mut st)
+                let y2b = y1b + fcff_pop(mut st)
+                st.x = x2b + fcff_pop(mut st)
+                st.y = y2b
+                if st.stack.len() == 1u64 { st.y += fcff_pop(mut st) }
+                let nx2 = st.x
+                let ny2 = st.y
+                fcff_emit_curve(mut st, x1b, y1b, x2b, y2b, nx2, ny2)
+            }
+        } else if op == 12u8 {
+            if pos >= dlen { return false }
+            let op2 = data[pos]
+            pos += 1u64
+            if op2 == 34u8 {
+                if !st.has_move_to || st.stack.len() != 7u64 { return false }
+                let dx1 = st.x + st.stack[0]
+                let dy1 = st.y
+                let dx2 = dx1 + st.stack[1]
+                let dy2 = dy1 + st.stack[2]
+                let dx3 = dx2 + st.stack[3]
+                let dy3 = dy2
+                let dx4 = dx3 + st.stack[4]
+                let dy4 = dy2
+                let dx5 = dx4 + st.stack[5]
+                let dy5 = st.y
+                st.x = dx5 + st.stack[6]
+                let nx = st.x
+                let ny = st.y
+                fcff_emit_curve(mut st, dx1, dy1, dx2, dy2, dx3, dy3)
+                fcff_emit_curve(mut st, dx4, dy4, dx5, dy5, nx, ny)
+                st.stack.clear()
+            } else if op2 == 35u8 {
+                if !st.has_move_to || st.stack.len() != 13u64 { return false }
+                let dx1 = st.x + st.stack[0]
+                let dy1 = st.y + st.stack[1]
+                let dx2 = dx1 + st.stack[2]
+                let dy2 = dy1 + st.stack[3]
+                let dx3 = dx2 + st.stack[4]
+                let dy3 = dy2 + st.stack[5]
+                let dx4 = dx3 + st.stack[6]
+                let dy4 = dy3 + st.stack[7]
+                let dx5 = dx4 + st.stack[8]
+                let dy5 = dy4 + st.stack[9]
+                st.x = dx5 + st.stack[10]
+                st.y = dy5 + st.stack[11]
+                let nx = st.x
+                let ny = st.y
+                fcff_emit_curve(mut st, dx1, dy1, dx2, dy2, dx3, dy3)
+                fcff_emit_curve(mut st, dx4, dy4, dx5, dy5, nx, ny)
+                st.stack.clear()
+            } else if op2 == 36u8 {
+                if !st.has_move_to || st.stack.len() != 9u64 { return false }
+                let dx1 = st.x + st.stack[0]
+                let dy1 = st.y + st.stack[1]
+                let dx2 = dx1 + st.stack[2]
+                let dy2 = dy1 + st.stack[3]
+                let dx3 = dx2 + st.stack[4]
+                let dy3 = dy2
+                let dx4 = dx3 + st.stack[5]
+                let dy4 = dy2
+                let dx5 = dx4 + st.stack[6]
+                let dy5 = dy4 + st.stack[7]
+                st.x = dx5 + st.stack[8]
+                let nx = st.x
+                let ny = st.y
+                fcff_emit_curve(mut st, dx1, dy1, dx2, dy2, dx3, dy3)
+                fcff_emit_curve(mut st, dx4, dy4, dx5, dy5, nx, ny)
+                st.stack.clear()
+            } else if op2 == 37u8 {
+                if !st.has_move_to || st.stack.len() != 11u64 { return false }
+                let dx1 = st.x + st.stack[0]
+                let dy1 = st.y + st.stack[1]
+                let dx2 = dx1 + st.stack[2]
+                let dy2 = dy1 + st.stack[3]
+                let dx3 = dx2 + st.stack[4]
+                let dy3 = dy2 + st.stack[5]
+                let dx4 = dx3 + st.stack[6]
+                let dy4 = dy3 + st.stack[7]
+                let dx5 = dx4 + st.stack[8]
+                let dy5 = dy4 + st.stack[9]
+                if std.f32.abs(dx5 - st.x) > std.f32.abs(dy5 - st.y) {
+                    st.x = dx5 + st.stack[10]
+                } else {
+                    st.y = dy5 + st.stack[10]
+                }
+                let nx = st.x
+                let ny = st.y
+                fcff_emit_curve(mut st, dx1, dy1, dx2, dy2, dx3, dy3)
+                fcff_emit_curve(mut st, dx4, dy4, dx5, dy5, nx, ny)
+                st.stack.clear()
+            } else {
+                return false
+            }
+        } else if op >= 32u8 && op <= 246u8 {
+            if !fcff_push(mut st, (op.to_i32() - 139i32).to_f32()) { return false }
+        } else if op >= 247u8 && op <= 250u8 {
+            if pos >= dlen { return false }
+            let b1 = data[pos]
+            pos += 1u64
+            let n = (op.to_i32() - 247i32) * 256i32 + b1.to_i32() + 108i32
+            if !fcff_push(mut st, n.to_f32()) { return false }
+        } else if op >= 251u8 && op <= 254u8 {
+            if pos >= dlen { return false }
+            let b1 = data[pos]
+            pos += 1u64
+            let n = (0i32 - (op.to_i32() - 251i32)) * 256i32 - b1.to_i32() - 108i32
+            if !fcff_push(mut st, n.to_f32()) { return false }
+        } else if op == 255u8 {
+            let raw = match fcff_read_i32(data, pos) {
+                .Some(v) => v
+                .None => return false
+            }
+            pos += 4u64
+            if !fcff_push(mut st, raw.to_f32() / 65536.0f32) { return false }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fast_cff_outline(fc: FastCff, cff_data: [u8], gid: u16) -> FastCffOutline {
+    let cs_slice = match fcff_index_slice(cff_data, fc.char_strings, gid.to_u64()) {
+        .Some(s) => s
+        .None => return .Empty
+    }
+    let st = FastCffState {
+        x: 0.0f32
+        y: 0.0f32
+        stack: Vec.with_capacity(48u64)
+        path: Vec.with_capacity(32u64)
+        bbox_min_x: std.f32.MAX
+        bbox_min_y: std.f32.MAX
+        bbox_max_x: std.f32.MIN
+        bbox_max_y: std.f32.MIN
+        has_width: false
+        has_move_to: false
+        is_first_move_to: true
+        stems_len: 0u32
+        has_endchar: false
+        has_seac: false
+        need_fallback: false
+    }
+    if !fcff_exec(fc, cff_data, cs_slice, 0u8, mut st) {
+        if st.need_fallback {
+            return .Fallback
+        }
+        return .Empty
+    }
+    if !st.has_endchar {
+        return .Empty
+    }
+    if st.bbox_min_x == std.f32.MAX
+        && st.bbox_min_y == std.f32.MAX
+        && st.bbox_max_x == std.f32.MIN
+        && st.bbox_max_y == std.f32.MIN
+    {
+        return .Empty
+    }
+    let x0 = match fcff_f32_to_i16(st.bbox_min_x) { .Some(v) => v, .None => return .Empty }
+    let y0 = match fcff_f32_to_i16(st.bbox_min_y) { .Some(v) => v, .None => return .Empty }
+    let x1 = match fcff_f32_to_i16(st.bbox_max_x) { .Some(v) => v, .None => return .Empty }
+    let y1 = match fcff_f32_to_i16(st.bbox_max_y) { .Some(v) => v, .None => return .Empty }
+    .Outlined(otf.GlyphOutline {
+        bbox: otf.Rect.new(x0, y0, x1, y1)
+        path: st.path
+    })
+}
