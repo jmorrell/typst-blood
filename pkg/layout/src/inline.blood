@@ -2677,9 +2677,7 @@ priv fn inl_resolve_run_shift(
         return (false, 1.0, 0.0, 0.0)
     }
     let is_super = style.shift_kind == 2u8
-    let has_sz = style.shift_size_abs is .Some(_)
-    let has_bl = style.shift_bl_abs is .Some(_)
-    if style.shift_typo && !has_sz && !has_bl {
+    if style.shift_typo {
         let tag = if is_super { INL_TAG_SUPS } else { INL_TAG_SUBS }
         if inl_face_supports_shift_feature(face, tag, text) {
             return (true, 1.0, 0.0, 0.0)
@@ -2999,7 +2997,7 @@ priv fn inl_shape_segment_rec(
     }
     let opts = inl_build_shape_opts(run_style.clone(), rtl)
     let dir: u8 = if rtl { shape.SHP_DIR_RTL } else { shape.SHP_DIR_LTR }
-    let (resolved_vars, resolved_coords) = inl_resolve_face_variations(face, run_style.clone())
+    let (resolved_vars, resolved_coords) = inl_resolve_face_variations(face, style.clone())
     let shaped = shape.shape_full(face, resolved_coords.view_of(), sub_text.clone(), dir, opts.script_tag, opts.script_tag, inl_shape_lang(run_style.clone()), opts.features.view_of(), shape.SHP_BUF_FLAG_REMOVE_DEFAULT_IGNORABLES, shape.SHP_CLUSTER_MONOTONE_GRAPHEMES)
     let n = shaped.len()
     let hoff_em = if !use_typo && sh_hoff_pt != 0.0 && style.size.to_pt() > 0.0 {
@@ -7170,10 +7168,12 @@ priv fn inl_tokens_from_atoms_kc(atoms: Vec<InlineAtom>, book: FontBook, par_jus
     let cur_lang_rtl: bool = false
     let prev_embed_dir: u8 = 2u8
     let ptext_lead_emb: bool = false
+    let deferred_pdf: bool = false
     for ai in 0..atoms.len() {
         let atom = atoms[ai].clone()
         match move atom {
             .Text { text, style, span_raw } => {
+                deferred_pdf = false
                 if text.is_empty() {
                     if !style.link_dest.is_empty() {
                         let ot_e = std.mem.replace(mut ptext, "")
@@ -7227,6 +7227,16 @@ priv fn inl_tokens_from_atoms_kc(atoms: Vec<InlineAtom>, book: FontBook, par_jus
                 }
                 let text_wrapped = eff_dir != para_dir
                 let keep_lead_emb = text_wrapped && prev_embed_dir == eff_dir
+                let defer_pdf_here = text_wrapped && ai + 1u64 < atoms.len() && match atoms[ai + 1u64] {
+                    .Space { style: next_st, .. } =>
+                        next_st.dir_kind == style.dir_kind
+                        && next_st.lang == style.lang
+                        && next_st.hide == style.hide
+                        && next_st.link_dest == style.link_dest
+                        && next_st.link_id == style.link_id
+                        && next_st.size.to_pt() == style.size.to_pt()
+                    _ => false
+                }
                 if text_wrapped {
                     let tb_dir = std.text.Builder.new()
                     if keep_lead_emb {
@@ -7237,7 +7247,11 @@ priv fn inl_tokens_from_atoms_kc(atoms: Vec<InlineAtom>, book: FontBook, par_jus
                         }
                     }
                     tb_dir.push_str(text)
-                    tb_dir.push_scalar(0x202Cu32)
+                    if defer_pdf_here {
+                        deferred_pdf = true
+                    } else {
+                        tb_dir.push_scalar(0x202Cu32)
+                    }
                     text = tb_dir.finish()
                     prev_embed_dir = eff_dir
                 } else {
@@ -7449,11 +7463,17 @@ priv fn inl_tokens_from_atoms_kc(atoms: Vec<InlineAtom>, book: FontBook, par_jus
                 }
                 mut_sp.span_raw = span_raw
                 mut_sp.from_text = false
-                mut_sp.bidi_prefix = "".clone()
+                mut_sp.bidi_prefix = if deferred_pdf {
+                    deferred_pdf = false
+                    std.text.from_scalar(0x202Cu32)
+                } else {
+                    "".clone()
+                }
                 mut_sp.bidi_suffix = "".clone()
                 tokens.push(.Space(mut_sp))
             }
             .Break { justify } => {
+                deferred_pdf = false
                 prev_embed_dir = 2u8
                 let ot = std.mem.replace(mut ptext, "")
                 let os = std.mem.replace(mut psegs, [])
@@ -7466,6 +7486,7 @@ priv fn inl_tokens_from_atoms_kc(atoms: Vec<InlineAtom>, book: FontBook, par_jus
                 tokens.push(.Break { justify })
             }
             .HSpace { width, weak, fr } => {
+                deferred_pdf = false
                 prev_embed_dir = 2u8
                 if weak && fr <= 0.0 && width.raw == 0.0 {
                     continue
@@ -7497,6 +7518,7 @@ priv fn inl_tokens_from_atoms_kc(atoms: Vec<InlineAtom>, book: FontBook, par_jus
                 }
             }
             .FrameAtom { frame, width, height, ascent, descent, hide, fr_spec, eq_iso, eq_bl_raw } => {
+                deferred_pdf = false
                 prev_embed_dir = 2u8
                 let ot = std.mem.replace(mut ptext, "")
                 let os = std.mem.replace(mut psegs, [])
@@ -7509,6 +7531,7 @@ priv fn inl_tokens_from_atoms_kc(atoms: Vec<InlineAtom>, book: FontBook, par_jus
                 tokens.push(.FrameToken { frame, width, height, ascent, descent, hide, fr_spec, eq_iso, eq_bl_raw })
             }
             .Tag { is_start, item } => {
+                deferred_pdf = false
                 let ot = std.mem.replace(mut ptext, "")
                 let os = std.mem.replace(mut psegs, [])
                 if !ot.is_empty() {
@@ -9182,6 +9205,182 @@ priv fn inl_keep_visual_order(tokens: [InlineToken], start: u64, end: u64, para_
     has_rtl && !has_explicit && has_other
 }
 
+priv fn inl_is_bidi_ws_only(s: str) -> bool {
+    if s.is_empty() { return false }
+    let pos: u64 = 0u64
+    let n = s.len()
+    let saw_ws = false
+    while pos < n {
+        let d = std.text.decode_char(s, pos)
+        let cp: u32 = d.c
+        if cp == ' ' || cp == '\t' || cp == 0xA0u32 {
+            saw_ws = true
+        } else if cp == 0x202Au32 || cp == 0x202Bu32 || cp == 0x202Cu32 {
+        } else {
+            return false
+        }
+        pos += d.len
+    }
+    saw_ws
+}
+
+priv fn inl_ends_with_pdf(s: str) -> bool {
+    let n = s.len()
+    n >= 3u64 && s.byte(n - 3u64) == 0xE2u8 && s.byte(n - 2u64) == 0x80u8 && s.byte(n - 1u64) == 0xACu8
+}
+
+priv fn inl_starts_with_embed(s: str) -> bool {
+    let n = s.len()
+    n >= 3u64 && s.byte(0u64) == 0xE2u8 && s.byte(1u64) == 0x80u8 && (s.byte(2u64) == 0xAAu8 || s.byte(2u64) == 0xABu8)
+}
+
+priv fn inl_peek_placed_text(item: frame.FrameItem) -> Option<str> {
+    match item {
+        .Text(ti) => .Some(ti.text.clone())
+        .Group(g) if g.frame.items.len() == 1u64 => match g.frame.items[0].1 {
+            .Text(ti) => .Some(ti.text.clone())
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn inl_strip_lead_embed_text(mut item: frame.TextItem) -> bool {
+    if !inl_starts_with_embed(item.text.clone()) { return false }
+    let tv: view str = item.text[3u64..item.text.len()]
+    item.text = tv.to_owned()
+    for gi in 0..item.glyphs.len() {
+        let g = item.glyphs[gi]
+        let rs = if g.range_start >= 3u32 { g.range_start - 3u32 } else { 0u32 }
+        let re = if g.range_end >= 3u32 { g.range_end - 3u32 } else { 0u32 }
+        let mx = item.text.len().to_u32()
+        if rs > mx { rs = mx }
+        if re > mx { re = mx }
+        if re < rs { re = rs }
+        item.glyphs[gi] = frame.TextGlyph.new(g.id, g.x_advance, g.x_offset, g.y_offset, rs, re, g.span_raw, g.span_offset)
+    }
+    true
+}
+
+priv fn inl_strip_trail_pdf_text(mut item: frame.TextItem) -> bool {
+    if !inl_ends_with_pdf(item.text.clone()) { return false }
+    let new_len = item.text.len() - 3u64
+    let tv: view str = item.text[0u64..new_len]
+    item.text = tv.to_owned()
+    let mx = new_len.to_u32()
+    for gi in 0..item.glyphs.len() {
+        let g = item.glyphs[gi]
+        let rs = if g.range_start > mx { mx } else { g.range_start }
+        let re = if g.range_end > mx { mx } else { g.range_end }
+        if re < rs { re = rs }
+        item.glyphs[gi] = frame.TextGlyph.new(g.id, g.x_advance, g.x_offset, g.y_offset, rs, re, g.span_raw, g.span_offset)
+    }
+    true
+}
+
+priv fn inl_strip_placed_lead_embed(mut entry: (u64, frame.Point, frame.FrameItem)) {
+    let cur = entry.2.clone()
+    match cur {
+        .Text(ti) => {
+            let ti2 = ti.clone()
+            if inl_strip_lead_embed_text(mut ti2) {
+                entry.2 = .Text(move ti2)
+            }
+        }
+        .Group(g) if g.frame.items.len() == 1u64 => {
+            let g2 = g.clone()
+            let inner = g2.frame.items[0].1.clone()
+            match inner {
+                .Text(ti) => {
+                    let ti2 = ti.clone()
+                    if inl_strip_lead_embed_text(mut ti2) {
+                        g2.frame.items[0] = (g2.frame.items[0].0, .Text(move ti2))
+                        entry.2 = .Group(move g2)
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn inl_strip_placed_trail_pdf(mut entry: (u64, frame.Point, frame.FrameItem)) -> bool {
+    let cur = entry.2.clone()
+    match cur {
+        .Text(ti) => {
+            let ti2 = ti.clone()
+            let ok = inl_strip_trail_pdf_text(mut ti2)
+            if ok { entry.2 = .Text(move ti2) }
+            ok
+        }
+        .Group(g) if g.frame.items.len() == 1u64 => {
+            let g2 = g.clone()
+            let inner = g2.frame.items[0].1.clone()
+            match inner {
+                .Text(ti) => {
+                    let ti2 = ti.clone()
+                    let ok = inl_strip_trail_pdf_text(mut ti2)
+                    if ok {
+                        g2.frame.items[0] = (g2.frame.items[0].0, .Text(move ti2))
+                        entry.2 = .Group(move g2)
+                    }
+                    ok
+                }
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn inl_apply_bidi_l1_placed(mut placed: Vec<(u64, frame.Point, frame.FrameItem)>) {
+    let log_idxs: Vec<u64> = []
+    for i in 0..placed.len() {
+        if inl_peek_placed_text(placed[i].2.clone()) is .Some(_) {
+            log_idxs.push(i)
+        }
+    }
+    if log_idxs.is_empty() { return }
+    let pi: u64 = 1u64
+    while pi < log_idxs.len() {
+        let qi = pi
+        while qi > 0u64 && placed[log_idxs[qi - 1u64]].0 > placed[log_idxs[qi]].0 {
+            let tmp = log_idxs[qi - 1u64]
+            log_idxs[qi - 1u64] = log_idxs[qi]
+            log_idxs[qi] = tmp
+            qi -= 1u64
+        }
+        pi += 1u64
+    }
+    // Leading LRE/RLE at the start of a line is at paragraph level in UAX#9 and
+    // dropped by shape_range as default-ignorable.
+    let first_idx = log_idxs[0]
+    let e0 = placed[first_idx].clone()
+    inl_strip_placed_lead_embed(mut e0)
+    placed[first_idx] = move e0
+    // Trailing PDF across end-of-line wrapped whitespace resets to paragraph level (L1).
+    let li = log_idxs.len()
+    while li > 0u64 {
+        li -= 1u64
+        let idx = log_idxs[li]
+        let txt = inl_peek_placed_text(placed[idx].2.clone()) ?? ""
+        if inl_is_bidi_ws_only(txt.clone()) {
+            if !inl_ends_with_pdf(txt) {
+                break
+            }
+            let ew = placed[idx].clone()
+            let _ = inl_strip_placed_trail_pdf(mut ew)
+            placed[idx] = move ew
+        } else {
+            let el = placed[idx].clone()
+            let _ = inl_strip_placed_trail_pdf(mut el)
+            placed[idx] = move el
+            break
+        }
+    }
+}
+
 priv fn inl_render_line_ext(
     tokens: [InlineToken],
     start_in: u64,
@@ -9848,6 +10047,8 @@ priv fn inl_render_line_ext_sp(
         // run, just like upstream script/bidi grouping.
         let placed: Vec<(u64, frame.Point, frame.FrameItem)> = []
         let bx = x
+        let trail_sp_x = x
+        let has_trail_sp_x = false
         if repeat_word is .Some(rw) {
             let ritem = frame.TextItem.new(rw.font_index, rw.size, rw.fill.clone(), rw.stroke.clone(), "-".clone(), rw.glyphs.clone())
             ritem.lang = base.lang.clone()
@@ -10182,7 +10383,10 @@ priv fn inl_render_line_ext_sp(
                                     g_ends_pdf = true
                                 }
                             }
-                            let sp_after_frame_rtl = para_dir == 1u8 && j > start && (tokens[j - 1u64] is .FrameToken { .. })
+                            let sp_after_frame_rtl = para_dir == 1u8 && j > start && (tokens[j - 1u64] is .FrameToken { .. }) && !(j + 1u64 < end && match tokens[j + 1u64] {
+                                .Word(nw) => inl_script_is_rtl(nw.script.clone())
+                                _ => false
+                            })
                             let sp_txt = if sp.bidi_prefix.is_empty() && sp.bidi_suffix.is_empty() {
                                 " ".clone()
                             } else {
@@ -10353,7 +10557,22 @@ priv fn inl_render_line_ext_sp(
                                     g_have = false
                                 }
                                 let sy = if sp.baseline_pt == 0.0 { ascent } else { ascent.add(library.Abs.pt(sp.baseline_pt)) }
-                                inl_bidi_space_group(mut placed, start, bx, sy, sp.clone(), library.Em.zero(), sp.lang.clone(), sp.region_code.clone())
+                                let has_rtl_before = false
+                                let ri = start
+                                while ri < kp {
+                                    match tokens[ri] {
+                                        .Word(rw) => {
+                                            if inl_script_is_rtl(rw.script.clone()) {
+                                                has_rtl_before = true
+                                                break
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                    ri += 1u64
+                                }
+                                let ltr_sp_key = if has_rtl_before { kp } else { start }
+                                inl_bidi_space_group(mut placed, ltr_sp_key, bx, sy, sp.clone(), library.Em.zero(), sp.lang.clone(), sp.region_code.clone())
                             } else if !g_have {
                                 g_have = true
                                 g_key = j
@@ -10483,6 +10702,10 @@ priv fn inl_render_line_ext_sp(
                         let s = ascent.sub(use_fa).add(library.Abs.from_raw(eq_bl_raw))
                         placed.push((j, frame.Point.new(bx, s), .Group(frame.GroupItem.new(move use_child, frame.Transform.identity(), .None))))
                     }
+                    if para_dir == 1u8 && j + 1u64 == end {
+                        trail_sp_x = bx
+                        has_trail_sp_x = true
+                    }
                     bx = bx.add(use_fw)
                 }
                 .Tag { is_start, item } => {
@@ -10542,11 +10765,12 @@ priv fn inl_render_line_ext_sp(
                 pi += 1u64
             }
         }
+        inl_apply_bidi_l1_placed(mut placed)
         for entry in move placed {
             f.push(entry.1, move entry.2)
         }
         match trailing_space {
-            .Some(sp) => inl_push_trailing_space(mut f, sp, bx, ascent.add(library.Abs.pt(sp.baseline_pt)), base.clone())
+            .Some(sp) => inl_push_trailing_space(mut f, sp, if has_trail_sp_x { trail_sp_x } else { bx }, ascent.add(library.Abs.pt(sp.baseline_pt)), base.clone())
             .None => {}
         }
         return f
@@ -12009,13 +12233,20 @@ priv fn inl_emit_seg_from_breaks(
                 }
             }
         } else { Option.None }
+        let next_s = if e >= n { n } else { e + 1u64 }
         if trailing_space_opt is .Some(_) {
             out.push(inl_render_line_ext_sp(tokens.view_of(), start, line_end, render_w, ind, align, base, book, j, para_dir, repeat_now, trailed_hyph, trailing_space_opt))
         } else {
             let mut_re_pt = line_end
             if line_end < n {
                 match tokens[line_end] {
-                    .Space(_) => { mut_re_pt = line_end + 1u64 }
+                    .Space(_) => {
+                        mut_re_pt = line_end + 1u64
+                        while mut_re_pt < n && tokens[mut_re_pt] is .Tag { .. } {
+                            mut_re_pt += 1u64
+                        }
+                        next_s = mut_re_pt
+                    }
                     _ => {}
                 }
             }
@@ -12023,7 +12254,7 @@ priv fn inl_emit_seg_from_breaks(
         }
         prev_hard = cur_hard
         if e >= n { start = n; break }
-        start = e + 1u64
+        start = next_s
         bi += 1u64
     }
     if start < n {
