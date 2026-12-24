@@ -1233,6 +1233,326 @@ priv fn rr_render_shape(mut rc: RCanvas, st: RState, shape: frame.Shape, fonts: 
 // Text
 // ---------------------------------------------------------------------------
 
+priv fn rr_colr_color_u32(c: otf.RgbaColor) -> u32 {
+    let rf = c.red.to_f32() / 255.0f32
+    let gf = c.green.to_f32() / 255.0f32
+    let bf = c.blue.to_f32() / 255.0f32
+    let af = rr_f32_clamp01(c.alpha.to_f32() / 255.0f32)
+    if af == 1.0f32 {
+        return rr_pack(c.red.to_u32(), c.green.to_u32(), c.blue.to_u32(), 255u32)
+    }
+    rr_pack(
+        rr_f32_channel_u8(rr_f32_clamp01(rf * af)),
+        rr_f32_channel_u8(rr_f32_clamp01(gf * af)),
+        rr_f32_channel_u8(rr_f32_clamp01(bf * af)),
+        rr_f32_channel_u8(af),
+    )
+}
+
+priv fn rr_colr_build_stops(stops: [otf.ColrStop]) -> (Vec<f32>, Vec<(f32, f32, f32, f32)>, Vec<(f32, f32, f32, f32)>) {
+    let seg_t: Vec<f32> = []
+    let seg_f: Vec<(f32, f32, f32, f32)> = []
+    let seg_b: Vec<(f32, f32, f32, f32)> = []
+    if stops.is_empty() {
+        return (seg_t, seg_f, seg_b)
+    }
+    let first_r = stops[0u64].color.red.to_f32() / 255.0f32
+    let first_g = stops[0u64].color.green.to_f32() / 255.0f32
+    let first_b = stops[0u64].color.blue.to_f32() / 255.0f32
+    let first_a = stops[0u64].color.alpha.to_f32() / 255.0f32
+    seg_t.push(0.0f32)
+    seg_f.push((0.0f32, 0.0f32, 0.0f32, 0.0f32))
+    seg_b.push((first_r, first_g, first_b, first_a))
+    let tl = rr_f32_clamp01(stops[0u64].offset)
+    let cl_r = first_r
+    let cl_g = first_g
+    let cl_b = first_b
+    let cl_a = first_a
+    let si: u64 = 1u64
+    while si < stops.len() {
+        let tr = rr_f32_clamp01(stops[si].offset)
+        if tr < tl { tr = tl }
+        let cr_r = stops[si].color.red.to_f32() / 255.0f32
+        let cr_g = stops[si].color.green.to_f32() / 255.0f32
+        let cr_b = stops[si].color.blue.to_f32() / 255.0f32
+        let cr_a = stops[si].color.alpha.to_f32() / 255.0f32
+        if tl < tr {
+            let dt = tr - tl
+            let fr = (cr_r - cl_r) / dt
+            let fg = (cr_g - cl_g) / dt
+            let fb = (cr_b - cl_b) / dt
+            let fa = (cr_a - cl_a) / dt
+            seg_t.push(tl)
+            seg_f.push((fr, fg, fb, fa))
+            seg_b.push((cl_r - fr * tl, cl_g - fg * tl, cl_b - fb * tl, cl_a - fa * tl))
+        }
+        tl = tr
+        cl_r = cr_r; cl_g = cr_g; cl_b = cr_b; cl_a = cr_a
+        si += 1u64
+    }
+    seg_t.push(tl)
+    seg_f.push((0.0f32, 0.0f32, 0.0f32, 0.0f32))
+    seg_b.push((cl_r, cl_g, cl_b, cl_a))
+    (seg_t, seg_f, seg_b)
+}
+
+priv fn rr_render_colr_glyph(
+    mut rc: RCanvas,
+    face: otf.Face,
+    gid: u16,
+    base_ts: RTransform,
+    mask: Option<Vec<u8>>,
+) -> bool {
+    let .Some(cpal_data) = face.table(0x4350414Cu32) else { return false }
+    let .Some(colr_data) = face.table(otf.TAG_COLR) else { return false }
+    let .Some(cpal) = otf.parse_cpal(cpal_data) else { return false }
+    let .Some(colr) = otf.parse_colr(cpal, colr_data) else { return false }
+    let .Some(events) = colr.paint_events(gid, 0u16, otf.RgbaColor.new(0u8, 0u8, 0u8, 255u8)) else {
+        return false
+    }
+    if events.is_empty() {
+        return false
+    }
+    let ts_stack: Vec<RTransform> = [base_ts]
+    let clip_stack: Vec<Option<Vec<u8>>> = [mask.clone()]
+    let cur_path: Option<RPath> = .None
+    let cur_outline_ts = base_ts
+    let w = rc.w
+    let h = rc.h
+    for ev in events {
+        let cur_ts = ts_stack[ts_stack.len() - 1u64]
+        let cur_mask = clip_stack[clip_stack.len() - 1u64].clone()
+        match ev {
+            .OutlineGlyph(ogid) => {
+                cur_path = rr_glyph_outline_path(face.clone(), ogid)
+                cur_outline_ts = cur_ts
+            }
+            .PushTransform(ct) => {
+                let m = rr_from_row(ct.a, ct.b, ct.c, ct.d, ct.e, ct.f)
+                ts_stack.push(rr_pre_concat(cur_ts, m))
+            }
+            .PopTransform => {
+                if ts_stack.len() > 1u64 {
+                    let _ = try ts_stack.pop()
+                }
+            }
+            .PushClip => {
+                let pushed: Option<Vec<u8>> = cur_mask.clone()
+                if cur_path.clone() is .Some(cp) {
+                    if rs_path_transform(cp, cur_outline_ts) is .Some(tp) {
+                        pushed = match cur_mask {
+                            .Some(pv) => {
+                                let mm = pv
+                                rr_mask_intersect_path(mut mm, w, h, tp)
+                                .Some(mm)
+                            }
+                            .None => .Some(rr_mask_from_path(w, h, tp))
+                        }
+                    }
+                }
+                clip_stack.push(pushed)
+            }
+            .PushClipBox { x_min, y_min, x_max, y_max } => {
+                let pb = rs_builder_new()
+                rs_b_move_to(mut pb, x_min, y_min)
+                rs_b_line_to(mut pb, x_max, y_min)
+                rs_b_line_to(mut pb, x_max, y_max)
+                rs_b_line_to(mut pb, x_min, y_max)
+                rs_b_close(mut pb)
+                let pushed: Option<Vec<u8>> = cur_mask.clone()
+                if rs_b_finish(pb) is .Some(bp) {
+                    if rs_path_transform(bp, cur_ts) is .Some(tp) {
+                        pushed = match cur_mask {
+                            .Some(pv) => {
+                                let mm = pv
+                                rr_mask_intersect_path(mut mm, w, h, tp)
+                                .Some(mm)
+                            }
+                            .None => .Some(rr_mask_from_path(w, h, tp))
+                        }
+                    }
+                }
+                clip_stack.push(pushed)
+            }
+            .PopClip => {
+                if clip_stack.len() > 1u64 {
+                    let _ = try clip_stack.pop()
+                }
+            }
+            .PushLayer(_) => {}
+            .PopLayer => {}
+            .Solid(c) => {
+                if cur_path.clone() is .Some(cp) {
+                    if rs_path_transform(cp, cur_outline_ts) is .Some(tp) {
+                        rs_fill_path_solid(mut rc, tp, .NonZero, rr_colr_color_u32(c), true, cur_mask)
+                    }
+                }
+            }
+            .Linear { x0, y0, x1, y1, stops, .. } => {
+                if cur_path.clone() is .Some(cp) {
+                    if rs_path_transform(cp, cur_outline_ts) is .Some(tp) {
+                        if rr_invert(cur_ts) is .Some(inv) {
+                            let segs = rr_colr_build_stops(stops.view_of())
+                            let lin_ts = match rsvg_points_to_unit_ts(x0, y0, x1, y1) {
+                                .Some(uts) => rr_post_concat(inv, uts)
+                                .None => inv
+                            }
+                            let sh = rrp_shader_svg_grad(false, lin_ts, move segs.0, move segs.1, move segs.2, 0.0f32, 0.0f32, 1.0f32)
+                            if sh.valid {
+                                rs_fill_path_shader(mut rc, tp, .NonZero, sh, true, cur_mask)
+                            }
+                        }
+                    }
+                }
+            }
+            .Radial { x1, y1, r1, stops, .. } => {
+                if cur_path.clone() is .Some(cp) {
+                    if rs_path_transform(cp, cur_outline_ts) is .Some(tp) {
+                        if rr_invert(cur_ts) is .Some(inv) {
+                            let segs = rr_colr_build_stops(stops.view_of())
+                            let sh = rrp_shader_svg_grad(true, inv, move segs.0, move segs.1, move segs.2, x1, y1, r1)
+                            if sh.valid {
+                                rs_fill_path_shader(mut rc, tp, .NonZero, sh, true, cur_mask)
+                            }
+                        }
+                    }
+                }
+            }
+            .Sweep { .. } => {}
+        }
+    }
+    true
+}
+
+priv fn rr_image_tex_size(ts: RTransform, vw: f32, vh: f32, iw: f32, ih: f32) -> (u32, u32) {
+    let theta = std.f64.atan2(0.0 - ts.kx.to_f64(), ts.sx.to_f64()).to_f32()
+    let s_th = rimg_sinf(theta)
+    let c_th = std.f64.cos(theta.to_f64()).to_f32()
+    let frac_sqrt2: f32 = 0.70710677f32
+    let prefer_sin = std.f32.abs(s_th) > frac_sqrt2
+    let scale_x = std.f32.abs(if prefer_sin { ts.kx / s_th } else { ts.sx / c_th })
+    let aspect = iw / ih
+    let max_dim = if vw > aspect * vh { vw } else { aspect * vh }
+    let wf = std.f32.ceil(scale_x * max_dim)
+    let w = if wf < 1.0f32 { 1u32 } else { std.f32.to_i32_sat(wf).to_u32() }
+    let hf = std.f32.ceil(w.to_f32() / aspect)
+    let h = if hf < 1.0f32 { 1u32 } else { std.f32.to_i32_sat(hf).to_u32() }
+    (w, h)
+}
+
+priv fn rr_stamp_glyph_texture(
+    mut rc: RCanvas,
+    move tex: RCanvas,
+    st2: RState,
+    vx: f32,
+    vy: f32,
+    vw: f32,
+    vh: f32,
+) {
+    if tex.w == 0u32 || tex.h == 0u32 || vw <= 0.0f32 || vh <= 0.0f32 {
+        return
+    }
+    let tx = rr_pre_translate(st2.transform, vx, vy)
+    let psx = vw / tex.w.to_f32()
+    let psy = vh / tex.h.to_f32()
+    let paint_ts = rr_from_row(psx, 0.0f32, 0.0f32, psy, 0.0f32, 0.0f32)
+    let final_ts = rr_post_concat(paint_ts, tx)
+    let sh = rrp_shader_pattern(move tex.px, tex.w, tex.h, false, final_ts)
+    if !sh.valid {
+        return
+    }
+    let pb = rs_builder_new()
+    rs_b_move_to(mut pb, 0.0f32, 0.0f32)
+    rs_b_line_to(mut pb, vw, 0.0f32)
+    rs_b_line_to(mut pb, vw, vh)
+    rs_b_line_to(mut pb, 0.0f32, vh)
+    rs_b_close(mut pb)
+    if rs_b_finish(pb) is .Some(rect) {
+        if rs_path_transform(rect, tx) is .Some(tp) {
+            rs_fill_path_shader(mut rc, tp, .NonZero, sh, true, st2.mask.clone())
+        }
+    }
+}
+
+priv fn rr_render_non_outline_glyph(
+    mut rc: RCanvas,
+    face: otf.Face,
+    gid: u16,
+    st2: RState,
+    size: library.Abs,
+    fonts: [otf.Face],
+) {
+    let upem = face.units_per_em().to_f64()
+    if upem <= 0.0 {
+        return
+    }
+    let text_scale = (size.to_pt() / upem).to_f32()
+    if face.raster_image(gid, 65535u16) is .Some(ri) {
+        if ri.format == .PNG && ri.pixels_per_em > 0u16 {
+            if decode_png(ri.data.view_of()) is .Some(img) {
+                let sc = upem / ri.pixels_per_em.to_f64()
+                let iw = sc * img.width.to_f64()
+                let ih = sc * img.height.to_f64()
+                let xo = sc * ri.x.to_f64()
+                let yo = sc * ri.y.to_f64()
+                let px_off = (0.0 - xo) * (size.to_pt() / upem)
+                let py_off = (0.0 - (ih + yo)) * (size.to_pt() / upem)
+                let draw_w = iw.to_f32() * text_scale
+                let draw_h = ih.to_f32() * text_scale
+                if img.width > 0u32 && img.height > 0u32 && draw_w > 0.0f32 && draw_h > 0.0f32 {
+                    let (tw, th) = rr_image_tex_size(st2.transform, draw_w, draw_h, img.width.to_f32(), img.height.to_f32())
+                    let upscale = tw > img.width
+                    let filter_kind: u8 = if upscale { 1u8 } else { 2u8 }
+                    let resized = rimg_resize_rgba(move img, tw, th, filter_kind)
+                    let rw = resized.width
+                    let rh = resized.height
+                    let tex = rr_canvas_new(rw, rh)
+                    let idx: u64 = 0u64
+                    let pi: u64 = 0u64
+                    while idx + 3u64 < resized.rgba.len() && pi < tex.px.len() {
+                        tex.px[pi] = rimg_premul_pack(resized.rgba[idx], resized.rgba[idx + 1u64], resized.rgba[idx + 2u64], resized.rgba[idx + 3u64])
+                        idx += 4u64
+                        pi += 1u64
+                    }
+                    rr_stamp_glyph_texture(mut rc, move tex, st2, px_off.to_f32(), py_off.to_f32(), draw_w, draw_h)
+                    return
+                }
+            }
+        }
+    }
+    if face.is_color_glyph(gid) {
+        let bb = face.global_bounding_box()
+        let bw = (bb.x_max - bb.x_min).to_f32()
+        let bh = (bb.y_max - bb.y_min).to_f32()
+        if bw > 0.0f32 && bh > 0.0f32 {
+            let vx = bb.x_min.to_f32() * text_scale
+            let vy = (0.0f32 - bb.y_max.to_f32()) * text_scale
+            let vw = bw * text_scale
+            let vh = bh * text_scale
+            let (tw, th) = rr_image_tex_size(st2.transform, vw, vh, bw, bh)
+            let sx = tw.to_f32() / bw
+            let sy = th.to_f32() / bh
+            let base_ts = rr_from_row(sx, 0.0f32, 0.0f32, 0.0f32 - sy, (0.0f32 - bb.x_min.to_f32()) * sx, bb.y_max.to_f32() * sy)
+            let tex = rr_canvas_new(tw, th)
+            if rr_render_colr_glyph(mut tex, face.clone(), gid, base_ts, .None) {
+                rr_stamp_glyph_texture(mut rc, move tex, st2, vx, vy, vw, vh)
+                return
+            }
+        } else {
+            let base_ts = rr_pre_scale(st2.transform, text_scale, 0.0f32 - text_scale)
+            if rr_render_colr_glyph(mut rc, face.clone(), gid, base_ts, st2.mask.clone()) {
+                return
+            }
+        }
+    }
+    if face.svg_document(gid) is .Some(sdoc) {
+        if rsvg_render_glyph_texture(sdoc.data.view_of(), st2.transform, text_scale, fonts) is .Some((tex, vx, vy, vw, vh)) {
+            rr_stamp_glyph_texture(mut rc, move tex, st2, vx, vy, vw, vh)
+            return
+        }
+    }
+}
+
 priv fn rr_glyph_outline_path(face: otf.Face, gid: u16) -> Option<RPath> {
     let outline = face.outline_glyph(gid)?
     let b = rs_builder_new()
@@ -1626,6 +1946,8 @@ priv fn rr_render_text(
                     rr_write_bitmap(mut rc, bmp, rr_color_sk_u8(library.Color.black()), st2.mask.clone())
                 }
             }
+        } else {
+            rr_render_non_outline_glyph(mut rc, face.clone(), glyph.id, st2, size, fonts)
         }
         x = x.add(glyph.x_advance.at(size))
     }
