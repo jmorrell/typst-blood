@@ -976,7 +976,7 @@ priv fn rz_has_realizable_descendant(c: library.Content, depth: u64) -> bool {
     }
     match c.elem {
         .RawLine | .RawElem | .QuoteElem | .OutlineElem | .OutlineEntry
-        | .ListElem | .EnumElem | .TermsElem | .HeadingElem | .FigureElem | .FigureCaption
+        | .ListElem | .EnumElem | .TermsElem | .TermItem | .HeadingElem | .FigureElem | .FigureCaption
         | .EquationElem | .ContextElem | .RefElem | .CiteElem | .CiteGroup | .CounterDisplayElem => return true
         _ => {}
     }
@@ -1651,6 +1651,12 @@ priv fn rz_transform_math_context_d(
         }
         return rz_transform_math_context_d(mut s, resolved, styles, base_pt, script_depth)
     }
+    if s.world is .Some(_) && s.show_depth < 64 && s.kind != .HtmlDocument && s.kind != .HtmlFragment && is_mathy_elem(content.elem) && content.elem != .EquationElem && rz_has_elem_recipe(styles, content.elem) {
+        match rz_eval_mathml_show_paged(mut s, content.clone(), styles)? {
+            .Some(replaced) => return .Ok(replaced)
+            .None => {}
+        }
+    }
     if s.world is .Some(_) && s.show_depth < 64 && content.elem != .TextElem && content.elem != .SymbolElem && content.elem != .SpaceElem && content.elem != .LinebreakElem && content.elem != .SequenceElem && content.elem != .StyledElem && !is_mathy_elem(content.elem) && rz_has_elem_recipe(styles, content.elem) {
         return rz_realize_subcontent_ex(mut s, content.clone(), styles, .Math, false, true)
     }
@@ -1814,6 +1820,11 @@ priv fn verdict(s: State, content: library.Content, styles: StyleChain) -> Optio
                 continue
             }
 
+            if content.elem == .ParElem && content.has("__no_par_show") {
+                r += 1
+                continue
+            }
+
             if step is .Some(_) {
                 r += 1
                 continue
@@ -1866,7 +1877,7 @@ priv fn verdict(s: State, content: library.Content, styles: StyleChain) -> Optio
         step = .Some(ShowStep.BuiltinCounterDisplay)
     } else if step is .None && content.elem == .RefElem && s.world is .Some(_) && !s.introspector.is_empty {
         step = .Some(ShowStep.BuiltinRef)
-    } else if step is .None && content.elem == .FootnoteElem && s.world is .Some(_) && in_layout && (content.field("body") is .Some(.Label(_))) {
+    } else if step is .None && content.elem == .FootnoteElem && s.world is .Some(_) && in_layout && (content.field("body") is .Some(.Label(_))) && !content.has("__queried_fn_ref") {
         step = .Some(ShowStep.BuiltinFootnote)
     } else if step is .None && heading_has_num && s.world is .Some(_) && in_layout {
         step = .Some(ShowStep.BuiltinHeading)
@@ -1898,6 +1909,8 @@ priv fn verdict(s: State, content: library.Content, styles: StyleChain) -> Optio
         step = .Some(ShowStep.BuiltinTitle)
     } else if step is .None && content.elem == .AssetElem && s.world is .Some(_) && in_layout {
         step = .Some(ShowStep.BuiltinAsset)
+    } else if step is .None && in_layout && content.elem == .HideElem && !content.has("__hide_leaf") && (match content.field("body") { .Some(.Content(b)) => rz_content_has_list_or_enum(b, 0u64), _ => false }) {
+        step = .Some(ShowStep.BuiltinHide)
     } else if step is .None && content.elem == .DocumentElem {
         step = .Some(ShowStep.BuiltinDocument)
     }
@@ -1946,6 +1959,7 @@ priv enum ShowStep {
     BuiltinBlockListPar
     BuiltinBounds
     BuiltinAsset
+    BuiltinHide
     BuiltinDocument
 }
 
@@ -2091,6 +2105,72 @@ priv fn rz_block_body_has_list_or_enum(blk: library.Content) -> bool {
     match blk.field("body") {
         .Some(.Content(b)) => rz_content_has_list_or_enum(b, 0u64)
         _ => false
+    }
+}
+
+priv fn rz_eval_mathml_show_paged(
+    mut s: State,
+    content: library.Content,
+    styles: StyleChain,
+) -> Result<Option<library.Content>, library.SourceError> {
+    let depth: u64 = 0u64
+    for link in styles.links {
+        for item in link.items {
+            if item is .Recipe(_) {
+                depth += 1u64
+            }
+        }
+    }
+    let r: u64 = 0u64
+    let matched: Option<(library.Recipe, u64)> = .None
+    for link in styles.links {
+        let items = link.items
+        let li = items.len()
+        while li > 0u64 {
+            li -= 1u64
+            let .Recipe(recipe) = items[li] else { continue }
+            let ok = match recipe.selector {
+                .Some(sel) => selector_matches(sel, content, styles)
+                .None => false
+            }
+            if !ok {
+                r += 1u64
+                continue
+            }
+            if recipe.transform is .Style(_) {
+                r += 1u64
+                continue
+            }
+            let idx = depth - r
+            if content.guarded.contains(idx) {
+                r += 1u64
+                continue
+            }
+            matched = .Some((recipe.clone(), idx))
+            break
+        }
+        if matched is .Some(_) {
+            break
+        }
+    }
+    let .Some((recipe, guard)) = matched else {
+        return .Ok(.None)
+    }
+    let guarded_in = guard_content(content.clone(), guard)
+    let saved_warn = s.warnings.len()
+    let saved_del = s.delayed.len()
+    let res = apply_recipe_with_state(mut s, recipe.clone(), guarded_in, styles.clone())
+    match move res {
+        .Ok(result) if result.elem == .HtmlElem => {
+            let warn_span = if result.span.is_detached() { recipe.span } else { result.span }
+            s.warnings.push(library.warn_at(warn_span, "MathML element was ignored during paged export"))
+            .Ok(.Some(library.Content.empty()))
+        }
+        _ => {
+            s.warnings.truncate(saved_warn)
+            s.delayed.truncate(saved_del)
+            .Ok(.None)
+        }
     }
 }
 
@@ -2418,6 +2498,224 @@ priv fn expr_push_desc_with_blocks(mut paras: Vec<library.Content>, seg: library
 /// Expand a term list like Typst's built-in `TERMS_RULE`: a padded stack
 /// whose items are `[unpad, strong(term), separator, description]` with the
 /// configured item gutter.
+priv fn expr_wrap_terms_realized(
+    mut s: State,
+    content_in: library.Content,
+    full: StyleChain,
+    with_velem: bool,
+    attached: bool,
+) -> Result<library.Content, library.SourceError> {
+    let content = content_in.clone()
+    if content.has("__list_wrapped") {
+        return .Ok(content)
+    }
+    content.set_field("__list_wrapped", .Bool(true))
+    let tight = match content.field("tight") {
+        .Some(.Bool(b)) => b
+        _ => true
+    }
+    let span = content.span
+    let separator = match content.field("separator") {
+        .Some(.Content(c)) => c
+        _ => library.Content.elem(.HElem, [("amount", .Length(library.Length.from_em(library.Em.new(0.6)))), ("weak", .Bool(true))], span)
+    }
+    let indent = match content.field("indent") {
+        .Some(v) => expr_value_length(v) ?? library.Length.zero()
+        .None => library.Length.zero()
+    }
+    let hanging = match content.field("hanging-indent") {
+        .Some(v) => expr_value_length(v) ?? library.Length.em(2.0)
+        .None => library.Length.em(2.0)
+    }
+    let pad = library.Length.add(hanging, indent)
+    let custom_spacing = match content.field("spacing") {
+        .Some(v) => !(v is .Auto) && !(v is .None)
+        .None => false
+    }
+    let spacing_v: library.Value = match content.field("spacing") {
+        .Some(v) if custom_spacing => v.clone()
+        _ => if tight {
+            match full.resolve_prop(.ParElem, "leading") {
+                .Some(v) => v
+                .None => .Length(library.Length.from_em(library.Em.new(0.65)))
+            }
+        } else {
+            match full.resolve_prop(.ParElem, "spacing") {
+                .Some(v) => v
+                .None => .Length(library.Length.from_em(library.Em.new(1.2)))
+            }
+        }
+    }
+    let children = match content.field("children") {
+        .Some(.Array(items)) => items
+        _ => []
+    }
+    let par_spacing_v: library.Value = match full.resolve_prop(.ParElem, "spacing") {
+        .Some(v) => v
+        .None => .Length(library.Length.from_em(library.Em.new(1.2)))
+    }
+    let stack_items: Vec<library.Value> = Vec.with_capacity(children.len())
+    for ch in children {
+        let ti = match ch {
+            .Content(c) => c
+            _ => continue
+        }
+        let term = match ti.field("term") {
+            .Some(.Content(c)) => c
+            _ => library.Content.empty()
+        }
+        let desc = match ti.field("description") {
+            .Some(.Content(c)) => c
+            _ => library.Content.empty()
+        }
+        let seq: Vec<library.Content> = []
+        if !hanging.is_zero() {
+            seq.push(library.Content.elem(
+                .HElem,
+                [("amount", .Length(library.Length.neg(hanging)))],
+                span
+            ))
+        }
+        seq.push(library.Content.elem(.StrongElem, [("body", .Content(term))], span))
+        seq.push(separator.clone())
+        seq.push(desc)
+        if !tight {
+            seq.push(library.Content.elem(.ParbreakElem, [], span))
+        }
+        let raw_item = library.Content.sequence(move seq).spanned(ti.span)
+        let realized = rz_realize_subcontent_ex(mut s, raw_item, full.clone(), .LayoutFragment, false, true)?
+        let item_node = if realized.elem == .SequenceElem {
+            match realized.to_sequence_children() {
+                .Some(parts) => {
+                    let has_block_par = false
+                    let paras: Vec<library.Value> = []
+                    for pt in parts {
+                        match pt {
+                            .Content(pc) if pc.elem != .SpaceElem && pc.elem != .ParbreakElem => {
+                                let unwrapped = if pc.elem == .StyledElem {
+                                    match pc.field("child") {
+                                        .Some(.Content(ch)) => ch
+                                        _ => pc.clone()
+                                    }
+                                } else {
+                                    pc.clone()
+                                }
+                                if unwrapped.elem == .ParElem || unwrapped.elem == .HighlightElem || unwrapped.elem == .BlockElem {
+                                    has_block_par = true
+                                }
+                                paras.push(.Content(pc.clone()))
+                            }
+                            _ => {}
+                        }
+                    }
+                    if has_block_par && paras.len() > 1u64 {
+                        library.Content.elem(
+                            .StackElem,
+                            [
+                                ("spacing", par_spacing_v.clone())
+                                ("children", .Array(paras))
+                            ],
+                            ti.span
+                        )
+                    } else if has_block_par {
+                        realized
+                    } else {
+                        let p = expr_no_first_line_indent(library.Content.elem(.ParElem, [("body", .Content(realized)), ("__no_par_show", .Bool(true))], ti.span))
+                        p
+                    }
+                }
+                .None => {
+                    let p = expr_no_first_line_indent(library.Content.elem(.ParElem, [("body", .Content(realized)), ("__no_par_show", .Bool(true))], ti.span))
+                    p
+                }
+            }
+        } else {
+            let unwrapped = if realized.elem == .StyledElem {
+                match realized.field("child") {
+                    .Some(.Content(ch)) => ch
+                    _ => realized.clone()
+                }
+            } else {
+                realized.clone()
+            }
+            if unwrapped.elem == .ParElem || unwrapped.elem == .HighlightElem || unwrapped.elem == .BlockElem {
+                realized
+            } else {
+                let p = expr_no_first_line_indent(library.Content.elem(.ParElem, [("body", .Content(realized)), ("__no_par_show", .Bool(true))], ti.span))
+                p
+            }
+        }
+        let item_local = library.Styles.new()
+        item_local.push(.Property {
+            elem: .ParElem
+            field: "spacing"
+            value: par_spacing_v.clone()
+            span: syntax.Span.detached()
+        })
+        item_local.push(.Property {
+            elem: .ParElem
+            field: "first-line-indent"
+            value: .Length(library.Length.zero())
+            span: syntax.Span.detached()
+        })
+        stack_items.push(.Content(library.Content.styled(item_node, item_local)))
+    }
+    let stack = library.Content.elem(
+        .StackElem,
+        [
+            ("spacing", spacing_v.clone())
+            ("children", .Array(stack_items))
+        ],
+        span
+    )
+    let zero_local = library.Styles.new()
+    zero_local.push(.Property {
+        elem: .ParElem
+        field: "spacing"
+        value: .Length(library.Length.zero())
+        span: syntax.Span.detached()
+    })
+    let styled_stack = library.Content.styled(stack, zero_local)
+    let pad_fields: Vec<(str, library.Value)> = if expr_styles_rtl(full.clone()) {
+        [
+            ("right", .Relative(library.Rel.from_length(pad)))
+            ("body", .Content(styled_stack))
+        ]
+    } else {
+        [
+            ("left", .Relative(library.Rel.from_length(pad)))
+            ("body", .Content(styled_stack))
+        ]
+    }
+    let padded = library.Content.elem(.PadElem, pad_fields, span)
+    if !tight {
+        return .Ok(padded)
+    }
+    if with_velem {
+        let velem = library.Content.elem(
+            .VElem,
+            [
+                ("amount", spacing_v)
+                ("weak", .Bool(true))
+                ("attach", .Bool(true))
+            ],
+            span
+        )
+        return .Ok(library.Content.sequence([velem, padded]).spanned(span))
+    }
+    if attached {
+        let local = library.Styles.new()
+        local.push(.Property {
+            elem: .ParElem
+            field: "spacing"
+            value: spacing_v
+            span: syntax.Span.detached()
+        })
+        return .Ok(library.Content.styled(padded, local))
+    }
+    .Ok(padded)
+}
+
 priv fn expr_wrap_terms(content_in: library.Content, full: StyleChain, with_velem: bool, attached: bool) -> library.Content {
     let content = content_in.clone()
     if content.has("__list_wrapped") {
@@ -3090,7 +3388,67 @@ priv fn apply_context_elem(
     }
     let args = library.Args { span: content.span, items: [] }
     let val = eval_func_in_realize(mut s, move func, move args, content.location, chained, content.span)?
-    .Ok(val.display().spanned(content.span))
+    let disp = val.display().spanned(content.span)
+    .Ok(rz_dedup_queried_footnote(s, disp))
+}
+
+priv fn rz_dedup_queried_footnote(s: State, c: library.Content) -> library.Content {
+    if c.elem == .FootnoteElem && !(c.field("body") is .Some(.Label(_))) {
+        match (c.location, c.label.clone()) {
+            (.Some(loc), .Some(lbl)) => {
+                if s.introspector.get_by_loc(loc) is .Some(orig) && orig.elem == .FootnoteElem {
+                    let fn_num: i64 = 0
+                    for ie in s.introspector.elems {
+                        if ie.content.elem == .FootnoteElem && !(ie.content.field("body") is .Some(.Label(_))) {
+                            fn_num += 1
+                        }
+                        if ie.loc == loc {
+                            break
+                        }
+                    }
+                    if fn_num == 0 {
+                        fn_num = 1
+                    }
+                    let fields: Vec<(str, library.Value)> = [
+                        ("body", .Label(library.Label.new(lbl)))
+                        ("__fn_num", .Int(fn_num))
+                        ("__queried_fn_ref", .Bool(true))
+                    ]
+                    match c.field("numbering") {
+                        .Some(nv) => fields.push(("numbering", nv))
+                        .None => {}
+                    }
+                    return library.Content.elem(.FootnoteElem, move fields, c.span)
+                }
+            }
+            _ => {}
+        }
+    }
+    if c.elem == .SequenceElem {
+        match c.to_sequence_children() {
+            .Some(items) => {
+                let changed = false
+                let out: Vec<library.Content> = Vec.with_capacity(items.len())
+                for it in items {
+                    match it {
+                        .Content(ch) => {
+                            let rc = rz_dedup_queried_footnote(s, ch.clone())
+                            if rc.elem == .FootnoteElem && ch.elem == .FootnoteElem && (rc.field("body") is .Some(.Label(_))) && !(ch.field("body") is .Some(.Label(_))) {
+                                changed = true
+                            }
+                            out.push(rc)
+                        }
+                        _ => {}
+                    }
+                }
+                if changed {
+                    return library.Content.sequence(move out).spanned(c.span)
+                }
+            }
+            .None => {}
+        }
+    }
+    c.clone()
 }
 
 priv fn visit_show_rules(mut s: State, content: library.Content, styles: StyleChain) -> Result<bool, library.SourceError> {
@@ -3295,7 +3653,12 @@ priv fn visit_show_rules(mut s: State, content: library.Content, styles: StyleCh
             let chained = styles.chain(map.clone())
             let with_velem = s.world is .Some(_) || !(s.kind == .LayoutFragment && s.world is .None)
             let attached = if with_velem { s.may_attach } else { expr_has_pending_par(s) }
-            output = expr_wrap_terms(output.clone(), chained, with_velem, attached)
+            if s.world is .Some(_) && s.kind != .HtmlDocument && s.kind != .HtmlFragment && s.show_depth < 32 && rz_has_par_recipe(chained.clone()) {
+                let rt = expr_wrap_terms_realized(mut s, output.clone(), chained, with_velem, attached)
+                output = delay_result(mut s, move rt)
+            } else {
+                output = expr_wrap_terms(output.clone(), chained, with_velem, attached)
+            }
         }
         .Some(.BuiltinTitle) => {
             let chained = styles.chain(map.clone())
@@ -3435,6 +3798,15 @@ priv fn visit_show_rules(mut s: State, content: library.Content, styles: StyleCh
                 .with_hint("try enabling the bundle target")
             s.delayed.push(move diag)
             output = library.Content.empty()
+        }
+        .Some(.BuiltinHide) => {
+            let body = match output.field("body") {
+                .Some(.Content(b)) => b
+                _ => library.Content.empty()
+            }
+            let st = library.Styles.new()
+            st.push(.Property { elem: .HideElem, field: "hidden", value: .Bool(true), span: output.span })
+            output = library.Content.styled(body, st)
         }
         .Some(.BuiltinDocument) => {
             let diag = library.err_at(output.span, "cannot construct a document")
@@ -3851,6 +4223,15 @@ priv fn visit_styled(mut s: State, content: library.Content, local: library.Styl
     // If we are not within a container or show rule, mark the styles as
     // "outside". This will allow them to be lifted to the page level.
     let eff_local = if s.outside { local.clone().outside() } else { local.clone() }
+    if (s.measure_cache is .Some(_) || !s.introspector.is_empty) && s.kind != .HtmlDocument && s.kind != .HtmlFragment && content.elem != .HeadingElem {
+        match rz_fold_local_text_size(eff_local, outer.clone()) {
+            .Some(folded) => {
+                eff_local = folded
+                full_opt = .None
+            }
+            .None => {}
+        }
+    }
 
     if pagebreak {
         let last_idx = s_last_page_style(eff_local)
@@ -3890,6 +4271,62 @@ priv fn visit_styled(mut s: State, content: library.Content, local: library.Styl
     }
 
     .Ok(())
+}
+
+priv fn rz_fold_local_text_size(local: library.Styles, outer: StyleChain) -> Option<library.Styles> {
+    if styles_has_prop(local, .BlockElem, "sticky") || styles_has_prop(local, .TextElem, "cjk-latin-spacing") {
+        return .None
+    }
+    let has_rel = false
+    let size_count: u64 = 0u64
+    for it in local.items {
+        match it {
+            .Property { elem: .TextElem, field: "size", value: .Length(l), .. } => {
+                size_count += 1u64
+                if !l.em.is_zero() {
+                    has_rel = true
+                }
+            }
+            .Property { elem: .TextElem, field: "size", value: .Relative(_), .. } => {
+                size_count += 1u64
+                has_rel = true
+            }
+            _ => {}
+        }
+    }
+    if !has_rel || size_count < 2u64 {
+        return .None
+    }
+    let cur = library.Abs.pt(rl_fold_text_size_pt(outer) ?? 11.0)
+    let out: Vec<library.Style> = Vec.with_capacity(local.items.len())
+    for it in local.items {
+        match it {
+            .Property { elem: .TextElem, field: "size", value: .Length(l), span, outside, liftable } => {
+                cur = l.at(cur)
+                out.push(.Property {
+                    elem: .TextElem
+                    field: "size"
+                    value: .Length(library.Length.from_abs(cur))
+                    span
+                    outside
+                    liftable
+                })
+            }
+            .Property { elem: .TextElem, field: "size", value: .Relative(r), span, outside, liftable } => {
+                cur = r.abs.at(cur).add(r.rel.of_abs(cur))
+                out.push(.Property {
+                    elem: .TextElem
+                    field: "size"
+                    value: .Length(library.Length.from_abs(cur))
+                    span
+                    outside
+                    liftable
+                })
+            }
+            other => out.push(other.clone())
+        }
+    }
+    .Some(library.Styles { items: out })
 }
 
 priv fn s_last_page_style(local: library.Styles) -> Option<u64> {
@@ -4739,11 +5176,12 @@ priv fn finish_list_like(mut s: State, start: u64, rule: RuleId) -> Result<(), l
         .None => StyleChain.default_chain()
     }
     let depth = trunk.links.len()
+    let in_layout = s.measure_cache is .Some(_) || !s.introspector.is_empty
     let children: Vec<library.Value> = []
     for p in elems {
         if p.content.elem == item_elem {
             let local = p.styles.suffix(depth)
-            let styled_item = style_list_item(p.content.clone(), rule, local)
+            let styled_item = style_list_item(p.content.clone(), rule, local, in_layout)
             children.push(.Content(styled_item))
         }
     }
@@ -4753,23 +5191,121 @@ priv fn finish_list_like(mut s: State, start: u64, rule: RuleId) -> Result<(), l
     visit(mut s, elem, trunk)
 }
 
-priv fn style_list_item(item: library.Content, rule: RuleId, local: library.Styles) -> library.Content {
+priv fn rz_wrap_hide_item_body(c: library.Content, span: syntax.Span) -> library.Content {
+    if c.elem == .SequenceElem {
+        match c.to_sequence_children() {
+            .Some(items) => {
+                let out: Vec<library.Content> = Vec.with_capacity(items.len())
+                for it in items {
+                    match it {
+                        .Content(ch) => {
+                            if ch.elem == .SpaceElem || ch.elem == .ParbreakElem || ch.elem == .TagElem {
+                                out.push(ch.clone())
+                            } else if ch.elem == .ListItem || ch.elem == .EnumItem {
+                                let nc = ch.clone()
+                                match nc.field("body") {
+                                    .Some(.Content(nb)) => nc.set_field("body", .Content(rz_wrap_hide_item_body(nb, nc.span)))
+                                    _ => {}
+                                }
+                                out.push(nc)
+                            } else {
+                                out.push(rz_wrap_hide_item_body(ch.clone(), ch.span))
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                return library.Content.sequence(move out).spanned(c.span)
+            }
+            .None => {}
+        }
+    }
+    if c.elem == .StyledElem {
+        match c.field("child") {
+            .Some(.Content(ch)) => {
+                let out = c.clone()
+                out.set_field("child", .Content(rz_wrap_hide_item_body(ch, c.span)))
+                return out
+            }
+            _ => {}
+        }
+    }
+    if c.elem == .ListItem || c.elem == .EnumItem {
+        let nc = c.clone()
+        match nc.field("body") {
+            .Some(.Content(nb)) => nc.set_field("body", .Content(rz_wrap_hide_item_body(nb, nc.span)))
+            _ => {}
+        }
+        return nc
+    }
+    if c.elem == .ListElem || c.elem == .EnumElem {
+        match c.field("children") {
+            .Some(.Array(items)) => {
+                let out: Vec<library.Value> = Vec.with_capacity(items.len())
+                for it in items {
+                    match it.clone() {
+                        .Content(ch) => out.push(.Content(rz_wrap_hide_item_body(ch, ch.span)))
+                        other => out.push(other)
+                    }
+                }
+                let nc = c.clone()
+                nc.set_field("children", .Array(out))
+                return nc
+            }
+            _ => {}
+        }
+    }
+    library.Content.elem(.HideElem, [("body", .Content(c.clone())), ("__hide_leaf", .Bool(true))], span)
+}
+
+priv fn style_list_item(item: library.Content, rule: RuleId, local: library.Styles, in_layout: bool) -> library.Content {
     if local.is_empty() {
         return item.clone()
+    }
+    let is_hidden = in_layout && match local.items.len() {
+        0u64 => false
+        _ => {
+            let h = false
+            for it in local.items {
+                match it {
+                    .Property { elem: .HideElem, field: "hidden", value: .Bool(b), .. } => h = b
+                    _ => {}
+                }
+            }
+            h
+        }
     }
     let out = item.clone()
     if rule == .Terms {
         match out.field("term") {
-            .Some(.Content(term)) => out.set_field("term", .Content(styled_with_map(term, local.clone()))),
+            .Some(.Content(term)) => {
+                let inner = styled_with_map(term, local.clone())
+                if is_hidden {
+                    inner = rz_wrap_hide_item_body(inner, item.span)
+                }
+                out.set_field("term", .Content(inner))
+            }
             _ => {}
         }
         match out.field("description") {
-            .Some(.Content(desc)) => out.set_field("description", .Content(styled_with_map(desc, local))),
+            .Some(.Content(desc)) => {
+                let inner = styled_with_map(desc, local)
+                if is_hidden {
+                    inner = rz_wrap_hide_item_body(inner, item.span)
+                }
+                out.set_field("description", .Content(inner))
+            }
             _ => {}
         }
     } else {
         match out.field("body") {
-            .Some(.Content(body)) => out.set_field("body", .Content(styled_with_map(body, local))),
+            .Some(.Content(body)) => {
+                let inner = styled_with_map(body, local)
+                if is_hidden {
+                    inner = rz_wrap_hide_item_body(inner, item.span)
+                }
+                out.set_field("body", .Content(inner))
+            }
             _ => {}
         }
     }
