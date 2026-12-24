@@ -20,12 +20,12 @@ All numbers below are verified directly against the pinned Rust `typst 0.15.1` o
 | **P4** | `break` — UAX#14/29/9 Bidi + Hypher tries + ICU Thai LSTM | **12,734 / 12,734** | **100.00%** | 5.04s | Complete |
 | **P4** | `shape` — OpenType GDEF/GSUB/GPOS shaping | **4,598 / 4,598** | **100.00%** | 0.60s | Complete |
 | **P4** | `shape-hb` — HarfBuzz conformance shaping suite | **2,250 / 2,250** | **100.00%** | 0.36s | Complete |
-| **P4** | `render` — exact SHA-256 RGBA8 pixmap rasterization (incl. COLR/SVGinOT) | **2,047 / 2,299** | **89.04%** | — | Round 4 (Wave 17) |
-| **P4** | `pdf-semantic` — PDF 1.7 semantic extraction, vector SVG, annotations | **2,029 / 2,299** | **88.26%** | — | Round 4 (Wave 17) |
-| **P4** | `svg` — byte-identical vector SVG + glyph outline emission | **2,025 / 2,299** | **88.08%** | — | Round 4 (Wave 17) |
-| **P4** | `pdftags` — PDF/UA tagged structure trees | **117 / 133** | **87.97%** | — | Round 4 (Wave 17) |
-| **P4** | `paged` — `typst-frame-v1` IEEE-754 bit-exact frame dump | **1,004 / 2,299** | **43.67%** | — | Round 4 (Wave 17) |
-| **Total** | **All 15 Differential Stages** | **46,340 / 48,479** | **95.59%** | — | 0 crashes |
+| **P4** | `render` — exact SHA-256 RGBA8 pixmap rasterization (incl. COLR/SVGinOT) | **2,083 / 2,299** | **90.60%** | — | Round 4 (Wave 18) |
+| **P4** | `pdf-semantic` — PDF 1.7 semantic extraction, vector SVG, annotations | **2,067 / 2,299** | **89.91%** | — | Round 4 (Wave 18) |
+| **P4** | `svg` — byte-identical vector SVG + glyph outline emission | **2,073 / 2,299** | **90.17%** | — | Round 4 (Wave 18) |
+| **P4** | `pdftags` — PDF/UA tagged structure trees | **118 / 133** | **88.72%** | — | Round 4 (Wave 18) |
+| **P4** | `paged` — `typst-frame-v1` IEEE-754 bit-exact frame dump | **1,031 / 2,299** | **44.85%** | — | Round 4 (Wave 18) |
+| **Total** | **All 15 Differential Stages** | **46,490 / 48,479** | **95.90%** | — | 0 crashes |
 
 *\*All 10 remaining `eval` failures are `foundations/plugin.txt` cases requiring an embedded WebAssembly (`wasmi`) plugin VM. **3,782 / 3,782 (100.00%)** of all non-plugin Typst evaluation cases are byte-identical.*
 
