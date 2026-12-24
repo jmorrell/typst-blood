@@ -381,6 +381,7 @@ pub fn realize_with_session(
         warnings: []
         delayed: []
         show_depth: 0
+        in_heading_body: false
         par_depth: 0
         root_styles: styles.clone()
         next_loc: 1u64
@@ -478,6 +479,7 @@ pub fn realize_with_world_introspector(
         warnings: []
         delayed: []
         show_depth: 0
+        in_heading_body: false
         par_depth: 0
         root_styles: styles.clone()
         next_loc: 1u64
@@ -565,6 +567,7 @@ priv fn realize_inner(
         warnings: []
         delayed: []
         show_depth: 0
+        in_heading_body: false
         par_depth: 0
         root_styles: styles.clone()
         next_loc: 1u64
@@ -1097,6 +1100,7 @@ struct State {
     warnings: Vec<library.SourceDiagnostic>
     delayed: Vec<library.SourceDiagnostic>
     show_depth: u64
+    in_heading_body: bool
     par_depth: u64
     root_styles: StyleChain
     next_loc: u64
@@ -1833,7 +1837,7 @@ priv fn rz_realize_inline_wrapper_body(
 ) -> Result<library.Content, library.SourceError> {
     let out = content.clone()
     match out.field("body") {
-        .Some(.Content(body)) if rz_has_context_or_counter_descendant(body, 0u64) || rz_has_heading_descendant(body, 0u64) || (rz_has_elem_recipe(styles, .RawElem) && rz_has_raw_descendant(body, 0u64) && !rz_content_has_quote(body, 0u64)) => {
+        .Some(.Content(body)) if rz_has_context_or_counter_descendant(body, 0u64) || rz_has_heading_descendant(body, 0u64) || (s.in_heading_body && rz_has_tagged_inline_descendant(body, 0u64)) || (rz_has_elem_recipe(styles, .RawElem) && rz_has_raw_descendant(body, 0u64) && !rz_content_has_quote(body, 0u64)) => {
             out.set_field("__inner_realized", .Bool(true))
             let rbody = rz_realize_subcontent_ex(mut s, body, styles, .LayoutPar, true, true)?
             out.set_field("body", .Content(rbody))
@@ -2228,7 +2232,13 @@ priv fn rz_realize_container_body(
             } else {
                 inner_styles
             }
-            let rbody = rz_realize_subcontent_ex(mut s, body, sub_styles, sub_kind, true, true)?
+            let saved_in_heading = s.in_heading_body
+            if out.elem == .HeadingElem {
+                s.in_heading_body = true
+            }
+            let rbody_res = rz_realize_subcontent_ex(mut s, body, sub_styles, sub_kind, true, true)
+            s.in_heading_body = saved_in_heading
+            let rbody = rbody_res?
             out.set_field("body", .Content(rbody))
             .Ok(out)
         }
@@ -3844,6 +3854,89 @@ priv fn rz_is_list_item_block(c: library.Content, depth: u64) -> bool {
     grouping_effect(.Par, c, true) == .Interrupt
 }
 
+priv fn rz_collect_keep_tag_locs(c: library.Content, mut keep: Set<u64>) {
+    if c.elem == .TagElem {
+        match c.field("kind") {
+            .Some(.Str("start")) => {
+                match c.field("elem") {
+                    .Some(.Str(en)) if en == "cite-group" || en == "cite" || en == "ref" => {
+                        match tag_loc(c) {
+                            .Some(l) => keep.insert(l)
+                            .None => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        return
+    }
+    if c.elem == .SequenceElem {
+        match c.to_sequence_children() {
+            .Some(items) => {
+                for it in items {
+                    if it is .Content(ch) {
+                        rz_collect_keep_tag_locs(ch, mut keep)
+                    }
+                }
+            }
+            .None => {}
+        }
+    } else if c.elem == .StyledElem {
+        match c.field("child") {
+            .Some(.Content(ch)) => rz_collect_keep_tag_locs(ch, mut keep)
+            _ => {}
+        }
+    }
+}
+
+priv fn rz_filter_keep_tags(c: library.Content, keep: Set<u64>) -> Option<library.Content> {
+    if c.elem == .TagElem {
+        return match tag_loc(c) {
+            .Some(l) if keep.contains(l) => .Some(c.clone())
+            _ => .None
+        }
+    }
+    if c.elem == .SequenceElem {
+        match c.to_sequence_children() {
+            .Some(items) => {
+                let out: Vec<library.Content> = Vec.with_capacity(items.len())
+                for it in items {
+                    if it is .Content(ch) {
+                        match rz_filter_keep_tags(ch, keep) {
+                            .Some(kept) => out.push(kept)
+                            .None => {}
+                        }
+                    }
+                }
+                if out.is_empty() {
+                    return .None
+                } else if out.len() == 1u64 {
+                    return .Some(out[0u64].clone())
+                } else {
+                    return .Some(library.Content.sequence(move out).spanned(c.span))
+                }
+            }
+            .None => return .Some(c.clone())
+        }
+    }
+    if c.elem == .StyledElem {
+        match c.field("child") {
+            .Some(.Content(ch)) => match rz_filter_keep_tags(ch, keep) {
+                .Some(kept) => {
+                    let out = c.clone()
+                    out.set_field("child", .Content(kept))
+                    return .Some(out)
+                }
+                .None => return .None
+            }
+            _ => return .Some(c.clone())
+        }
+    }
+    .Some(c.clone())
+}
+
 priv fn rz_realize_single_list_item(
     mut s: State,
     item: library.Content,
@@ -3871,12 +3964,20 @@ priv fn rz_realize_single_list_item(
         .Some(.Content(b)) => b
         _ => return .Ok(item.clone())
     }
+    let has_cite_ref = rz_has_cite_or_ref_deep(body, 0u64)
     let sub = if tight {
         body
     } else {
         library.Content.sequence([body, library.Content.elem(.ParbreakElem, [], item.span)]).spanned(item.span)
     }
-    let rbody = rz_realize_subcontent_ex(mut s, sub, styles, .LayoutFragment, false, true)?
+    let rbody_raw = rz_realize_subcontent_ex(mut s, sub, styles, .LayoutFragment, has_cite_ref, true)?
+    let rbody = if has_cite_ref {
+        let keep_locs: Set<u64> = Set.new()
+        rz_collect_keep_tag_locs(rbody_raw, mut keep_locs)
+        rz_filter_keep_tags(rbody_raw, keep_locs) ?? library.Content.empty()
+    } else {
+        rbody_raw
+    }
     let final_body = if rbody.elem == .SequenceElem {
         match rbody.to_sequence_children() {
             .Some(parts) if parts.len() > 1u64 => {
