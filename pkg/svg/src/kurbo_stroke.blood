@@ -1,0 +1,1117 @@
+namespace svg
+
+// Faithful port of kurbo 0.13.1 `stroke.rs`, `offset.rs`, `arc.rs`,
+// `cubicbez.rs`, `quadbez.rs`, and `common.rs` for exact stroked shape
+// bounding boxes matching `typst-library/src/visualize/{shape,curve}.rs`.
+
+@derive(Copy)
+priv struct KbPt {
+    x: f64
+    y: f64
+}
+
+@derive(Copy)
+priv struct KbVec {
+    x: f64
+    y: f64
+}
+
+@derive(Copy)
+priv struct KbCubic {
+    p0: KbPt
+    p1: KbPt
+    p2: KbPt
+    p3: KbPt
+}
+
+@derive(Copy)
+priv struct KbQuad {
+    p0: KbPt
+    p1: KbPt
+    p2: KbPt
+}
+
+@derive(Copy)
+priv enum KbEl {
+    Move(KbPt)
+    Line(KbPt)
+    Curve(KbPt, KbPt, KbPt)
+    Close
+}
+
+priv fn kb_pt(x: f64, y: f64) -> KbPt { KbPt { x, y } }
+priv fn kb_vec(x: f64, y: f64) -> KbVec { KbVec { x, y } }
+priv fn kb_sub(a: KbPt, b: KbPt) -> KbVec { KbVec { x: a.x - b.x, y: a.y - b.y } }
+priv fn kb_add_pv(p: KbPt, v: KbVec) -> KbPt { KbPt { x: p.x + v.x, y: p.y + v.y } }
+priv fn kb_sub_pv(p: KbPt, v: KbVec) -> KbPt { KbPt { x: p.x - v.x, y: p.y - v.y } }
+priv fn kb_scale(s: f64, v: KbVec) -> KbVec { KbVec { x: s * v.x, y: s * v.y } }
+priv fn kb_vadd(a: KbVec, b: KbVec) -> KbVec { KbVec { x: a.x + b.x, y: a.y + b.y } }
+priv fn kb_vsub(a: KbVec, b: KbVec) -> KbVec { KbVec { x: a.x - b.x, y: a.y - b.y } }
+priv fn kb_dot(a: KbVec, b: KbVec) -> f64 { a.x * b.x + a.y * b.y }
+priv fn kb_cross(a: KbVec, b: KbVec) -> f64 { a.x * b.y - a.y * b.x }
+priv fn kb_hypot(v: KbVec) -> f64 { std.f64.hypot(v.x, v.y) }
+priv fn kb_hypot2(v: KbVec) -> f64 { kb_dot(v, v) }
+priv fn kb_turn90(v: KbVec) -> KbVec { KbVec { x: 0.0 - v.y, y: v.x } }
+priv fn kb_norm(v: KbVec) -> KbVec {
+    let s = 1.0 / kb_hypot(v)
+    kb_vec(v.x * s, v.y * s)
+}
+priv fn kb_rotate_scale(base: KbVec, rhs: KbVec) -> KbVec {
+    kb_vec(base.x * rhs.x - base.y * rhs.y, base.x * rhs.y + base.y * rhs.x)
+}
+priv fn kb_to_vec(p: KbPt) -> KbVec { kb_vec(p.x, p.y) }
+priv fn kb_midpoint(a: KbPt, b: KbPt) -> KbPt {
+    kb_pt(0.5 * (a.x + b.x), 0.5 * (a.y + b.y))
+}
+
+priv fn kb_el_end(el: KbEl) -> KbPt {
+    match el {
+        .Move(p) => p
+        .Line(p) => p
+        .Curve(_, _, p) => p
+        .Close => kb_pt(0.0, 0.0)
+    }
+}
+
+priv fn kb_quad_eval(q: KbQuad, t: f64) -> KbPt {
+    let mt = 1.0 - t
+    kb_pt(
+        q.p0.x * (mt * mt) + (q.p1.x * (mt * 2.0) + q.p2.x * t) * t,
+        q.p0.y * (mt * mt) + (q.p1.y * (mt * 2.0) + q.p2.y * t) * t,
+    )
+}
+
+priv fn kb_cubic_eval(c: KbCubic, t: f64) -> KbPt {
+    let mt = 1.0 - t
+    let x = c.p0.x * (mt * mt * mt)
+        + (c.p1.x * (mt * mt * 3.0) + (c.p2.x * (mt * 3.0) + c.p3.x * t) * t) * t
+    let y = c.p0.y * (mt * mt * mt)
+        + (c.p1.y * (mt * mt * 3.0) + (c.p2.y * (mt * 3.0) + c.p3.y * t) * t) * t
+    kb_pt(x, y)
+}
+
+priv fn kb_cubic_deriv(c: KbCubic) -> KbQuad {
+    KbQuad {
+        p0: kb_pt(3.0 * (c.p1.x - c.p0.x), 3.0 * (c.p1.y - c.p0.y))
+        p1: kb_pt(3.0 * (c.p2.x - c.p1.x), 3.0 * (c.p2.y - c.p1.y))
+        p2: kb_pt(3.0 * (c.p3.x - c.p2.x), 3.0 * (c.p3.y - c.p2.y))
+    }
+}
+
+priv fn kb_quad_deriv_eval(q: KbQuad, t: f64) -> KbVec {
+    let mt = 1.0 - t
+    let p0 = kb_scale(2.0, kb_sub(q.p1, q.p0))
+    let p1 = kb_scale(2.0, kb_sub(q.p2, q.p1))
+    kb_vec(p0.x * mt + p1.x * t, p0.y * mt + p1.y * t)
+}
+
+priv fn kb_solve_quadratic(c0: f64, c1: f64, c2: f64) -> Vec<f64> {
+    let result: Vec<f64> = []
+    let inv = 1.0 / c2
+    let sc0 = c0 * inv
+    let sc1 = c1 * inv
+    if !sc0.is_finite() || !sc1.is_finite() {
+        let root = (0.0 - c0) / c1
+        if root.is_finite() {
+            result.push(root)
+        } else if c0 == 0.0 && c1 == 0.0 {
+            result.push(0.0)
+        }
+        return result
+    }
+    let arg = sc1 * sc1 - 4.0 * sc0
+    let root1: f64 = if !arg.is_finite() {
+        0.0 - sc1
+    } else {
+        if arg < 0.0 {
+            return result
+        }
+        if arg == 0.0 {
+            result.push(-0.5 * sc1)
+            return result
+        }
+        -0.5 * (sc1 + std.f64.copysign(std.f64.sqrt(arg), sc1))
+    }
+    let root2 = sc0 / root1
+    if root2.is_finite() {
+        if root2 > root1 {
+            result.push(root1)
+            result.push(root2)
+        } else {
+            result.push(root2)
+            result.push(root1)
+        }
+    } else {
+        result.push(root1)
+    }
+    result
+}
+
+priv fn kb_solve_cubic(c0_in: f64, c1_in: f64, c2_in: f64, c3: f64) -> Vec<f64> {
+    let result: Vec<f64> = []
+    let c3_recip = 1.0 / c3
+    let onethird = 1.0 / 3.0
+    let sc2 = c2_in * (onethird * c3_recip)
+    let sc1 = c1_in * (onethird * c3_recip)
+    let sc0 = c0_in * c3_recip
+    if !sc0.is_finite() || !sc1.is_finite() || !sc2.is_finite() {
+        return kb_solve_quadratic(c0_in, c1_in, c2_in)
+    }
+    let c0 = sc0
+    let c1 = sc1
+    let c2 = sc2
+    let d0 = std.f64.fma(0.0 - c2, c2, c1)
+    let d1 = std.f64.fma(0.0 - c1, c2, c0)
+    let d2 = c2 * c0 - c1 * c1
+    let d = 4.0 * d0 * d2 - d1 * d1
+    let de = std.f64.fma(-2.0 * c2, d0, d1)
+    if d < 0.0 {
+        let sq = std.f64.sqrt(-0.25 * d)
+        let r = -0.5 * de
+        let t1 = std.f64.cbrt(r + sq) + std.f64.cbrt(r - sq)
+        result.push(t1 - c2)
+    } else if d == 0.0 {
+        let t1 = std.f64.copysign(std.f64.sqrt(0.0 - d0), de)
+        result.push(t1 - c2)
+        result.push(-2.0 * t1 - c2)
+    } else {
+        let th = std.f64.atan2(std.f64.sqrt(d), 0.0 - de) * onethird
+        let th_sin = std.f64.sin(th)
+        let th_cos = std.f64.cos(th)
+        let r0 = th_cos
+        let ss3 = th_sin * std.f64.sqrt(3.0)
+        let r1 = 0.5 * (0.0 - th_cos + ss3)
+        let r2 = 0.5 * (0.0 - th_cos - ss3)
+        let t = 2.0 * std.f64.sqrt(0.0 - d0)
+        result.push(std.f64.fma(t, r0, 0.0 - c2))
+        result.push(std.f64.fma(t, r1, 0.0 - c2))
+        result.push(std.f64.fma(t, r2, 0.0 - c2))
+    }
+    result
+}
+
+priv fn kb_quad_nearest_origin(q: KbQuad) -> (f64, f64) {
+    let d0 = kb_sub(q.p1, q.p0)
+    let d1 = kb_vec(q.p0.x + q.p2.x - 2.0 * q.p1.x, q.p0.y + q.p2.y - 2.0 * q.p1.y)
+    let d = kb_to_vec(q.p0)
+    let c0 = kb_dot(d, d0)
+    let c1 = 2.0 * kb_hypot2(d0) + kb_dot(d, d1)
+    let c2 = 3.0 * kb_dot(d1, d0)
+    let c3 = kb_hypot2(d1)
+    let roots = kb_solve_cubic(c0, c1, c2, c3)
+    let has_best = false
+    let r_best = 0.0
+    let t_best = 0.0
+    let need_ends = roots.is_empty()
+    for t in roots {
+        if t >= 0.0 && t <= 1.0 {
+            let pt = kb_quad_eval(q, t)
+            let r = kb_hypot2(kb_to_vec(pt))
+            if !has_best || r < r_best {
+                r_best = r
+                t_best = t
+                has_best = true
+            }
+        } else {
+            need_ends = true
+        }
+    }
+    if need_ends {
+        let r0 = kb_hypot2(kb_to_vec(q.p0))
+        if !has_best || r0 < r_best {
+            r_best = r0
+            t_best = 0.0
+            has_best = true
+        }
+        let r1 = kb_hypot2(kb_to_vec(q.p2))
+        if !has_best || r1 < r_best {
+            r_best = r1
+            t_best = 1.0
+        }
+    }
+    (t_best, r_best)
+}
+
+priv fn kb_regularize_cusp(c_in: KbCubic, dimension: f64) -> KbCubic {
+    let c = c_in
+    let d01 = kb_sub(c.p1, c.p0)
+    let d02 = kb_sub(c.p2, c.p0)
+    let d03 = kb_sub(c.p3, c.p0)
+    let d12 = kb_sub(c.p2, c.p1)
+    let d23 = kb_sub(c.p3, c.p2)
+    let det_012 = kb_cross(d01, d02)
+    let det_123 = kb_cross(d12, d23)
+    let det_013 = kb_cross(d01, d03)
+    let det_023 = kb_cross(d02, d03)
+    if det_012 * det_123 > 0.0 && det_012 * det_013 < 0.0 && det_012 * det_023 < 0.0 {
+        let q = kb_cubic_deriv(c)
+        let (nt, nd2) = kb_quad_nearest_origin(q)
+        let dd = kb_to_vec(kb_quad_eval(q, nt))
+        let dd2 = kb_quad_deriv_eval(q, nt)
+        let cross = kb_cross(dd, dd2)
+        let rhs = cross * dimension
+        if nd2 * nd2 * nd2 <= rhs * rhs {
+            let a = 3.0 * det_012 + det_023 - 2.0 * det_013
+            let b = -3.0 * det_012 + det_013
+            let cc = det_012
+            let disc = b * b - 4.0 * a * cc
+            let d01h = kb_hypot(d01)
+            let d23h = kb_hypot(d23)
+            if disc > 0.0 {
+                if d01h > 2.0 * dimension {
+                    c.p1 = kb_sub_pv(c.p1, kb_scale(dimension / d01h, d01))
+                }
+                if d23h > 2.0 * dimension {
+                    c.p2 = kb_add_pv(c.p2, kb_scale(dimension / d23h, d23))
+                }
+            } else {
+                c.p1 = kb_add_pv(c.p1, kb_scale(dimension / d01h, d01))
+                c.p2 = kb_sub_pv(c.p2, kb_scale(dimension / d23h, d23))
+            }
+        }
+    }
+    c
+}
+
+priv fn kb_cubic_tangents(c: KbCubic) -> (KbVec, KbVec) {
+    let eps = 1.0e-12
+    let d01 = kb_sub(c.p1, c.p0)
+    let d0 = if kb_hypot2(d01) > eps {
+        d01
+    } else {
+        let d02 = kb_sub(c.p2, c.p0)
+        if kb_hypot2(d02) > eps { d02 } else { kb_sub(c.p3, c.p0) }
+    }
+    let d23 = kb_sub(c.p3, c.p2)
+    let d1 = if kb_hypot2(d23) > eps {
+        d23
+    } else {
+        let d13 = kb_sub(c.p3, c.p1)
+        if kb_hypot2(d13) > eps { d13 } else { kb_sub(c.p3, c.p0) }
+    }
+    (d0, d1)
+}
+
+priv fn kb_cubic_inflections(c: KbCubic) -> Vec<f64> {
+    let a = kb_sub(c.p1, c.p0)
+    let b = kb_vsub(kb_sub(c.p2, c.p1), a)
+    let cc = kb_vsub(kb_sub(c.p3, c.p0), kb_scale(3.0, kb_sub(c.p2, c.p1)))
+    let roots = kb_solve_quadratic(kb_cross(a, b), kb_cross(a, cc), kb_cross(b, cc))
+    let out: Vec<f64> = []
+    for t in roots {
+        if t >= 0.0 && t <= 1.0 {
+            out.push(t)
+        }
+    }
+    out
+}
+
+priv struct KbOffset {
+    c: KbCubic
+    q: KbQuad
+    d: f64
+    c0: f64
+    c1: f64
+    c2: f64
+    tol: f64
+}
+
+@derive(Copy)
+priv struct KbOffRec {
+    t0: f64
+    t1: f64
+    utan0: KbVec
+    utan1: KbVec
+    cusp0: f64
+    cusp1: f64
+    depth: u64
+}
+
+priv fn kb_cusp_sign(co: KbOffset, t: f64) -> f64 {
+    let ds2 = kb_hypot2(kb_to_vec(kb_quad_eval(co.q, t)))
+    ((co.c2 * t + co.c1) * t + co.c0) / (ds2 * std.f64.sqrt(ds2)) + 1.0
+}
+
+priv fn kb_endpoint_cusp(tan: KbPt, y: f64) -> f64 {
+    let td = std.f64.max(kb_hypot(kb_to_vec(tan)), 1.0e-12)
+    let rsqrt = 1.0 / td
+    y * (rsqrt * rsqrt * rsqrt) + 1.0
+}
+
+priv fn kb_solve_itp_cusp(
+    co: KbOffset,
+    s: f64,
+    a_in: f64,
+    b_in: f64,
+    epsilon: f64,
+    k1: f64,
+    ya_in: f64,
+    yb_in: f64,
+) -> f64 {
+    let a = a_in
+    let b = b_in
+    let ya = ya_in
+    let yb = yb_in
+    let n1_2_f = std.f64.max(std.f64.ceil(std.f64.log2((b - a) / epsilon)) - 1.0, 0.0)
+    let nmax = 1u64 + n1_2_f.to_u64()
+    let shift: u64 = if nmax >= 62u64 { 62u64 } else { nmax }
+    let scaled_eps = epsilon * (1u64 << shift).to_f64()
+    while b - a > 2.0 * epsilon {
+        let x1_2 = 0.5 * (a + b)
+        let r = scaled_eps - 0.5 * (b - a)
+        let xf = (yb * a - ya * b) / (yb - ya)
+        let sigma = x1_2 - xf
+        let span = b - a
+        let delta = k1 * span * span
+        let xt = if delta <= std.f64.abs(x1_2 - xf) {
+            xf + std.f64.copysign(delta, sigma)
+        } else {
+            x1_2
+        }
+        let xitp = if std.f64.abs(xt - x1_2) <= r {
+            xt
+        } else {
+            x1_2 - std.f64.copysign(r, sigma)
+        }
+        let yitp = s * kb_cusp_sign(co, xitp)
+        if yitp > 0.0 {
+            b = xitp
+            yb = yitp
+        } else if yitp < 0.0 {
+            a = xitp
+            ya = yitp
+        } else {
+            return xitp
+        }
+        scaled_eps *= 0.5
+    }
+    0.5 * (a + b)
+}
+
+priv fn kb_off_apply(co: KbOffset, rec: KbOffRec, a: f64, b: f64) -> KbCubic {
+    let s = (1.0 / 3.0) * (rec.t1 - rec.t0)
+    let p0 = kb_add_pv(kb_cubic_eval(co.c, rec.t0), kb_scale(co.d, kb_turn90(rec.utan0)))
+    let l0 = s * kb_hypot(kb_to_vec(kb_quad_eval(co.q, rec.t0))) + a * co.d
+    let p1 = if l0 * rec.cusp0 > 0.0 { kb_add_pv(p0, kb_scale(l0, rec.utan0)) } else { p0 }
+    let p3 = kb_add_pv(kb_cubic_eval(co.c, rec.t1), kb_scale(co.d, kb_turn90(rec.utan1)))
+    let l1 = s * kb_hypot(kb_to_vec(kb_quad_eval(co.q, rec.t1))) - b * co.d
+    let p2 = if l1 * rec.cusp1 > 0.0 { kb_sub_pv(p3, kb_scale(l1, rec.utan1)) } else { p3 }
+    KbCubic { p0, p1, p2, p3 }
+}
+
+priv fn kb_off_draw_arc(rec: KbOffRec) -> (f64, f64) {
+    let th = std.f64.atan2(kb_cross(rec.utan1, rec.utan0), kb_dot(rec.utan1, rec.utan0))
+    let a = (2.0 / 3.0) / (1.0 + std.f64.cos(0.5 * th)) * 2.0 * std.f64.sin(0.5 * th)
+    (a, 0.0 - a)
+}
+
+priv fn kb_off_subdivide_tangent(
+    co: KbOffset,
+    utan0: KbVec,
+    t0: f64,
+    t1: f64,
+    tan: KbVec,
+    force: bool,
+) -> Option<(f64, KbVec)> {
+    let t = 0.0
+    let n_soln: u64 = 0u64
+    let z0 = kb_cross(tan, kb_to_vec(co.q.p0))
+    let z1 = kb_cross(tan, kb_to_vec(co.q.p1))
+    let z2 = kb_cross(tan, kb_to_vec(co.q.p2))
+    let roots = kb_solve_quadratic(z0, 2.0 * (z1 - z0), (z2 - z1) - (z1 - z0))
+    for root in roots {
+        if root >= t0 && root <= t1 {
+            t = root
+            n_soln += 1u64
+        }
+    }
+    if n_soln != 1u64 {
+        if !force {
+            return .None
+        }
+        if kb_hypot2(kb_to_vec(kb_quad_eval(co.q, t0))) > kb_hypot2(kb_to_vec(kb_quad_eval(co.q, t1))) {
+            t = t1
+        } else {
+            t = t0
+        }
+    }
+    let q = kb_to_vec(kb_quad_eval(co.q, t))
+    let eps = 1.0e-12
+    let utan = if n_soln == 1u64 && kb_hypot2(q) >= eps {
+        kb_norm(q)
+    } else if kb_hypot2(tan) >= eps {
+        kb_norm(tan)
+    } else {
+        kb_turn90(utan0)
+    }
+    .Some((t, utan))
+}
+
+priv fn kb_off_find_subdiv(co: KbOffset, rec: KbOffRec) -> (f64, KbVec) {
+    let t = 0.5 * (rec.t0 + rec.t1)
+    let q_t = kb_to_vec(kb_quad_eval(co.q, t))
+    let x0 = std.f64.abs(kb_cross(rec.utan0, q_t))
+    let x1 = std.f64.abs(kb_cross(rec.utan1, q_t))
+    if x0 > 0.1 * x1 && x1 > 0.1 * x0 {
+        return (t, kb_norm(q_t))
+    }
+    let chord = kb_sub(kb_cubic_eval(co.c, rec.t1), kb_cubic_eval(co.c, rec.t0))
+    if kb_cross(chord, rec.utan0) * kb_cross(chord, rec.utan1) < 0.0 {
+        let tan = kb_vadd(rec.utan0, rec.utan1)
+        if kb_off_subdivide_tangent(co, rec.utan0, rec.t0, rec.t1, tan, false) is .Some(res) {
+            return res
+        }
+    }
+    let tangents: Vec<KbVec> = [rec.utan0]
+    let ts: Vec<f64> = [rec.t0]
+    for it in kb_cubic_inflections(co.c) {
+        if it > rec.t0 && it < rec.t1 {
+            tangents.push(kb_to_vec(kb_quad_eval(co.q, it)))
+            ts.push(it)
+        }
+    }
+    tangents.push(rec.utan1)
+    ts.push(rec.t1)
+    let arc_angles: Vec<f64> = []
+    let sum = 0.0
+    let k: u64 = 0u64
+    while k + 1u64 < tangents.len() {
+        let t0 = tangents[k]
+        let t1 = tangents[k + 1u64]
+        let th = std.f64.atan2(kb_cross(t0, t1), kb_dot(t0, t1))
+        sum += std.f64.abs(th)
+        arc_angles.push(th)
+        k += 1u64
+    }
+    let target = sum * 0.5
+    let i: u64 = 0u64
+    while i + 1u64 < arc_angles.len() && std.f64.abs(arc_angles[i]) < target {
+        target -= std.f64.abs(arc_angles[i])
+        i += 1u64
+    }
+    let ang = std.f64.copysign(target, arc_angles[i])
+    let rot = kb_vec(std.f64.cos(ang), std.f64.sin(ang))
+    let base = tangents[i]
+    let tan = kb_rotate_scale(base, rot)
+    let u0 = if i == 0u64 { rec.utan0 } else { kb_norm(base) }
+    kb_off_subdivide_tangent(co, u0, ts[i], ts[i + 1u64], tan, true) ?? (t, kb_norm(q_t))
+}
+
+priv fn kb_off_rec(co: KbOffset, rec: KbOffRec, mut result: Vec<KbEl>) {
+    if rec.cusp0 * rec.cusp1 < 0.0 {
+        let a = rec.t0
+        let b = rec.t1
+        let s = if rec.cusp1 > 0.0 { 1.0 } else if rec.cusp1 < 0.0 { -1.0 } else { 0.0 }
+        let k1 = 0.2 / (b - a)
+        let t = kb_solve_itp_cusp(co, s, a, b, 1.0e-12, k1, s * rec.cusp0, s * rec.cusp1)
+        let utan_t = kb_norm(kb_to_vec(kb_quad_eval(co.q, t)))
+        let cusp_m = std.f64.copysign(1.0e-12, rec.cusp0)
+        let cusp_p = std.f64.copysign(1.0e-12, rec.cusp1)
+        kb_off_rec(co, KbOffRec { t0: rec.t0, t1: t, utan0: rec.utan0, utan1: utan_t, cusp0: rec.cusp0, cusp1: cusp_m, depth: rec.depth + 1u64 }, mut result)
+        kb_off_rec(co, KbOffRec { t0: t, t1: rec.t1, utan0: utan_t, utan1: rec.utan1, cusp0: cusp_p, cusp1: rec.cusp1, depth: rec.depth + 1u64 }, mut result)
+        return
+    }
+    let (a, b) = kb_off_draw_arc(rec)
+    let dt = (rec.t1 - rec.t0) * (1.0 / 9.0)
+    let ts: [f64; 8] = [
+        rec.t0 + 1.0 * dt, rec.t0 + 2.0 * dt, rec.t0 + 3.0 * dt, rec.t0 + 4.0 * dt,
+        rec.t0 + 5.0 * dt, rec.t0 + 6.0 * dt, rec.t0 + 7.0 * dt, rec.t0 + 8.0 * dt,
+    ]
+    let c_approx = kb_off_apply(co, rec, a, b)
+    let unorms: [KbVec; 8] = [
+        kb_vec(0.0, 0.0), kb_vec(0.0, 0.0), kb_vec(0.0, 0.0), kb_vec(0.0, 0.0),
+        kb_vec(0.0, 0.0), kb_vec(0.0, 0.0), kb_vec(0.0, 0.0), kb_vec(0.0, 0.0),
+    ]
+    let err_vecs: [KbVec; 8] = [
+        kb_vec(0.0, 0.0), kb_vec(0.0, 0.0), kb_vec(0.0, 0.0), kb_vec(0.0, 0.0),
+        kb_vec(0.0, 0.0), kb_vec(0.0, 0.0), kb_vec(0.0, 0.0), kb_vec(0.0, 0.0),
+    ]
+    let err_sq = 0.0
+    let qa = kb_cubic_deriv(c_approx)
+    let cusp_s = if rec.cusp0 > 0.0 { 1.0 } else if rec.cusp0 < 0.0 { -1.0 } else { 0.0 }
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let ta = (i + 1u64).to_f64() * (1.0 / 9.0)
+        let t = ts[i]
+        let p = kb_cubic_eval(co.c, t)
+        let pa = kb_cubic_eval(c_approx, ta)
+        let tana = kb_to_vec(kb_quad_eval(qa, ta))
+        t += kb_dot(tana, kb_sub(pa, p)) / kb_dot(tana, kb_to_vec(kb_quad_eval(co.q, t)))
+        t = std.f64.min(std.f64.max(t, rec.t0), rec.t1)
+        ts[i] = t
+        let unorm = kb_scale(cusp_s, kb_turn90(kb_norm(tana)))
+        unorms[i] = unorm
+        let p_new = kb_add_pv(kb_cubic_eval(co.c, t), kb_scale(co.d, unorm))
+        let ev = kb_sub(pa, p_new)
+        err_vecs[i] = ev
+        let d2 = kb_hypot2(ev)
+        if !d2.is_finite() { d2 = 1.0e12 }
+        if d2 > err_sq { err_sq = d2 }
+        i += 1u64
+    }
+    let tol2 = co.tol * co.tol
+    let ref_it: u64 = 0u64
+    while ref_it < 2u64 && err_sq > tol2 {
+        let aa = 0.0
+        let ab = 0.0
+        let ac = 0.0
+        let bb = 0.0
+        let bc = 0.0
+        let j: u64 = 0u64
+        while j < 8u64 {
+            let tf = (j + 1u64).to_f64() / 9.0
+            let mtf = 1.0 - tf
+            let aw = 3.0 * mtf * tf * mtf
+            let tb = (8u64 - j).to_f64() / 9.0
+            let mtb = 1.0 - tb
+            let bw = 3.0 * mtb * tb * mtb
+            let n = unorms[j]
+            let ev = err_vecs[j]
+            let cn = kb_dot(ev, n)
+            let ct = kb_cross(ev, n)
+            let an = aw * kb_dot(rec.utan0, n)
+            let at = aw * kb_cross(rec.utan0, n)
+            let bn = bw * kb_dot(rec.utan1, n)
+            let bt = bw * kb_cross(rec.utan1, n)
+            aa += an * an + 1.0e-3 * (at * at)
+            ab += an * bn + 1.0e-3 * at * bt
+            ac += an * cn + 1.0e-3 * at * ct
+            bb += bn * bn + 1.0e-3 * (bt * bt)
+            bc += bn * cn + 1.0e-3 * bt * ct
+            j += 1u64
+        }
+        let idet = 1.0 / (co.d * (aa * bb - ab * ab))
+        let a2 = a - idet * (ac * bb - ab * bc)
+        let b2 = b - idet * (aa * bc - ac * ab)
+        let c2 = kb_off_apply(co, rec, a2, b2)
+        let qa2 = kb_cubic_deriv(c2)
+        let un2: [KbVec; 8] = [
+            kb_vec(0.0, 0.0), kb_vec(0.0, 0.0), kb_vec(0.0, 0.0), kb_vec(0.0, 0.0),
+            kb_vec(0.0, 0.0), kb_vec(0.0, 0.0), kb_vec(0.0, 0.0), kb_vec(0.0, 0.0),
+        ]
+        let ev2: [KbVec; 8] = [
+            kb_vec(0.0, 0.0), kb_vec(0.0, 0.0), kb_vec(0.0, 0.0), kb_vec(0.0, 0.0),
+            kb_vec(0.0, 0.0), kb_vec(0.0, 0.0), kb_vec(0.0, 0.0), kb_vec(0.0, 0.0),
+        ]
+        let e2 = 0.0
+        let k: u64 = 0u64
+        while k < 8u64 {
+            let ta = (k + 1u64).to_f64() * (1.0 / 9.0)
+            let t = ts[k]
+            let p = kb_cubic_eval(co.c, t)
+            let pa = kb_cubic_eval(c2, ta)
+            let tana = kb_to_vec(kb_quad_eval(qa2, ta))
+            t += kb_dot(tana, kb_sub(pa, p)) / kb_dot(tana, kb_to_vec(kb_quad_eval(co.q, t)))
+            t = std.f64.min(std.f64.max(t, rec.t0), rec.t1)
+            ts[k] = t
+            let unorm = kb_scale(cusp_s, kb_turn90(kb_norm(tana)))
+            un2[k] = unorm
+            let p_new = kb_add_pv(kb_cubic_eval(co.c, t), kb_scale(co.d, unorm))
+            let ev = kb_sub(pa, p_new)
+            ev2[k] = ev
+            let d2 = kb_hypot2(ev)
+            if !d2.is_finite() { d2 = 1.0e12 }
+            if d2 > e2 { e2 = d2 }
+            k += 1u64
+        }
+        if e2 >= err_sq {
+            break
+        }
+        err_sq = e2
+        a = a2
+        b = b2
+        c_approx = c2
+        unorms = un2
+        err_vecs = ev2
+        ref_it += 1u64
+    }
+    if rec.depth < 8u64 && err_sq > tol2 {
+        let (st, sutan) = kb_off_find_subdiv(co, rec)
+        let scusp = kb_cusp_sign(co, st)
+        kb_off_rec(co, KbOffRec { t0: rec.t0, t1: st, utan0: rec.utan0, utan1: sutan, cusp0: rec.cusp0, cusp1: scusp, depth: rec.depth + 1u64 }, mut result)
+        kb_off_rec(co, KbOffRec { t0: st, t1: rec.t1, utan0: sutan, utan1: rec.utan1, cusp0: scusp, cusp1: rec.cusp1, depth: rec.depth + 1u64 }, mut result)
+    } else {
+        result.push(.Curve(c_approx.p1, c_approx.p2, c_approx.p3))
+    }
+}
+
+priv fn kb_offset_cubic(c: KbCubic, d: f64, tol: f64, mut result: Vec<KbEl>) {
+    result.clear()
+    let c_reg = kb_regularize_cusp(c, tol * 0.25)
+    let q = kb_cubic_deriv(c_reg)
+    let d2 = 2.0 * d
+    let p1xp0 = kb_cross(kb_to_vec(q.p1), kb_to_vec(q.p0))
+    let p2xp0 = kb_cross(kb_to_vec(q.p2), kb_to_vec(q.p0))
+    let p2xp1 = kb_cross(kb_to_vec(q.p2), kb_to_vec(q.p1))
+    let co = KbOffset {
+        c: c_reg
+        q
+        d
+        c0: d2 * p1xp0
+        c1: d2 * (p2xp0 - 2.0 * p1xp0)
+        c2: d2 * (p2xp1 - p2xp0 + p1xp0)
+        tol
+    }
+    let (tan0, tan1) = kb_cubic_tangents(c)
+    let utan0 = kb_norm(tan0)
+    let utan1 = kb_norm(tan1)
+    let cusp0 = kb_endpoint_cusp(q.p0, co.c0)
+    let cusp1 = kb_endpoint_cusp(q.p2, co.c0 + co.c1 + co.c2)
+    result.push(.Move(kb_add_pv(c.p0, kb_scale(d, kb_turn90(utan0)))))
+    let rec = KbOffRec { t0: 0.0, t1: 1.0, utan0, utan1, cusp0, cusp1, depth: 0u64 }
+    kb_off_rec(co, rec, mut result)
+}
+
+priv fn kb_round_join_arc(
+    mut out: Vec<KbEl>,
+    tol: f64,
+    center: KbPt,
+    norm: KbVec,
+    angle: f64,
+    rev: bool,
+) {
+    let a = norm.x
+    let b = norm.y
+    let c = if rev { norm.y } else { 0.0 - norm.y }
+    let d = if rev { 0.0 - norm.x } else { norm.x }
+    let start_ang = std.f64.PI - angle
+    let sweep = angle
+    let sign = if sweep > 0.0 { 1.0 } else if sweep < 0.0 { -1.0 } else { 0.0 }
+    let n_err = std.f64.max(std.f64.pow(1.1163 * (1.0 / tol), 1.0 / 6.0), 3.999999)
+    let n_f = std.f64.ceil(n_err * std.f64.abs(sweep) * (1.0 / (2.0 * std.f64.PI)))
+    let n = n_f.to_u64()
+    if n == 0u64 {
+        return
+    }
+    let step = sweep / n_f
+    let arm_len = (4.0 / 3.0) * std.f64.tan(0.25 * std.f64.abs(step)) * sign
+    let ang0 = start_ang
+    let p0 = kb_vec(std.f64.cos(ang0), std.f64.sin(ang0))
+    let i: u64 = 0u64
+    while i < n {
+        let ang1 = ang0 + step
+        let hpi = std.f64.PI * 0.5
+        let t0 = kb_vec(std.f64.cos(ang0 + hpi), std.f64.sin(ang0 + hpi))
+        let t1 = kb_vec(std.f64.cos(ang1 + hpi), std.f64.sin(ang1 + hpi))
+        let p1 = kb_vadd(p0, kb_scale(arm_len, t0))
+        let p3 = kb_vec(std.f64.cos(ang1), std.f64.sin(ang1))
+        let p2 = kb_vsub(p3, kb_scale(arm_len, t1))
+        let q1 = kb_pt(a * p1.x + c * p1.y + center.x, b * p1.x + d * p1.y + center.y)
+        let q2 = kb_pt(a * p2.x + c * p2.y + center.x, b * p2.x + d * p2.y + center.y)
+        let q3 = kb_pt(a * p3.x + c * p3.y + center.x, b * p3.x + d * p3.y + center.y)
+        out.push(.Curve(q1, q2, q3))
+        ang0 = ang1
+        p0 = p3
+        i += 1u64
+    }
+}
+
+priv fn kb_square_cap(mut out: Vec<KbEl>, close: bool, center: KbPt, norm: KbVec) {
+    let a = norm.x
+    let b = norm.y
+    let c = 0.0 - norm.y
+    let d = norm.x
+    out.push(.Line(kb_pt(a + c + center.x, b + d + center.y)))
+    out.push(.Line(kb_pt(0.0 - a + c + center.x, 0.0 - b + d + center.y)))
+    if close {
+        out.push(.Close)
+    } else {
+        out.push(.Line(kb_pt(0.0 - a + center.x, 0.0 - b + center.y)))
+    }
+}
+
+priv fn kb_extend_reversed(mut out: Vec<KbEl>, els: [KbEl]) {
+    let i = els.len()
+    while i > 1u64 {
+        i -= 1u64
+        let end = kb_el_end(els[i - 1u64])
+        match els[i] {
+            .Line(_) => out.push(.Line(end))
+            .Curve(p1, p2, _) => out.push(.Curve(p2, p1, end))
+            _ => {}
+        }
+    }
+}
+
+priv struct KbStrokeCtx {
+    output: Vec<KbEl>
+    forward: Vec<KbEl>
+    backward: Vec<KbEl>
+    scratch: Vec<KbEl>
+    start_pt: KbPt
+    start_norm: KbVec
+    start_tan: KbVec
+    last_pt: KbPt
+    last_tan: KbVec
+    join_thresh: f64
+    width: f64
+    cap: u8
+    join: u8
+    miter_limit: f64
+}
+
+priv fn kb_ctx_new(width: f64, cap: u8, join: u8, miter_limit: f64, tol: f64) -> KbStrokeCtx {
+    KbStrokeCtx {
+        output: []
+        forward: []
+        backward: []
+        scratch: []
+        start_pt: kb_pt(0.0, 0.0)
+        start_norm: kb_vec(0.0, 0.0)
+        start_tan: kb_vec(0.0, 0.0)
+        last_pt: kb_pt(0.0, 0.0)
+        last_tan: kb_vec(0.0, 0.0)
+        join_thresh: 2.0 * tol / width
+        width
+        cap
+        join
+        miter_limit
+    }
+}
+
+priv fn kb_do_join(mut ctx: KbStrokeCtx, tan0: KbVec, join_override: i8) {
+    let tol = 1.0e-3
+    let scale = 0.5 * ctx.width / kb_hypot(tan0)
+    let norm = kb_scale(scale, kb_turn90(tan0))
+    let p0 = ctx.last_pt
+    if ctx.forward.is_empty() {
+        ctx.forward.push(.Move(kb_sub_pv(p0, norm)))
+        ctx.backward.push(.Move(kb_add_pv(p0, norm)))
+        ctx.start_tan = tan0
+        ctx.start_norm = norm
+    } else {
+        let ab = ctx.last_tan
+        let cd = tan0
+        let cross = kb_cross(ab, cd)
+        let dot = kb_dot(ab, cd)
+        let hypot = std.f64.hypot(cross, dot)
+        if dot <= 0.0 || std.f64.abs(cross) >= hypot * ctx.join_thresh {
+            let jkind: u8 = if join_override >= 0i8 { join_override.to_u8() } else { ctx.join }
+            if jkind == 2u8 {
+                ctx.forward.push(.Line(kb_sub_pv(p0, norm)))
+                ctx.backward.push(.Line(kb_add_pv(p0, norm)))
+            } else if jkind == 0u8 {
+                if 2.0 * hypot < (hypot + dot) * (ctx.miter_limit * ctx.miter_limit) {
+                    let last_scale = 0.5 * ctx.width / kb_hypot(ab)
+                    let last_norm = kb_scale(last_scale, kb_turn90(ab))
+                    if cross > 0.0 {
+                        let fp_last = kb_sub_pv(p0, last_norm)
+                        let fp_this = kb_sub_pv(p0, norm)
+                        let h = kb_cross(ab, kb_sub(fp_this, fp_last)) / cross
+                        ctx.forward.push(.Line(kb_sub_pv(fp_this, kb_scale(h, cd))))
+                        ctx.backward.push(.Line(p0))
+                    } else if cross < 0.0 {
+                        let fp_last = kb_add_pv(p0, last_norm)
+                        let fp_this = kb_add_pv(p0, norm)
+                        let h = kb_cross(ab, kb_sub(fp_this, fp_last)) / cross
+                        ctx.backward.push(.Line(kb_sub_pv(fp_this, kb_scale(h, cd))))
+                        ctx.forward.push(.Line(p0))
+                    }
+                }
+                ctx.forward.push(.Line(kb_sub_pv(p0, norm)))
+                ctx.backward.push(.Line(kb_add_pv(p0, norm)))
+            } else {
+                let angle = std.f64.atan2(cross, dot)
+                if angle > 0.0 {
+                    ctx.backward.push(.Line(kb_add_pv(p0, norm)))
+                    kb_round_join_arc(mut ctx.forward, tol, p0, norm, angle, false)
+                } else {
+                    ctx.forward.push(.Line(kb_sub_pv(p0, norm)))
+                    kb_round_join_arc(mut ctx.backward, tol, p0, kb_scale(-1.0, norm), 0.0 - angle, true)
+                }
+            }
+        }
+    }
+}
+
+priv fn kb_do_line(mut ctx: KbStrokeCtx, tangent: KbVec, p1: KbPt) {
+    let scale = 0.5 * ctx.width / kb_hypot(tangent)
+    let norm = kb_scale(scale, kb_turn90(tangent))
+    ctx.forward.push(.Line(kb_sub_pv(p1, norm)))
+    ctx.backward.push(.Line(kb_add_pv(p1, norm)))
+    ctx.last_pt = p1
+}
+
+priv fn kb_finish_open(mut ctx: KbStrokeCtx) {
+    if ctx.forward.is_empty() {
+        return
+    }
+    let tol = 1.0e-3
+    for el in ctx.forward {
+        ctx.output.push(el)
+    }
+    let return_p = kb_el_end(ctx.backward[ctx.backward.len() - 1u64])
+    let d = kb_sub(ctx.last_pt, return_p)
+    if ctx.cap == 0u8 {
+        ctx.output.push(.Line(return_p))
+    } else if ctx.cap == 1u8 {
+        kb_round_join_arc(mut ctx.output, tol, ctx.last_pt, d, std.f64.PI, false)
+    } else {
+        kb_square_cap(mut ctx.output, false, ctx.last_pt, d)
+    }
+    kb_extend_reversed(mut ctx.output, ctx.backward.view_of())
+    if ctx.cap == 0u8 {
+        ctx.output.push(.Close)
+    } else if ctx.cap == 1u8 {
+        kb_round_join_arc(mut ctx.output, tol, ctx.start_pt, ctx.start_norm, std.f64.PI, false)
+    } else {
+        kb_square_cap(mut ctx.output, true, ctx.start_pt, ctx.start_norm)
+    }
+    ctx.forward.clear()
+    ctx.backward.clear()
+}
+
+priv fn kb_finish_closed(mut ctx: KbStrokeCtx) {
+    if ctx.forward.is_empty() {
+        return
+    }
+    let st = ctx.start_tan
+    kb_do_join(mut ctx, st, -1i8)
+    for el in ctx.forward {
+        ctx.output.push(el)
+    }
+    ctx.output.push(.Close)
+    let last_pt = kb_el_end(ctx.backward[ctx.backward.len() - 1u64])
+    ctx.output.push(.Move(last_pt))
+    kb_extend_reversed(mut ctx.output, ctx.backward.view_of())
+    ctx.output.push(.Close)
+    ctx.forward.clear()
+    ctx.backward.clear()
+}
+
+priv fn kb_do_cubic(mut ctx: KbStrokeCtx, c: KbCubic, tol: f64) {
+    let chord = kb_sub(c.p3, c.p0)
+    let chord_ref = chord
+    let chord_ref_h2 = kb_hypot2(chord_ref)
+    let d01 = kb_sub(c.p1, c.p0)
+    if kb_hypot2(d01) > chord_ref_h2 {
+        chord_ref = d01
+        chord_ref_h2 = kb_hypot2(chord_ref)
+    }
+    let d23 = kb_sub(c.p3, c.p2)
+    if kb_hypot2(d23) > chord_ref_h2 {
+        chord_ref = d23
+        chord_ref_h2 = kb_hypot2(chord_ref)
+    }
+    let p0 = kb_dot(kb_to_vec(c.p0), chord_ref)
+    let p1 = kb_dot(kb_to_vec(c.p1), chord_ref)
+    let p2 = kb_dot(kb_to_vec(c.p2), chord_ref)
+    let p3 = kb_dot(kb_to_vec(c.p3), chord_ref)
+    if p3 <= p0 || p1 > p2 || p1 < p0 + 0.01 * (p3 - p0) || p2 > p3 - 0.01 * (p3 - p0) {
+        let x01 = kb_cross(d01, chord_ref)
+        let x23 = kb_cross(d23, chord_ref)
+        let x03 = kb_cross(chord, chord_ref)
+        let thresh = (tol * tol) * chord_ref_h2
+        if x01 * x01 < thresh && x23 * x23 < thresh && x03 * x03 < thresh {
+            let mid = kb_midpoint(c.p0, c.p3)
+            let ref_vec = kb_scale(1.0 / chord_ref_h2, chord_ref)
+            let ref_pt = kb_sub_pv(mid, kb_scale(0.5 * (p0 + p3), ref_vec))
+            let (tan0, tan1) = kb_cubic_tangents(c)
+            ctx.last_tan = tan0
+            let c0 = p1 - p0
+            let c1 = 2.0 * p2 - 4.0 * p1 + 2.0 * p0
+            let c2 = p3 - 3.0 * p2 + 3.0 * p1 - p0
+            for t in kb_solve_quadratic(c0, c1, c2) {
+                if t > 1.0e-6 && t < 1.0 - 1.0e-6 {
+                    let mt = 1.0 - t
+                    let z = mt * (mt * mt * p0 + 3.0 * t * (mt * p1 + t * p2)) + t * t * t * p3
+                    let pp = kb_add_pv(ref_pt, kb_scale(z, ref_vec))
+                    let tan = kb_sub(pp, ctx.last_pt)
+                    kb_do_join(mut ctx, tan, 1i8)
+                    kb_do_line(mut ctx, tan, pp)
+                    ctx.last_tan = tan
+                }
+            }
+            let tan = kb_sub(c.p3, ctx.last_pt)
+            kb_do_join(mut ctx, tan, 1i8)
+            kb_do_line(mut ctx, tan, c.p3)
+            ctx.last_tan = tan
+            kb_do_join(mut ctx, tan1, 1i8)
+            return
+        }
+    }
+    kb_offset_cubic(c, -0.5 * ctx.width, tol, mut ctx.scratch)
+    let i: u64 = 1u64
+    while i < ctx.scratch.len() {
+        ctx.forward.push(ctx.scratch[i])
+        i += 1u64
+    }
+    kb_offset_cubic(c, 0.5 * ctx.width, tol, mut ctx.scratch)
+    let j: u64 = 1u64
+    while j < ctx.scratch.len() {
+        ctx.backward.push(ctx.scratch[j])
+        j += 1u64
+    }
+    ctx.last_pt = c.p3
+}
+
+priv fn kb_cubic_extrema(p0: f64, p1: f64, p2: f64, p3: f64) -> (f64, f64) {
+    let lo = std.f64.min(p0, p3)
+    let hi = std.f64.max(p0, p3)
+    let d0 = p1 - p0
+    let d1 = p2 - p1
+    let d2 = p3 - p2
+    let a = d0 - 2.0 * d1 + d2
+    let b = 2.0 * (d1 - d0)
+    let c = d0
+    for t in kb_solve_quadratic(c, b, a) {
+        if t > 0.0 && t < 1.0 {
+            let mt = 1.0 - t
+            let v = p0 * (mt * mt * mt) + (p1 * (mt * mt * 3.0) + (p2 * (mt * 3.0) + p3 * t) * t) * t
+            if v < lo { lo = v }
+            if v > hi { hi = v }
+        }
+    }
+    (lo, hi)
+}
+
+priv fn kb_bezpath_bbox(els: [KbEl]) -> (f64, f64, f64, f64) {
+    let has = false
+    let min_x = 0.0
+    let min_y = 0.0
+    let max_x = 0.0
+    let max_y = 0.0
+    let cur = kb_pt(0.0, 0.0)
+    let start = kb_pt(0.0, 0.0)
+    for el in els {
+        match el {
+            .Move(p) => {
+                cur = p
+                start = p
+                if !has {
+                    min_x = p.x; max_x = p.x; min_y = p.y; max_y = p.y; has = true
+                } else {
+                    if p.x < min_x { min_x = p.x }
+                    if p.x > max_x { max_x = p.x }
+                    if p.y < min_y { min_y = p.y }
+                    if p.y > max_y { max_y = p.y }
+                }
+            }
+            .Line(p) => {
+                if !has {
+                    min_x = p.x; max_x = p.x; min_y = p.y; max_y = p.y; has = true
+                } else {
+                    if p.x < min_x { min_x = p.x }
+                    if p.x > max_x { max_x = p.x }
+                    if p.y < min_y { min_y = p.y }
+                    if p.y > max_y { max_y = p.y }
+                }
+                cur = p
+            }
+            .Curve(p1, p2, p3) => {
+                let (lx, hx) = kb_cubic_extrema(cur.x, p1.x, p2.x, p3.x)
+                let (ly, hy) = kb_cubic_extrema(cur.y, p1.y, p2.y, p3.y)
+                if !has {
+                    min_x = lx; max_x = hx; min_y = ly; max_y = hy; has = true
+                } else {
+                    if lx < min_x { min_x = lx }
+                    if hx > max_x { max_x = hx }
+                    if ly < min_y { min_y = ly }
+                    if hy > max_y { max_y = hy }
+                }
+                cur = p3
+            }
+            .Close => {
+                cur = start
+            }
+        }
+    }
+    if !has {
+        return (0.0, 0.0, 0.0, 0.0)
+    }
+    (min_x, min_y, max_x, max_y)
+}
+
+priv fn kb_cap_code(cap: Option<library.LineCap>) -> u8 {
+    match cap {
+        .Some(.Round) => 1u8
+        .Some(.Square) => 2u8
+        _ => 0u8
+    }
+}
+
+priv fn kb_join_code(join: Option<library.LineJoin>) -> u8 {
+    match join {
+        .Some(.Round) => 1u8
+        .Some(.Bevel) => 2u8
+        _ => 0u8
+    }
+}
+
+/// Exact bounding box (min_x, min_y, max_x, max_y) in raw `Abs` units for a
+/// stroked line from `(0, 0)` to `(ex, ey)`.
+pub fn kb_stroked_line_bbox(ex: f64, ey: f64, st: library.Stroke) -> (f64, f64, f64, f64) {
+    let sw = (st.thickness ?? library.Length.pt(1.0)).at(library.Abs.zero()).to_raw()
+    if sw <= 0.0 {
+        return (std.f64.min(0.0, ex), std.f64.min(0.0, ey), std.f64.max(0.0, ex), std.f64.max(0.0, ey))
+    }
+    let cap = kb_cap_code(st.cap)
+    let ctx = kb_ctx_new(sw, cap, 0u8, 4.0, 0.01)
+    let p1 = kb_pt(ex, ey)
+    if p1.x != 0.0 || p1.y != 0.0 {
+        let tan = kb_sub(p1, ctx.last_pt)
+        kb_do_join(mut ctx, tan, -1i8)
+        ctx.last_tan = tan
+        kb_do_line(mut ctx, tan, p1)
+    }
+    kb_finish_open(mut ctx)
+    kb_bezpath_bbox(ctx.output.view_of())
+}
+
+/// Exact bounding box (min_x, min_y, max_x, max_y) in raw `Abs` units for a
+/// stroked curve matching `Curve::bbox(Some(stroke))`.
+pub fn kb_stroked_curve_bbox(curve: frame.Curve, st: library.Stroke) -> (f64, f64, f64, f64) {
+    let sw = (st.thickness ?? library.Length.pt(1.0)).at(library.Abs.zero()).to_raw()
+    if sw <= 0.0 {
+        let (off, sz) = svg_curve_bbox(curve)
+        return (off.x.to_raw(), off.y.to_raw(), off.x.to_raw() + sz.x.to_raw(), off.y.to_raw() + sz.y.to_raw())
+    }
+    let cap = kb_cap_code(st.cap)
+    let join = kb_join_code(st.join)
+    let miter = st.miter_limit ?? 4.0
+    let tol = 0.01
+    let ctx = kb_ctx_new(sw, cap, join, miter, tol)
+    for item in curve.items {
+        let p0 = ctx.last_pt
+        match item {
+            .Move(p) => {
+                kb_finish_open(mut ctx)
+                let kp = kb_pt(p.x.to_raw(), p.y.to_raw())
+                ctx.start_pt = kp
+                ctx.last_pt = kp
+            }
+            .Line(p) => {
+                let p1 = kb_pt(p.x.to_raw(), p.y.to_raw())
+                if p1.x != p0.x || p1.y != p0.y {
+                    let tan = kb_sub(p1, p0)
+                    kb_do_join(mut ctx, tan, -1i8)
+                    ctx.last_tan = tan
+                    kb_do_line(mut ctx, tan, p1)
+                }
+            }
+            .Cubic(a, b, c) => {
+                let p1 = kb_pt(a.x.to_raw(), a.y.to_raw())
+                let p2 = kb_pt(b.x.to_raw(), b.y.to_raw())
+                let p3 = kb_pt(c.x.to_raw(), c.y.to_raw())
+                if p1.x != p0.x || p1.y != p0.y || p2.x != p0.x || p2.y != p0.y || p3.x != p0.x || p3.y != p0.y {
+                    let cb = KbCubic { p0, p1, p2, p3 }
+                    let (tan0, tan1) = kb_cubic_tangents(cb)
+                    kb_do_join(mut ctx, tan0, -1i8)
+                    kb_do_cubic(mut ctx, cb, tol)
+                    ctx.last_tan = tan1
+                }
+            }
+            .Close => {
+                if p0.x != ctx.start_pt.x || p0.y != ctx.start_pt.y {
+                    let tan = kb_sub(ctx.start_pt, p0)
+                    kb_do_join(mut ctx, tan, -1i8)
+                    ctx.last_tan = tan
+                    kb_do_line(mut ctx, tan, ctx.start_pt)
+                }
+                kb_finish_closed(mut ctx)
+            }
+        }
+    }
+    kb_finish_open(mut ctx)
+    kb_bezpath_bbox(ctx.output.view_of())
+}
