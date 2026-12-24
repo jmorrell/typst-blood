@@ -2271,9 +2271,6 @@ priv fn inl_shape_run_var_into(
     let sub_text = sub.to_owned()
     let sub_len = sub_text.len()
     let opts = inl_build_shape_opts(style, rtl)
-    if (style.script_tag == 0u32 || style.script_tag == 0x41726162u32) && inl_str_has_non_ascii(sub_text) {
-        inl_add_arabic_joining(mut opts, sub_text)
-    }
     let dir: u8 = if rtl { shape.SHP_DIR_RTL } else { shape.SHP_DIR_LTR }
     let (resolved_vars, resolved_coords) = inl_resolve_face_variations(face, style)
     out_vars.clear()
@@ -2740,9 +2737,386 @@ priv fn inl_has_bidi_control(s: str) -> bool {
     false
 }
 
-/// Shape a word using font fallback splitting. Returns one ShapedWord per
-/// contiguous font run so multi-script/emoji text renders every glyph with
-/// its exact matched font face.
+priv struct InlRunSlot {
+    fidx: u32
+    size: library.Abs
+    baseline_pt: f64
+    vars: Vec<(u32, f32)>
+    deco_sz_pt: f64
+}
+
+priv fn inl_used_contains(used: [u32], fidx: u32) -> bool {
+    for u in used {
+        if u == fidx { return true }
+    }
+    false
+}
+
+priv fn inl_pick_next_font(
+    book: FontBook,
+    style: TextStyle,
+    sub_text: str,
+    fam_idx: u64,
+    used: [u32],
+) -> Option<(u32, u64, u8, str)> {
+    let nf = style.families.len()
+    let fi = fam_idx
+    while fi < nf {
+        let kind = if fi < style.font_covers_kind.len() { style.font_covers_kind[fi] } else { 0u8 }
+        let pat = if fi < style.font_covers_pat.len() { style.font_covers_pat[fi].clone() } else { "".clone() }
+        match inl_canonical_family(book, style.families[fi].clone()) {
+            .Some(canon) => {
+                let one: Vec<str> = [canon]
+                match book.select_font_variant(one, style.weight, style.style_kind, style.stretch) {
+                    .Some(idx) => {
+                        if !inl_used_contains(used, idx) {
+                            return .Some((idx, fi + 1u64, kind, pat))
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        fi += 1u64
+    }
+    if style.fallback {
+        let fb_cp: u32 = 0u32
+        let has_keycap = false
+        let sp: u64 = 0u64
+        while sp < sub_text.len() {
+            let dd = std.text.decode_char(sub_text, sp)
+            let tcp: u32 = dd.c
+            if tcp == 0x20E3u32 {
+                has_keycap = true
+                fb_cp = tcp
+                break
+            }
+            if fb_cp == 0u32 && tcp != ' ' && tcp != '\t' && tcp != '\n' && tcp != '\r' && !unicode.is_default_ignorable(tcp) {
+                fb_cp = tcp
+            }
+            sp += dd.len
+        }
+        if fb_cp != 0u32 {
+            let empty: Vec<str> = []
+            match book.select_font_for_cp(empty, style.weight, style.style_kind, style.stretch, fb_cp, true) {
+                .Some(idx) => {
+                    if !inl_used_contains(used, idx) && book.has_glyph(idx, fb_cp) {
+                        return .Some((idx, nf, 0u8, "".clone()))
+                    }
+                }
+                .None => {}
+            }
+            let bi: u32 = 0u32
+            let nb = book.len().to_u32()
+            while bi < nb {
+                if !inl_used_contains(used, bi) && book.has_glyph(bi, fb_cp) {
+                    return .Some((bi, nf, 0u8, "".clone()))
+                }
+                bi += 1u32
+            }
+            let _ = has_keycap
+        }
+    }
+    .None
+}
+
+priv fn inl_shape_tofus_into(
+    book: FontBook,
+    fidx: u32,
+    full_text: str,
+    run_start: u64,
+    run_end: u64,
+    style: TextStyle,
+    rtl: bool,
+    mut raw_glyphs: Vec<(u64, frame.TextGlyph)>,
+    mut slots: Vec<InlRunSlot>,
+) {
+    let face_opt = book.face_at(fidx)
+    let (upem, tofu_units): (f64, f64) = match face_opt {
+        .Some(face) => {
+            let u = face.units_per_em().to_f64()
+            let adv = match face.glyph_hor_advance(0u16) {
+                .Some(a) => a.to_f64()
+                .None => 0.0
+            }
+            (if u > 0.0 { u } else { 1000.0 }, adv)
+        }
+        .None => (1000.0, 0.0)
+    }
+    let tofu_adv = tofu_units / upem
+    let sub: view str = full_text[run_start..run_end]
+    let sub_text = sub.to_owned()
+    let sub_len = sub_text.len()
+    let cps: Vec<(u64, u64)> = []
+    let tp: u64 = 0u64
+    while tp < sub_len {
+        let dd = std.text.decode_char(sub_text, tp)
+        let tcp: u32 = dd.c
+        if !unicode.is_default_ignorable(tcp) {
+            cps.push((run_start + tp, run_start + tp + dd.len))
+        }
+        tp += dd.len
+    }
+    if cps.is_empty() {
+        return
+    }
+    let slot_idx = slots.len()
+    slots.push(InlRunSlot {
+        fidx
+        size: style.size
+        baseline_pt: style.baseline_pt
+        vars: []
+        deco_sz_pt: 0.0
+    })
+    if rtl {
+        let ti = cps.len()
+        while ti > 0u64 {
+            ti -= 1u64
+            let (gs, ge) = cps[ti]
+            raw_glyphs.push((slot_idx, frame.TextGlyph.new(
+                0u16,
+                library.Em.new(tofu_adv),
+                library.Em.zero(),
+                library.Em.zero(),
+                gs.to_u32(),
+                ge.to_u32(),
+                1u64,
+                gs.to_u16(),
+            )))
+        }
+    } else {
+        for (gs, ge) in cps {
+            raw_glyphs.push((slot_idx, frame.TextGlyph.new(
+                0u16,
+                library.Em.new(tofu_adv),
+                library.Em.zero(),
+                library.Em.zero(),
+                gs.to_u32(),
+                ge.to_u32(),
+                1u64,
+                gs.to_u16(),
+            )))
+        }
+    }
+}
+
+priv fn inl_shape_segment_rec(
+    book: FontBook,
+    full_text: str,
+    run_start: u64,
+    run_end: u64,
+    style: TextStyle,
+    rtl: bool,
+    fam_idx: u64,
+    mut used: Vec<u32>,
+    mut raw_glyphs: Vec<(u64, frame.TextGlyph)>,
+    mut slots: Vec<InlRunSlot>,
+    depth: u64,
+) {
+    if depth > 16u64 || run_start >= run_end {
+        return
+    }
+    let sub: view str = full_text[run_start..run_end]
+    let sub_text = sub.to_owned()
+    let sub_len = sub_text.len()
+    let all_skip = true
+    let sp: u64 = 0u64
+    while sp < sub_len {
+        let dd = std.text.decode_char(sub_text, sp)
+        let tcp: u32 = dd.c
+        if tcp != '\n' && tcp != '\t' && !unicode.is_default_ignorable(tcp) {
+            all_skip = false
+            break
+        }
+        sp += dd.len
+    }
+    if all_skip {
+        return
+    }
+    let picked = inl_pick_next_font(book, style.clone(), sub_text.clone(), fam_idx, used.view_of())
+    let .Some((fidx, next_fam_idx, covers_kind, covers_pat)) = picked else {
+        if !used.is_empty() {
+            inl_shape_tofus_into(book, used[0], full_text, run_start, run_end, style, rtl, mut raw_glyphs, mut slots)
+        } else if book.len() > 0u64 {
+            let fallback_i = inl_select_family_variant(book, style.families.clone(), style.weight, style.style_kind, style.stretch) ?? 0u32
+            inl_shape_tofus_into(book, fallback_i, full_text, run_start, run_end, style, rtl, mut raw_glyphs, mut slots)
+        }
+        return
+    }
+    let face_opt = book.face_at(fidx)
+    let .Some(face) = face_opt else {
+        return
+    }
+    let pushed_used = false
+    if covers_kind == 0u8 {
+        used.push(fidx)
+        pushed_used = true
+    }
+    let units = face.units_per_em().to_f64()
+    let upem = if units > 0.0 { units } else { 1000.0 }
+    let run_style = style.clone()
+    let (use_typo, sh_scale, sh_voff_pt, sh_hoff_pt) = inl_resolve_run_shift(face, sub_text.clone(), style.clone())
+    if use_typo {
+        let tag = if style.shift_kind == 2u8 { INL_TAG_SUPS } else { INL_TAG_SUBS }
+        run_style.raw_features.push((tag, 1u32))
+    } else if style.shift_kind != 0u8 {
+        run_style.size = library.Abs.pt(style.size.to_pt() * sh_scale)
+        run_style.baseline_pt = style.baseline_pt - sh_voff_pt
+    }
+    let opts = inl_build_shape_opts(run_style.clone(), rtl)
+    let dir: u8 = if rtl { shape.SHP_DIR_RTL } else { shape.SHP_DIR_LTR }
+    let (resolved_vars, resolved_coords) = inl_resolve_face_variations(face, run_style.clone())
+    let shaped = shape.shape_full(face, resolved_coords.view_of(), sub_text.clone(), dir, opts.script_tag, opts.script_tag, inl_shape_lang(run_style.clone()), opts.features.view_of(), shape.SHP_BUF_FLAG_REMOVE_DEFAULT_IGNORABLES, shape.SHP_CLUSTER_MONOTONE_GRAPHEMES)
+    let n = shaped.len()
+    let hoff_em = if !use_typo && sh_hoff_pt != 0.0 && style.size.to_pt() > 0.0 {
+        sh_hoff_pt / style.size.to_pt()
+    } else {
+        0.0
+    }
+    let deco_sz_pt = if style.shift_kind != 0u8 && !use_typo { style.size.to_pt() } else { 0.0 }
+    let slot_idx = slots.len()
+    slots.push(InlRunSlot {
+        fidx
+        size: run_style.size
+        baseline_pt: run_style.baseline_pt
+        vars: resolved_vars
+        deco_sz_pt
+    })
+    let i: u64 = 0u64
+    while i < n {
+        let g = shaped[i]
+        let lc = g.cluster.to_u64()
+        let covered = if covers_kind == 0u8 {
+            true
+        } else if lc < sub_len {
+            let dc = std.text.decode_char(sub_text, lc)
+            let ccp: u32 = dc.c
+            inl_font_covers_match(covers_kind, covers_pat.clone(), ccp)
+        } else {
+            false
+        }
+        if g.glyph_id != 0u16 && covered {
+            let gs_local = lc
+            let ge_local = sub_len
+            let k = i
+            if !rtl {
+                while k + 1u64 < n {
+                    if shaped[k + 1u64].cluster.to_u64() != lc {
+                        ge_local = shaped[k + 1u64].cluster.to_u64()
+                        break
+                    }
+                    k += 1u64
+                }
+            } else {
+                while k > 0u64 {
+                    if shaped[k - 1u64].cluster.to_u64() != lc {
+                        ge_local = shaped[k - 1u64].cluster.to_u64()
+                        break
+                    }
+                    k -= 1u64
+                }
+            }
+            if ge_local > sub_len { ge_local = sub_len }
+            if ge_local < gs_local { ge_local = sub_len }
+            let cp_g: u32 = 0u32
+            let scan = gs_local
+            while scan < ge_local {
+                let dd = std.text.decode_char(sub_text, scan)
+                let c_try: u32 = dd.c
+                if !unicode.is_default_ignorable(c_try) {
+                    cp_g = c_try
+                    break
+                }
+                scan += dd.len
+            }
+            if cp_g != 0u32 {
+                let raw_adv = g.x_advance.to_f64() / upem
+                let adv = raw_adv
+                let xo = g.x_offset.to_f64() / upem + hoff_em
+                let yo = g.y_offset.to_f64() / upem
+                if cp_g == 0xA0u32 {
+                    let sp_units = match face.glyph_index(' ') {
+                        .Some(gid) => match face.glyph_hor_advance(gid) {
+                            .Some(a) => a.to_f64(),
+                            .None => raw_adv * upem,
+                        }
+                        .None => raw_adv * upem,
+                    }
+                    let nbsp_units = match face.glyph_hor_advance(g.glyph_id) {
+                        .Some(a) => a.to_f64(),
+                        .None => sp_units,
+                    }
+                    adv = adv - (nbsp_units - sp_units) / upem
+                }
+                if cp_g == 0xA0u32 || cp_g == 0x3000u32 || cp_g == ' ' {
+                    let sz = run_style.size.to_pt()
+                    if sz > 0.0 {
+                        adv = adv * run_style.spacing_rel + run_style.spacing_abs_pt / sz
+                    }
+                }
+                let gs = run_start + gs_local
+                let ge = run_start + ge_local
+                raw_glyphs.push((slot_idx, frame.TextGlyph.new(
+                    g.glyph_id,
+                    library.Em.new(adv),
+                    library.Em.new(xo),
+                    library.Em.new(yo),
+                    gs.to_u32(),
+                    ge.to_u32(),
+                    1u64,
+                    gs.to_u16(),
+                )))
+            }
+        } else {
+            let k = i
+            while i + 1u64 < n {
+                let ng = shaped[i + 1u64]
+                let nlc = ng.cluster.to_u64()
+                let ncov = if covers_kind == 0u8 {
+                    true
+                } else if nlc < sub_len {
+                    let ndc = std.text.decode_char(sub_text, nlc)
+                    let ncp: u32 = ndc.c
+                    inl_font_covers_match(covers_kind, covers_pat.clone(), ncp)
+                } else {
+                    false
+                }
+                if ng.glyph_id == 0u16 || !ncov {
+                    i += 1u64
+                } else {
+                    break
+                }
+            }
+            let c_lo = shaped[if rtl { i } else { k }].cluster.to_u64()
+            let c_hi = if !rtl {
+                if i + 1u64 < n { shaped[i + 1u64].cluster.to_u64() } else { sub_len }
+            } else {
+                if k > 0u64 { shaped[k - 1u64].cluster.to_u64() } else { sub_len }
+            }
+            if c_hi > sub_len { c_hi = sub_len }
+            if c_hi <= c_lo { c_hi = sub_len }
+            let rm_start = (run_start + c_lo).to_u32()
+            let rm_end = (run_start + c_hi).to_u32()
+            while !raw_glyphs.is_empty() {
+                let lg = raw_glyphs[raw_glyphs.len() - 1u64].1
+                if lg.range_start >= rm_start && lg.range_start < rm_end {
+                    let _ = try raw_glyphs.pop()
+                } else {
+                    break
+                }
+            }
+            inl_shape_segment_rec(book, full_text.clone(), run_start + c_lo, run_start + c_hi, style.clone(), rtl, next_fam_idx, mut used, mut raw_glyphs, mut slots, depth + 1u64)
+        }
+        i += 1u64
+    }
+    if pushed_used {
+        let _ = try used.pop()
+    }
+}
+
+/// Shape a word using bidi-first segmentation and upstream-style recursive
+/// cluster font fallback.
 priv fn inl_shape_word_runs(move text: str, style: TextStyle, book: FontBook) -> Vec<ShapedWord> {
     let (ascent0, descent0) = style_metrics(style.clone(), book)
     if book.is_empty() {
@@ -2758,167 +3132,163 @@ priv fn inl_shape_word_runs(move text: str, style: TextStyle, book: FontBook) ->
         sw.dir_kind = style.dir_kind
         return [sw]
     }
-    let font_runs = inl_split_font_runs(text, style.clone(), book)
-    if font_runs.is_empty() {
+    if text.is_empty() {
         return []
     }
+    let segs: Vec<(u64, u64, u8, bool)> = []
+    if inl_str_has_non_ascii(text) || style.lang == "he" || style.lang == "ar" || style.lang == "fa" || style.lang == "ur" {
+        let shape_dir: u8 = if style.dir_kind == 0u8 || style.dir_kind == 1u8 {
+            style.dir_kind
+        } else if style.lang == "he" || style.lang == "ar" || style.lang == "fa" || style.lang == "ur" {
+            1u8
+        } else {
+            2u8
+        }
+        if shape_dir == 0u8 || shape_dir == 1u8 {
+            let dsegs = inl_bidi_runs_dir(text.clone(), shape_dir)
+            if dsegs.is_empty() {
+                segs.push((0u64, text.len(), shape_dir, shape_dir == 1u8))
+            } else {
+                for ds in dsegs {
+                    segs.push(ds)
+                }
+            }
+        } else {
+            let bidis = textbreak.bidi_runs(text.clone())
+            if bidis.is_empty() {
+                segs.push((0u64, text.len(), 0u8, false))
+            } else {
+                for br in bidis {
+                    if !segs.is_empty() && segs[segs.len() - 1u64].2 == br.level && segs[segs.len() - 1u64].3 == br.rtl && segs[segs.len() - 1u64].1 == br.start {
+                        let last_i = segs.len() - 1u64
+                        segs[last_i] = (segs[last_i].0, br.end, br.level, br.rtl)
+                    } else {
+                        segs.push((br.start, br.end, br.level, br.rtl))
+                    }
+                }
+            }
+        }
+    } else {
+        segs.push((0u64, text.len(), 0u8, false))
+    }
     let out: Vec<ShapedWord> = []
-    for fr in font_runs {
-        let rs = fr.0
-        let re = fr.1
-        let fidx = fr.2
-        let sub_v: view str = text[rs..re]
-        let sub_text = sub_v.to_owned()
-        let face_opt = book.face_at(fidx)
-        match face_opt {
-            .Some(face) => {
-                let segs: Vec<(u64, u64, u8, bool)> = []
-                if inl_str_has_non_ascii(sub_text) || style.lang == "he" || style.lang == "ar" || style.lang == "fa" || style.lang == "ur" {
-                    let shape_dir: u8 = if style.dir_kind == 0u8 || style.dir_kind == 1u8 {
-                        style.dir_kind
-                    } else if style.lang == "he" || style.lang == "ar" || style.lang == "fa" || style.lang == "ur" {
-                        1u8
-                    } else {
-                        2u8
-                    }
-                    if shape_dir == 0u8 || shape_dir == 1u8 {
-                        let dsegs = inl_bidi_runs_dir(sub_text.clone(), shape_dir)
-                        if dsegs.is_empty() {
-                            segs.push((0u64, sub_text.len(), shape_dir, shape_dir == 1u8))
-                        } else {
-                            for ds in dsegs {
-                                segs.push(ds)
-                            }
-                        }
-                    } else {
-                        let bidis = textbreak.bidi_runs(sub_text.clone())
-                        if bidis.is_empty() {
-                            segs.push((0u64, sub_text.len(), 0u8, false))
-                        } else {
-                            for br in bidis {
-                                if !segs.is_empty() && segs[segs.len() - 1u64].2 == br.level && segs[segs.len() - 1u64].3 == br.rtl && segs[segs.len() - 1u64].1 == br.start {
-                                    let last_i = segs.len() - 1u64
-                                    segs[last_i] = (segs[last_i].0, br.end, br.level, br.rtl)
-                                } else {
-                                    segs.push((br.start, br.end, br.level, br.rtl))
-                                }
-                            }
-                        }
-                    }
+    let pending_bidi_prefix: str = ""
+    for seg in segs {
+        let sstart = seg.0
+        let send = seg.1
+        let slev = seg.2
+        let srtl = seg.3
+        let seg_v: view str = text[sstart..send]
+        let seg_str = seg_v.to_owned()
+        let used: Vec<u32> = []
+        let raw_glyphs: Vec<(u64, frame.TextGlyph)> = []
+        let slots: Vec<InlRunSlot> = []
+        inl_shape_segment_rec(book, text.clone(), sstart, send, style.clone(), srtl, 0u64, mut used, mut raw_glyphs, mut slots, 0u64)
+        if raw_glyphs.is_empty() {
+            if inl_has_bidi_control(seg_str.clone()) {
+                if !out.is_empty() {
+                    let li = out.len() - 1u64
+                    let prev_t = out[li].text.clone()
+                    out[li].text = "${prev_t}${seg_str}"
                 } else {
-                    segs.push((0u64, sub_text.len(), 0u8, false))
-                }
-                let pending_bidi_prefix: str = ""
-                for seg in segs {
-                    let sstart = seg.0
-                    let send = seg.1
-                    let slev = seg.2
-                    let srtl = seg.3
-                    let seg_v: view str = sub_text[sstart..send]
-                    let seg_str = seg_v.to_owned()
-                    let run_style = style.clone()
-                    let (use_typo, sh_scale, sh_voff_pt, sh_hoff_pt) = inl_resolve_run_shift(face, seg_str.clone(), style.clone())
-                    if use_typo {
-                        let tag = if style.shift_kind == 2u8 { INL_TAG_SUPS } else { INL_TAG_SUBS }
-                        run_style.raw_features.push((tag, 1u32))
-                    } else if style.shift_kind != 0u8 {
-                        run_style.size = library.Abs.pt(style.size.to_pt() * sh_scale)
-                        run_style.baseline_pt = style.baseline_pt - sh_voff_pt
-                    }
-                    let glyphs: Vec<frame.TextGlyph> = []
-                    let run_vars: Vec<(u32, f32)> = []
-                    let width = inl_shape_run_var_into(mut glyphs, face, sub_text.clone(), sstart, send, run_style.clone(), srtl, mut run_vars)
-                    if glyphs.is_empty() {
-                        if inl_has_bidi_control(seg_str.clone()) {
-                            if !out.is_empty() {
-                                let li = out.len() - 1u64
-                                let prev_t = out[li].text.clone()
-                                out[li].text = "${prev_t}${seg_str}"
-                            } else {
-                                pending_bidi_prefix = "${pending_bidi_prefix}${seg_str}"
-                            }
-                        }
-                        continue
-                    }
-                    let pref_len: u32 = 0u32
-                    let out_seg_str = if pending_bidi_prefix.is_empty() {
-                        seg_str
-                    } else {
-                        let pref = std.mem.replace(mut pending_bidi_prefix, "")
-                        pref_len = pref.len().to_u32()
-                        "${pref}${seg_str}"
-                    }
-                    let hoff_em = if !use_typo && sh_hoff_pt != 0.0 && style.size.to_pt() > 0.0 {
-                        sh_hoff_pt / style.size.to_pt()
-                    } else {
-                        0.0
-                    }
-                    // Make glyph ranges relative to this bidi segment and recompute local offsets.
-                    let adj: Vec<frame.TextGlyph> = []
-                    for gi in 0..glyphs.len() {
-                        let g = glyphs[gi]
-                        let rs0 = (if g.range_start >= sstart.to_u32() { g.range_start - sstart.to_u32() } else { 0u32 }) + pref_len
-                        let re0 = (if g.range_end >= sstart.to_u32() { g.range_end - sstart.to_u32() } else { 0u32 }) + pref_len
-                        let xo = if hoff_em != 0.0 { library.Em.new(g.x_offset.get() + hoff_em) } else { g.x_offset }
-                        adj.push(frame.TextGlyph.new(
-                            g.id, g.x_advance, xo, g.y_offset,
-                            rs0, re0, g.span_raw, g.span_offset,
-                        ))
-                    }
-                    let gids: Vec<u16> = []
-                    for gg in adj.clone() { gids.push(gg.id) }
-                    let (ra, rd) = match book.face_at(fidx) {
-                        .Some(rf) => inl_run_edges(run_style.clone(), rf, gids),
-                        .None => (ascent0, descent0),
-                    }
-                    let out_span_off = if rs + sstart >= pref_len.to_u64() { rs + sstart - pref_len.to_u64() } else { 0u64 }
-                    let deco_sz_pt = if style.shift_kind != 0u8 && !use_typo { style.size.to_pt() } else { 0.0 }
-                    out.push(ShapedWord {
-                        text: out_seg_str
-                        font_index: fidx
-                        size: run_style.size
-                        fill: style.fill.clone()
-                        stroke: style.stroke.clone()
-                        glyphs: adj
-                        width
-                        ascent: ra
-                        descent: rd
-                        span_raw: 1u64
-                        span_off: out_span_off.to_u16()
-                        baseline_pt: run_style.baseline_pt
-                        hide: style.hide
-                        deco_flags: style.deco_flags
-                        deco_id: style.deco_id
-                        decos: style.decos.clone()
-                        deco_size_pt: deco_sz_pt
-                        tracking_pt: style.tracking_pt
-                        style_id: style.style_id
-                        overhang: style.overhang
-                        bidi_level: slev
-                        dir_kind: style.dir_kind
-                        lang: style.lang.clone()
-                        region_code: style.region_code.clone()
-                        link_dest: style.link_dest.clone()
-                        link_id: style.link_id
-                        variations: run_vars
-                        link_leading_raw: style.link_leading_raw
-                    })
+                    pending_bidi_prefix = "${pending_bidi_prefix}${seg_str}"
                 }
             }
-            .None => {
-                let sw = synthesize_word(sub_text, style.clone(), ascent0, descent0)
-                sw.stroke = style.stroke.clone()
-                sw.baseline_pt = style.baseline_pt
-                sw.hide = style.hide
-                sw.deco_flags = style.deco_flags
-                sw.deco_id = style.deco_id
-                sw.decos = style.decos.clone()
-                sw.tracking_pt = style.tracking_pt
-                sw.style_id = style.style_id
-                sw.overhang = style.overhang
-                sw.dir_kind = style.dir_kind
-                out.push(sw)
+            continue
+        }
+        let seg_words: Vec<ShapedWord> = []
+        let gi: u64 = 0u64
+        let gn = raw_glyphs.len()
+        let pref_attached = false
+        while gi < gn {
+            let slot_idx = raw_glyphs[gi].0
+            let slot = slots[slot_idx].clone()
+            let ge = gi + 1u64
+            while ge < gn && raw_glyphs[ge].0 == slot_idx {
+                ge += 1u64
             }
+            let min_rs = raw_glyphs[gi].1.range_start.to_u64()
+            let max_re = raw_glyphs[gi].1.range_end.to_u64()
+            let w_acc = library.Abs.zero()
+            for k in gi..ge {
+                let gg = raw_glyphs[k].1
+                let rs0 = gg.range_start.to_u64()
+                let re0 = gg.range_end.to_u64()
+                if rs0 < min_rs { min_rs = rs0 }
+                if re0 > max_re { max_re = re0 }
+                w_acc = w_acc.add(gg.x_advance.at(slot.size))
+            }
+            if min_rs > text.len() { min_rs = text.len() }
+            if max_re > text.len() { max_re = text.len() }
+            if max_re < min_rs { max_re = min_rs }
+            let gv: view str = text[min_rs..max_re]
+            let gstr = gv.to_owned()
+            let pref_len: u32 = 0u32
+            let out_gstr = if !pref_attached && !pending_bidi_prefix.is_empty() {
+                pref_attached = true
+                let pref = std.mem.replace(mut pending_bidi_prefix, "")
+                pref_len = pref.len().to_u32()
+                "${pref}${gstr}"
+            } else {
+                gstr
+            }
+            let adj: Vec<frame.TextGlyph> = []
+            let gids: Vec<u16> = []
+            for k in gi..ge {
+                let gg = raw_glyphs[k].1
+                let rs0 = (if gg.range_start.to_u64() >= min_rs { gg.range_start.to_u64() - min_rs } else { 0u64 }).to_u32() + pref_len
+                let re0 = (if gg.range_end.to_u64() >= min_rs { gg.range_end.to_u64() - min_rs } else { 0u64 }).to_u32() + pref_len
+                adj.push(frame.TextGlyph.new(
+                    gg.id, gg.x_advance, gg.x_offset, gg.y_offset,
+                    rs0, re0, gg.span_raw, gg.span_offset,
+                ))
+                gids.push(gg.id)
+            }
+            let run_style = style.clone()
+            run_style.size = slot.size
+            run_style.baseline_pt = slot.baseline_pt
+            let (ra, rd) = match book.face_at(slot.fidx) {
+                .Some(rf) => inl_run_edges(run_style, rf, gids),
+                .None => (ascent0, descent0),
+            }
+            let out_span_off = if min_rs >= pref_len.to_u64() { min_rs - pref_len.to_u64() } else { 0u64 }
+            seg_words.push(ShapedWord {
+                text: out_gstr
+                font_index: slot.fidx
+                size: slot.size
+                fill: style.fill.clone()
+                stroke: style.stroke.clone()
+                glyphs: adj
+                width: w_acc
+                ascent: ra
+                descent: rd
+                span_raw: 1u64
+                span_off: out_span_off.to_u16()
+                baseline_pt: slot.baseline_pt
+                hide: style.hide
+                deco_flags: style.deco_flags
+                deco_id: style.deco_id
+                decos: style.decos.clone()
+                deco_size_pt: slot.deco_sz_pt
+                tracking_pt: style.tracking_pt
+                style_id: style.style_id
+                overhang: style.overhang
+                bidi_level: slev
+                dir_kind: style.dir_kind
+                lang: style.lang.clone()
+                region_code: style.region_code.clone()
+                link_dest: style.link_dest.clone()
+                link_id: style.link_id
+                variations: slot.vars
+                link_leading_raw: style.link_leading_raw
+            })
+            gi = ge
+        }
+        if srtl && seg_words.len() > 1u64 {
+            seg_words.reverse()
+        }
+        for sw in move seg_words {
+            out.push(move sw)
         }
     }
     out
@@ -4168,14 +4538,9 @@ priv fn inl_slice_shaped_word(
     out
 }
 
-priv fn inl_shape_script_word(move text: str, style: TextStyle, book: FontBook) -> Vec<ShapedWord> {
+priv fn inl_shape_script_word_runs(move text: str, style: TextStyle, book: FontBook) -> Vec<ShapedWord> {
     let out: Vec<ShapedWord> = []
     if text.is_empty() {
-        return out
-    }
-    if style.script_tag != 0u32 {
-        let shaped = inl_shape_word_runs(text, style, book)
-        for sw in move shaped { out.push(move sw) }
         return out
     }
     let runs = inl_script_runs(text.clone())
@@ -4287,6 +4652,76 @@ priv fn inl_shape_script_word(move text: str, style: TextStyle, book: FontBook) 
             out.push(move sw)
         }
         ri += 1u64
+    }
+    out
+}
+
+priv fn inl_shape_script_word(move text: str, style: TextStyle, book: FontBook) -> Vec<ShapedWord> {
+    let out: Vec<ShapedWord> = []
+    if text.is_empty() {
+        return out
+    }
+    if style.script_tag != 0u32 {
+        let shaped = inl_shape_word_runs(text, style, book)
+        for sw in move shaped { out.push(move sw) }
+        return out
+    }
+    let runs = inl_script_runs(text.clone())
+    if runs.len() <= 1u64 || !inl_str_has_non_ascii(text) {
+        return inl_shape_script_word_runs(text, style, book)
+    }
+    // Run bidi on the full word before splitting by script so neutral/emoji
+    // characters embedded inside RTL text keep the enclosing RTL bidi level
+    // and visual glyph order (e.g. `ب🐈😀سم`).
+    let shape_dir: u8 = if style.dir_kind == 0u8 || style.dir_kind == 1u8 {
+        style.dir_kind
+    } else if style.lang == "he" || style.lang == "ar" || style.lang == "fa" || style.lang == "ur" {
+        1u8
+    } else {
+        2u8
+    }
+    let segs: Vec<(u64, u64, u8, bool)> = []
+    if shape_dir == 0u8 || shape_dir == 1u8 {
+        let dsegs = inl_bidi_runs_dir(text.clone(), shape_dir)
+        if dsegs.is_empty() {
+            segs.push((0u64, text.len(), shape_dir, shape_dir == 1u8))
+        } else {
+            for ds in dsegs { segs.push(ds) }
+        }
+    } else {
+        let bidis = textbreak.bidi_runs(text.clone())
+        if bidis.is_empty() {
+            segs.push((0u64, text.len(), 0u8, false))
+        } else {
+            for br in bidis {
+                if !segs.is_empty() && segs[segs.len() - 1u64].2 == br.level && segs[segs.len() - 1u64].3 == br.rtl && segs[segs.len() - 1u64].1 == br.start {
+                    let last_i = segs.len() - 1u64
+                    segs[last_i] = (segs[last_i].0, br.end, br.level, br.rtl)
+                } else {
+                    segs.push((br.start, br.end, br.level, br.rtl))
+                }
+            }
+        }
+    }
+    if segs.len() == 1u64 && !segs[0].3 {
+        return inl_shape_script_word_runs(text, style, book)
+    }
+    for seg in segs {
+        let sstart = seg.0
+        let send = seg.1
+        let slev = seg.2
+        let srtl = seg.3
+        let sv_t: view str = text[sstart..send]
+        let st = style.clone()
+        st.dir_kind = if srtl { 1u8 } else { 0u8 }
+        let swords = inl_shape_script_word_runs(sv_t.to_owned(), st, book)
+        for sw0 in move swords {
+            let sw = sw0
+            sw.dir_kind = style.dir_kind
+            sw.bidi_level = slev
+            sw.span_off = (sw.span_off.to_u64() + sstart).to_u16()
+            out.push(move sw)
+        }
     }
     out
 }
@@ -6112,7 +6547,95 @@ priv fn inl_apply_space_kerning_inner(mut tokens: Vec<InlineToken>, base: TextSt
             }
             _ => {}
         }
-        if !nw_ok || nstr.is_empty() { ti += 1u64; continue }
+        if !nw_ok || nstr.is_empty() {
+            if do_left {
+                let face_l = match book.face_at(pw_fidx) {
+                    .Some(f) => f,
+                    .None => { ti += 1u64; continue }
+                }
+                let upem_l = face_l.units_per_em().to_f64()
+                if upem_l > 0.0 {
+                    let dp_l: i32 = 0i32
+                    let ds_l: i32 = 0i32
+                    let ok_l = true
+                    let pkey = inl_kern_key_ex(pw_fidx, pw_script.clone(), base.lang.clone(), base.region_code.clone(), pstr.clone())
+                    let cached_dp = kc.ps_dp.get(pkey.clone()) ?? missing
+                    if cached_dp != missing {
+                        if cached_dp == sentinel {
+                            ok_l = false
+                        } else {
+                            dp_l = cached_dp
+                            ds_l = kc.ps_ds.get(pkey.clone()) ?? 0i32
+                        }
+                    } else {
+                        let bp = base.clone()
+                        if !pw_script.is_empty() {
+                            bp.script_tag = inl_script_tag_for(pw_script.clone())
+                        }
+                        let skey_p = inl_kern_key_ex(pw_fidx, pw_script.clone(), base.lang.clone(), base.region_code.clone(), " ")
+                        let cached_sp = kc.s_adv.get(skey_p.clone()) ?? missing
+                        let s_adv_p: i32 = if cached_sp != missing {
+                            cached_sp
+                        } else {
+                            let ss = shape.shape_text(face_l, " ", inl_build_shape_opts(bp.clone(), false))
+                            let av = if ss.is_empty() { sentinel } else { ss[0].x_advance }
+                            kc.s_adv.insert(skey_p.clone(), av)
+                            av
+                        }
+                        if s_adv_p == sentinel {
+                            kc.ps_dp.insert(pkey.clone(), sentinel)
+                            ok_l = false
+                        } else {
+                            let single_p = shape.shape_text(face_l, pstr.clone(), inl_build_shape_opts(bp.clone(), false))
+                            let pb = std.text.Builder.new()
+                            pb.push_str(pstr.clone())
+                            pb.push_str(" ")
+                            let pair_ps = shape.shape_text(face_l, pb.finish(), inl_build_shape_opts(bp, false))
+                            if single_p.is_empty() || pair_ps.len() < 2u64 {
+                                kc.ps_dp.insert(pkey.clone(), sentinel)
+                                ok_l = false
+                            } else {
+                                dp_l = pair_ps[0].x_advance - single_p[0].x_advance
+                                ds_l = pair_ps[1].x_advance - s_adv_p
+                                kc.ps_dp.insert(pkey.clone(), dp_l)
+                                kc.ps_ds.insert(pkey.clone(), ds_l)
+                            }
+                        }
+                    }
+                    if ok_l && (dp_l != 0i32 || ds_l != 0i32) {
+                        let d_prev = dp_l.to_f64() / upem_l
+                        let d_sp = ds_l.to_f64() / upem_l
+                        if dp_l != 0i32 {
+                            match tokens[ti - 1u64].clone() {
+                                .Word(mut_pw) => {
+                                    let gp = mut_pw.glyphs[pw_pgi]
+                                    mut_pw.glyphs[pw_pgi] = frame.TextGlyph.new(
+                                        gp.id,
+                                        library.Em.new(gp.x_advance.get() + d_prev),
+                                        gp.x_offset, gp.y_offset, gp.range_start, gp.range_end, gp.span_raw, gp.span_offset,
+                                    )
+                                    mut_pw.width = mut_pw.width.add(library.Em.new(d_prev).at(mut_pw.size))
+                                    tokens[ti - 1u64] = .Word(move mut_pw)
+                                }
+                _ => {}
+                            }
+                        }
+                        if ds_l != 0i32 {
+                            match tokens[ti].clone() {
+                                .Space(mut_sp) => {
+                                    mut_sp.advance = library.Em.new(mut_sp.advance.get() + d_sp)
+                                    mut_sp.width = mut_sp.width.add(library.Em.new(d_sp).at(mut_sp.size))
+                                    tokens[ti] = .Space(move mut_sp)
+                                }
+                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            ti += 1u64
+            continue
+        }
         let face = match book.face_at(pw_fidx) {
             .Some(f) => f,
             .None => { ti += 1u64; continue }
@@ -6551,6 +7074,9 @@ priv fn inl_tokens_from_atoms_kc(atoms: Vec<InlineAtom>, book: FontBook, par_jus
                 tokens.push(.Break { justify })
             }
             .HSpace { width, weak, fr } => {
+                if weak && fr <= 0.0 && width.raw == 0.0 {
+                    continue
+                }
                 let ot = std.mem.replace(mut ptext, "")
                 let os = std.mem.replace(mut psegs, [])
                 let ost = match pstyle.clone() { .Some(ps) => ps, .None => style_from_chain(realize.StyleChain.default_chain()) }
@@ -7204,11 +7730,11 @@ priv fn inl_bidi_flush_group(
     if txt.is_empty() {
         return
     }
-    let item = frame.TextItem.new(font_index, size, fill, .None, move txt, move glyphs)
-    item.lang = lang.clone()
-    item.region_code = region_code.clone()
-    item.variations = variations.clone()
-    placed.push((key, pos, .Text(move item)))
+    let tmp = frame.Frame.zero()
+    inl_push_text_run_y_split(mut tmp, pos.x, pos.y, font_index, size, fill, .None, txt, glyphs, lang, region_code, variations)
+    for entry in move tmp.items {
+        placed.push((key, entry.0, move entry.1))
+    }
 }
 
 priv fn inl_bidi_space_group(
@@ -7338,7 +7864,14 @@ priv fn inl_reorder_line_indices(tokens: [InlineToken], start: u64, end: u64, pa
                 tok_lens.push(1u64)
                 cur_len += 1u64
             }
-            .FrameToken { .. } | .HSpace { .. } => {
+            .FrameToken { .. } => {
+                tb.push_scalar(0x2066u32)
+                tb.push_scalar(0xFFFCu32)
+                tb.push_scalar(0x2069u32)
+                tok_lens.push(9u64)
+                cur_len += 9u64
+            }
+            .HSpace { .. } => {
                 tb.push_scalar(0xFFFCu32)
                 tok_lens.push(3u64)
                 cur_len += 3u64
@@ -7379,6 +7912,11 @@ priv fn inl_reorder_line_indices(tokens: [InlineToken], start: u64, end: u64, pa
                     }
                     if sp < sn && off + sp < info.levels.len() {
                         eff_off = off + sp
+                    }
+                }
+                .FrameToken { .. } => {
+                    if off + 3u64 < info.levels.len() {
+                        eff_off = off + 3u64
                     }
                 }
                 _ => {}
@@ -7633,7 +8171,7 @@ priv fn inl_line_all_rtl_scripts(tokens: [InlineToken], start: u64, end: u64, pa
             _ => {}
         }
     }
-    has_rtl && !has_other && words >= 2u64 && spaces > 0u64
+    has_rtl && !has_other && words >= 2u64 && (spaces > 0u64 || para_dir == 1u8)
 }
 
 priv fn inl_render_line_ext(
@@ -8159,13 +8697,14 @@ priv fn inl_render_line_ext_sp(
                 }
                 .FrameToken { .. } => { has_text = true; break }
                 .Tag { .. } => { has_tag = true }
-                .Space(_) | .HSpace { .. } | .Break { .. } => { has_other = true }
+                .Space(_) | .Break { .. } => { has_other = true }
+                .HSpace { .. } => {}
                 _ => {}
             }
             ki += 1u64
         }
         if !has_text && has_tag && !has_other && !has_empty_link {
-            let tf = frame.Frame.zero()
+            let tf = frame.Frame.new(frame.Size.new(line_width.add(indent), library.Abs.zero()))
             for kt in start..render_end {
                 match tokens[kt] {
                     .Tag { is_start, item } => {
