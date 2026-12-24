@@ -1,0 +1,1168 @@
+namespace otf
+
+priv const SUBCFF_STD_STRINGS_LEN: u16 = 391u16
+
+priv const SUBCFF_OP_NOTICE: u16 = 1u16
+priv const SUBCFF_OP_FONT_BBOX: u16 = 5u16
+priv const SUBCFF_OP_CHARSET: u16 = 15u16
+priv const SUBCFF_OP_CHAR_STRINGS: u16 = 17u16
+priv const SUBCFF_OP_PRIVATE: u16 = 18u16
+priv const SUBCFF_OP_SUBRS: u16 = 19u16
+priv const SUBCFF_OP_COPYRIGHT: u16 = 1200u16
+priv const SUBCFF_OP_FONT_MATRIX: u16 = 1207u16
+priv const SUBCFF_OP_ROS: u16 = 1230u16
+priv const SUBCFF_OP_CID_COUNT: u16 = 1234u16
+priv const SUBCFF_OP_FD_ARRAY: u16 = 1236u16
+priv const SUBCFF_OP_FD_SELECT: u16 = 1237u16
+priv const SUBCFF_OP_FONT_NAME: u16 = 1238u16
+
+@derive(Copy)
+priv struct SubCffNum {
+    val: f64
+    int_val: Option<i32>
+}
+
+priv struct SubCffDictEntry {
+    op: u16
+    raw_operands: Vec<u8>
+    operands: Vec<SubCffNum>
+}
+
+priv struct SubCffIndex {
+    items: Vec<Vec<u8>>
+    end: u64
+}
+
+priv struct SubCffOwnedIndex {
+    data: Vec<u8>
+    header_size: u64
+}
+
+priv fn subcff_is_dict_op(b: u8) -> bool {
+    b <= 27u8 || b == 31u8 || b == 255u8
+}
+
+priv fn subcff_read_var_offset(data: [u8], pos: u64, size: u8) -> Option<u32> {
+    if size == 1u8 {
+        return .Some(read_u8_at(data, pos)?.to_u32())
+    }
+    if size == 2u8 {
+        return .Some(read_u16_at(data, pos)?.to_u32())
+    }
+    if size == 3u8 {
+        return read_u24_at(data, pos)
+    }
+    if size == 4u8 {
+        return read_u32_at(data, pos)
+    }
+    .None
+}
+
+priv fn subcff_parse_index(data: [u8], at: u64) -> Option<SubCffIndex> {
+    let count = read_u16_at(data, at)?
+    if count == 0u16 {
+        return .Some(SubCffIndex { items: Vec.with_capacity(0u64), end: at + 2u64 })
+    }
+    let off_size = read_u8_at(data, at + 2u64)?
+    if off_size < 1u8 || off_size > 4u8 {
+        return .None
+    }
+    let offsets_count = count.to_u64() + 1u64
+    let offsets_at = at + 3u64
+    let offsets_len = offsets_count * off_size.to_u64()
+    if offsets_at > data.len() || offsets_len > data.len() - offsets_at {
+        return .None
+    }
+    let offsets: Vec<u32> = Vec.with_capacity(offsets_count)
+    let i: u64 = 0u64
+    while i < offsets_count {
+        let raw = subcff_read_var_offset(data, offsets_at + i * off_size.to_u64(), off_size)?
+        if raw == 0u32 {
+            return .None
+        }
+        offsets.push(raw - 1u32)
+        i += 1u64
+    }
+    let data_start = offsets_at + offsets_len
+    let data_len = offsets[offsets_count - 1u64].to_u64()
+    if data_start > data.len() || data_len > data.len() - data_start {
+        return .None
+    }
+    let items: Vec<Vec<u8>> = Vec.with_capacity(count.to_u64())
+    let j: u64 = 0u64
+    while j < count.to_u64() {
+        let a = offsets[j].to_u64()
+        let b = offsets[j + 1u64].to_u64()
+        if b < a || b > data_len {
+            return .None
+        }
+        let slice = data[data_start + a..data_start + b]
+        items.push(std.slice.to_vec(slice))
+        j += 1u64
+    }
+    .Some(SubCffIndex { items, end: data_start + data_len })
+}
+
+priv fn subcff_create_index(items: Vec<Vec<u8>>) -> Option<SubCffOwnedIndex> {
+    if items.len() > 65535u64 {
+        return .None
+    }
+    let count = items.len().to_u16()
+    if count == 0u16 {
+        let empty: Vec<u8> = [0u8, 0u8]
+        return .Some(SubCffOwnedIndex { data: move empty, header_size: 2u64 })
+    }
+    let total_data: u64 = 0u64
+    for item in items {
+        total_data += item.len()
+    }
+    let max_off: u64 = total_data + 1u64
+    if max_off > 0xFFFFFFFFu64 {
+        return .None
+    }
+    let off_size: u8 = if max_off <= 0xFFu64 {
+        1u8
+    } else if max_off <= 0xFFFFu64 {
+        2u8
+    } else if max_off <= 0xFFFFFFu64 {
+        3u8
+    } else {
+        4u8
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(3u64 + (items.len() + 1u64) * off_size.to_u64() + total_data)
+    sub_push_u16(mut out, count)
+    out.push_byte(off_size)
+
+    let cur: u32 = 1u32
+    subcff_push_var_offset(mut out, cur, off_size)
+    for item in items {
+        cur += item.len().to_u32()
+        subcff_push_var_offset(mut out, cur, off_size)
+    }
+    let header_size = out.len()
+    for item in items {
+        sub_push_bytes(mut out, item.view_of())
+    }
+    .Some(SubCffOwnedIndex { data: move out, header_size })
+}
+
+priv fn subcff_push_var_offset(mut w: Vec<u8>, v: u32, size: u8) {
+    if size == 1u8 {
+        w.push_byte(v.to_u8())
+    } else if size == 2u8 {
+        sub_push_u16(mut w, v.to_u16())
+    } else if size == 3u8 {
+        sub_push_u24(mut w, v)
+    } else {
+        sub_push_u32(mut w, v)
+    }
+}
+
+priv fn subcff_write_op(mut w: Vec<u8>, op: u16) {
+    if op >= 1200u16 {
+        w.push_byte(12u8)
+        w.push_byte((op - 1200u16).to_u8())
+    } else {
+        w.push_byte(op.to_u8())
+    }
+}
+
+priv fn subcff_write_int_5(mut w: Vec<u8>, v: i32) {
+    w.push_byte(29u8)
+    sub_push_i32(mut w, v)
+}
+
+priv fn subcff_patch_int_5(mut buf: Vec<u8>, at: u64, v: i32) -> Option<()> {
+    if at > buf.len() || buf.len() - at < 5u64 {
+        return .None
+    }
+    buf[at] = 29u8
+    sub_set_u32(mut buf, at + 1u64, v.to_u32())
+    .Some(())
+}
+
+priv fn subcff_write_int(mut w: Vec<u8>, v: i32) {
+    if v >= -107i32 && v <= 107i32 {
+        w.push_byte((v + 139i32).to_u8())
+    } else if v >= 108i32 && v <= 1131i32 {
+        let t = v - 108i32
+        w.push_byte((t / 256i32 + 247i32).to_u8())
+        w.push_byte((t % 256i32).to_u8())
+    } else if v >= -1131i32 && v <= -108i32 {
+        let t = (0i32 - v) - 108i32
+        w.push_byte((t / 256i32 + 251i32).to_u8())
+        w.push_byte((t % 256i32).to_u8())
+    } else if v >= -32768i32 && v <= 32767i32 {
+        w.push_byte(28u8)
+        sub_push_i16(mut w, v.to_i16())
+    } else {
+        subcff_write_int_5(mut w, v)
+    }
+}
+
+priv fn subcff_write_real(mut w: Vec<u8>, v: f64) {
+    if v == 0.0f64 {
+        subcff_write_int(mut w, 0i32)
+        return
+    }
+    let s = "$v"
+    let nibs: Vec<u8> = Vec.with_capacity(s.len() + 2u64)
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' {
+            nibs.push(b - 48u8)
+        } else if b == '.' {
+            nibs.push(0xAu8)
+        } else if b == '-' {
+            nibs.push(0xEu8)
+        } else if b == '+' {
+            // Skip explicit exponent plus sign.
+        } else if b == 'e' || b == 'E' {
+            if i + 1u64 < n && s.byte(i + 1u64) == '-' {
+                nibs.push(0xCu8)
+                i += 1u64
+            } else {
+                nibs.push(0xBu8)
+            }
+        }
+        i += 1u64
+    }
+    nibs.push(0xFu8)
+    if nibs.len() % 2u64 != 0u64 {
+        nibs.push(0xFu8)
+    }
+    w.push_byte(30u8)
+    let k: u64 = 0u64
+    while k < nibs.len() {
+        let byte = (nibs[k] << 4u8) | nibs[k + 1u64]
+        w.push_byte(byte)
+        k += 2u64
+    }
+}
+
+priv fn subcff_push_float_nibble(mut out: std.text.Builder, nib: u8) -> bool {
+    if nib <= 9u8 {
+        out.push_byte(48u8 + nib)
+        return true
+    }
+    if nib == 10u8 {
+        out.push_byte('.')
+        return true
+    }
+    if nib == 11u8 {
+        out.push_byte('E')
+        return true
+    }
+    if nib == 12u8 {
+        out.push_byte('E')
+        out.push_byte('-')
+        return true
+    }
+    if nib == 14u8 {
+        out.push_byte('-')
+        return true
+    }
+    false
+}
+
+priv fn subcff_parse_dict_number(data: [u8], pos: u64) -> Option<(SubCffNum, u64)> {
+    if pos >= data.len() {
+        return .None
+    }
+    let b0 = data[pos]
+    if b0 == 28u8 {
+        let v = read_i16_at(data, pos + 1u64)?.to_i32()
+        return .Some((SubCffNum { val: v.to_f64(), int_val: .Some(v) }, pos + 3u64))
+    }
+    if b0 == 29u8 {
+        let v = read_i32_at(data, pos + 1u64)?
+        return .Some((SubCffNum { val: v.to_f64(), int_val: .Some(v) }, pos + 5u64))
+    }
+    if b0 == 30u8 {
+        let out = std.text.Builder.new()
+        let p: u64 = pos + 1u64
+        let done: bool = false
+        while !done && p < data.len() {
+            let byte = data[p]
+            p += 1u64
+            let n1 = (byte >> 4u8) & 0x0Fu8
+            let n2 = byte & 0x0Fu8
+            if n1 == 15u8 {
+                done = true
+                break
+            }
+            if !subcff_push_float_nibble(mut out, n1) {
+                return .None
+            }
+            if n2 == 15u8 {
+                done = true
+                break
+            }
+            if !subcff_push_float_nibble(mut out, n2) {
+                return .None
+            }
+        }
+        if !done {
+            return .None
+        }
+        let text = out.finish()
+        let res = try std.num.parse_f64(text)
+        let v: f64 = match res {
+            .Ok(fv) => fv,
+            .Err(_) => return .None,
+        }
+        return .Some((SubCffNum { val: v, int_val: .None }, p))
+    }
+    if b0 >= 32u8 && b0 <= 246u8 {
+        let v = b0.to_i32() - 139i32
+        return .Some((SubCffNum { val: v.to_f64(), int_val: .Some(v) }, pos + 1u64))
+    }
+    if b0 >= 247u8 && b0 <= 250u8 {
+        let b1 = read_u8_at(data, pos + 1u64)?.to_i32()
+        let v = (b0.to_i32() - 247i32) * 256i32 + b1 + 108i32
+        return .Some((SubCffNum { val: v.to_f64(), int_val: .Some(v) }, pos + 2u64))
+    }
+    if b0 >= 251u8 && b0 <= 254u8 {
+        let b1 = read_u8_at(data, pos + 1u64)?.to_i32()
+        let v = (0i32 - (b0.to_i32() - 251i32)) * 256i32 - b1 - 108i32
+        return .Some((SubCffNum { val: v.to_f64(), int_val: .Some(v) }, pos + 2u64))
+    }
+    .None
+}
+
+priv fn subcff_parse_dict(data: [u8]) -> Option<Vec<SubCffDictEntry>> {
+    let entries: Vec<SubCffDictEntry> = Vec.with_capacity(0u64)
+    let pos: u64 = 0u64
+    let n = data.len()
+    while pos < n {
+        let ops_start = pos
+        let operands: Vec<SubCffNum> = Vec.with_capacity(0u64)
+        let got_op: bool = false
+        while pos < n {
+            let b = data[pos]
+            if subcff_is_dict_op(b) {
+                let raw_slice = data[ops_start..pos]
+                let raw_operands = std.slice.to_vec(raw_slice)
+                pos += 1u64
+                let op: u16 = if b == 12u8 {
+                    if pos >= n {
+                        return .None
+                    }
+                    let b2 = data[pos]
+                    pos += 1u64
+                    1200u16 + b2.to_u16()
+                } else {
+                    b.to_u16()
+                }
+                entries.push(SubCffDictEntry { op, raw_operands: move raw_operands, operands: move operands })
+                got_op = true
+                break
+            } else {
+                let (num, next_pos) = subcff_parse_dict_number(data, pos)?
+                operands.push(num)
+                pos = next_pos
+            }
+        }
+        if !got_op {
+            return .None
+        }
+    }
+    .Some(entries)
+}
+
+priv fn subcff_num_to_u16(num: SubCffNum) -> Option<u16> {
+    if num.int_val is .Some(v) {
+        if v >= 0i32 && v <= 65535i32 {
+            return .Some(v.to_u16())
+        }
+        return .None
+    }
+    if num.val >= 0.0f64 && num.val <= 65535.0f64 {
+        let iv = num.val.to_i32()
+        if iv.to_f64() == num.val {
+            return .Some(iv.to_u16())
+        }
+    }
+    .None
+}
+
+priv fn subcff_num_to_u64(num: SubCffNum) -> Option<u64> {
+    if num.int_val is .Some(v) {
+        if v >= 0i32 {
+            return .Some(v.to_u64())
+        }
+        return .None
+    }
+    if num.val >= 0.0f64 && num.val <= 9007199254740991.0f64 {
+        let uv = num.val.to_u64()
+        if uv.to_f64() == num.val {
+            return .Some(uv)
+        }
+    }
+    .None
+}
+
+priv struct SubCffTopDict {
+    char_strings_off: Option<u64>
+    private_range: Option<(u64, u64)>
+    fd_array_off: Option<u64>
+    fd_select_off: Option<u64>
+    notice: Option<u16>
+    copyright: Option<u16>
+    font_name: Option<u16>
+    has_ros: bool
+    font_matrix_raw: Option<Vec<u8>>
+    font_bbox_raw: Option<Vec<u8>>
+}
+
+priv fn subcff_parse_top_dict(data: [u8]) -> Option<SubCffTopDict> {
+    let entries = subcff_parse_dict(data)?
+    let top = SubCffTopDict {
+        char_strings_off: .None,
+        private_range: .None,
+        fd_array_off: .None,
+        fd_select_off: .None,
+        notice: .None,
+        copyright: .None,
+        font_name: .None,
+        has_ros: false,
+        font_matrix_raw: .None,
+        font_bbox_raw: .None,
+    }
+    for ent in entries {
+        if ent.op == SUBCFF_OP_NOTICE && ent.operands.len() == 1u64 {
+            top.notice = .Some(subcff_num_to_u16(ent.operands[0])?)
+        } else if ent.op == SUBCFF_OP_COPYRIGHT && ent.operands.len() == 1u64 {
+            top.copyright = .Some(subcff_num_to_u16(ent.operands[0])?)
+        } else if ent.op == SUBCFF_OP_FONT_NAME && ent.operands.len() == 1u64 {
+            top.font_name = .Some(subcff_num_to_u16(ent.operands[0])?)
+        } else if ent.op == SUBCFF_OP_CHAR_STRINGS && ent.operands.len() == 1u64 {
+            top.char_strings_off = .Some(subcff_num_to_u64(ent.operands[0])?)
+        } else if ent.op == SUBCFF_OP_PRIVATE && ent.operands.len() == 2u64 {
+            let sz = subcff_num_to_u64(ent.operands[0])?
+            let off = subcff_num_to_u64(ent.operands[1])?
+            top.private_range = .Some((off, sz))
+        } else if ent.op == SUBCFF_OP_ROS {
+            top.has_ros = true
+        } else if ent.op == SUBCFF_OP_FD_ARRAY && ent.operands.len() == 1u64 {
+            top.fd_array_off = .Some(subcff_num_to_u64(ent.operands[0])?)
+        } else if ent.op == SUBCFF_OP_FD_SELECT && ent.operands.len() == 1u64 {
+            top.fd_select_off = .Some(subcff_num_to_u64(ent.operands[0])?)
+        } else if ent.op == SUBCFF_OP_FONT_MATRIX && ent.operands.len() == 6u64 {
+            top.font_matrix_raw = .Some(ent.raw_operands.clone())
+        } else if ent.op == SUBCFF_OP_FONT_BBOX && ent.operands.len() == 4u64 {
+            top.font_bbox_raw = .Some(ent.raw_operands.clone())
+        }
+    }
+    .Some(top)
+}
+
+priv fn subcff_parse_subr_offset(private_data: [u8]) -> Option<u64> {
+    let entries = subcff_parse_dict(private_data)?
+    for ent in entries {
+        if ent.op == SUBCFF_OP_SUBRS && ent.operands.len() == 1u64 {
+            return subcff_num_to_u64(ent.operands[0])
+        }
+    }
+    .None
+}
+
+priv fn subcff_rewrite_private_dict(private_data: [u8]) -> Option<Vec<u8>> {
+    let entries = subcff_parse_dict(private_data)?
+    let out: Vec<u8> = Vec.with_capacity(private_data.len())
+    for ent in entries {
+        if ent.op == SUBCFF_OP_SUBRS {
+            continue
+        }
+        sub_push_bytes(mut out, ent.raw_operands.view_of())
+        subcff_write_op(mut out, ent.op)
+    }
+    .Some(out)
+}
+
+priv struct SubCffFontDict {
+    local_subrs: Vec<Vec<u8>>
+    private_dict: Vec<u8>
+    font_name: Option<u16>
+    font_matrix_raw: Option<Vec<u8>>
+    font_matrix_vals: Option<[f64; 6]>
+}
+
+priv fn subcff_parse_font_dict(cff: [u8], fd_data: [u8]) -> Option<SubCffFontDict> {
+    let entries = subcff_parse_dict(fd_data)?
+    let fd = SubCffFontDict {
+        local_subrs: Vec.with_capacity(0u64),
+        private_dict: Vec.with_capacity(0u64),
+        font_name: .None,
+        font_matrix_raw: .None,
+        font_matrix_vals: .None,
+    }
+    for ent in entries {
+        if ent.op == SUBCFF_OP_PRIVATE && ent.operands.len() == 2u64 {
+            let sz = subcff_num_to_u64(ent.operands[0])?
+            let off = subcff_num_to_u64(ent.operands[1])?
+            let priv_slice = slice_at(cff, off, sz)?
+            fd.private_dict = std.slice.to_vec(priv_slice)
+            if subcff_parse_subr_offset(priv_slice) is .Some(subr_rel) {
+                if subr_rel > cff.len() || off > cff.len() - subr_rel {
+                    return .None
+                }
+                let subr_idx = subcff_parse_index(cff, off + subr_rel)?
+                fd.local_subrs = move subr_idx.items
+            }
+        } else if ent.op == SUBCFF_OP_FONT_NAME && ent.operands.len() == 1u64 {
+            fd.font_name = .Some(subcff_num_to_u16(ent.operands[0])?)
+        } else if ent.op == SUBCFF_OP_FONT_MATRIX && ent.operands.len() == 6u64 {
+            fd.font_matrix_raw = .Some(ent.raw_operands.clone())
+            fd.font_matrix_vals = .Some([
+                ent.operands[0].val,
+                ent.operands[1].val,
+                ent.operands[2].val,
+                ent.operands[3].val,
+                ent.operands[4].val,
+                ent.operands[5].val,
+            ])
+        }
+    }
+    .Some(fd)
+}
+
+priv fn subcff_parse_fd_select(cff: [u8], offset: u64, num_glyphs: u16) -> Option<Vec<u8>> {
+    if offset >= cff.len() {
+        return .None
+    }
+    let format = cff[offset]
+    let count = num_glyphs.to_u64()
+    if format == 0u8 {
+        let slice = slice_at(cff, offset + 1u64, count)?
+        return .Some(std.slice.to_vec(slice))
+    }
+    if format == 3u8 {
+        let n_ranges = read_u16_at(cff, offset + 1u64)?.to_u64()
+        let ranges_at = offset + 3u64
+        if ranges_at > cff.len() || (n_ranges + 1u64) * 3u64 - 1u64 > cff.len() - ranges_at {
+            return .None
+        }
+        let map: Vec<u8> = Vec.with_capacity(count)
+        let k: u64 = 0u64
+        while k < count {
+            map.push_byte(0u8)
+            k += 1u64
+        }
+        let r: u64 = 0u64
+        while r < n_ranges {
+            let first = read_u16_at(cff, ranges_at + r * 3u64)?.to_u64()
+            let fd_idx = cff[ranges_at + r * 3u64 + 2u64]
+            let next_first = read_u16_at(cff, ranges_at + (r + 1u64) * 3u64)?.to_u64()
+            let g = first
+            while g < next_first && g < count {
+                map[g] = fd_idx
+                g += 1u64
+            }
+            r += 1u64
+        }
+        return .Some(map)
+    }
+    .None
+}
+
+priv struct SubCffSidRemapper {
+    strings: Vec<Vec<u8>>
+    old_to_new: Vec<(u16, u16)>
+}
+
+priv fn subcff_sid_remapper_new() -> SubCffSidRemapper {
+    SubCffSidRemapper {
+        strings: Vec.with_capacity(0u64),
+        old_to_new: Vec.with_capacity(0u64),
+    }
+}
+
+priv fn subcff_sid_intern(mut sr: SubCffSidRemapper, bs: [u8]) -> Option<u16> {
+    let i: u64 = 0u64
+    while i < sr.strings.len() {
+        if sub_bytes_eq(sr.strings[i].view_of(), bs) {
+            return .Some(SUBCFF_STD_STRINGS_LEN + i.to_u16())
+        }
+        i += 1u64
+    }
+    let next_u64 = SUBCFF_STD_STRINGS_LEN.to_u64() + sr.strings.len()
+    if next_u64 > 65535u64 {
+        return .None
+    }
+    let sid = next_u64.to_u16()
+    sr.strings.push(std.slice.to_vec(bs))
+    .Some(sid)
+}
+
+priv fn subcff_sid_remap_old(mut sr: SubCffSidRemapper, orig_strings: Vec<Vec<u8>>, old_sid: u16) -> Option<u16> {
+    if old_sid < SUBCFF_STD_STRINGS_LEN {
+        return .Some(old_sid)
+    }
+    for pair in sr.old_to_new {
+        if pair.0 == old_sid {
+            return .Some(pair.1)
+        }
+    }
+    let idx = (old_sid - SUBCFF_STD_STRINGS_LEN).to_u64()
+    if idx >= orig_strings.len() {
+        return .None
+    }
+    let new_sid = subcff_sid_intern(mut sr, orig_strings[idx].view_of())?
+    sr.old_to_new.push((old_sid, new_sid))
+    .Some(new_sid)
+}
+
+priv fn subcff_sid_get_new(sr: SubCffSidRemapper, old_sid: u16) -> Option<u16> {
+    if old_sid < SUBCFF_STD_STRINGS_LEN {
+        return .Some(old_sid)
+    }
+    for pair in sr.old_to_new {
+        if pair.0 == old_sid {
+            return .Some(pair.1)
+        }
+    }
+    .None
+}
+
+priv fn subcff_subr_bias(len: u64) -> i32 {
+    if len < 1240u64 {
+        107i32
+    } else if len < 33900u64 {
+        1131i32
+    } else {
+        32768i32
+    }
+}
+
+priv struct SubCffDecomp {
+    out: Vec<u8>
+    operand_offsets: Vec<u64>
+    stack_ints: Vec<Option<i32>>
+    hint_count: u32
+    hint_mask_bytes: u32
+}
+
+priv fn subcff_decomp_new() -> SubCffDecomp {
+    SubCffDecomp {
+        out: Vec.with_capacity(0u64),
+        operand_offsets: Vec.with_capacity(0u64),
+        stack_ints: Vec.with_capacity(0u64),
+        hint_count: 0u32,
+        hint_mask_bytes: 0u32,
+    }
+}
+
+priv fn subcff_decomp_clear_stack(mut d: SubCffDecomp) {
+    d.stack_ints.clear()
+    d.operand_offsets.clear()
+}
+
+priv fn subcff_decomp_count_hints(mut d: SubCffDecomp) {
+    d.hint_count += (d.stack_ints.len() / 2u64).to_u32()
+    subcff_decomp_clear_stack(mut d)
+}
+
+priv fn subcff_decomp_run(
+    mut d: SubCffDecomp,
+    cs: [u8],
+    gsubrs: Vec<Vec<u8>>,
+    lsubrs: Vec<Vec<u8>>,
+    depth: u8,
+) -> Option<bool> {
+    // Returns Some(true) on endchar, Some(false) on return / end of subr, None on error.
+    if depth > 64u8 {
+        return .None
+    }
+    let pos: u64 = 0u64
+    let n = cs.len()
+    while pos < n {
+        let b0 = cs[pos]
+        if b0 == 28u8 || b0 >= 32u8 {
+            if d.stack_ints.len() >= 48u64 {
+                return .None
+            }
+            let num_len: u64 = 0u64
+            let int_val: Option<i32> = .None
+            if b0 == 28u8 {
+                let v = read_i16_at(cs, pos + 1u64)?.to_i32()
+                num_len = 3u64
+                int_val = .Some(v)
+            } else if b0 >= 32u8 && b0 <= 246u8 {
+                num_len = 1u64
+                int_val = .Some(b0.to_i32() - 139i32)
+            } else if b0 >= 247u8 && b0 <= 250u8 {
+                let b1 = read_u8_at(cs, pos + 1u64)?.to_i32()
+                num_len = 2u64
+                int_val = .Some((b0.to_i32() - 247i32) * 256i32 + b1 + 108i32)
+            } else if b0 >= 251u8 && b0 <= 254u8 {
+                let b1 = read_u8_at(cs, pos + 1u64)?.to_i32()
+                num_len = 2u64
+                int_val = .Some((0i32 - (b0.to_i32() - 251i32)) * 256i32 - b1 - 108i32)
+            } else {
+                // b0 == 255: 16.16 signed fixed-point (5 bytes total).
+                let raw = read_i32_at(cs, pos + 1u64)?
+                num_len = 5u64
+                if raw % 65536i32 == 0i32 {
+                    int_val = .Some(raw / 65536i32)
+                }
+            }
+            let start_off = d.out.len()
+            let num_slice = cs[pos..pos + num_len]
+            sub_push_bytes(mut d.out, num_slice)
+            d.operand_offsets.push(start_off)
+            d.stack_ints.push(int_val)
+            pos += num_len
+            continue
+        }
+
+        pos += 1u64
+        if b0 == 12u8 {
+            if pos >= n {
+                return .None
+            }
+            let b1 = cs[pos]
+            pos += 1u64
+            if b1 == 34u8 || b1 == 35u8 || b1 == 36u8 || b1 == 37u8 {
+                subcff_decomp_clear_stack(mut d)
+                d.out.push_byte(12u8)
+                d.out.push_byte(b1)
+            } else {
+                return .None
+            }
+        } else if b0 == 1u8 || b0 == 3u8 || b0 == 18u8 || b0 == 23u8 {
+            subcff_decomp_count_hints(mut d)
+            d.out.push_byte(b0)
+        } else if b0 == 4u8 || b0 == 5u8 || b0 == 6u8 || b0 == 7u8 || b0 == 8u8
+            || b0 == 21u8 || b0 == 22u8 || b0 == 24u8 || b0 == 25u8
+            || b0 == 26u8 || b0 == 27u8 || b0 == 30u8 || b0 == 31u8 {
+            subcff_decomp_clear_stack(mut d)
+            d.out.push_byte(b0)
+        } else if b0 == 11u8 {
+            return .Some(false)
+        } else if b0 == 10u8 || b0 == 29u8 {
+            if d.stack_ints.is_empty() || d.operand_offsets.is_empty() {
+                return .None
+            }
+            let op_start = (try d.operand_offsets.pop()).ok()?
+            let biased_opt = (try d.stack_ints.pop()).ok()?
+            let biased = biased_opt?
+            d.out.truncate(op_start)
+            let is_global = b0 == 29u8
+            let sub_len = if is_global { gsubrs.len() } else { lsubrs.len() }
+            let bias = subcff_subr_bias(sub_len)
+            let idx32 = biased + bias
+            if idx32 < 0i32 {
+                return .None
+            }
+            let idx = idx32.to_u64()
+            if idx >= sub_len {
+                return .None
+            }
+            let sub_bytes: Vec<u8> = if is_global {
+                gsubrs[idx].clone()
+            } else {
+                lsubrs[idx].clone()
+            }
+            let ended = subcff_decomp_run(mut d, sub_bytes.view_of(), gsubrs, lsubrs, depth + 1u8)?
+            if ended {
+                return .Some(true)
+            }
+        } else if b0 == 19u8 || b0 == 20u8 {
+            d.out.push_byte(b0)
+            if d.hint_mask_bytes == 0u32 {
+                subcff_decomp_count_hints(mut d)
+                d.hint_mask_bytes = (d.hint_count + 7u32) / 8u32
+            } else {
+                subcff_decomp_clear_stack(mut d)
+            }
+            let mbytes = d.hint_mask_bytes.to_u64()
+            let mask_slice = slice_at(cs, pos, mbytes)?
+            sub_push_bytes(mut d.out, mask_slice)
+            pos += mbytes
+        } else if b0 == 14u8 {
+            if d.stack_ints.len() >= 4u64 {
+                // Deprecated seac operator not supported.
+                return .None
+            }
+            d.out.push_byte(14u8)
+            return .Some(true)
+        } else {
+            return .None
+        }
+    }
+    .Some(false)
+}
+
+priv fn subcff_sort_unique_u8(mut xs: Vec<u8>) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > xs[j] {
+            let tmp = xs[j - 1u64]
+            xs[j - 1u64] = xs[j]
+            xs[j] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    let write: u64 = 0u64
+    let read: u64 = 0u64
+    while read < xs.len() {
+        if write == 0u64 || xs[read] != xs[write - 1u64] {
+            xs[write] = xs[read]
+            write += 1u64
+        }
+        read += 1u64
+    }
+    xs.truncate(write)
+}
+
+priv fn subcff_find_u8(xs: Vec<u8>, target: u8) -> Option<u8> {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == target {
+            return .Some(i.to_u8())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn subcff_subset(cff: [u8], mapper: GlyphRemapper) -> Option<Vec<u8>> {
+    if cff.len() < 4u64 {
+        return .None
+    }
+    let major = cff[0]
+    if major != 1u8 {
+        return .None
+    }
+    let header_size = cff[2].to_u64()
+    if header_size > cff.len() {
+        return .None
+    }
+
+    let names_idx = subcff_parse_index(cff, header_size)?
+    let names_raw = cff[header_size..names_idx.end]
+
+    let top_idx = subcff_parse_index(cff, names_idx.end)?
+    if top_idx.items.is_empty() {
+        return .None
+    }
+    let top = subcff_parse_top_dict(top_idx.items[0].view_of())?
+
+    let strings_idx = subcff_parse_index(cff, top_idx.end)?
+    let gsubrs_idx = subcff_parse_index(cff, strings_idx.end)?
+
+    let cs_off = top.char_strings_off?
+    let cs_idx = subcff_parse_index(cff, cs_off)?
+    if cs_idx.items.is_empty() || cs_idx.items.len() > 65535u64 {
+        return .None
+    }
+    let num_glyphs = cs_idx.items.len().to_u16()
+
+    let is_cid = top.has_ros
+    let sid_priv: Vec<u8> = Vec.with_capacity(0u64)
+    let sid_lsubrs: Vec<Vec<u8>> = Vec.with_capacity(0u64)
+    let cid_fds: Vec<SubCffFontDict> = Vec.with_capacity(0u64)
+    let cid_fd_select: Vec<u8> = Vec.with_capacity(0u64)
+
+    if is_cid {
+        let fd_array_off = top.fd_array_off?
+        let fd_select_off = top.fd_select_off?
+        let fd_array_idx = subcff_parse_index(cff, fd_array_off)?
+        for fd_bytes in fd_array_idx.items {
+            cid_fds.push(subcff_parse_font_dict(cff, fd_bytes.view_of())?)
+        }
+        cid_fd_select = subcff_parse_fd_select(cff, fd_select_off, num_glyphs)?
+    } else {
+        if top.private_range is .Some((poff, psz)) {
+            let priv_slice = slice_at(cff, poff, psz)?
+            sid_priv = std.slice.to_vec(priv_slice)
+            if subcff_parse_subr_offset(priv_slice) is .Some(subr_rel) {
+                if subr_rel > cff.len() || poff > cff.len() - subr_rel {
+                    return .None
+                }
+                let lsubr_idx = subcff_parse_index(cff, poff + subr_rel)?
+                sid_lsubrs = move lsubr_idx.items
+            }
+        }
+    }
+
+    // Desubroutinize retained charstrings in remapped order.
+    let gids = mapper.remapped_gids()
+    let out_charstrings: Vec<Vec<u8>> = Vec.with_capacity(gids.len())
+    let used_fds: Vec<u8> = Vec.with_capacity(0u64)
+    let empty_lsubrs: Vec<Vec<u8>> = Vec.with_capacity(0u64)
+    for old_gid in gids {
+        let gid_idx = old_gid.to_u64()
+        if gid_idx >= cs_idx.items.len() {
+            return .None
+        }
+        let d = subcff_decomp_new()
+        let cs_bytes = cs_idx.items[gid_idx].view_of()
+        if is_cid {
+            if gid_idx >= cid_fd_select.len() {
+                return .None
+            }
+            let fd_idx = cid_fd_select[gid_idx]
+            if fd_idx.to_u64() >= cid_fds.len() {
+                return .None
+            }
+            used_fds.push(fd_idx)
+            let _ = subcff_decomp_run(
+                mut d,
+                cs_bytes,
+                gsubrs_idx.items,
+                cid_fds[fd_idx.to_u64()].local_subrs,
+                1u8,
+            )?
+        } else {
+            let _ = subcff_decomp_run(
+                mut d,
+                cs_bytes,
+                gsubrs_idx.items,
+                sid_lsubrs,
+                1u8,
+            )?
+        }
+        out_charstrings.push(move d.out)
+    }
+
+    subcff_sort_unique_u8(mut used_fds)
+
+    // Remap strings for ROS ("Adobe", "Identity") plus preserved copyright/notice/font names.
+    let sr = subcff_sid_remapper_new()
+    let adobe_bytes: [u8] = ['A', 'd', 'o', 'b', 'e']
+    let identity_bytes: [u8] = ['I', 'd', 'e', 'n', 't', 'i', 't', 'y']
+    let adobe_sid = subcff_sid_intern(mut sr, adobe_bytes)?
+    let identity_sid = subcff_sid_intern(mut sr, identity_bytes)?
+
+    if top.copyright is .Some(csid) {
+        let _ = subcff_sid_remap_old(mut sr, strings_idx.items, csid)?
+    }
+    if top.font_name is .Some(fsid) {
+        let _ = subcff_sid_remap_old(mut sr, strings_idx.items, fsid)?
+    }
+    if top.notice is .Some(nsid) {
+        let _ = subcff_sid_remap_old(mut sr, strings_idx.items, nsid)?
+    }
+    if is_cid {
+        for old_fd in used_fds {
+            if cid_fds[old_fd.to_u64()].font_name is .Some(fnsid) {
+                let _ = subcff_sid_remap_old(mut sr, strings_idx.items, fnsid)?
+            }
+        }
+    }
+
+    let _ = empty_lsubrs
+
+    // Begin assembling the subsetted CFF table.
+    let w: Vec<u8> = Vec.with_capacity(0u64)
+    // Header (major=1, minor=0, hdrSize=4, offSize=4)
+    w.push_byte(1u8)
+    w.push_byte(0u8)
+    w.push_byte(4u8)
+    w.push_byte(4u8)
+    // Name INDEX
+    sub_push_bytes(mut w, names_raw)
+
+    // Build Top DICT body (with 5-byte placeholder offsets).
+    let td: Vec<u8> = Vec.with_capacity(0u64)
+    subcff_write_int(mut td, adobe_sid.to_i32())
+    subcff_write_int(mut td, identity_sid.to_i32())
+    subcff_write_int(mut td, 0i32)
+    subcff_write_op(mut td, SUBCFF_OP_ROS)
+
+    if top.copyright is .Some(csid) {
+        if subcff_sid_get_new(sr, csid) is .Some(new_sid) {
+            subcff_write_int(mut td, new_sid.to_i32())
+            subcff_write_op(mut td, SUBCFF_OP_COPYRIGHT)
+        }
+    }
+    if top.notice is .Some(nsid) {
+        if subcff_sid_get_new(sr, nsid) is .Some(new_sid) {
+            subcff_write_int(mut td, new_sid.to_i32())
+            subcff_write_op(mut td, SUBCFF_OP_NOTICE)
+        }
+    }
+    if top.font_name is .Some(fsid) {
+        if subcff_sid_get_new(sr, fsid) is .Some(new_sid) {
+            subcff_write_int(mut td, new_sid.to_i32())
+            subcff_write_op(mut td, SUBCFF_OP_FONT_NAME)
+        }
+    }
+
+    if top.font_matrix_raw is .Some(mraw) {
+        sub_push_bytes(mut td, mraw.view_of())
+    } else {
+        // 0.001 0 0 0.001 0 0
+        let def_matrix: [u8] = [
+            0x1Eu8, 0x0Au8, 0x00u8, 0x1Fu8,
+            139u8, 139u8,
+            0x1Eu8, 0x0Au8, 0x00u8, 0x1Fu8,
+            139u8, 139u8,
+        ]
+        sub_push_bytes(mut td, def_matrix)
+    }
+    subcff_write_op(mut td, SUBCFF_OP_FONT_MATRIX)
+
+    if top.font_bbox_raw is .Some(braw) {
+        sub_push_bytes(mut td, braw.view_of())
+    } else {
+        let def_bbox: [u8] = [139u8, 139u8, 139u8, 139u8]
+        sub_push_bytes(mut td, def_bbox)
+    }
+    subcff_write_op(mut td, SUBCFF_OP_FONT_BBOX)
+
+    let top_base = w.len()
+    let charset_patch_rel = td.len()
+    subcff_write_int_5(mut td, 0i32)
+    subcff_write_op(mut td, SUBCFF_OP_CHARSET)
+
+    let charstrings_patch_rel = td.len()
+    subcff_write_int_5(mut td, 0i32)
+    subcff_write_op(mut td, SUBCFF_OP_CHAR_STRINGS)
+
+    subcff_write_int(mut td, 65535i32)
+    subcff_write_op(mut td, SUBCFF_OP_CID_COUNT)
+
+    // Write FDArray / FDSelect at the end of Top DICT for Apple Preview compatibility.
+    let fd_array_patch_rel = td.len()
+    subcff_write_int_5(mut td, 0i32)
+    subcff_write_op(mut td, SUBCFF_OP_FD_ARRAY)
+
+    let fd_select_patch_rel = td.len()
+    subcff_write_int_5(mut td, 0i32)
+    subcff_write_op(mut td, SUBCFF_OP_FD_SELECT)
+
+    let td_items: Vec<Vec<u8>> = Vec.with_capacity(1u64)
+    td_items.push(move td)
+    let td_index = subcff_create_index(td_items)?
+    let charset_patch_at = top_base + td_index.header_size + charset_patch_rel
+    let charstrings_patch_at = top_base + td_index.header_size + charstrings_patch_rel
+    let fd_array_patch_at = top_base + td_index.header_size + fd_array_patch_rel
+    let fd_select_patch_at = top_base + td_index.header_size + fd_select_patch_rel
+    sub_push_bytes(mut w, td_index.data.view_of())
+
+    // String INDEX
+    let str_index = subcff_create_index(sr.strings)?
+    sub_push_bytes(mut w, str_index.data.view_of())
+
+    // Global Subr INDEX (empty — all charstrings were desubroutinized)
+    w.push_byte(0u8)
+    w.push_byte(0u8)
+
+    // Charset (identity mapping: GID -> CID)
+    let charset_off = w.len()
+    let num_out_gids = mapper.num_gids()
+    if num_out_gids == 1u16 {
+        w.push_byte(0u8)
+    } else {
+        w.push_byte(2u8)
+        sub_push_u16(mut w, 1u16)
+        sub_push_u16(mut w, num_out_gids - 2u16)
+    }
+
+    // Private DICTs (SUBRS operator removed)
+    let priv_offsets: Vec<u64> = Vec.with_capacity(0u64)
+    let priv_lens: Vec<u64> = Vec.with_capacity(0u64)
+    if is_cid {
+        for old_fd in used_fds {
+            let p_off = w.len()
+            let new_priv = subcff_rewrite_private_dict(cid_fds[old_fd.to_u64()].private_dict.view_of())?
+            priv_offsets.push(p_off)
+            priv_lens.push(new_priv.len())
+            sub_push_bytes(mut w, new_priv.view_of())
+        }
+    } else {
+        let p_off = w.len()
+        let new_priv = subcff_rewrite_private_dict(sid_priv.view_of())?
+        priv_offsets.push(p_off)
+        priv_lens.push(new_priv.len())
+        sub_push_bytes(mut w, new_priv.view_of())
+    }
+
+    // FDSelect
+    let fd_select_off = w.len()
+    if is_cid {
+        w.push_byte(0u8)
+        for old_gid in gids {
+            let old_fd = cid_fd_select[old_gid.to_u64()]
+            let new_fd = subcff_find_u8(used_fds, old_fd)?
+            w.push_byte(new_fd)
+        }
+    } else {
+        w.push_byte(3u8)
+        sub_push_u16(mut w, 1u16)
+        sub_push_u16(mut w, 0u16)
+        w.push_byte(0u8)
+        sub_push_u16(mut w, num_out_gids)
+    }
+
+    // FDArray (Font DICT INDEX)
+    let fd_array_off = w.len()
+    let fd_items: Vec<Vec<u8>> = Vec.with_capacity(0u64)
+    let top_missing_matrix = top.font_matrix_raw.is_none()
+    if is_cid {
+        let k: u64 = 0u64
+        while k < used_fds.len() {
+            let old_fd = used_fds[k]
+            let fd = cid_fds[old_fd.to_u64()]
+            let fdw: Vec<u8> = Vec.with_capacity(0u64)
+            if fd.font_matrix_vals is .Some(mvals) && top_missing_matrix {
+                subcff_write_real(mut fdw, mvals[0] * 1000.0f64)
+                subcff_write_real(mut fdw, mvals[1] * 1000.0f64)
+                subcff_write_real(mut fdw, mvals[2] * 1000.0f64)
+                subcff_write_real(mut fdw, mvals[3] * 1000.0f64)
+                subcff_write_real(mut fdw, mvals[4] * 1000.0f64)
+                subcff_write_real(mut fdw, mvals[5] * 1000.0f64)
+            } else if fd.font_matrix_raw is .Some(mraw) {
+                sub_push_bytes(mut fdw, mraw.view_of())
+            } else {
+                let id_mat: [u8] = [140u8, 139u8, 139u8, 140u8, 139u8, 139u8]
+                sub_push_bytes(mut fdw, id_mat)
+            }
+            subcff_write_op(mut fdw, SUBCFF_OP_FONT_MATRIX)
+            subcff_write_int_5(mut fdw, priv_lens[k].to_i32())
+            subcff_write_int_5(mut fdw, priv_offsets[k].to_i32())
+            subcff_write_op(mut fdw, SUBCFF_OP_PRIVATE)
+            if fd.font_name is .Some(fnsid) {
+                if subcff_sid_get_new(sr, fnsid) is .Some(new_sid) {
+                    subcff_write_int(mut fdw, new_sid.to_i32())
+                    subcff_write_op(mut fdw, SUBCFF_OP_FONT_NAME)
+                }
+            }
+            fd_items.push(move fdw)
+            k += 1u64
+        }
+    } else {
+        let fdw: Vec<u8> = Vec.with_capacity(0u64)
+        let id_mat: [u8] = [140u8, 139u8, 139u8, 140u8, 139u8, 139u8]
+        sub_push_bytes(mut fdw, id_mat)
+        subcff_write_op(mut fdw, SUBCFF_OP_FONT_MATRIX)
+        subcff_write_int_5(mut fdw, priv_lens[0].to_i32())
+        subcff_write_int_5(mut fdw, priv_offsets[0].to_i32())
+        subcff_write_op(mut fdw, SUBCFF_OP_PRIVATE)
+        fd_items.push(move fdw)
+    }
+    let fd_index = subcff_create_index(fd_items)?
+    sub_push_bytes(mut w, fd_index.data.view_of())
+
+    // CharStrings INDEX
+    let charstrings_off = w.len()
+    let cs_out_index = subcff_create_index(out_charstrings)?
+    sub_push_bytes(mut w, cs_out_index.data.view_of())
+
+    // Patch Top DICT deferred offsets.
+    subcff_patch_int_5(mut w, charset_patch_at, charset_off.to_i32())?
+    subcff_patch_int_5(mut w, charstrings_patch_at, charstrings_off.to_i32())?
+    subcff_patch_int_5(mut w, fd_array_patch_at, fd_array_off.to_i32())?
+    subcff_patch_int_5(mut w, fd_select_patch_at, fd_select_off.to_i32())?
+
+    .Some(w)
+}

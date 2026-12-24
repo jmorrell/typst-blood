@@ -1,0 +1,710 @@
+namespace otf
+
+/// Maps original glyph IDs to consecutive subset glyph IDs starting at 0.
+///
+/// GID 0 (`.notdef`) is always retained and mapped to new GID 0.
+pub struct GlyphRemapper {
+    forward: Map<u16, u16>
+    backward: Vec<u16>
+}
+
+pub fn GlyphRemapper.new() -> GlyphRemapper {
+    let r = GlyphRemapper {
+        forward: Map.new(),
+        backward: Vec.with_capacity(0u64),
+    }
+    let _ = r.remap(0u16)
+    r
+}
+
+pub fn GlyphRemapper.remap(mut r: GlyphRemapper, gid: u16) -> u16 {
+    if r.forward.lookup(gid) is .Some(existing) {
+        return existing
+    }
+    let len = r.backward.len()
+    if len >= 65535u64 {
+        return 0u16
+    }
+    let next = len.to_u16()
+    r.backward.push(gid)
+    r.forward.insert(gid, next)
+    next
+}
+
+pub fn GlyphRemapper.get(r: GlyphRemapper, gid: u16) -> Option<u16> {
+    r.forward.lookup(gid)
+}
+
+pub fn GlyphRemapper.num_gids(r: GlyphRemapper) -> u16 {
+    r.backward.len().to_u16()
+}
+
+pub fn GlyphRemapper.remapped_gids(r: GlyphRemapper) -> Vec<u16> {
+    r.backward.clone()
+}
+
+/// Output of subsetting a TrueType or CFF1 OpenType font.
+pub struct SubsetResult {
+    /// Subsetted SFNT bytes (for TrueType) or raw subsetted CFF table bytes (for CFF,
+    /// ready for PDF `/FontFile3` with `/Subtype /CIDFontType0C`).
+    pub data: Vec<u8>
+    /// Complete subsetted SFNT bytes (for both TrueType and CFF), parseable by `otf.Face.parse`.
+    pub sfnt_data: Vec<u8>
+    /// Final remapper including any transitive composite component glyphs.
+    pub remapper: GlyphRemapper
+    /// `true` for CFF outlines (`/CIDFontType0`), `false` for TrueType outlines (`/CIDFontType2`).
+    pub is_cff: bool
+}
+
+priv const SUB_TAG_CVT: u32 = 0x63767420u32
+priv const SUB_TAG_FPGM: u32 = 0x6670676Du32
+priv const SUB_TAG_PREP: u32 = 0x70726570u32
+
+priv struct SubTable {
+    tag: u32
+    data: Vec<u8>
+}
+
+priv fn sub_push_u16(mut w: Vec<u8>, v: u16) {
+    w.push_byte((v >> 8u16).to_u8())
+    w.push_byte((v & 0xFFu16).to_u8())
+}
+
+priv fn sub_push_i16(mut w: Vec<u8>, v: i16) {
+    sub_push_u16(mut w, v.to_u16())
+}
+
+priv fn sub_push_u24(mut w: Vec<u8>, v: u32) {
+    w.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
+    w.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
+    w.push_byte((v & 0xFFu32).to_u8())
+}
+
+priv fn sub_push_u32(mut w: Vec<u8>, v: u32) {
+    w.push_byte((v >> 24u32).to_u8())
+    w.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
+    w.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
+    w.push_byte((v & 0xFFu32).to_u8())
+}
+
+priv fn sub_push_i32(mut w: Vec<u8>, v: i32) {
+    sub_push_u32(mut w, v.to_u32())
+}
+
+priv fn sub_push_bytes(mut w: Vec<u8>, bs: [u8]) {
+    let i: u64 = 0u64
+    let n = bs.len()
+    while i < n {
+        w.push_byte(bs[i])
+        i += 1u64
+    }
+}
+
+priv fn sub_set_u32(mut w: Vec<u8>, at: u64, v: u32) {
+    w[at] = (v >> 24u32).to_u8()
+    w[at + 1u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    w[at + 2u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    w[at + 3u64] = (v & 0xFFu32).to_u8()
+}
+
+priv fn sub_align(mut w: Vec<u8>, align: u64) {
+    while w.len() % align != 0u64 {
+        w.push_byte(0u8)
+    }
+}
+
+@overflow(wrap)
+priv fn sub_checksum(data: [u8]) -> u32 {
+    let sum: u32 = 0u32
+    let n = data.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = data[i].to_u32()
+        let b1: u32 = if i + 1u64 < n { data[i + 1u64].to_u32() } else { 0u32 }
+        let b2: u32 = if i + 2u64 < n { data[i + 2u64].to_u32() } else { 0u32 }
+        let b3: u32 = if i + 3u64 < n { data[i + 3u64].to_u32() } else { 0u32 }
+        let word = (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+        sum = sum + word
+        i += 4u64
+    }
+    sum
+}
+
+@overflow(wrap)
+priv fn sub_wrapping_sub_u32(a: u32, b: u32) -> u32 {
+    a - b
+}
+
+priv fn sub_has_table_tag(tables: Vec<SubTable>, tag: u32) -> bool {
+    for t in tables {
+        if t.tag == tag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sub_sort_tables(mut tables: Vec<SubTable>) {
+    let n = tables.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && tables[j - 1u64].tag > tables[j].tag {
+            let tmp_a = SubTable { tag: tables[j - 1u64].tag, data: tables[j - 1u64].data.clone() }
+            let tmp_b = SubTable { tag: tables[j].tag, data: tables[j].data.clone() }
+            let _ = try std.Vec.replace(mut tables, j - 1u64, move tmp_b)
+            let _ = try std.Vec.replace(mut tables, j, move tmp_a)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn sub_entry_selector(count: u16) -> u16 {
+    let sel: u16 = 0u16
+    let p: u16 = 1u16
+    while p * 2u16 <= count {
+        p *= 2u16
+        sel += 1u16
+    }
+    sel
+}
+
+priv fn sub_sfnt_construct(sfnt_version: u32, move tables: Vec<SubTable>) -> Vec<u8> {
+    sub_sort_tables(mut tables)
+    let count = tables.len().to_u16()
+    let entry_selector = sub_entry_selector(count)
+    let search_range: u16 = (1u16 << entry_selector) * 16u16
+    let range_shift: u16 = count * 16u16 - search_range
+
+    let out: Vec<u8> = Vec.with_capacity(0u64)
+    sub_push_u32(mut out, sfnt_version)
+    sub_push_u16(mut out, count)
+    sub_push_u16(mut out, search_range)
+    sub_push_u16(mut out, entry_selector)
+    sub_push_u16(mut out, range_shift)
+
+    let checksum_adj_offset: Option<u64> = .None
+    let offset: u64 = 12u64 + tables.len() * 16u64
+    let i: u64 = 0u64
+    while i < tables.len() {
+        let tag = tables[i].tag
+        if tag == TAG_HEAD && tables[i].data.len() >= 12u64 {
+            tables[i].data[8] = 0u8
+            tables[i].data[9] = 0u8
+            tables[i].data[10] = 0u8
+            tables[i].data[11] = 0u8
+            checksum_adj_offset = .Some(offset + 8u64)
+        }
+        let tlen = tables[i].data.len()
+        let csum = sub_checksum(tables[i].data.view_of())
+        sub_push_u32(mut out, tag)
+        sub_push_u32(mut out, csum)
+        sub_push_u32(mut out, offset.to_u32())
+        sub_push_u32(mut out, tlen.to_u32())
+        offset += tlen
+        while offset % 4u64 != 0u64 {
+            offset += 1u64
+        }
+        i += 1u64
+    }
+
+    let j: u64 = 0u64
+    while j < tables.len() {
+        sub_push_bytes(mut out, tables[j].data.view_of())
+        sub_align(mut out, 4u64)
+        j += 1u64
+    }
+
+    if checksum_adj_offset is .Some(adj_at) {
+        let whole = sub_checksum(out.view_of())
+        let adj = sub_wrapping_sub_u32(0xB1B0AFBAu32, whole)
+        sub_set_u32(mut out, adj_at, adj)
+    }
+    out
+}
+
+priv fn sub_glyf_data(glyf: [u8], loca: [u8], is_long: bool, gid: u16) -> Option<[u8]> {
+    let idx = gid.to_u64()
+    let from: u64 = if is_long {
+        read_u32_at(loca, idx * 4u64)?.to_u64()
+    } else {
+        read_u16_at(loca, idx * 2u64)?.to_u64() * 2u64
+    }
+    let to: u64 = if is_long {
+        read_u32_at(loca, (idx + 1u64) * 4u64)?.to_u64()
+    } else {
+        read_u16_at(loca, (idx + 1u64) * 2u64)?.to_u64() * 2u64
+    }
+    if to < from || to > glyf.len() {
+        return .None
+    }
+    let out = glyf[from..to]
+    .Some(out)
+}
+
+priv fn sub_glyf_closure(face: Face, mut mapper: GlyphRemapper) -> Option<()> {
+    let glyf = face.table(TAG_GLYF)?
+    let loca = face.table(TAG_LOCA)?
+    let head = face.table(TAG_HEAD)?
+    let is_long = read_i16_at(head, 50u64)? != 0i16
+
+    let queue = mapper.remapped_gids()
+    let q_idx: u64 = 0u64
+    while q_idx < queue.len() {
+        let gid = queue[q_idx]
+        q_idx += 1u64
+        let gdata = match sub_glyf_data(glyf, loca, is_long, gid) {
+            .Some(d) => d,
+            .None => continue,
+        }
+        if gdata.is_empty() {
+            continue
+        }
+        let num_contours = read_i16_at(gdata, 0u64)?
+        if num_contours < 0i16 {
+            let r = Reader.at(gdata, 10u64)
+            let done: bool = false
+            while !done {
+                let flags = r.u16()?
+                let comp = r.u16()?
+                if mapper.get(comp).is_none() {
+                    let _ = mapper.remap(comp)
+                    queue.push(comp)
+                }
+                if (flags & 0x0001u16) != 0u16 {
+                    if !r.skip(4u64) {
+                        return .None
+                    }
+                } else {
+                    if !r.skip(2u64) {
+                        return .None
+                    }
+                }
+                if (flags & 0x0008u16) != 0u16 {
+                    if !r.skip(2u64) {
+                        return .None
+                    }
+                } else if (flags & 0x0040u16) != 0u16 {
+                    if !r.skip(4u64) {
+                        return .None
+                    }
+                } else if (flags & 0x0080u16) != 0u16 {
+                    if !r.skip(8u64) {
+                        return .None
+                    }
+                }
+                done = (flags & 0x0020u16) == 0u16
+            }
+        }
+    }
+    .Some(())
+}
+
+priv fn sub_remap_composite_glyph(mapper: GlyphRemapper, gdata: [u8]) -> Option<Vec<u8>> {
+    let r = Reader.new(gdata)
+    let w: Vec<u8> = Vec.with_capacity(gdata.len())
+    // numberOfContours, xMin, yMin, xMax, yMax
+    sub_push_i16(mut w, r.i16()?)
+    sub_push_i16(mut w, r.i16()?)
+    sub_push_i16(mut w, r.i16()?)
+    sub_push_i16(mut w, r.i16()?)
+    sub_push_i16(mut w, r.i16()?)
+
+    let has_instructions: bool = false
+    let done: bool = false
+    while !done {
+        let flags = r.u16()?
+        let old_comp = r.u16()?
+        let new_comp = mapper.get(old_comp)?
+        sub_push_u16(mut w, flags)
+        sub_push_u16(mut w, new_comp)
+        if (flags & 0x0100u16) != 0u16 {
+            has_instructions = true
+        }
+        if (flags & 0x0001u16) != 0u16 {
+            sub_push_i16(mut w, r.i16()?)
+            sub_push_i16(mut w, r.i16()?)
+        } else {
+            sub_push_u16(mut w, r.u16()?)
+        }
+        if (flags & 0x0008u16) != 0u16 {
+            sub_push_u16(mut w, r.u16()?)
+        } else if (flags & 0x0040u16) != 0u16 {
+            sub_push_u16(mut w, r.u16()?)
+            sub_push_u16(mut w, r.u16()?)
+        } else if (flags & 0x0080u16) != 0u16 {
+            sub_push_u16(mut w, r.u16()?)
+            sub_push_u16(mut w, r.u16()?)
+            sub_push_u16(mut w, r.u16()?)
+            sub_push_u16(mut w, r.u16()?)
+        }
+        done = (flags & 0x0020u16) == 0u16
+        if done && has_instructions {
+            let tail = r.subslice(r.remaining())?
+            sub_push_bytes(mut w, tail)
+        }
+    }
+    .Some(w)
+}
+
+priv fn sub_subset_glyf(face: Face, mapper: GlyphRemapper) -> Option<(Vec<u8>, Vec<u8>, bool)> {
+    let glyf = face.table(TAG_GLYF)?
+    let loca = face.table(TAG_LOCA)?
+    let head = face.table(TAG_HEAD)?
+    let is_long = read_i16_at(head, 50u64)? != 0i16
+
+    let gids = mapper.remapped_gids()
+    let entries: Vec<Vec<u8>> = Vec.with_capacity(gids.len())
+    let total_size: u64 = 0u64
+    for old_gid in gids {
+        let gdata = sub_glyf_data(glyf, loca, is_long, old_gid)?
+        if gdata.is_empty() {
+            entries.push(Vec.with_capacity(0u64))
+            continue
+        }
+        let num_contours = read_i16_at(gdata, 0u64)?
+        let out_entry: Vec<u8> = if num_contours < 0i16 {
+            sub_remap_composite_glyph(mapper, gdata)?
+        } else {
+            std.slice.to_vec(gdata)
+        }
+        let elen = out_entry.len()
+        total_size += elen
+        if elen % 2u64 != 0u64 {
+            total_size += 1u64
+        }
+        entries.push(move out_entry)
+    }
+
+    let long_loca = total_size > 2u64 * 65535u64
+    let sub_glyf: Vec<u8> = Vec.with_capacity(total_size)
+    let sub_loca: Vec<u8> = Vec.with_capacity(0u64)
+
+    for entry in entries {
+        if long_loca {
+            sub_push_u32(mut sub_loca, sub_glyf.len().to_u32())
+        } else {
+            sub_push_u16(mut sub_loca, (sub_glyf.len() / 2u64).to_u16())
+        }
+        sub_push_bytes(mut sub_glyf, entry.view_of())
+        if !long_loca {
+            sub_align(mut sub_glyf, 2u64)
+        }
+    }
+    if long_loca {
+        sub_push_u32(mut sub_loca, sub_glyf.len().to_u32())
+    } else {
+        sub_push_u16(mut sub_loca, (sub_glyf.len() / 2u64).to_u16())
+    }
+    .Some((sub_glyf, sub_loca, long_loca))
+}
+
+priv fn sub_subset_head(face: Face, long_loca: bool) -> Option<Vec<u8>> {
+    let head = face.table(TAG_HEAD)?
+    if head.len() < 54u64 {
+        return .None
+    }
+    let out = std.slice.to_vec(head)
+    out[50] = 0u8
+    out[51] = if long_loca { 1u8 } else { 0u8 }
+    .Some(out)
+}
+
+priv fn sub_subset_hmtx_hhea(face: Face, mapper: GlyphRemapper) -> Option<(Vec<u8>, Vec<u8>)> {
+    let hmtx = face.table(TAG_HMTX)?
+    let hhea = face.table(TAG_HHEA)?
+    if hhea.len() < 36u64 {
+        return .None
+    }
+    let num_h_metrics = read_u16_at(hhea, 34u64)?
+    if num_h_metrics == 0u16 {
+        return .None
+    }
+    let last_adv_off = (num_h_metrics - 1u16).to_u64() * 4u64
+    let last_advance = read_u16_at(hmtx, last_adv_off)?
+
+    let gids = mapper.remapped_gids()
+    if gids.is_empty() {
+        return .None
+    }
+    let advs: Vec<u16> = Vec.with_capacity(gids.len())
+    let lsbs: Vec<i16> = Vec.with_capacity(gids.len())
+    for old_gid in gids {
+        if old_gid < num_h_metrics {
+            let off = old_gid.to_u64() * 4u64
+            let adv = read_u16_at(hmtx, off)?
+            let lsb = read_i16_at(hmtx, off + 2u64)?
+            advs.push(adv)
+            lsbs.push(lsb)
+        } else {
+            let off = num_h_metrics.to_u64() * 4u64 + (old_gid - num_h_metrics).to_u64() * 2u64
+            let lsb = read_i16_at(hmtx, off)?
+            advs.push(last_advance)
+            lsbs.push(lsb)
+        }
+    }
+
+    let n = advs.len()
+    let last_adv_idx: u64 = n - 1u64
+    let tail_adv = advs[last_adv_idx]
+    while last_adv_idx > 0u64 && advs[last_adv_idx - 1u64] == tail_adv {
+        last_adv_idx -= 1u64
+    }
+
+    let sub_hmtx: Vec<u8> = Vec.with_capacity(0u64)
+    let i: u64 = 0u64
+    while i < n {
+        if i <= last_adv_idx {
+            sub_push_u16(mut sub_hmtx, advs[i])
+        }
+        sub_push_i16(mut sub_hmtx, lsbs[i])
+        i += 1u64
+    }
+
+    let sub_hhea: Vec<u8> = Vec.with_capacity(hhea.len())
+    let hhea_prefix = hhea[0u64..34u64]
+    sub_push_bytes(mut sub_hhea, hhea_prefix)
+    sub_push_u16(mut sub_hhea, (last_adv_idx + 1u64).to_u16())
+    if hhea.len() > 36u64 {
+        let hhea_tail = hhea[36u64..hhea.len()]
+        sub_push_bytes(mut sub_hhea, hhea_tail)
+    }
+    .Some((sub_hmtx, sub_hhea))
+}
+
+priv fn sub_subset_maxp(face: Face, mapper: GlyphRemapper, is_cff: bool) -> Option<Vec<u8>> {
+    let maxp = face.table(TAG_MAXP)?
+    if maxp.len() < 6u64 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(32u64)
+    if is_cff {
+        sub_push_u32(mut out, 0x00005000u32)
+        sub_push_u16(mut out, mapper.num_gids())
+        return .Some(out)
+    }
+    sub_push_u32(mut out, 0x00010000u32)
+    sub_push_u16(mut out, mapper.num_gids())
+    let tail = maxp[6u64..maxp.len()]
+    sub_push_bytes(mut out, tail)
+    while out.len() < 32u64 {
+        out.push_byte(0u8)
+    }
+    .Some(out)
+}
+
+priv fn sub_name_keep_id(name_id: u16) -> bool {
+    name_id <= 9u16 || (name_id >= 11u16 && name_id <= 14u16)
+}
+
+priv fn sub_name_is_unicode(platform_id: u16, encoding_id: u16) -> bool {
+    platform_id == 0u16
+        || (platform_id == 3u16 && (encoding_id == 0u16 || encoding_id == 1u16 || encoding_id == 10u16))
+}
+
+priv fn sub_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    let n = a.len()
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv struct SubNameRec {
+    platform_id: u16
+    encoding_id: u16
+    language_id: u16
+    name_id: u16
+    length: u16
+    string_offset: u16
+}
+
+priv fn sub_subset_name(face: Face) -> Option<Vec<u8>> {
+    let name = face.table(TAG_NAME)?
+    if name.len() < 6u64 {
+        return .None
+    }
+    let version = read_u16_at(name, 0u64)?
+    if version != 0u16 {
+        return .Some(std.slice.to_vec(name))
+    }
+    let count = read_u16_at(name, 2u64)?
+    let storage_offset = read_u16_at(name, 4u64)?.to_u64()
+    if storage_offset > name.len() {
+        return .None
+    }
+    let storage_src = name[storage_offset..name.len()]
+    let recs: Vec<SubNameRec> = Vec.with_capacity(0u64)
+    let out_storage: Vec<u8> = Vec.with_capacity(0u64)
+    let stored_slices: Vec<(u16, u16)> = Vec.with_capacity(0u64)
+
+    let i: u64 = 0u64
+    while i < count.to_u64() {
+        let at = 6u64 + i * 12u64
+        let platform_id = read_u16_at(name, at)?
+        let encoding_id = read_u16_at(name, at + 2u64)?
+        let language_id = read_u16_at(name, at + 4u64)?
+        let name_id = read_u16_at(name, at + 6u64)?
+        let length = read_u16_at(name, at + 8u64)?
+        let string_offset = read_u16_at(name, at + 10u64)?
+        i += 1u64
+        if !sub_name_is_unicode(platform_id, encoding_id) || !sub_name_keep_id(name_id) {
+            continue
+        }
+        let s_start = string_offset.to_u64()
+        let s_len = length.to_u64()
+        if s_start > storage_src.len() || s_len > storage_src.len() - s_start {
+            return .None
+        }
+        let s_bytes = storage_src[s_start..s_start + s_len]
+        let found: Option<u16> = .None
+        for entry in stored_slices {
+            let e_off = entry.0.to_u64()
+            let e_len = entry.1.to_u64()
+            if e_len == s_len && sub_bytes_eq(out_storage.view_of()[e_off..e_off + e_len], s_bytes) {
+                found = .Some(entry.0)
+                break
+            }
+        }
+        let new_off: u16 = match found {
+            .Some(existing) => existing,
+            .None => {
+                if out_storage.len() > 65535u64 {
+                    return .None
+                }
+                let off = out_storage.len().to_u16()
+                sub_push_bytes(mut out_storage, s_bytes)
+                stored_slices.push((off, length))
+                off
+            }
+        }
+        recs.push(SubNameRec {
+            platform_id,
+            encoding_id,
+            language_id,
+            name_id,
+            length,
+            string_offset: new_off,
+        })
+    }
+
+    let out_count = recs.len().to_u16()
+    let new_storage_off = (6u64 + recs.len() * 12u64).to_u16()
+    let out: Vec<u8> = Vec.with_capacity(new_storage_off.to_u64() + out_storage.len())
+    sub_push_u16(mut out, 0u16)
+    sub_push_u16(mut out, out_count)
+    sub_push_u16(mut out, new_storage_off)
+    for rec in recs {
+        sub_push_u16(mut out, rec.platform_id)
+        sub_push_u16(mut out, rec.encoding_id)
+        sub_push_u16(mut out, rec.language_id)
+        sub_push_u16(mut out, rec.name_id)
+        sub_push_u16(mut out, rec.length)
+        sub_push_u16(mut out, rec.string_offset)
+    }
+    sub_push_bytes(mut out, out_storage.view_of())
+    .Some(out)
+}
+
+priv fn sub_subset_post_v3(face: Face) -> Option<Vec<u8>> {
+    let post = face.table(TAG_POST)?
+    let out: Vec<u8> = Vec.with_capacity(32u64)
+    sub_push_u32(mut out, 0x00030000u32)
+    if post.len() >= 32u64 {
+        let rest = post[4u64..32u64]
+        sub_push_bytes(mut out, rest)
+    } else {
+        while out.len() < 32u64 {
+            out.push_byte(0u8)
+        }
+    }
+    .Some(out)
+}
+
+/// Subsets a TrueType (`glyf`) or CFF1 (`CFF `) font face to only the glyphs in `remapper`
+/// (plus any transitive composite glyph components for TrueType).
+pub fn subset_font(data: [u8], face_index: u32, remapper: GlyphRemapper) -> Option<SubsetResult> {
+    let face = Face.parse(data, face_index)?
+    let is_ttf = face.has_table(TAG_GLYF) && face.has_table(TAG_LOCA)
+    let is_cff = !is_ttf && face.has_table(TAG_CFF)
+    if !is_ttf && !is_cff {
+        return .None
+    }
+
+    let mapper = remapper.clone()
+    if mapper.get(0u16).is_none() {
+        let fixed = GlyphRemapper.new()
+        for gid in mapper.remapped_gids() {
+            let _ = fixed.remap(gid)
+        }
+        mapper = fixed
+    }
+
+    let tables: Vec<SubTable> = Vec.with_capacity(12u64)
+    let long_loca: bool = false
+    let raw_cff_opt: Option<Vec<u8>> = .None
+
+    if is_ttf {
+        sub_glyf_closure(face, mut mapper)?
+        let (sub_glyf, sub_loca, is_long_out) = sub_subset_glyf(face, mapper)?
+        long_loca = is_long_out
+        tables.push(SubTable { tag: TAG_GLYF, data: move sub_glyf })
+        tables.push(SubTable { tag: TAG_LOCA, data: move sub_loca })
+        if face.table(SUB_TAG_CVT) is .Some(cvt_data) {
+            tables.push(SubTable { tag: SUB_TAG_CVT, data: std.slice.to_vec(cvt_data) })
+        }
+        if face.table(SUB_TAG_FPGM) is .Some(fpgm_data) {
+            tables.push(SubTable { tag: SUB_TAG_FPGM, data: std.slice.to_vec(fpgm_data) })
+        }
+        if face.table(SUB_TAG_PREP) is .Some(prep_data) {
+            tables.push(SubTable { tag: SUB_TAG_PREP, data: std.slice.to_vec(prep_data) })
+        }
+    } else {
+        let cff_data = face.table(TAG_CFF)?
+        let sub_cff = subcff_subset(cff_data, mapper)?
+        raw_cff_opt = .Some(sub_cff.clone())
+        tables.push(SubTable { tag: TAG_CFF, data: move sub_cff })
+    }
+
+    let sub_head = sub_subset_head(face, long_loca)?
+    tables.push(SubTable { tag: TAG_HEAD, data: move sub_head })
+
+    let (sub_hmtx, sub_hhea) = sub_subset_hmtx_hhea(face, mapper)?
+    tables.push(SubTable { tag: TAG_HMTX, data: move sub_hmtx })
+    tables.push(SubTable { tag: TAG_HHEA, data: move sub_hhea })
+
+    let sub_maxp = sub_subset_maxp(face, mapper, is_cff)?
+    tables.push(SubTable { tag: TAG_MAXP, data: move sub_maxp })
+
+    if face.has_table(TAG_NAME) {
+        if sub_subset_name(face) is .Some(sub_name) {
+            tables.push(SubTable { tag: TAG_NAME, data: move sub_name })
+        }
+    }
+    if face.has_table(TAG_POST) {
+        let sub_post = sub_subset_post_v3(face)?
+        tables.push(SubTable { tag: TAG_POST, data: move sub_post })
+    }
+
+    let sfnt_version: u32 = if is_cff { TAG_OTTO } else { TAG_TTF }
+    let sfnt_data = sub_sfnt_construct(sfnt_version, move tables)
+    let out_data: Vec<u8> = match raw_cff_opt {
+        .Some(raw_cff) => move raw_cff,
+        .None => sfnt_data.clone(),
+    }
+
+    .Some(SubsetResult {
+        data: move out_data,
+        sfnt_data: move sfnt_data,
+        remapper: move mapper,
+        is_cff,
+    })
+}
