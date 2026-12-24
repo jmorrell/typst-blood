@@ -8,6 +8,7 @@ pub struct FontEntry {
     pub italic: bool
     pub style_kind: u8 = 0u8
     pub stretch: u16 = 1000u16
+    pub is_serif: bool = false
     pub font_index: u32
     pub face: otf.Face
     /// Borrowed `MATH` table bytes (cheap to clone, parsed on demand at
@@ -81,6 +82,74 @@ priv fn make_font_entry_math_data(face: otf.Face) -> Option<[u8]> from { face } 
     }
 }
 
+priv fn fb_face_is_serif(face: otf.Face) -> bool {
+    match face.table(otf.TAG_OS2) {
+        .Some(os2) => {
+            if os2.len() >= 45u64 {
+                os2[32u64] == 2u8 && os2[33u64] >= 2u8 && os2[33u64] <= 10u8
+            } else {
+                false
+            }
+        }
+        .None => false
+    }
+}
+
+priv fn fb_is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn fb_shared_prefix_words(a: str, b: str) -> u64 {
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    let na = a.len()
+    let nb = b.len()
+    let shared: u64 = 0u64
+    while true {
+        while ia < na && !fb_is_word_byte(a.byte(ia)) { ia += 1u64 }
+        while ib < nb && !fb_is_word_byte(b.byte(ib)) { ib += 1u64 }
+        if ia >= na || ib >= nb { break }
+        let sa = ia
+        let sb = ib
+        while ia < na && fb_is_word_byte(a.byte(ia)) { ia += 1u64 }
+        while ib < nb && fb_is_word_byte(b.byte(ib)) { ib += 1u64 }
+        let la = ia - sa
+        let lb = ib - sb
+        if la != lb { break }
+        let same = true
+        let k: u64 = 0u64
+        while k < la {
+            if a.byte(sa + k) != b.byte(sb + k) {
+                same = false
+                break
+            }
+            k += 1u64
+        }
+        if !same { break }
+        shared += 1u64
+    }
+    shared
+}
+
+priv fn fb_fallback_better(
+    cand_mono: bool,
+    cand_serif: bool,
+    cand_prefix: u64,
+    cand_len: u64,
+    cand_score: u64,
+    best_mono: bool,
+    best_serif: bool,
+    best_prefix: u64,
+    best_len: u64,
+    best_score: u64,
+) -> bool {
+    if cand_mono != best_mono { return cand_mono }
+    if cand_serif != best_serif { return cand_serif }
+    if cand_prefix != best_prefix { return cand_prefix > best_prefix }
+    if cand_len != best_len { return cand_len < best_len }
+    cand_score < best_score
+}
+
 priv fn make_font_entry(faces: [otf.Face], i: u64) -> FontEntry from { faces } {
     let md = make_font_entry_math_data(faces[i])
     let face = faces[i].clone()
@@ -104,6 +173,7 @@ priv fn make_font_entry(faces: [otf.Face], i: u64) -> FontEntry from { faces } {
         .None => {}
     }
     let italic = style_kind != 0u8
+    let is_serif = fb_face_is_serif(face.clone())
     let has_math = md is .Some(_)
     let dtls = if has_math { fb_face_has_dtls(face) } else { false }
     FontEntry {
@@ -112,6 +182,7 @@ priv fn make_font_entry(faces: [otf.Face], i: u64) -> FontEntry from { faces } {
         italic
         style_kind
         stretch
+        is_serif
         font_index: i.to_u32()
         face
         math_data: md
@@ -762,23 +833,44 @@ pub fn FontBook.select_font_for_cp(
     if !allow_fallback {
         return primary
     }
-    // Fallback across all available faces that contain `cp`.
+    // Fallback across all available faces that contain `cp`, matching upstream
+    // `FontBook::select_fallback` similarity and distance ordering.
+    let has_like = primary is .Some(_)
     let want_mono = match primary {
         .Some(pidx) => b.faces[pidx.to_u64()].face.is_monospaced()
         .None => false
     }
+    let want_serif = match primary {
+        .Some(pidx) => b.faces[pidx.to_u64()].is_serif
+        .None => false
+    }
+    let want_family: str = match primary {
+        .Some(pidx) => b.faces[pidx.to_u64()].family.clone()
+        .None => ""
+    }
     let found_fb = false
     let best_fb_idx: u64 = 0u64
+    let best_fb_mono = false
+    let best_fb_serif = false
+    let best_fb_prefix: u64 = 0u64
+    let best_fb_len: u64 = 0u64
     let best_fb_score: u64 = 1000000000000000u64
     let j: u64 = 0u64
     while j < b.faces.len() {
         let entry = b.faces[j]
         if fb_face_has_glyph(entry, cp) {
-            let mono_pen: u64 = if entry.face.is_monospaced() == want_mono { 0u64 } else { 100000000000u64 }
-            let sc = mono_pen + fb_entry_score(entry, weight, style_kind, stretch)
-            if !found_fb || sc < best_fb_score {
+            let cm = if has_like { entry.face.is_monospaced() == want_mono } else { true }
+            let cs = if has_like { entry.is_serif == want_serif } else { true }
+            let cpfx = if has_like { fb_shared_prefix_words(entry.family, want_family) } else { 0u64 }
+            let clen = if has_like { entry.family.len() } else { 0u64 }
+            let sc = fb_entry_score(entry, weight, style_kind, stretch)
+            if !found_fb || fb_fallback_better(cm, cs, cpfx, clen, sc, best_fb_mono, best_fb_serif, best_fb_prefix, best_fb_len, best_fb_score) {
                 found_fb = true
                 best_fb_idx = j
+                best_fb_mono = cm
+                best_fb_serif = cs
+                best_fb_prefix = cpfx
+                best_fb_len = clen
                 best_fb_score = sc
             }
         }
