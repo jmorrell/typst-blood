@@ -5990,6 +5990,42 @@ priv fn inl_word_ends_repeat_hyphen(s: str) -> bool {
     last == '-'
 }
 
+priv fn inl_word_ends_any_dash(s: str) -> bool {
+    let n = s.len()
+    let pos: u64 = 0u64
+    let last: u32 = 0u32
+    while pos < n {
+        let d = std.text.decode_char(s, pos)
+        let cp: u32 = d.c
+        if cp == 0xADu32 || !unicode.is_default_ignorable(cp) {
+            last = cp
+        }
+        pos += d.len
+    }
+    last == '-' || last == 0xADu32 || last == 0x2013u32 || last == 0x2014u32
+}
+
+priv fn inl_bp_ends_dash(tokens: [InlineToken], bp_idx: u64, flagged: bool, is_end: bool) -> bool {
+    if flagged { return true }
+    if bp_idx == 0u64 { return false }
+    if !is_end {
+        match tokens[bp_idx] {
+            .Penalty { .. } => {}
+            _ => return false,
+        }
+    }
+    let k = bp_idx
+    while k > 0u64 {
+        k -= 1u64
+        match tokens[k] {
+            .Word(sw) => return inl_word_ends_any_dash(sw.text),
+            .Tag { .. } | .Penalty { .. } | .Break { .. } => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
 priv fn inl_suppress_guillemet_break(text: str, point: u64, lang: str) -> bool {
     let open_q: u32 = 0u32
     let close_q: u32 = 0u32
@@ -6518,6 +6554,22 @@ priv fn inl_glued_prev_word_text(tokens: [InlineToken]) -> str {
     "".clone()
 }
 
+priv fn inl_runs_have_cjk_or_punct(runs: [ShapedWord], style: TextStyle) -> bool {
+    let cjk_st = inl_cjk_punct_style(style.lang, style.region_code)
+    for ri in 0..runs.len() {
+        let run = runs[ri]
+        if !inl_str_has_non_ascii(run.text) { continue }
+        for gi in 0..run.glyphs.len() {
+            let g = run.glyphs[gi]
+            let cp = inl_glyph_cp_at(run.text, g.range_start)
+            if inl_spacing_is_cj(cp) || inl_cjk_punct_info(cp, cjk_st, g.x_advance.get()).0 != 0u8 {
+                return true
+            }
+        }
+    }
+    false
+}
+
 priv fn inl_flush_chunk_bp_kcp(
     mut tokens: Vec<InlineToken>,
     ptext: str,
@@ -6636,20 +6688,55 @@ priv fn inl_flush_chunk_bp_kcp(
         inl_shape_script_word_kc(sub.clone(), style.clone(), book, mut kc)
     }
     // If a break opportunity falls inside a shaped glyph cluster (e.g. a
-    // ligature), shape the pieces separately so the break can split it.
+    // ligature) or across a kerned/shifted pair at a hyphenation break, shape
+    // the pieces separately so the break can split/un-kern it accurately.
+    // Skip the hyphenation-kern check when the chunk contains CJK characters
+    // or CJK punctuation because inl_reshape_hyph_slice does not re-apply CJK
+    // spacing, punctuation compression, or adjustability.
     let unsafe_breaks = false
+    let hyph_kern_checked = false
+    let hyph_kern_ok = false
     for bp in bps.view_of() {
         if bp.offset == 0u64 || bp.offset >= sub_len { continue }
         for ri in 0..runs.len() {
             let run = runs[ri]
             let rs = run.span_off.to_u64()
-            for gi in 0..run.glyphs.len() {
+            let ng = run.glyphs.len()
+            for gi in 0..ng {
                 let g = run.glyphs[gi]
                 let gc_s = rs + g.range_start.to_u64()
                 let gc_e = rs + g.range_end.to_u64()
                 if gc_s < bp.offset && bp.offset < gc_e {
                     unsafe_breaks = true
                     break
+                }
+                if bp.kind == 2u8 && gc_e == bp.offset && gi + 1u64 < ng && style.kerning && run.variations.is_empty() {
+                    if !hyph_kern_checked {
+                        hyph_kern_checked = true
+                        hyph_kern_ok = !inl_runs_have_cjk_or_punct(runs.view_of(), style)
+                    }
+                    if !hyph_kern_ok { continue }
+                    let gn = run.glyphs[gi + 1u64]
+                    if g.x_offset.get() != 0.0 || gn.x_offset.get() != 0.0 {
+                        unsafe_breaks = true
+                        break
+                    }
+                    match book.face_at(run.font_index) {
+                        .Some(face) => {
+                            let upem = face.units_per_em().to_f64()
+                            if upem > 0.0 {
+                                let nom = match face.glyph_hor_advance(g.id) {
+                                    .Some(adv) => adv.to_f64() / upem
+                                    .None => g.x_advance.get()
+                                }
+                                if std.f64.abs(g.x_advance.get() - nom) > 1e-6 {
+                                    unsafe_breaks = true
+                                    break
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
                 }
             }
             if unsafe_breaks { break }
@@ -6884,6 +6971,24 @@ priv fn inl_apply_cjk_latin_spacing(mut tokens: Vec<InlineToken>, use_spacing: b
     if n == 0u64 || !inl_tokens_have_non_ascii(tokens.view_of()) {
         return
     }
+    let mut_has_cj = false
+    for ti in 0..n {
+        match tokens[ti] {
+            .Word(sw) => {
+                if !inl_str_has_non_ascii(sw.text) { continue }
+                let ng = sw.glyphs.len()
+                for gi in 0..ng {
+                    if inl_spacing_is_cj(inl_glyph_cp_at(sw.text, sw.glyphs[gi].range_start)) {
+                        mut_has_cj = true
+                        break
+                    }
+                }
+                if mut_has_cj { break }
+            }
+            _ => {}
+        }
+    }
+    if !mut_has_cj { return }
     // Collecar glyph metadata in logical token order.
     let g_tok: Vec<u64> = []
     let g_idx: Vec<u64> = []
@@ -7070,6 +7175,27 @@ priv fn inl_apply_cjk_punct_compress(mut tokens: Vec<InlineToken>, lang: str, re
     let n = tokens.len()
     if n == 0u64 || !inl_tokens_have_non_ascii(tokens.view_of()) { return }
     let style = inl_cjk_punct_style(lang, reg)
+    let mut_has_punct = false
+    for ti in 0..n {
+        match tokens[ti] {
+            .Word(sw) => {
+                if !inl_str_has_non_ascii(sw.text) { continue }
+                let ng = sw.glyphs.len()
+                for gi in 0..ng {
+                    let g = sw.glyphs[gi]
+                    let cp = inl_glyph_cp_at(sw.text, g.range_start)
+                    let (kind, _, _) = inl_cjk_punct_info(cp, style, g.x_advance.get())
+                    if kind != 0u8 {
+                        mut_has_punct = true
+                        break
+                    }
+                }
+                if mut_has_punct { break }
+            }
+            _ => {}
+        }
+    }
+    if !mut_has_punct { return }
     let do_compress = style != 1u8
     let g_tok: Vec<u64> = []
     let g_idx: Vec<u64> = []
@@ -7136,17 +7262,51 @@ priv fn inl_apply_cjk_punct_compress(mut tokens: Vec<InlineToken>, lang: str, re
         }
         i += 1u64
     }
-    for i in 0..m {
-        let ti = g_tok[i]
-        let gi = g_idx[i]
-        match tokens[ti].clone() {
-            .Word(sw) => {
-                if gi < sw.glyphs.len() {
+    let wi: u64 = 0u64
+    while wi < m {
+        let ti = g_tok[wi]
+        let we = wi + 1u64
+        while we < m && g_tok[we] == ti {
+            we += 1u64
+        }
+        let need_word = false
+        for ii in wi..we {
+            if g_sl[ii] != 0.0 || g_sr[ii] != 0.0 || g_punct[ii] != 0u8 {
+                need_word = true
+                break
+            }
+        }
+        if !need_word {
+            match tokens[ti] {
+                .Word(sw) => {
+                    let ngw = sw.glyphs.len()
+                    for ii in wi..we {
+                        let gi = g_idx[ii]
+                        if gi < ngw {
+                            let g = sw.glyphs[gi]
+                            if g_adv[ii] != g.x_advance.get() || g_off[ii] != g.x_offset.get() {
+                                need_word = true
+                                break
+                            }
+                        }
+                    }
+                }
+                .Space(sp) => {
+                    if g_adv[wi] != sp.advance.get() {
+                        need_word = true
+                    }
+                }
+                _ => {}
+            }
+        }
+        if need_word {
+            match tokens[ti].clone() {
+                .Word(sw) => {
                     let ngw = sw.glyphs.len()
                     if sw.adj_l.len() != ngw {
-                        let nl: Vec<f64> = []
-                        let nr: Vec<f64> = []
-                        let nj: Vec<bool> = []
+                        let nl: Vec<f64> = Vec.with_capacity(ngw)
+                        let nr: Vec<f64> = Vec.with_capacity(ngw)
+                        let nj: Vec<bool> = Vec.with_capacity(ngw)
                         let zi = 0u64
                         while zi < ngw {
                             nl.push(0.0)
@@ -7158,43 +7318,78 @@ priv fn inl_apply_cjk_punct_compress(mut tokens: Vec<InlineToken>, lang: str, re
                         sw.adj_r = nr
                         sw.is_just = nj
                     }
-                    sw.adj_l[gi] = g_sl[i]
-                    sw.adj_r[gi] = g_sr[i]
-                    let g = sw.glyphs[gi]
-                    let da = g_adv[i] - g.x_advance.get()
-                    let dof = g_off[i] - g.x_offset.get()
-                    if da != 0.0 || dof != 0.0 {
-                        sw.glyphs[gi] = frame.TextGlyph.new(
-                            g.id,
-                            library.Em.new(g_adv[i]),
-                            library.Em.new(g_off[i]),
-                            g.y_offset,
-                            g.range_start,
-                            g.range_end,
-                            g.span_raw,
-                            g.span_offset,
-                        )
-                        sw.width = sw.width.add(library.Abs.pt(da * sw.size.to_pt()))
+                    for ii in wi..we {
+                        let gi = g_idx[ii]
+                        if gi < ngw {
+                            sw.adj_l[gi] = g_sl[ii]
+                            sw.adj_r[gi] = g_sr[ii]
+                            let g = sw.glyphs[gi]
+                            let da = g_adv[ii] - g.x_advance.get()
+                            let dof = g_off[ii] - g.x_offset.get()
+                            if da != 0.0 || dof != 0.0 {
+                                sw.glyphs[gi] = frame.TextGlyph.new(
+                                    g.id,
+                                    library.Em.new(g_adv[ii]),
+                                    library.Em.new(g_off[ii]),
+                                    g.y_offset,
+                                    g.range_start,
+                                    g.range_end,
+                                    g.span_raw,
+                                    g.span_offset,
+                                )
+                                sw.width = sw.width.add(library.Abs.pt(da * sw.size.to_pt()))
+                            }
+                        }
                     }
                     tokens[ti] = .Word(move sw)
                 }
-            }
-            .Space(sp) => {
-                if g_adv[i] != sp.advance.get() {
-                    let da = g_adv[i] - sp.advance.get()
-                    sp.advance = library.Em.new(g_adv[i])
-                    sp.width = sp.width.add(library.Abs.pt(da * sp.size.to_pt()))
-                    tokens[ti] = .Space(move sp)
+                .Space(sp) => {
+                    if g_adv[wi] != sp.advance.get() {
+                        let da = g_adv[wi] - sp.advance.get()
+                        sp.advance = library.Em.new(g_adv[wi])
+                        sp.width = sp.width.add(library.Abs.pt(da * sp.size.to_pt()))
+                        tokens[ti] = .Space(move sp)
+                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
+        wi = we
     }
 }
 
 priv fn inl_apply_cjk_adjustability(mut tokens: Vec<InlineToken>, base: TextStyle) {
     let n = tokens.len()
     if n == 0u64 || !inl_tokens_need_cjk_adj(tokens.view_of()) { return }
+    let style_id = inl_cjk_punct_style(base.lang.clone(), base.region_code.clone())
+    let mut_need_adj = false
+    for ti in 0..n {
+        match tokens[ti] {
+            .Word(sw) => {
+                if !sw.adj_l.is_empty() || !sw.adj_r.is_empty() || !sw.is_just.is_empty() {
+                    mut_need_adj = true
+                    break
+                }
+                let ng = sw.glyphs.len()
+                for gi in 0..ng {
+                    let g = sw.glyphs[gi]
+                    let cp = inl_glyph_cp_at(sw.text, g.range_start)
+                    if cp == 32u32 || cp == 0xA0u32 || cp == 0x3000u32 || inl_spacing_is_cj(cp) {
+                        mut_need_adj = true
+                        break
+                    }
+                    let (pk, _, _) = inl_cjk_punct_info(cp, style_id, g.x_advance.get())
+                    if pk != 0u8 {
+                        mut_need_adj = true
+                        break
+                    }
+                }
+                if mut_need_adj { break }
+            }
+            _ => {}
+        }
+    }
+    if !mut_need_adj { return }
     let g_tok: Vec<u64> = []
     let g_idx: Vec<u64> = []
     let g_kind: Vec<u8> = []
@@ -7204,7 +7399,6 @@ priv fn inl_apply_cjk_adjustability(mut tokens: Vec<InlineToken>, base: TextStyl
     let g_ar: Vec<f64> = []
     let g_ij: Vec<bool> = []
     let mut_connected = false
-    let style_id = inl_cjk_punct_style(base.lang.clone(), base.region_code.clone())
     for ti in 0..n {
         match tokens[ti].clone() {
             .Word(sw) => {
@@ -7289,17 +7483,28 @@ priv fn inl_apply_cjk_adjustability(mut tokens: Vec<InlineToken>, base: TextStyl
             i += 1u64
         }
     }
-    for i in 0..m {
-        let ti = g_tok[i]
-        let gi = g_idx[i]
-        match tokens[ti].clone() {
-            .Word(sw) => {
-                if gi < sw.glyphs.len() {
+    let wi: u64 = 0u64
+    while wi < m {
+        let ti = g_tok[wi]
+        let we = wi + 1u64
+        while we < m && g_tok[we] == ti {
+            we += 1u64
+        }
+        let need_w = false
+        for ii in wi..we {
+            if g_al[ii] != 0.0 || g_ar[ii] != 0.0 || g_ij[ii] {
+                need_w = true
+                break
+            }
+        }
+        if need_w {
+            match tokens[ti].clone() {
+                .Word(sw) => {
                     let ngw = sw.glyphs.len()
                     if sw.adj_l.len() != ngw {
-                        let nl: Vec<f64> = []
-                        let nr: Vec<f64> = []
-                        let nj: Vec<bool> = []
+                        let nl: Vec<f64> = Vec.with_capacity(ngw)
+                        let nr: Vec<f64> = Vec.with_capacity(ngw)
+                        let nj: Vec<bool> = Vec.with_capacity(ngw)
                         let zi = 0u64
                         while zi < ngw {
                             nl.push(0.0)
@@ -7311,14 +7516,20 @@ priv fn inl_apply_cjk_adjustability(mut tokens: Vec<InlineToken>, base: TextStyl
                         sw.adj_r = nr
                         sw.is_just = nj
                     }
-                    sw.adj_l[gi] = g_al[i]
-                    sw.adj_r[gi] = g_ar[i]
-                    sw.is_just[gi] = g_ij[i]
+                    for ii in wi..we {
+                        let gi = g_idx[ii]
+                        if gi < ngw {
+                            sw.adj_l[gi] = g_al[ii]
+                            sw.adj_r[gi] = g_ar[ii]
+                            sw.is_just[gi] = g_ij[ii]
+                        }
+                    }
                     tokens[ti] = .Word(move sw)
                 }
+                _ => {}
             }
-            _ => {}
         }
+        wi = we
     }
 }
 
@@ -7786,10 +7997,10 @@ priv fn inl_apply_space_kerning_inner(mut tokens: Vec<InlineToken>, base: TextSt
     }
 }
 
-priv fn tokens_from_atoms(atoms: Vec<InlineAtom>, book: FontBook, par_justify: bool, base: TextStyle) -> Vec<InlineToken> {
+priv fn tokens_from_atoms(mut atoms: Vec<InlineAtom>, book: FontBook, par_justify: bool, base: TextStyle) -> Vec<InlineToken> {
     let kc = InlKernCache.new()
     let base_dir: u8 = if base.dir_kind != 2u8 { base.dir_kind } else if base.lang == "he" || base.lang == "ar" || base.lang == "fa" || base.lang == "ur" { 1u8 } else { 0u8 }
-    inl_tokens_from_atoms_kc(atoms, book, par_justify, base, base_dir, mut kc)
+    inl_tokens_from_atoms_kc(mut atoms, book, par_justify, base, base_dir, mut kc)
 }
 
 priv fn inl_fix_lead_embed_glyph(mut tokens: Vec<InlineToken>, from: u64, flag: bool) {
@@ -7805,7 +8016,7 @@ priv fn inl_fix_lead_embed_glyph(mut tokens: Vec<InlineToken>, from: u64, flag: 
     }
 }
 
-priv fn inl_tokens_from_atoms_kc(atoms: Vec<InlineAtom>, book: FontBook, par_justify: bool, base: TextStyle, para_dir: u8, mut kc: InlKernCache) -> Vec<InlineToken> {
+priv fn inl_tokens_from_atoms_kc(mut atoms: Vec<InlineAtom>, book: FontBook, par_justify: bool, base: TextStyle, para_dir: u8, mut kc: InlKernCache) -> Vec<InlineToken> {
     let tokens: Vec<InlineToken> = []
     let ptext: str = ""
     let pstyle: Option<TextStyle> = .None
@@ -7827,7 +8038,7 @@ priv fn inl_tokens_from_atoms_kc(atoms: Vec<InlineAtom>, book: FontBook, par_jus
     let ptext_lead_emb: bool = false
     let deferred_pdf: bool = false
     for ai in 0..atoms.len() {
-        let atom = atoms[ai].clone()
+        let atom = std.mem.replace(mut atoms[ai], .Break { justify: false })
         match move atom {
             .Text { text, style, span_raw } => {
                 deferred_pdf = false
@@ -10368,6 +10579,46 @@ priv fn inl_measure_hyph_delta(tokens: [InlineToken], s: u64, e: u64, book: Font
     d
 }
 
+priv fn inl_measure_hyph_delta_cached(
+    tokens: [InlineToken],
+    s: u64,
+    e: u64,
+    book: FontBook,
+    mut cache: Map<u64, f64>,
+) -> f64 {
+    let (lead, trail) = inl_line_hyph_edge_spans(tokens, s, e)
+    let d = 0.0
+    match lead {
+        .Some(sp) => {
+            let k = (sp.tok_start << 32) | sp.tok_end
+            match cache.get_view(k) {
+                .Some(v) => d += v.to_owned()
+                .None => {
+                    let dv = inl_hyph_span_delta_pt(tokens, sp, book)
+                    cache.insert(k, dv)
+                    d += dv
+                }
+            }
+        }
+        .None => {}
+    }
+    match trail {
+        .Some(sp) => {
+            let k = (sp.tok_start << 32) | sp.tok_end
+            match cache.get_view(k) {
+                .Some(v) => d += v.to_owned()
+                .None => {
+                    let dv = inl_hyph_span_delta_pt(tokens, sp, book)
+                    cache.insert(k, dv)
+                    d += dv
+                }
+            }
+        }
+        .None => {}
+    }
+    d
+}
+
 priv fn inl_apply_hyph_reshapes_line(tokens: [InlineToken], start_in: u64, end_in: u64, book: FontBook) -> Option<Vec<InlineToken>> {
     let (lead, trail) = inl_line_hyph_edge_spans(tokens, start_in, end_in)
     if lead is .None && trail is .None {
@@ -11050,7 +11301,12 @@ priv fn inl_render_line_ext_sp_kc(
         }
     }
     let height = ascent.add(descent)
-    let out_w = line_width.add(indent)
+    let raw_out_w = line_width.add(indent)
+    let out_w = if raw_out_w.raw > width.raw && (overhang_right_abs.raw > 0.0 || overhang_left_abs.raw > 0.0) {
+        abs_max(width, raw_out_w.sub(overhang_right_abs).sub(overhang_left_abs))
+    } else {
+        raw_out_w
+    }
     let f = frame.Frame.new(frame.Size.new(out_w, height))
     f.baseline = .Some(ascent)
     let rem_for_align = width.sub(line_width).sub(indent).add(overhang_left_abs).add(overhang_right_abs)
@@ -12496,6 +12752,7 @@ priv struct InlBp {
     width_add: f64
     penalty: f64
     flagged: bool
+    has_dash: bool
     is_end: bool
 }
 
@@ -12504,7 +12761,7 @@ priv struct InlDpEntry {
     total: f64
     next_start: u64
     line_end: u64
-    flagged: bool
+    has_dash: bool
 }
 
 priv fn inl_line_ratio(delta: f64, stretch: f64, shrink: f64, justifiables: f64, font_size: f64) -> f64 {
@@ -12804,9 +13061,10 @@ priv fn inl_measure_line_ex(
     bp: InlBp,
     base: TextStyle,
     book: FontBook,
-    has_non_ascii: bool,
+    has_cjk_boundary: bool,
     has_hyph_split: bool,
     has_repeat_pen: bool,
+    mut hyph_delta_cache: Map<u64, f64>,
 ) -> (f64, f64, f64, f64) {
     let e = bp.idx
     if bp.is_end {
@@ -12824,9 +13082,9 @@ priv fn inl_measure_line_ex(
             _ => { break }
         }
     }
-    let hd = if has_hyph_split { inl_measure_hyph_delta(tokens, s, e, book) } else { 0.0 }
+    let hd = if has_hyph_split { inl_measure_hyph_delta_cached(tokens, s, e, book, mut hyph_delta_cache) } else { 0.0 }
     let rw = if has_repeat_pen { inl_repeat_hyphen_width_pt(tokens, s, e, base, book) } else { 0.0 }
-    if !has_non_ascii {
+    if !has_cjk_boundary {
         let w = pw[e] - pw[s] + bp.width_add + hd + rw
         return (w, pst[e] - pst[s], psh[e] - psh[s], pj[e] - pj[s])
     }
@@ -12876,6 +13134,8 @@ priv fn inl_compute_breaks(
     let pj: Vec<f64> = [0.0]
     let has_hyph_split = false
     let has_repeat_pen = false
+    let has_cjk_boundary = false
+    let cjkst_chk = inl_cjk_punct_style(base.lang, base.region_code)
     for ti in 0..n {
         let w: f64 = 0.0
         let st: f64 = 0.0
@@ -12885,6 +13145,20 @@ priv fn inl_compute_breaks(
             .Word(sw) => {
                 if sw.hyph_split is .Some(_) {
                     has_hyph_split = true
+                }
+                if !has_cjk_boundary && has_non_ascii && inl_str_has_non_ascii(sw.text) {
+                    if !sw.adj_l.is_empty() || !sw.adj_r.is_empty() {
+                        has_cjk_boundary = true
+                    } else {
+                        for gi_c in 0..sw.glyphs.len() {
+                            let gc = sw.glyphs[gi_c]
+                            let cp_c = inl_glyph_cp_at(sw.text, gc.range_start)
+                            if inl_spacing_is_cj(cp_c) || inl_cjk_punct_info(cp_c, cjkst_chk, gc.x_advance.get()).0 != 0u8 {
+                                has_cjk_boundary = true
+                                break
+                            }
+                        }
+                    }
                 }
                 w = sw.width.to_pt()
                 let ng = sw.glyphs.len()
@@ -12969,7 +13243,7 @@ priv fn inl_compute_breaks(
                 if ti > 0u64 && nx < n && prev_visible_box && !next_is_space && !next_is_hspace && !next_is_joiner
                     && (!has_non_ascii || !inl_suppress_guillemet_tokens(tokens, ti, base.lang.clone()))
                 {
-                    bps.push(InlBp { idx: ti, next_start: ti + 1u64, width_add: 0.0, penalty: 0.0, flagged: false, is_end: false })
+                    bps.push(InlBp { idx: ti, next_start: ti + 1u64, width_add: 0.0, penalty: 0.0, flagged: false, has_dash: false, is_end: false })
                 }
             }
             .Tag { .. } => {}
@@ -12981,11 +13255,13 @@ priv fn inl_compute_breaks(
                     } else {
                         0.0
                     }
-                    if ti + 1u64 >= n {
-                        bps.push(InlBp { idx: ti, next_start: n, width_add: w_add, penalty: pen_scaled, flagged, is_end: true })
+                    let bp_is_end = ti + 1u64 >= n
+                    let hd_flag = inl_bp_ends_dash(tokens, ti, flagged, bp_is_end)
+                    if bp_is_end {
+                        bps.push(InlBp { idx: ti, next_start: n, width_add: w_add, penalty: pen_scaled, flagged, has_dash: hd_flag, is_end: true })
                         mut_end_added = true
                     } else {
-                        bps.push(InlBp { idx: ti, next_start: ti + 1u64, width_add: w_add, penalty: pen_scaled, flagged, is_end: false })
+                        bps.push(InlBp { idx: ti, next_start: ti + 1u64, width_add: w_add, penalty: pen_scaled, flagged, has_dash: hd_flag, is_end: false })
                     }
                 }
                 prev_visible_box = false
@@ -13004,7 +13280,7 @@ priv fn inl_compute_breaks(
                 }
                 if (prev_is_space && !next_is_ws) || (fr <= 0.0 && ti + 1u64 < n && !next_is_ws && ((weak && ti > 0u64 && prev_visible_box) || (!weak && ti == 0u64 && width.to_pt() > 0.0))) {
                     let hw_add = if !weak && fr <= 0.0 { width.to_pt() } else { 0.0 }
-                    bps.push(InlBp { idx: ti, next_start: ti + 1u64, width_add: hw_add, penalty: 0.0, flagged: false, is_end: false })
+                    bps.push(InlBp { idx: ti, next_start: ti + 1u64, width_add: hw_add, penalty: 0.0, flagged: false, has_dash: false, is_end: false })
                 }
                 prev_visible_box = !weak && fr <= 0.0
             }
@@ -13012,11 +13288,13 @@ priv fn inl_compute_breaks(
         }
     }
     if !mut_end_added {
-        bps.push(InlBp { idx: n, next_start: n, width_add: 0.0, penalty: 0.0, flagged: false, is_end: true })
+        let end_dash = inl_bp_ends_dash(tokens, n, false, true)
+        bps.push(InlBp { idx: n, next_start: n, width_add: 0.0, penalty: 0.0, flagged: false, has_dash: end_dash, is_end: true })
     }
     if bps.is_empty() {
         return out
     }
+    let hyph_delta_cache: Map<u64, f64> = Map.new()
     let font_size = base.size.to_pt()
     let hyph_cost = 135.0 * base.hyph_cost_scale
     let runt_cost = 100.0 * base.runt_cost_scale
@@ -13032,13 +13310,13 @@ priv fn inl_compute_breaks(
                 bi += 1u64
                 continue
             }
-            let (w, _, _, _) = inl_measure_line_ex(tokens, pw.view_of(), pst.view_of(), psh.view_of(), pj.view_of(), start, bp, base, book, has_non_ascii, has_hyph_split, has_repeat_pen)
+            let (w, _, _, _) = inl_measure_line_ex(tokens, pw.view_of(), pst.view_of(), psh.view_of(), pj.view_of(), start, bp, base, book, has_cjk_boundary, has_hyph_split, has_repeat_pen, mut hyph_delta_cache)
             let fits = w <= inl_avail_for(width, first_indent, rest_indent, start) + 1e-3
             if !fits && last_idx is .Some(li) {
                 out.push(li)
                 start = last_next
                 last_idx = .None
-                let (w2, _, _, _) = inl_measure_line_ex(tokens, pw.view_of(), pst.view_of(), psh.view_of(), pj.view_of(), start, bp, base, book, has_non_ascii, has_hyph_split, has_repeat_pen)
+                let (w2, _, _, _) = inl_measure_line_ex(tokens, pw.view_of(), pst.view_of(), psh.view_of(), pj.view_of(), start, bp, base, book, has_cjk_boundary, has_hyph_split, has_repeat_pen, mut hyph_delta_cache)
                 let fits2 = w2 <= inl_avail_for(width, first_indent, rest_indent, start) + 1e-3
                 if bp.is_end || !fits2 {
                     out.push(bp.idx)
@@ -13053,7 +13331,7 @@ priv fn inl_compute_breaks(
                 if last_idx is .Some(li) && !fits && bp.is_end {
                     out.push(li)
                     start = last_next
-                    let (w2, _, _, _) = inl_measure_line_ex(tokens, pw.view_of(), pst.view_of(), psh.view_of(), pj.view_of(), start, bp, base, book, has_non_ascii, has_hyph_split, has_repeat_pen)
+                    let (w2, _, _, _) = inl_measure_line_ex(tokens, pw.view_of(), pst.view_of(), psh.view_of(), pj.view_of(), start, bp, base, book, has_cjk_boundary, has_hyph_split, has_repeat_pen, mut hyph_delta_cache)
                     if w2 > inl_avail_for(width, first_indent, rest_indent, start) + 1e-3 {
                         out.push(bp.idx)
                         start = bp.next_start
@@ -13080,7 +13358,7 @@ priv fn inl_compute_breaks(
         return out
     }
     // Exact Knuth-Plass DP.
-    let table: Vec<InlDpEntry> = [InlDpEntry { pred: 0u64, total: 0.0, next_start: 0u64, line_end: 0u64, flagged: false }]
+    let table: Vec<InlDpEntry> = [InlDpEntry { pred: 0u64, total: 0.0, next_start: 0u64, line_end: 0u64, has_dash: false }]
     let prev_end: u64 = 0u64
     let active: u64 = 0u64
     let bj = 0u64
@@ -13099,7 +13377,7 @@ priv fn inl_compute_breaks(
                 p += 1u64
                 continue
             }
-            let (w, st, sh, jc) = inl_measure_line_ex(tokens, pw.view_of(), pst.view_of(), psh.view_of(), pj.view_of(), start, bp, base, book, has_non_ascii, has_hyph_split, has_repeat_pen)
+            let (w, st, sh, jc) = inl_measure_line_ex(tokens, pw.view_of(), pst.view_of(), psh.view_of(), pj.view_of(), start, bp, base, book, has_cjk_boundary, has_hyph_split, has_repeat_pen, mut hyph_delta_cache)
             let avail = inl_avail_for(width, first_indent, rest_indent, start)
             let ratio = inl_line_ratio(avail - w, st, sh, jc, font_size)
             if ratio < min_ratio && active == p {
@@ -13107,7 +13385,7 @@ priv fn inl_compute_breaks(
             }
             let unbreakable = prev_end == start
             let justify_line = if bp.is_end { justify_last } else { justify_wrap }
-            let consecutive = entry.flagged && bp.flagged
+            let consecutive = entry.has_dash && bp.has_dash
             let cost = inl_line_cost(ratio, bp, justify_line, unbreakable, consecutive, hyph_cost, runt_cost, min_ratio)
             let total = entry.total + cost
             if !found || total <= best_total + 1e-7 {
@@ -13121,7 +13399,7 @@ priv fn inl_compute_breaks(
             active = table.len()
         }
         if found {
-            table.push(InlDpEntry { pred: best_idx, total: best_total, next_start: bp.next_start, line_end: bp.idx, flagged: bp.flagged })
+            table.push(InlDpEntry { pred: best_idx, total: best_total, next_start: bp.next_start, line_end: bp.idx, has_dash: bp.has_dash })
         }
         prev_end = bp.next_start
         bj += 1u64
@@ -13178,7 +13456,7 @@ priv fn inl_measure_line_nat_w(
     let has_fr = false
     let i = start
     while i < end {
-        match tokens[i].clone() {
+        match tokens[i] {
             .Word(sw) => {
                 if !sw.glyphs.is_empty() {
                     for g in sw.glyphs {
@@ -13903,8 +14181,243 @@ priv fn inl_hash_opt_abs(mut h: utils.SipHasher13, a: Option<library.Abs>) {
     }
 }
 
+priv fn inl_hash_shp_rel(mut h: utils.SipHasher13, r: ShpRel) {
+    utils.SipHasher13.write_f64(mut h, r.rel)
+    utils.SipHasher13.write_f64(mut h, r.abs.raw)
+}
+
+priv fn inl_hash_shp_fixed_opt(mut h: utils.SipHasher13, so: Option<ShpFixedStroke>) -> bool {
+    match so {
+        .None => { utils.SipHasher13.write_u8(mut h, 0u8); true }
+        .Some(fs) => {
+            utils.SipHasher13.write_u8(mut h, 1u8)
+            if !inl_hash_paint(mut h, fs.paint) { return false }
+            utils.SipHasher13.write_f64(mut h, fs.thickness.raw)
+            let cap_u8: u8 = match fs.cap { .Butt => 0u8, .Round => 1u8, .Square => 2u8 }
+            let join_u8: u8 = match fs.join { .Miter => 0u8, .Round => 1u8, .Bevel => 2u8 }
+            utils.SipHasher13.write_u8(mut h, cap_u8)
+            utils.SipHasher13.write_u8(mut h, join_u8)
+            match fs.dash {
+                .None => utils.SipHasher13.write_u8(mut h, 0u8)
+                .Some(d) => {
+                    utils.SipHasher13.write_u8(mut h, 1u8)
+                    mth_hash_len(mut h, d.phase)
+                    utils.SipHasher13.write_u64(mut h, d.array.len())
+                    for seg in d.array { mth_hash_len(mut h, seg) }
+                }
+            }
+            utils.SipHasher13.write_f64(mut h, fs.miter_limit)
+            true
+        }
+    }
+}
+
+priv fn inl_hash_deco(mut h: utils.SipHasher13, d: InlDeco) -> bool {
+    utils.SipHasher13.write_u8(mut h, d.kind)
+    match d.stroke {
+        .None => utils.SipHasher13.write_u8(mut h, 0u8)
+        .Some(s) => {
+            utils.SipHasher13.write_u8(mut h, 1u8)
+            if !mth_hash_stroke(mut h, s) { return false }
+        }
+    }
+    inl_hash_opt_abs(mut h, d.offset_abs)
+    utils.SipHasher13.write_f64(mut h, d.extent_abs.raw)
+    utils.SipHasher13.write_bool(mut h, d.evade)
+    utils.SipHasher13.write_bool(mut h, d.background)
+    match d.hl_fill {
+        .None => utils.SipHasher13.write_u8(mut h, 0u8)
+        .Some(p) => {
+            utils.SipHasher13.write_u8(mut h, 1u8)
+            if !inl_hash_paint(mut h, p) { return false }
+        }
+    }
+    if !inl_hash_shp_fixed_opt(mut h, d.hl_stroke.left) { return false }
+    if !inl_hash_shp_fixed_opt(mut h, d.hl_stroke.right) { return false }
+    if !inl_hash_shp_fixed_opt(mut h, d.hl_stroke.top) { return false }
+    if !inl_hash_shp_fixed_opt(mut h, d.hl_stroke.bottom) { return false }
+    inl_hash_shp_rel(mut h, d.hl_radius.top_left)
+    inl_hash_shp_rel(mut h, d.hl_radius.top_right)
+    inl_hash_shp_rel(mut h, d.hl_radius.bottom_right)
+    inl_hash_shp_rel(mut h, d.hl_radius.bottom_left)
+    utils.SipHasher13.write_u8(mut h, d.hl_top_kind)
+    utils.SipHasher13.write_f64(mut h, d.hl_top_len.raw)
+    utils.SipHasher13.write_u8(mut h, d.hl_bot_kind)
+    utils.SipHasher13.write_f64(mut h, d.hl_bot_len.raw)
+    true
+}
+
+priv fn inl_hash_curve(mut h: utils.SipHasher13, cv: frame.Curve, mut nodes: u64, max_nodes: u64) -> bool {
+    nodes += cv.items.len()
+    if nodes > max_nodes { return false }
+    utils.SipHasher13.write_u64(mut h, cv.items.len())
+    for ci in cv.items {
+        match ci {
+            .Move(p) => {
+                utils.SipHasher13.write_u8(mut h, 0u8)
+                utils.SipHasher13.write_f64(mut h, p.x.raw)
+                utils.SipHasher13.write_f64(mut h, p.y.raw)
+            }
+            .Line(p) => {
+                utils.SipHasher13.write_u8(mut h, 1u8)
+                utils.SipHasher13.write_f64(mut h, p.x.raw)
+                utils.SipHasher13.write_f64(mut h, p.y.raw)
+            }
+            .Cubic(p1, p2, p3) => {
+                utils.SipHasher13.write_u8(mut h, 2u8)
+                utils.SipHasher13.write_f64(mut h, p1.x.raw)
+                utils.SipHasher13.write_f64(mut h, p1.y.raw)
+                utils.SipHasher13.write_f64(mut h, p2.x.raw)
+                utils.SipHasher13.write_f64(mut h, p2.y.raw)
+                utils.SipHasher13.write_f64(mut h, p3.x.raw)
+                utils.SipHasher13.write_f64(mut h, p3.y.raw)
+            }
+            .Close => utils.SipHasher13.write_u8(mut h, 3u8),
+        }
+    }
+    true
+}
+
+priv fn inl_hash_frame_strict(mut h: utils.SipHasher13, f: frame.Frame, depth: u64, mut nodes: u64, max_nodes: u64) -> bool {
+    nodes += 1u64
+    if depth > 16u64 || nodes > max_nodes { return false }
+    utils.SipHasher13.write_f64(mut h, f.size.x.raw)
+    utils.SipHasher13.write_f64(mut h, f.size.y.raw)
+    inl_hash_opt_abs(mut h, f.baseline)
+    utils.SipHasher13.write_u64(mut h, f.items.len())
+    for pair in f.items {
+        nodes += 1u64
+        if nodes > max_nodes { return false }
+        utils.SipHasher13.write_f64(mut h, pair.0.x.raw)
+        utils.SipHasher13.write_f64(mut h, pair.0.y.raw)
+        match pair.1 {
+            .Group(g) => {
+                utils.SipHasher13.write_u8(mut h, 1u8)
+                utils.SipHasher13.write_f64(mut h, g.transform.sx)
+                utils.SipHasher13.write_f64(mut h, g.transform.ky)
+                utils.SipHasher13.write_f64(mut h, g.transform.kx)
+                utils.SipHasher13.write_f64(mut h, g.transform.sy)
+                utils.SipHasher13.write_f64(mut h, g.transform.tx.raw)
+                utils.SipHasher13.write_f64(mut h, g.transform.ty.raw)
+                match g.clip {
+                    .None => utils.SipHasher13.write_u8(mut h, 0u8)
+                    .Some(cv) => {
+                        utils.SipHasher13.write_u8(mut h, 1u8)
+                        if !inl_hash_curve(mut h, cv, mut nodes, max_nodes) { return false }
+                    }
+                }
+                utils.SipHasher13.write_bool(mut h, g.hard)
+                match g.label {
+                    .None => utils.SipHasher13.write_u8(mut h, 0u8)
+                    .Some(lb) => { utils.SipHasher13.write_u8(mut h, 1u8); mth_hash_str(mut h, lb) }
+                }
+                match g.parent_loc {
+                    .None => utils.SipHasher13.write_u8(mut h, 0u8)
+                    .Some(pl) => { utils.SipHasher13.write_u8(mut h, 1u8); utils.SipHasher13.write_u64(mut h, pl) }
+                }
+                utils.SipHasher13.write_bool(mut h, g.parent_inherit)
+                if !inl_hash_frame_strict(mut h, g.frame, depth + 1u64, mut nodes, max_nodes) { return false }
+            }
+            .Text(ti) => {
+                if ti.tiling_fill is .Some(_) || ti.tiling_stroke is .Some(_) { return false }
+                utils.SipHasher13.write_u8(mut h, 2u8)
+                utils.SipHasher13.write_u64(mut h, ti.font_index.to_u64())
+                utils.SipHasher13.write_f64(mut h, ti.size.raw)
+                if !inl_hash_paint(mut h, ti.fill) { return false }
+                match ti.stroke {
+                    .None => utils.SipHasher13.write_u8(mut h, 0u8)
+                    .Some(s) => {
+                        utils.SipHasher13.write_u8(mut h, 1u8)
+                        if !mth_hash_stroke(mut h, s) { return false }
+                    }
+                }
+                mth_hash_str(mut h, ti.text)
+                mth_hash_str(mut h, ti.lang)
+                match ti.region_code {
+                    .None => utils.SipHasher13.write_u8(mut h, 0u8)
+                    .Some(rc) => { utils.SipHasher13.write_u8(mut h, 1u8); mth_hash_str(mut h, rc) }
+                }
+                utils.SipHasher13.write_u64(mut h, ti.variations.len())
+                for v in ti.variations {
+                    utils.SipHasher13.write_u64(mut h, v.0.to_u64())
+                    utils.SipHasher13.write_u64(mut h, v.1.to_bits().to_u64())
+                }
+                nodes += ti.glyphs.len()
+                if nodes > max_nodes { return false }
+                utils.SipHasher13.write_u64(mut h, ti.glyphs.len())
+                for g in ti.glyphs {
+                    utils.SipHasher13.write_u64(mut h, g.id.to_u64())
+                    utils.SipHasher13.write_f64(mut h, g.x_advance.raw)
+                    utils.SipHasher13.write_f64(mut h, g.x_offset.raw)
+                    utils.SipHasher13.write_f64(mut h, g.y_offset.raw)
+                    utils.SipHasher13.write_u64(mut h, g.range_start.to_u64())
+                    utils.SipHasher13.write_u64(mut h, g.range_end.to_u64())
+                    utils.SipHasher13.write_u64(mut h, g.span_raw)
+                    utils.SipHasher13.write_u64(mut h, g.span_offset.to_u64())
+                    utils.SipHasher13.write_f64(mut h, g.y_advance_raw)
+                }
+            }
+            .Shape(sh) => {
+                if sh.tiling_fill is .Some(_) || sh.tiling_stroke is .Some(_) { return false }
+                utils.SipHasher13.write_u8(mut h, 3u8)
+                match sh.geometry {
+                    .Line(p) => {
+                        utils.SipHasher13.write_u8(mut h, 0u8)
+                        utils.SipHasher13.write_f64(mut h, p.x.raw)
+                        utils.SipHasher13.write_f64(mut h, p.y.raw)
+                    }
+                    .Rect(sz) => {
+                        utils.SipHasher13.write_u8(mut h, 1u8)
+                        utils.SipHasher13.write_f64(mut h, sz.x.raw)
+                        utils.SipHasher13.write_f64(mut h, sz.y.raw)
+                    }
+                    .Curve(cv) => {
+                        utils.SipHasher13.write_u8(mut h, 2u8)
+                        if !inl_hash_curve(mut h, cv, mut nodes, max_nodes) { return false }
+                    }
+                }
+                match sh.fill {
+                    .None => utils.SipHasher13.write_u8(mut h, 0u8)
+                    .Some(p) => {
+                        utils.SipHasher13.write_u8(mut h, 1u8)
+                        if !inl_hash_paint(mut h, p) { return false }
+                    }
+                }
+                let fr_u8: u8 = match sh.fill_rule { .NonZero => 0u8, .EvenOdd => 1u8 }
+                utils.SipHasher13.write_u8(mut h, fr_u8)
+                match sh.stroke {
+                    .None => utils.SipHasher13.write_u8(mut h, 0u8)
+                    .Some(s) => {
+                        utils.SipHasher13.write_u8(mut h, 1u8)
+                        if !mth_hash_stroke(mut h, s) { return false }
+                    }
+                }
+                utils.SipHasher13.write_u64(mut h, sh.span_raw)
+            }
+            .Image(_) => return false,
+            .Link(sz, url) => {
+                utils.SipHasher13.write_u8(mut h, 4u8)
+                utils.SipHasher13.write_f64(mut h, sz.x.raw)
+                utils.SipHasher13.write_f64(mut h, sz.y.raw)
+                mth_hash_str(mut h, url)
+            }
+        }
+    }
+    utils.SipHasher13.write_u64(mut h, f.tag_entries.len())
+    for te in f.tag_entries {
+        mth_hash_str(mut h, te.0)
+        if !inl_tag_content_hash_strict(mut h, te.1, 0u64, mut nodes, max_nodes) {
+            return false
+        }
+    }
+    true
+}
+
 priv fn inl_hash_text_style(mut h: utils.SipHasher13, st: TextStyle) -> bool {
-    if !st.decos.is_empty() { return false }
+    utils.SipHasher13.write_u64(mut h, st.decos.len())
+    for dc in st.decos {
+        if !inl_hash_deco(mut h, dc) { return false }
+    }
     utils.SipHasher13.write_u64(mut h, st.families.len())
     for fam in st.families { mth_hash_str(mut h, fam) }
     utils.SipHasher13.write_u64(mut h, st.font_covers_kind.len())
@@ -14063,7 +14576,20 @@ priv fn inl_atoms_key_strict(
                     return .None
                 }
             }
-            .FrameAtom { .. } => return .None,
+            .FrameAtom { frame: fr_a, width: fw, height: fh, ascent: fa, descent: fd, hide, fr_spec, eq_iso, eq_bl_raw } => {
+                if fr_spec is .Some(_) { return .None }
+                utils.SipHasher13.write_u8(mut h, 6u8)
+                utils.SipHasher13.write_f64(mut h, fw.raw)
+                utils.SipHasher13.write_f64(mut h, fh.raw)
+                utils.SipHasher13.write_f64(mut h, fa.raw)
+                utils.SipHasher13.write_f64(mut h, fd.raw)
+                utils.SipHasher13.write_bool(mut h, hide)
+                utils.SipHasher13.write_u8(mut h, eq_iso)
+                utils.SipHasher13.write_f64(mut h, eq_bl_raw)
+                if !inl_hash_frame_strict(mut h, fr_a, 0u64, mut nodes, max_nodes) {
+                    return .None
+                }
+            }
         }
         nodes += 1u64
         if nodes > max_nodes { return .None }
@@ -14349,7 +14875,7 @@ priv fn inl_layout_lines_kc_uncached(
         }
         .None => {}
     }
-    let tokens = inl_tokens_from_atoms_kc(atoms, book, justify_par, base, para_dir, mut kc)
+    let tokens = inl_tokens_from_atoms_kc(mut atoms, book, justify_par, base, para_dir, mut kc)
     let lines: Vec<frame.Frame> = []
     let current: Vec<InlineToken> = []
     let planned_toks: Vec<Vec<InlineToken>> = []
