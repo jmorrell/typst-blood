@@ -1716,6 +1716,7 @@ pub struct ShapedWord {
     pub adj_l: Vec<f64> = []
     pub adj_r: Vec<f64> = []
     pub is_just: Vec<bool> = []
+    pub hyphenate: bool = false
 }
 
 priv struct SpaceToken {
@@ -2492,6 +2493,40 @@ priv fn inl_resolve_run_shift(
     (false, scale, voff_pt, hoff_pt)
 }
 
+priv fn inl_bidi_runs_dir(text: str, dir: u8) -> Vec<(u64, u64, u8, bool)> {
+    let segs: Vec<(u64, u64, u8, bool)> = []
+    let info = textbreak.bidi_info_dir(text.clone(), dir)
+    let n = info.levels.len()
+    if n == 0u64 {
+        return segs
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let lv = info.levels[i]
+        let j = i + 1u64
+        while j < n && info.levels[j] == lv {
+            j += 1u64
+        }
+        segs.push((i, j, lv, (lv % 2u8) == 1u8))
+        i = j
+    }
+    segs
+}
+
+priv fn inl_has_bidi_control(s: str) -> bool {
+    let pos: u64 = 0u64
+    let n = s.len()
+    while pos < n {
+        let d = std.text.decode_char(s, pos)
+        let cp: u32 = d.c
+        if (cp >= 0x2066u32 && cp <= 0x2069u32) || (cp >= 0x202Au32 && cp <= 0x202Eu32) || cp == 0x200Eu32 || cp == 0x200Fu32 || cp == 0x061Cu32 {
+            return true
+        }
+        pos += d.len
+    }
+    false
+}
+
 /// Shape a word using font fallback splitting. Returns one ShapedWord per
 /// contiguous font run so multi-script/emoji text renders every glyph with
 /// its exact matched font face.
@@ -2526,22 +2561,34 @@ priv fn inl_shape_word_runs(move text: str, style: TextStyle, book: FontBook) ->
             .Some(face) => {
                 let segs: Vec<(u64, u64, u8, bool)> = []
                 if inl_str_has_non_ascii(sub_text) {
-                    let bidis = textbreak.bidi_runs(sub_text.clone())
-                    if bidis.is_empty() {
-                        segs.push((0u64, sub_text.len(), 0u8, false))
+                    if style.dir_kind == 0u8 || style.dir_kind == 1u8 {
+                        let dsegs = inl_bidi_runs_dir(sub_text.clone(), style.dir_kind)
+                        if dsegs.is_empty() {
+                            segs.push((0u64, sub_text.len(), style.dir_kind, style.dir_kind == 1u8))
+                        } else {
+                            for ds in dsegs {
+                                segs.push(ds)
+                            }
+                        }
                     } else {
-                        for br in bidis {
-                            if !segs.is_empty() && segs[segs.len() - 1u64].2 == br.level && segs[segs.len() - 1u64].3 == br.rtl && segs[segs.len() - 1u64].1 == br.start {
-                                let last_i = segs.len() - 1u64
-                                segs[last_i] = (segs[last_i].0, br.end, br.level, br.rtl)
-                            } else {
-                                segs.push((br.start, br.end, br.level, br.rtl))
+                        let bidis = textbreak.bidi_runs(sub_text.clone())
+                        if bidis.is_empty() {
+                            segs.push((0u64, sub_text.len(), 0u8, false))
+                        } else {
+                            for br in bidis {
+                                if !segs.is_empty() && segs[segs.len() - 1u64].2 == br.level && segs[segs.len() - 1u64].3 == br.rtl && segs[segs.len() - 1u64].1 == br.start {
+                                    let last_i = segs.len() - 1u64
+                                    segs[last_i] = (segs[last_i].0, br.end, br.level, br.rtl)
+                                } else {
+                                    segs.push((br.start, br.end, br.level, br.rtl))
+                                }
                             }
                         }
                     }
                 } else {
                     segs.push((0u64, sub_text.len(), 0u8, false))
                 }
+                let pending_bidi_prefix: str = ""
                 for seg in segs {
                     let sstart = seg.0
                     let send = seg.1
@@ -2561,7 +2608,24 @@ priv fn inl_shape_word_runs(move text: str, style: TextStyle, book: FontBook) ->
                     let glyphs: Vec<frame.TextGlyph> = []
                     let width = inl_shape_run_into(mut glyphs, face, sub_text.clone(), sstart, send, run_style.clone(), srtl)
                     if glyphs.is_empty() {
+                        if inl_has_bidi_control(seg_str.clone()) {
+                            if !out.is_empty() {
+                                let li = out.len() - 1u64
+                                let prev_t = out[li].text.clone()
+                                out[li].text = "${prev_t}${seg_str}"
+                            } else {
+                                pending_bidi_prefix = "${pending_bidi_prefix}${seg_str}"
+                            }
+                        }
                         continue
+                    }
+                    let pref_len: u32 = 0u32
+                    let out_seg_str = if pending_bidi_prefix.is_empty() {
+                        seg_str
+                    } else {
+                        let pref = std.mem.replace(mut pending_bidi_prefix, "")
+                        pref_len = pref.len().to_u32()
+                        "${pref}${seg_str}"
                     }
                     let hoff_em = if !use_typo && sh_hoff_pt != 0.0 && style.size.to_pt() > 0.0 {
                         sh_hoff_pt / style.size.to_pt()
@@ -2572,8 +2636,8 @@ priv fn inl_shape_word_runs(move text: str, style: TextStyle, book: FontBook) ->
                     let adj: Vec<frame.TextGlyph> = []
                     for gi in 0..glyphs.len() {
                         let g = glyphs[gi]
-                        let rs0 = if g.range_start >= sstart.to_u32() { g.range_start - sstart.to_u32() } else { 0u32 }
-                        let re0 = if g.range_end >= sstart.to_u32() { g.range_end - sstart.to_u32() } else { 0u32 }
+                        let rs0 = (if g.range_start >= sstart.to_u32() { g.range_start - sstart.to_u32() } else { 0u32 }) + pref_len
+                        let re0 = (if g.range_end >= sstart.to_u32() { g.range_end - sstart.to_u32() } else { 0u32 }) + pref_len
                         let xo = if hoff_em != 0.0 { library.Em.new(g.x_offset.get() + hoff_em) } else { g.x_offset }
                         adj.push(frame.TextGlyph.new(
                             g.id, g.x_advance, xo, g.y_offset,
@@ -2586,9 +2650,10 @@ priv fn inl_shape_word_runs(move text: str, style: TextStyle, book: FontBook) ->
                         .Some(rf) => inl_run_edges(run_style.clone(), rf, gids),
                         .None => (ascent0, descent0),
                     }
+                    let out_span_off = if rs + sstart >= pref_len.to_u64() { rs + sstart - pref_len.to_u64() } else { 0u64 }
                     let deco_sz_pt = if style.shift_kind != 0u8 && !use_typo { style.size.to_pt() } else { 0.0 }
                     out.push(ShapedWord {
-                        text: seg_str
+                        text: out_seg_str
                         font_index: fidx
                         size: run_style.size
                         fill: style.fill.clone()
@@ -2597,7 +2662,7 @@ priv fn inl_shape_word_runs(move text: str, style: TextStyle, book: FontBook) ->
                         ascent: ra
                         descent: rd
                         span_raw: 1u64
-                        span_off: (rs + sstart).to_u16()
+                        span_off: out_span_off.to_u16()
                         baseline_pt: run_style.baseline_pt
                         hide: style.hide
                         deco_flags: style.deco_flags
@@ -2868,7 +2933,6 @@ priv fn inl_apply_ctx(move st: TextStyle, ctx: InlCtx) -> TextStyle {
     if !ctx.link_dest.is_empty() {
         out.link_dest = ctx.link_dest.clone()
         out.link_id = ctx.link_id
-        out.hyphenate_mode = 2u8
     }
     if ctx.shift_kind != 0u8 {
         out.shift_kind = ctx.shift_kind
@@ -3443,14 +3507,60 @@ priv fn inl_flatten_children_ctx(
                 extra_baseline_pt: ctx.extra_baseline_pt,
                 saw_empty_text: ctx.saw_empty_text,
                 tag: ctx.tag,
-                link_dest: dest,
+                link_dest: dest.clone(),
                 link_id: if ctx.hide { 0u64 } else { qs.style_seq },
                 shift_kind: ctx.shift_kind,
                 shift_typo: ctx.shift_typo,
                 shift_size_abs: ctx.shift_size_abs,
                 shift_bl_abs: ctx.shift_bl_abs,
             }
-            inl_flatten_children_ctx(mut out, mut qs, body, styles.clone(), width, book, lctx)?
+            let before_len = out.len()
+            inl_flatten_children_ctx(mut out, mut qs, body, styles.clone(), width, book, lctx.clone())?
+            if !dest.is_empty() && !ctx.hide {
+                let has_link_atom = false
+                let saw_break = false
+                for ai in before_len..out.len() {
+                    match out[ai] {
+                        .Text { text, style, .. } => {
+                            if !text.is_empty() && style.link_dest == dest && style.link_id == lctx.link_id {
+                                has_link_atom = true
+                                break
+                            }
+                            if !text.is_empty() { saw_break = false }
+                        }
+                        .Space { style, .. } => {
+                            if !saw_break && style.link_dest == dest && style.link_id == lctx.link_id {
+                                has_link_atom = true
+                                break
+                            }
+                        }
+                        .FrameAtom { .. } => {
+                            has_link_atom = true
+                            break
+                        }
+                        .Break { .. } => { saw_break = true }
+                        _ => {}
+                    }
+                }
+                if !has_link_atom {
+                    let est = inl_apply_ctx(resolve_text_style(c.clone(), styles.clone()), lctx)
+                    let empty_atom = InlineAtom.Text { text: "".clone(), style: est, span_raw: c.span.raw }
+                    let tail: Vec<InlineAtom> = []
+                    while out.len() > before_len {
+                        match (try out.pop()) {
+                            .Ok(at) => tail.push(move at)
+                            .Err(_) => break
+                        }
+                    }
+                    out.push(move empty_atom)
+                    while !tail.is_empty() {
+                        match (try tail.pop()) {
+                            .Ok(at) => out.push(move at)
+                            .Err(_) => break
+                        }
+                    }
+                }
+            }
         }
         .FootnoteElem => {
             // Collapse a preceding collapsible space (matching upstream `HElem::hole()` / `footnote-space-collapsing`),
@@ -3460,11 +3570,16 @@ priv fn inl_flatten_children_ctx(
                 .Some(.Int(n)) if n > 0 => n.to_u64()
                 _ => 1u64
             }
-            let num_pat: str = match cv(c.clone(), styles.clone(), "numbering") {
-                .Some(.Str(s)) => s
-                _ => "1".clone()
+            let marker_str: str = match c.field("__fn_marker") {
+                .Some(.Str(m)) => m
+                _ => {
+                    let num_pat: str = match cv(c.clone(), styles.clone(), "numbering") {
+                        .Some(.Str(s)) => s
+                        _ => "1".clone()
+                    }
+                    library.apply_numbering_pattern(num_pat, [num])
+                }
             }
-            let marker_str = library.apply_numbering_pattern(num_pat, [num])
             let sup_c = library.Content.elem(
                 .SuperElem,
                 [("body", .Content(library.Content.text(marker_str)))],
@@ -3852,6 +3967,7 @@ priv fn inl_shape_script_word(move text: str, style: TextStyle, book: FontBook) 
         }
         2u64
     } else { 0u64 }
+    let pending_bc: str = ""
     let ri = start_idx
     while ri < runs.len() {
         let r = runs[ri]
@@ -3861,11 +3977,40 @@ priv fn inl_shape_script_word(move text: str, style: TextStyle, book: FontBook) 
         if !r.2.is_empty() {
             st.script_tag = inl_script_tag_for(r.2.clone())
         }
-        let shaped = inl_shape_word_runs(sub, st, book)
+        let shaped = inl_shape_word_runs(sub.clone(), st, book)
+        if shaped.is_empty() && inl_has_bidi_control(sub.clone()) {
+            if !out.is_empty() {
+                let li = out.len() - 1u64
+                let prev_t = out[li].text.clone()
+                let new_t = "${prev_t}${sub}"
+                let new_end = new_t.len().to_u32()
+                let old_end = prev_t.len().to_u32()
+                for gi in 0..out[li].glyphs.len() {
+                    if out[li].glyphs[gi].range_end == old_end {
+                        out[li].glyphs[gi].range_end = new_end
+                    }
+                }
+                out[li].text = new_t
+            } else {
+                pending_bc = "${pending_bc}${sub}"
+            }
+            ri += 1u64
+            continue
+        }
         for sw0 in move shaped {
             let sw = sw0
             sw.script = r.2.clone()
             sw.span_off = (sw.span_off.to_u64() + r.0).to_u16()
+            if !pending_bc.is_empty() {
+                let pref = std.mem.replace(mut pending_bc, "")
+                let plen = pref.len().to_u32()
+                let orig_t = sw.text.clone()
+                for gi in 0..sw.glyphs.len() {
+                    sw.glyphs[gi].range_start = sw.glyphs[gi].range_start + plen
+                    sw.glyphs[gi].range_end = sw.glyphs[gi].range_end + plen
+                }
+                sw.text = "${pref}${orig_t}"
+            }
             out.push(move sw)
         }
         ri += 1u64
@@ -4447,7 +4592,30 @@ priv fn inl_emit_shaped_slice(
             piece_glyphs.push(new_g)
             width = width.add(g.x_advance.at(run.size))
         }
-        if piece_glyphs.is_empty() { continue }
+        if piece_glyphs.is_empty() {
+            let sub_chk_v: view str = run.text[la..lb]
+            let sub_chk_s = sub_chk_v.to_owned()
+            if inl_has_bidi_control(sub_chk_s.clone()) && !tokens.is_empty() {
+                let ti_last = tokens.len() - 1u64
+                match tokens[ti_last].clone() {
+                    .Word(prev_w) => {
+                        let old_t = prev_w.text.clone()
+                        let old_len = old_t.len().to_u32()
+                        let new_t = "${old_t}${sub_chk_s}"
+                        let new_len = new_t.len().to_u32()
+                        for gi2 in 0..prev_w.glyphs.len() {
+                            if prev_w.glyphs[gi2].range_end == old_len {
+                                prev_w.glyphs[gi2].range_end = new_len
+                            }
+                        }
+                        prev_w.text = new_t
+                        tokens[ti_last] = .Word(move prev_w)
+                    }
+                    _ => {}
+                }
+            }
+            continue
+        }
         let sub_v: view str = run.text[la..lb]
         let mut_piece = run.clone()
         mut_piece.text = sub_v.to_owned()
@@ -4810,6 +4978,21 @@ priv fn inl_flush_pending_word_kc(
     inl_flush_pending_word_kcp(mut tokens, move ptext, style, book, segs, ws_ok, ws_prefix, mut kc)
 }
 
+priv fn inl_mark_words_hyphenate(mut tokens: Vec<InlineToken>, from: u64, flag: bool) {
+    if !flag { return }
+    let i = from
+    while i < tokens.len() {
+        match tokens[i].clone() {
+            .Word(sw) => {
+                sw.hyphenate = true
+                tokens[i] = .Word(move sw)
+            }
+            _ => {}
+        }
+        i += 1u64
+    }
+}
+
 priv fn inl_flush_pending_word_kcp(
     mut tokens: Vec<InlineToken>,
     move ptext: str,
@@ -4823,6 +5006,8 @@ priv fn inl_flush_pending_word_kcp(
     if ptext.is_empty() {
         return
     }
+    let start_tok = tokens.len()
+    let do_hyph = style.hyphenate_mode == 1u8
     if inl_has_shy(ptext) {
         let chunk_start: u64 = 0u64
         let pos: u64 = 0u64
@@ -4842,9 +5027,11 @@ priv fn inl_flush_pending_word_kcp(
         if chunk_start < n {
             inl_flush_chunk_bp_kcp(mut tokens, ptext, chunk_start, n, style, book, segs, ws_ok, ws_prefix, mut kc)
         }
+        inl_mark_words_hyphenate(mut tokens, start_tok, do_hyph)
         return
     }
     inl_flush_chunk_bp_kcp(mut tokens, ptext.clone(), 0u64, ptext.len(), style, book, segs, ws_ok, ws_prefix, mut kc)
+    inl_mark_words_hyphenate(mut tokens, start_tok, do_hyph)
 }
 
 priv fn inl_last_ws_end(text: str) -> u64 {
@@ -5748,6 +5935,44 @@ priv fn inl_tokens_from_atoms_kc(atoms: Vec<InlineAtom>, book: FontBook, par_jus
         match move atom {
             .Text { text, style, span_raw } => {
                 if text.is_empty() {
+                    if !style.link_dest.is_empty() {
+                        let ot_e = std.mem.replace(mut ptext, "")
+                        let os_e = std.mem.replace(mut psegs, [])
+                        if !ot_e.is_empty() {
+                            let ost_e = match pstyle.clone() { .Some(ps) => ps, .None => style.clone() }
+                            inl_flush_pending_word_kcp(mut tokens, ot_e, ost_e, book, os_e, ws_cache_ok, ws_cache_prefix.clone(), mut kc)
+                        }
+                        pstyle = .None
+                        tokens.push(.Word(ShapedWord {
+                            text: "".clone()
+                            font_index: 0u32
+                            size: style.size
+                            fill: style.fill.clone()
+                            glyphs: []
+                            width: library.Abs.zero()
+                            ascent: library.Abs.zero()
+                            descent: library.Abs.zero()
+                            span_raw
+                            span_off: 0u16
+                            baseline_pt: style.baseline_pt
+                            hide: style.hide
+                            deco_flags: 0u8
+                            deco_id: 0u64
+                            decos: []
+                            deco_size_pt: 0.0
+                            tracking_pt: 0.0
+                            style_id: style.style_id
+                            script: "".clone()
+                            item_id: 0u64
+                            overhang: style.overhang
+                            bidi_level: 0u8
+                            dir_kind: style.dir_kind
+                            lang: style.lang.clone()
+                            region_code: style.region_code.clone()
+                            link_dest: style.link_dest.clone()
+                            link_id: style.link_id
+                        }))
+                    }
                     continue
                 }
                 let eff_dir: u8 = if style.dir_kind != 2u8 {
@@ -6022,6 +6247,7 @@ priv fn inl_tokens_from_atoms_kc(atoms: Vec<InlineAtom>, book: FontBook, par_jus
         let tok = tokens[i].clone()
         let is_tag = tok is .Tag { .. }
         let add_break = false
+        let add_hyph_pen: Option<f64> = .None
         let cur_frame = match tok {
             .FrameToken { .. } => true
             _ => false
@@ -6043,6 +6269,64 @@ priv fn inl_tokens_from_atoms_kc(atoms: Vec<InlineAtom>, book: FontBook, par_jus
                         .Word(_) | .FrameToken { .. } => { add_break = true }
                         _ => {}
                     }
+                } else if nx < nt && sw.hyphenate && !sw.text.is_empty() {
+                    match tokens[nx] {
+                        .Word(nw) if nw.hyphenate && !nw.text.is_empty() => {
+                            let bs = i
+                            while bs > 0u64 {
+                                let p = bs - 1u64
+                                match tokens[p] {
+                                    .Tag { .. } => { bs = p }
+                                    .Word(pw) if !pw.text.is_empty() => { bs = p }
+                                    _ => break
+                                }
+                            }
+                            let be = nx + 1u64
+                            while be < nt {
+                                match tokens[be] {
+                                    .Tag { .. } => { be += 1u64 }
+                                    .Word(nw2) if !nw2.text.is_empty() => { be += 1u64 }
+                                    _ => break
+                                }
+                            }
+                            let comb = std.text.Builder.new()
+                            let target_off: u64 = 0u64
+                            for kk in bs..be {
+                                match tokens[kk] {
+                                    .Word(kw) => {
+                                        comb.push_str(kw.text)
+                                        if kk == i {
+                                            target_off = comb.len()
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let comb_s = comb.finish()
+                            let hypher: textbreak.Hypher = match kc.hyphers.lookup(sw.lang.clone()) {
+                                .Some(h) => h
+                                .None => {
+                                    let hh = match textbreak.Hypher.from_lang(sw.lang.clone()) {
+                                        .Some(h0) => h0
+                                        .None => textbreak.Hypher.english()
+                                    }
+                                    kc.hyphers.insert(sw.lang.clone(), hh.clone())
+                                    hh
+                                }
+                            }
+                            let hbps = textbreak.typst_breakpoints(comb_s, false, true, hypher)
+                            for bp in hbps {
+                                if bp.kind == 2u8 && bp.offset == target_off {
+                                    let l_rem = if bp.l < 5u8 { 5u8 - bp.l } else { 0u8 }
+                                    let r_rem = if bp.r < 5u8 { 5u8 - bp.r } else { 0u8 }
+                                    let steps = l_rem.to_f64() + r_rem.to_f64()
+                                    add_hyph_pen = .Some(textbreak.HYPHEN_PENALTY * (1.0 + 0.15 * steps))
+                                    break
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
             _ => {}
@@ -6050,6 +6334,10 @@ priv fn inl_tokens_from_atoms_kc(atoms: Vec<InlineAtom>, book: FontBook, par_jus
         post.push(move tok)
         if add_break {
             post.push(.Penalty { penalty: 0.0, flagged: false })
+        }
+        match add_hyph_pen {
+            .Some(hp) => post.push(.Penalty { penalty: hp, flagged: true })
+            .None => {}
         }
     }
     post
@@ -6590,7 +6878,26 @@ priv fn inl_reorder_line_indices(tokens: [InlineToken], start: u64, end: u64, pa
         let itag = tokens[start + i] is .Tag { .. }
         tok_is_tag.push(itag)
         if tlen > 0u64 && off < info.levels.len() {
-            tok_levels.push(info.levels[off])
+            let eff_off = off
+            match tokens[start + i] {
+                .Word(sw) => {
+                    let sp: u64 = 0u64
+                    let sn = sw.text.len()
+                    while sp < sn {
+                        let sd = std.text.decode_char(sw.text, sp)
+                        let scp: u32 = sd.c
+                        if !((scp >= 0x2066u32 && scp <= 0x2069u32) || (scp >= 0x202Au32 && scp <= 0x202Eu32) || scp == 0x200Eu32 || scp == 0x200Fu32 || scp == 0x061Cu32) {
+                            break
+                        }
+                        sp += sd.len
+                    }
+                    if sp < sn && off + sp < info.levels.len() {
+                        eff_off = off + sp
+                    }
+                }
+                _ => {}
+            }
+            tok_levels.push(info.levels[eff_off])
         } else {
             tok_levels.push(base_lvl)
         }
@@ -6794,7 +7101,7 @@ priv fn inl_token_link_dest(tok: InlineToken) -> Option<str> {
 }
 
 priv fn inl_push_link_box(mut f: frame.Frame, start_x: library.Abs, width: library.Abs, height: library.Abs, leading: library.Abs, dest: str) {
-    if dest.is_empty() || width.to_pt() <= 0.0 {
+    if dest.is_empty() || width.to_pt() < 0.0 {
         return
     }
     let y = leading.mul(-0.5)
@@ -7137,20 +7444,20 @@ priv fn inl_render_line_ext_sp(
     }
     let per_space = library.Abs.zero()
     let justification_ratio = 0.0
-    let extra_just_pt = 0.0
+    let extra_just_raw = 0.0
     if fr_total == 0.0 {
-        let total_stretch = 0.0
-        let total_shrink = 0.0
+        let total_stretch_raw = 0.0
+        let total_shrink_raw = 0.0
         let justifiable_count: u64 = 0u64
         let has_non_ascii = inl_tokens_have_non_ascii(tokens)
-    let tr_max = if base.just_track_max_pt > 0.0 { base.just_track_max_pt } else { 0.0 }
-        let tr_min_neg = if base.just_track_min_pt < 0.0 { -base.just_track_min_pt } else { 0.0 }
+        let tr_max_raw = if base.just_track_max_pt > 0.0 { base.just_track_max_pt * 127.0 } else { 0.0 }
+        let tr_min_neg_raw = if base.just_track_min_pt < 0.0 { -base.just_track_min_pt * 127.0 } else { 0.0 }
         let li = start
         while li < end {
             match tokens[li].clone() {
                 .Space(sp) => {
-                    total_stretch += sp.stretch.to_pt()
-                    total_shrink += sp.shrink.to_pt()
+                    total_stretch_raw += sp.stretch.raw
+                    total_shrink_raw += sp.shrink.raw
                     justifiable_count += 1u64
                 }
                 .Word(sw) => {
@@ -7160,7 +7467,7 @@ priv fn inl_render_line_ext_sp(
                         .Space(ns) => ns.item_id == sw.item_id
                         _ => false,
                     }
-                    let szw = sw.size.to_pt()
+                    let sz_raw = sw.size.raw
                     for gi in 0..ng {
                         let g = sw.glyphs[gi]
                         if sw.adj_l.len() == ng {
@@ -7172,7 +7479,7 @@ priv fn inl_render_line_ext_sp(
                             if last_btok is .Some(ltb) && ltb == li && last_bgi == gi && last_bad != 0.0 {
                                 mut_ar = 0.0
                             }
-                            total_shrink += (mut_al + mut_ar) * szw
+                            total_shrink_raw += (mut_al + mut_ar) * sz_raw
                         }
                         if sw.is_just.len() == ng && sw.is_just[gi] {
                             justifiable_count += 1u64
@@ -7183,11 +7490,11 @@ priv fn inl_render_line_ext_sp(
                             next_same
                         }
                         if gap {
-                            total_stretch += tr_max
-                            let wpt = g.x_advance.get() * szw
-                            let cap = wpt * 0.75
-                            let sh = if tr_min_neg < cap { tr_min_neg } else { cap }
-                            total_shrink += sh
+                            total_stretch_raw += tr_max_raw
+                            let w_raw = g.x_advance.get() * sz_raw
+                            let cap_raw = w_raw * 0.75
+                            let sh_raw = if tr_min_neg_raw < cap_raw { tr_min_neg_raw } else { cap_raw }
+                            total_shrink_raw += sh_raw
                         }
                     }
                 }
@@ -7198,50 +7505,54 @@ priv fn inl_render_line_ext_sp(
         if justifiable_count > 0u64 && inl_range_trailing_cjk(tokens, start, end) {
             justifiable_count -= 1u64
         }
-        let remaining_pt = avail_w.to_pt() + overhang_right_pt + overhang_left_pt - line_width.to_pt()
-        let rem = remaining_pt
-        if rem < -1e-9 && total_shrink > 0.0 {
-            let r = rem / total_shrink
+        let rem_raw = avail_w.raw + overhang_right_abs.raw + overhang_left_abs.raw - line_width.raw
+        if rem_raw < -1.27e-7 && total_shrink_raw > 0.0 {
+            let r = rem_raw / total_shrink_raw
             justification_ratio = if r < -1.0 { -1.0 } else { r }
-            rem = rem - total_shrink * justification_ratio
-            if rem > 0.0 { rem = 0.0 }
+            rem_raw = rem_raw - total_shrink_raw * justification_ratio
+            if rem_raw > 0.0 { rem_raw = 0.0 }
         } else if justify {
-            if total_stretch > 0.0 {
-                let r = rem / total_stretch
+            if total_stretch_raw > 0.0 {
+                let r = rem_raw / total_stretch_raw
                 justification_ratio = if r > 1.0 { 1.0 } else { r }
-                rem = rem - total_stretch * justification_ratio
-                if rem < 0.0 { rem = 0.0 }
+                rem_raw = rem_raw - total_stretch_raw * justification_ratio
+                if rem_raw < 0.0 { rem_raw = 0.0 }
             }
-            if justifiable_count > 0u64 && rem > 0.0 {
-                extra_just_pt = rem / justifiable_count.to_f64()
-                rem = 0.0
+            if justifiable_count > 0u64 && rem_raw > 0.0 {
+                extra_just_raw = rem_raw / justifiable_count.to_f64()
+                rem_raw = 0.0
             }
         }
-        if justification_ratio != 0.0 || extra_just_pt != 0.0 {
-            let delta = if justification_ratio >= 0.0 {
-                total_stretch * justification_ratio + extra_just_pt * justifiable_count.to_f64()
+        if justification_ratio != 0.0 || extra_just_raw != 0.0 {
+            let delta_raw = if justification_ratio >= 0.0 {
+                total_stretch_raw * justification_ratio + extra_just_raw * justifiable_count.to_f64()
             } else {
-                total_shrink * justification_ratio
+                total_shrink_raw * justification_ratio
             }
-            line_width = library.Abs.pt(line_width.to_pt() + delta)
+            line_width = library.Abs.from_raw(line_width.raw + delta_raw)
         }
-        per_space = library.Abs.pt(0.0)
+        per_space = library.Abs.zero()
     }
     if ascent.to_pt() <= 0.0 && descent.to_pt() <= 0.0 {
         let has_text = false
         let has_tag = false
         let has_other = false
+        let has_empty_link = false
         let ki = start
         while ki < render_end {
             match tokens[ki] {
-                .Word(_) | .FrameToken { .. } => { has_text = true; break }
+                .Word(sw) => {
+                    if !sw.text.is_empty() { has_text = true; break }
+                    else if !sw.link_dest.is_empty() { has_empty_link = true }
+                }
+                .FrameToken { .. } => { has_text = true; break }
                 .Tag { .. } => { has_tag = true }
                 .Space(_) | .HSpace { .. } | .Break { .. } => { has_other = true }
                 _ => {}
             }
             ki += 1u64
         }
-        if !has_text && has_tag && !has_other {
+        if !has_text && has_tag && !has_other && !has_empty_link {
             let tf = frame.Frame.zero()
             for kt in start..render_end {
                 match tokens[kt] {
@@ -7311,6 +7622,7 @@ priv fn inl_render_line_ext_sp(
         }
         let g_have = false
         let g_key: u64 = 0u64
+        let g_last_key: u64 = 0u64
         let g_x = library.Abs.zero()
         let g_y = library.Abs.zero()
         let g_font: u32 = 0u32
@@ -7324,6 +7636,7 @@ priv fn inl_render_line_ext_sp(
         let g_lang: str = base.lang.clone()
         let g_region_code: Option<str> = base.region_code.clone()
         let g_last_word = false
+        let g_last_is_word = false
         let g_script: str = ""
         let g_words: Vec<str> = []
         let g_glyphs: Vec<frame.TextGlyph> = []
@@ -7349,6 +7662,7 @@ priv fn inl_render_line_ext_sp(
                             && g_lang == sw.lang
                             && inl_script_compatible(g_script.clone(), sw.script.clone())
                             && !(g_last_word && !inl_is_generic_script(g_script.clone()) && !inl_is_generic_script(sw.script.clone()))
+                            && !(g_last_is_word && j != g_last_key + 1u64 && g_last_key != j + 1u64)
                         if !same {
                             if g_have {
                                 let space_only = g_words.len() == 1u64 && g_glyphs.len() == 1u64
@@ -7401,9 +7715,11 @@ priv fn inl_render_line_ext_sp(
                             g_region_code = sw.region_code.clone()
                             g_script = sw.script.clone()
                             g_last_word = !inl_is_generic_script(sw.script.clone())
+                            g_last_key = j
                             g_text_len = 0u64
                         } else {
                             if j < g_key { g_key = j }
+                            g_last_key = j
                             if !inl_is_generic_script(sw.script.clone()) {
                                 g_script = sw.script.clone()
                             }
@@ -7413,6 +7729,7 @@ priv fn inl_render_line_ext_sp(
                         } else {
                             g_last_word = true
                         }
+                        g_last_is_word = true
                         g_words.push(sw.text.clone())
                         let base_idx = g_text_len
                         g_text_len = g_text_len + sw.text.len()
@@ -7428,17 +7745,18 @@ priv fn inl_render_line_ext_sp(
                     bx = bx.add(sw.width)
                 }
                 .Space(sp) => {
+                    g_last_is_word = false
                     if j < end {
                         let rtl_space_sep = g_have && para_dir == 0u8
                             && (g_script == "Hebrew" || g_script == "Arabic" || g_script == "Syriac" || g_script == "Thaana")
-                        let sp_adj_pt = if justification_ratio >= 0.0 {
-                            sp.stretch.to_pt() * justification_ratio + extra_just_pt
+                        let sp_adj_raw = if justification_ratio >= 0.0 {
+                            sp.stretch.raw * justification_ratio + extra_just_raw
                         } else {
-                            sp.shrink.to_pt() * justification_ratio
+                            sp.shrink.raw * justification_ratio
                         }
-                        let sw_w = sp.width.add(library.Abs.pt(sp_adj_pt)).add(per_space)
-                        let adj_adv = if sp.size.to_pt() > 0.0 && sp_adj_pt != 0.0 {
-                            library.Em.new(sp.advance.get() + sp_adj_pt / sp.size.to_pt())
+                        let sw_w = sp.width.add(library.Abs.from_raw(sp_adj_raw)).add(per_space)
+                        let adj_adv = if sp.size.raw > 0.0 && sp_adj_raw != 0.0 {
+                            library.Em.new(sp.advance.get() + sp_adj_raw / sp.size.raw)
                         } else {
                             sp.advance
                         }
@@ -7829,8 +8147,8 @@ priv fn inl_render_line_ext_sp(
                                 mut_jr = mut_ar * justification_ratio
                             }
                         }
-                        if sw.is_just.len() == ng && sw.is_just[gi] && extra_just_pt != 0.0 && sz_pt > 0.0 {
-                            mut_jr += extra_just_pt / sz_pt
+                        if sw.is_just.len() == ng && sw.is_just[gi] && extra_just_raw != 0.0 && sw.size.raw > 0.0 {
+                            mut_jr += extra_just_raw / sw.size.raw
                         }
                         if first_btok is .Some(ft3) && ft3 == j && gi == first_bgi {
                             mut_gadv += first_bad
@@ -7875,17 +8193,17 @@ priv fn inl_render_line_ext_sp(
                 if is_trailing && start == end {
                     continue
                 }
-                let sp_adj_pt = if justification_ratio >= 0.0 {
-                    sp.stretch.to_pt() * justification_ratio + extra_just_pt
+                let sp_adj_raw = if justification_ratio >= 0.0 {
+                    sp.stretch.raw * justification_ratio + extra_just_raw
                 } else {
-                    sp.shrink.to_pt() * justification_ratio
+                    sp.shrink.raw * justification_ratio
                 }
-                if is_trailing { sp_adj_pt = 0.0 }
-                let total_sp_w = if is_trailing { library.Abs.zero() } else { sp.width.add(library.Abs.pt(sp_adj_pt)) }
+                if is_trailing { sp_adj_raw = 0.0 }
+                let total_sp_w = if is_trailing { library.Abs.zero() } else { sp.width.add(library.Abs.from_raw(sp_adj_raw)) }
                 let adj_adv = if is_trailing {
                     library.Em.zero()
-                } else if sp.size.to_pt() > 0.0 && sp_adj_pt != 0.0 {
-                    library.Em.new(sp.advance.get() + sp_adj_pt / sp.size.to_pt())
+                } else if sp.size.raw > 0.0 && sp_adj_raw != 0.0 {
+                    library.Em.new(sp.advance.get() + sp_adj_raw / sp.size.raw)
                 } else {
                     sp.advance
                 }
@@ -8043,9 +8361,17 @@ priv fn inl_render_line_ext_sp(
         }
         let hwords: Vec<str> = [std.text.from_scalar(0xADu32)]
         let hglyphs = hw.glyphs.clone()
+        if !link_cur.is_empty() {
+            inl_push_link_box(mut f, link_start, x.sub(link_start), height, base.leading, link_cur.clone())
+        }
         let hframe = frame.Frame.zero()
         inl_flush_group(mut hframe, x, ascent, hw.width, hw.font_index, hw.size, hw.fill.clone(), .None, move hwords, move hglyphs, base.lang.clone(), base.region_code.clone(), false, 0u8, [], hw.size, book)
         f.items.push((frame.Point.zero(), .Group(frame.GroupItem.new(move hframe, frame.Transform.identity(), .None))))
+        if !link_cur.is_empty() {
+            inl_push_link_box(mut f, x, hw.width, height, base.leading, link_cur.clone())
+            link_cur = "".clone()
+        }
+        x = x.add(hw.width)
     }
     if has_group && !group_glyphs.is_empty() {
         let flush_g = group_glyphs
@@ -8923,12 +9249,16 @@ priv fn inl_layout_lines_kc(
     }
     let has_content = false
     let has_empty_text = false
+    let has_empty_link = false
     let has_tags = false
     for a in atoms {
         match a {
-            .Text { text, .. } => {
+            .Text { text, style, .. } => {
                 if text.is_empty() {
                     has_empty_text = true
+                    if !style.link_dest.is_empty() {
+                        has_empty_link = true
+                    }
                 } else {
                     has_content = true
                 }
@@ -8942,7 +9272,7 @@ priv fn inl_layout_lines_kc(
     let base = style_from_chain(styles.clone())
     let align = resolve_h_align(styles.clone())
     let para_dir = inl_para_dir(styles.clone())
-    if !has_content {
+    if !has_content && !has_empty_link {
         if has_empty_text {
             let f0 = inl_render_line_ext([], 0, 0, width, library.Abs.zero(), align, base, book, false, para_dir, false, false)
             if has_tags {
@@ -8996,6 +9326,7 @@ priv fn inl_layout_lines_kc(
     let lines: Vec<frame.Frame> = []
     let current: Vec<InlineToken> = []
     let seg_idx: u64 = 0u64
+    let after_break = false
     for ti in 0..tokens.len() {
         let tok = tokens[ti].clone()
         match move tok {
@@ -9010,8 +9341,30 @@ priv fn inl_layout_lines_kc(
                     lines[prev_n].baseline = .Some(ba)
                 }
                 seg_idx += 1u64
+                after_break = true
             }
-            other => current.push(move other)
+            .Space(sp) if after_break => {
+                let skip_sp = true
+                let la = ti + 1u64
+                while la < tokens.len() {
+                    match tokens[la] {
+                        .Space(_) | .Tag { .. } => { la += 1u64 }
+                        .Word(sw) if sw.text.is_empty() => { la += 1u64 }
+                        .Break { .. } => break
+                        _ => { skip_sp = false; break }
+                    }
+                }
+                if !skip_sp {
+                    after_break = false
+                    current.push(.Space(move sp))
+                }
+            }
+            other => {
+                if !(other is .Tag { .. }) {
+                    after_break = false
+                }
+                current.push(move other)
+            }
         }
     }
     if !current.is_empty() {
