@@ -277,6 +277,35 @@ priv fn rz_has_marg_loc(c: library.Content, depth: u64) -> bool {
     false
 }
 
+priv fn rz_has_loc_sensitive(c: library.Content, depth: u64) -> bool {
+    if depth >= 16u64 {
+        return false
+    }
+    match c.elem {
+        .HeadingElem | .CounterUpdateElem | .StateUpdateElem | .ContextElem | .CounterDisplayElem | .FootnoteElem => return true
+        _ => {}
+    }
+    for pair in c.fields {
+        match pair.1 {
+            .Content(ch) => {
+                if rz_has_loc_sensitive(ch, depth + 1u64) {
+                    return true
+                }
+            }
+            .Array(items) => {
+                let lim = if items.len() > 64u64 { 64u64 } else { items.len() }
+                for i in 0..lim {
+                    if items[i] is .Content(ch) && rz_has_loc_sensitive(ch, depth + 1u64) {
+                        return true
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Realize content with an evaluator world, an active `Introspector`, and an optional measure cache.
 pub fn realize_with_world_introspector(
     kind: RealizationKind,
@@ -288,8 +317,8 @@ pub fn realize_with_world_introspector(
 ) -> (Result<RealizeOutput, library.SourceError>, Vec<library.SourceDiagnostic>, Vec<library.SourceDiagnostic>) {
     let rules = rules_for(kind)
     let w = world.clone()
-    w.introspector = .Some(Box.new(introspector.clone()))
-    w.measure_cache = measure_cache.clone()
+    w.introspector = .None
+    w.measure_cache = .None
     let measure_here: Option<u64> = match content.field("__measure_here") {
         .Some(.Int(n)) if n >= 0 => .Some(n.to_u64())
         _ => .None
@@ -299,6 +328,7 @@ pub fn realize_with_world_introspector(
     } else {
         0u64
     }
+    let frag_all_loc = frag_par_loc != 0u64 && !rz_has_loc_sensitive(content, 0u64)
     let s = State {
         kind
         rules
@@ -316,6 +346,7 @@ pub fn realize_with_world_introspector(
         root_styles: styles.clone()
         next_loc: 1u64
         frag_par_loc
+        frag_all_loc
         next_link_id: 1
         eq_counter: 0u64
         world: .Some(w)
@@ -332,6 +363,7 @@ pub fn realize_with_world_introspector(
         cached_std_scope: .None
         cached_math_scope: .None
         cached_default_ctx_styles: .None
+        cit_works_cache: .None
     }
     let res = visit(mut s, content, styles)
     if res is .Ok(_) && s.measure_misses.is_empty() {
@@ -366,22 +398,24 @@ priv fn realize_inner(
     world: Option<eval.EvalWorld>,
 ) -> Result<RealizeOutput, library.SourceError> {
     let rules = rules_for(kind)
-    let intr = match world.clone() {
-        .Some(w) => match w.introspector {
-            .Some(ib) => ib.get()
-            .None => library.Introspector.empty()
+    let (w_opt, intr, mc): (Option<eval.EvalWorld>, library.Introspector, Option<Box<Map<str, library.MeasureResult>>>) = match world {
+        .Some(w_ref) => {
+            let w = w_ref.clone()
+            let i_val = match std.mem.replace(mut w.introspector, .None) {
+                .Some(ib) => ib.take()
+                .None => library.Introspector.empty()
+            }
+            let m_val = std.mem.replace(mut w.measure_cache, .None)
+            (.Some(w), i_val, m_val)
         }
-        .None => library.Introspector.empty()
-    }
-    let mc: Option<Box<Map<str, library.MeasureResult>>> = match world.clone() {
-        .Some(w) => w.measure_cache
-        .None => .None
+        .None => (.None, library.Introspector.empty(), .None)
     }
     let frag_par_loc: u64 = if kind == .LayoutFragment || kind == .LayoutPar {
         rz_frag_loc_base(content)
     } else {
         0u64
     }
+    let frag_all_loc = frag_par_loc != 0u64 && !rz_has_loc_sensitive(content, 0u64)
     let s = State {
         kind
         rules
@@ -399,9 +433,10 @@ priv fn realize_inner(
         root_styles: styles.clone()
         next_loc: 1u64
         frag_par_loc
+        frag_all_loc
         next_link_id: 1
         eq_counter: 0u64
-        world: world.clone()
+        world: w_opt
         introspector: intr
         introspected: false
         measure_cache: mc
@@ -415,6 +450,7 @@ priv fn realize_inner(
         cached_std_scope: .None
         cached_math_scope: .None
         cached_default_ctx_styles: .None
+        cit_works_cache: .None
     }
     visit(mut s, content, styles)?
     finish(mut s)?
@@ -924,6 +960,7 @@ struct State {
     root_styles: StyleChain
     next_loc: u64
     frag_par_loc: u64
+    frag_all_loc: bool
     next_link_id: u64
     eq_counter: u64
     world: Option<eval.EvalWorld>
@@ -940,6 +977,7 @@ struct State {
     cached_std_scope: Option<library.Scope>
     cached_math_scope: Option<library.Scope>
     cached_default_ctx_styles: Option<Vec<library.Style>>
+    cit_works_cache: Option<Box<CitWorks>>
 }
 
 pub fn is_prepared(c: library.Content) -> bool {
@@ -3870,8 +3908,9 @@ priv fn rz_dedup_queried_footnote(s: State, c: library.Content) -> library.Conte
             (.Some(loc), .Some(lbl)) => {
                 if s.introspector.get_by_loc(loc) is .Some(orig) && orig.elem == .FootnoteElem {
                     let fn_num: i64 = 0
-                    for ie in s.introspector.elems {
-                        if ie.content.elem == .FootnoteElem && !(ie.content.field("body") is .Some(.Label(_))) {
+                    for idx in s.introspector.elem_indices(.FootnoteElem) {
+                        let ie = s.introspector.elems[idx]
+                        if !(ie.content.field("body") is .Some(.Label(_))) {
                             fn_num += 1
                         }
                         if ie.loc == loc {
@@ -4433,7 +4472,7 @@ priv fn rz_alloc_loc(mut s: State, elem: library.ElemId, span: syntax.Span) -> u
         }
         .None => {}
     }
-    if elem == .ParElem && s.frag_par_loc != 0u64 {
+    if s.frag_par_loc != 0u64 && (elem == .ParElem || elem == .CiteGroup || elem == .CiteElem || s.frag_all_loc) {
         let loc = s.frag_par_loc
         s.frag_par_loc += 1u64
         return loc

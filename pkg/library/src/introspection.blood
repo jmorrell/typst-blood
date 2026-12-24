@@ -44,6 +44,9 @@ pub struct Introspector {
     pub elems: Vec<IntroElem>
     pub labels: Map<str, Vec<u64>>
     pub loc_to_idx: Map<u64, u64>
+    pub elem_index: Map<str, Vec<u64>>
+    pub fp_hi: u64
+    pub fp_lo: u64
     pub total_pages: u64
     pub pages_meta: Vec<IntroPageMeta>
 }
@@ -55,9 +58,112 @@ pub fn Introspector.empty() -> Introspector {
         elems: []
         labels: Map.new<str, Vec<u64>>()
         loc_to_idx: Map.new<u64, u64>()
+        elem_index: Map.new<str, Vec<u64>>()
+        fp_hi: 0u64
+        fp_lo: 0u64
         total_pages: 0u64
         pages_meta: []
     }
+}
+
+@overflow(wrap)
+priv fn intro_hash_u64(h: u64, v: u64, prime: u64) -> u64 {
+    (h ^ v) * prime
+}
+
+@overflow(wrap)
+priv fn intro_hash_str(h: u64, s: str, prime: u64) -> u64 {
+    let x = (h ^ s.len()) * prime
+    for i in 0..s.len() {
+        x = (x ^ s.byte(i).to_u64()) * prime
+    }
+    x
+}
+
+priv fn intro_hash_pair(h1: u64, h2: u64, v: u64) -> (u64, u64) {
+    (
+        intro_hash_u64(h1, v, 0x100000001b3u64),
+        intro_hash_u64(h2, v, 0x9e3779b97f4a7c15u64),
+    )
+}
+
+priv fn intro_hash_str_pair(h1: u64, h2: u64, s: str) -> (u64, u64) {
+    (
+        intro_hash_str(h1, s, 0x100000001b3u64),
+        intro_hash_str(h2, s, 0x9e3779b97f4a7c15u64),
+    )
+}
+
+priv fn intro_compute_fp_hash(elems: [IntroElem], pages_meta: [IntroPageMeta]) -> (u64, u64) {
+    let h1: u64 = 0xcbf29ce484222325u64
+    let h2: u64 = 0x84222325cbf29ce4u64
+    let p = intro_hash_pair(h1, h2, pages_meta.len())
+    h1 = p.0
+    h2 = p.1
+    for pm in pages_meta {
+        let p1 = intro_hash_pair(h1, h2, pm.number)
+        h1 = p1.0
+        h2 = p1.1
+        match pm.numbering {
+            .Some(n) => {
+                let ps = intro_hash_str_pair(h1, h2, n)
+                h1 = ps.0
+                h2 = ps.1
+            }
+            .None => {
+                let ps = intro_hash_pair(h1, h2, 0xA5A5u64)
+                h1 = ps.0
+                h2 = ps.1
+            }
+        }
+        let ps2 = intro_hash_str_pair(h1, h2, pm.supplement.repr())
+        h1 = ps2.0
+        h2 = ps2.1
+    }
+    let pe = intro_hash_pair(h1, h2, elems.len())
+    h1 = pe.0
+    h2 = pe.1
+    for ie in elems {
+        let e1 = intro_hash_pair(h1, h2, ie.loc)
+        let e2 = intro_hash_pair(e1.0, e1.1, ie.page)
+        let e3 = intro_hash_pair(e2.0, e2.1, (ie.x.to_pt() * 1000.0).to_i64().to_u64())
+        let e4 = intro_hash_pair(e3.0, e3.1, (ie.y.to_pt() * 1000.0).to_i64().to_u64())
+        let e5 = intro_hash_pair(e4.0, e4.1, ie.range_start)
+        let e6 = intro_hash_pair(e5.0, e5.1, ie.range_end)
+        let e7 = intro_hash_str_pair(e6.0, e6.1, ie.content.elem.name())
+        h1 = e7.0
+        h2 = e7.1
+        match ie.content.label {
+            .Some(l) => {
+                let el = intro_hash_str_pair(h1, h2, l)
+                h1 = el.0
+                h2 = el.1
+            }
+            .None => {}
+        }
+        let eid = ie.content.elem
+        if eid == .MetadataElem
+            || eid == .CounterUpdateElem
+            || eid == .StateUpdateElem
+            || eid == .HeadingElem
+            || eid == .FigureElem
+            || eid == .EquationElem
+            || eid == .FootnoteElem
+            || eid == .CiteElem
+            || eid == .BibliographyElem
+            || eid == .RefElem
+        {
+            for pair in ie.content.fields {
+                if pair.0 != "body" || eid == .HeadingElem {
+                    let ek = intro_hash_str_pair(h1, h2, pair.0)
+                    let ev = intro_hash_str_pair(ek.0, ek.1, pair.1.repr())
+                    h1 = ev.0
+                    h2 = ev.1
+                }
+            }
+        }
+    }
+    (h1, h2)
 }
 
 /// Build an `Introspector` with acceleration indices from pre-order elements and page metadata.
@@ -67,28 +173,37 @@ pub fn Introspector.from_elems(
 ) -> Introspector {
     let labels: Map<str, Vec<u64>> = Map.new()
     let loc_to_idx: Map<u64, u64> = Map.new()
+    let elem_index: Map<str, Vec<u64>> = Map.new()
     let i: u64 = 0u64
     while i < elems.len() {
         let loc = elems[i].loc
         if loc != 0u64 {
             loc_to_idx.insert(loc, i)
         }
-        match elems[i].content.label.clone() {
+        let ename = elems[i].content.elem.name()
+        let eidxs = elem_index.remove(ename) ?? []
+        eidxs.push(i)
+        elem_index.insert(ename, move eidxs)
+        match elems[i].content.label {
             .Some(lbl) => {
-                let idxs = labels.lookup(lbl.clone()) ?? []
+                let idxs = labels.remove(lbl.clone()) ?? []
                 idxs.push(i)
-                labels.insert(lbl, move idxs)
+                labels.insert(lbl.clone(), move idxs)
             }
             .None => {}
         }
         i += 1u64
     }
+    let (fp_hi, fp_lo) = intro_compute_fp_hash(elems.view_of(), pages_meta.view_of())
     let total_pages = pages_meta.len()
     Introspector {
         is_empty: false
         elems
         labels
         loc_to_idx
+        elem_index
+        fp_hi
+        fp_lo
         total_pages
         pages_meta
     }
@@ -104,32 +219,47 @@ priv fn intro_opt_val_eq(actual: Option<Value>, expected: Value) -> bool {
     }
 }
 
+priv fn intro_content_matches_fields(c: Content, elem: ElemId, fields: [(str, Value)]) -> bool {
+    if c.elem != elem {
+        return false
+    }
+    for pair in fields {
+        let name = pair.0
+        let expected = pair.1
+        if name == "label" {
+            let matched = match c.label {
+                .Some(l) => match expected {
+                    .Label(exp_l) => l == exp_l.name
+                    _ => false
+                }
+                .None => expected is .None
+            }
+            if !matched {
+                return false
+            }
+        } else {
+            let found = false
+            for fp in c.fields {
+                if fp.0 == name {
+                    found = true
+                    if !Value.eq_val(fp.1, expected) {
+                        return false
+                    }
+                    break
+                }
+            }
+            if !found && !(expected is .None) {
+                return false
+            }
+        }
+    }
+    true
+}
+
 /// Match a non-positional selector (`.Elem`, `.Location`, `.Label`, `.Or`, `.And`) against `c`.
 pub fn intro_content_matches_selector(sel: Selector, c: Content) -> bool {
     match sel {
-        .Elem { elem, fields } => {
-            if c.elem != elem {
-                return false
-            }
-            for pair in fields {
-                let name = pair.0
-                let expected = pair.1
-                if name == "label" {
-                    let actual: Option<Value> = match c.label.clone() {
-                        .Some(l) => .Some(.Label(Label.new(l)))
-                        .None => .None
-                    }
-                    if !intro_opt_val_eq(actual, expected) {
-                        return false
-                    }
-                } else {
-                    if !intro_opt_val_eq(c.field(name), expected) {
-                        return false
-                    }
-                }
-            }
-            true
-        }
+        .Elem { elem, fields } => intro_content_matches_fields(c, elem, fields.view_of())
         .Location(loc) => match c.location {
             .Some(l) => l == loc
             .None => false
@@ -140,7 +270,7 @@ pub fn intro_content_matches_selector(sel: Selector, c: Content) -> bool {
         }
         .Or(sels) => {
             for s in sels {
-                if intro_content_matches_selector(s, c.clone()) {
+                if intro_content_matches_selector(s, c) {
                     return true
                 }
             }
@@ -148,7 +278,7 @@ pub fn intro_content_matches_selector(sel: Selector, c: Content) -> bool {
         }
         .And(sels) => {
             for s in sels {
-                if !intro_content_matches_selector(s, c.clone()) {
+                if !intro_content_matches_selector(s, c) {
                     return false
                 }
             }
@@ -178,21 +308,37 @@ priv fn intro_sort_dedup_indices(move idxs: Vec<u64>) -> Vec<u64> {
     out
 }
 
-priv fn intro_vec_contains(xs: [u64], target: u64) -> bool {
+priv fn intro_lower_bound(xs: [u64], target: u64) -> u64 {
     let lo: u64 = 0u64
     let hi: u64 = xs.len()
     while lo < hi {
         let mid = lo + (hi - lo) / 2u64
-        let v = xs[mid]
-        if v == target {
-            return true
-        } else if v < target {
+        if xs[mid] < target {
             lo = mid + 1u64
         } else {
             hi = mid
         }
     }
-    false
+    lo
+}
+
+priv fn intro_upper_bound(xs: [u64], target: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if xs[mid] <= target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn intro_vec_contains(xs: [u64], target: u64) -> bool {
+    let pos = intro_lower_bound(xs, target)
+    pos < xs.len() && xs[pos] == target
 }
 
 priv fn intro_query_indices(intr: Introspector, sel: Selector) -> Vec<u64> {
@@ -201,14 +347,23 @@ priv fn intro_query_indices(intr: Introspector, sel: Selector) -> Vec<u64> {
     }
     match sel {
         .Elem { elem, fields } => {
-            let out: Vec<u64> = []
-            let check = Selector.Elem { elem, fields: fields.clone() }
-            let i: u64 = 0u64
-            while i < intr.elems.len() {
-                if intro_content_matches_selector(check.clone(), intr.elems[i].content.clone()) {
-                    out.push(i)
+            let .Some(bucket_v) = intr.elem_index.get_view(elem.name()) else {
+                return []
+            }
+            let bv = bucket_v.view_of()
+            if fields.is_empty() {
+                let out: Vec<u64> = Vec.with_capacity(bv.len())
+                for idx in bv {
+                    out.push(idx)
                 }
-                i += 1u64
+                return out
+            }
+            let out: Vec<u64> = []
+            let fview = fields.view_of()
+            for idx in bv {
+                if intro_content_matches_fields(intr.elems[idx].content, elem, fview) {
+                    out.push(idx)
+                }
             }
             out
         }
@@ -216,11 +371,21 @@ priv fn intro_query_indices(intr: Introspector, sel: Selector) -> Vec<u64> {
             .Some(idx) => [idx]
             .None => []
         }
-        .Label(name) => intr.labels.lookup(name) ?? []
+        .Label(name) => match intr.labels.get_view(name) {
+            .Some(idxs) => {
+                let iv = idxs.view_of()
+                let out: Vec<u64> = Vec.with_capacity(iv.len())
+                for idx in iv {
+                    out.push(idx)
+                }
+                out
+            }
+            .None => []
+        }
         .Or(sels) => {
             let combined: Vec<u64> = []
             for s in sels {
-                let part = intro_query_indices(intr.clone(), s)
+                let part = intro_query_indices(intr, s)
                 for idx in part {
                     combined.push(idx)
                 }
@@ -235,7 +400,7 @@ priv fn intro_query_indices(intr: Introspector, sel: Selector) -> Vec<u64> {
             let smallest_i: u64 = 0u64
             let smallest_len: u64 = 0xFFFFFFFFFFFFFFFFu64
             for i in 0..sels.len() {
-                let part = intro_query_indices(intr.clone(), sels[i].clone())
+                let part = intro_query_indices(intr, sels[i])
                 if part.len() < smallest_len {
                     smallest_len = part.len()
                     smallest_i = i
@@ -261,33 +426,37 @@ priv fn intro_query_indices(intr: Introspector, sel: Selector) -> Vec<u64> {
             out
         }
         .Before { selector, end, inclusive } => {
-            let list = intro_query_indices(intr.clone(), selector.get())
-            match intro_query_first_idx(intr, end.get()) {
+            let list = intro_query_indices(intr, selector.view())
+            match intro_query_first_idx(intr, end.view()) {
                 .Some(eidx) => {
-                    let out: Vec<u64> = []
-                    for idx in list {
-                        let keep = if inclusive { idx <= eidx } else { idx < eidx }
-                        if keep {
-                            out.push(idx)
-                        } else {
-                            break
-                        }
+                    let limit = if inclusive {
+                        intro_upper_bound(list.view_of(), eidx)
+                    } else {
+                        intro_lower_bound(list.view_of(), eidx)
                     }
-                    out
+                    list.truncate(limit)
+                    list
                 }
                 .None => list
             }
         }
         .After { selector, start, inclusive } => {
-            let list = intro_query_indices(intr.clone(), selector.get())
-            match intro_query_first_idx(intr, start.get()) {
+            let list = intro_query_indices(intr, selector.view())
+            match intro_query_first_idx(intr, start.view()) {
                 .Some(sidx) => {
-                    let out: Vec<u64> = []
-                    for idx in list {
-                        let keep = if inclusive { idx >= sidx } else { idx > sidx }
-                        if keep {
-                            out.push(idx)
-                        }
+                    let start_pos = if inclusive {
+                        intro_lower_bound(list.view_of(), sidx)
+                    } else {
+                        intro_upper_bound(list.view_of(), sidx)
+                    }
+                    if start_pos == 0u64 {
+                        return list
+                    }
+                    let out: Vec<u64> = Vec.with_capacity(list.len() - start_pos)
+                    let i = start_pos
+                    while i < list.len() {
+                        out.push(list[i])
+                        i += 1u64
                     }
                     out
                 }
@@ -295,8 +464,8 @@ priv fn intro_query_indices(intr: Introspector, sel: Selector) -> Vec<u64> {
             }
         }
         .Within { selector, ancestor } => {
-            let list = intro_query_indices(intr.clone(), selector.get())
-            let ancestors = intro_query_indices(intr.clone(), ancestor.get())
+            let list = intro_query_indices(intr, selector.view())
+            let ancestors = intro_query_indices(intr, ancestor.view())
             if list.is_empty() || ancestors.is_empty() {
                 return []
             }
@@ -336,9 +505,12 @@ priv fn intro_query_first_idx(intr: Introspector, sel: Selector) -> Option<u64> 
     }
     match sel {
         .Location(loc) => intr.loc_to_idx.lookup(loc)
-        .Label(name) => {
-            let idxs = intr.labels.lookup(name) ?? []
-            if idxs.is_empty() { .None } else { .Some(idxs[0u64]) }
+        .Label(name) => match intr.labels.get_view(name) {
+            .Some(idxs) => {
+                let iv = idxs.view_of()
+                if iv.is_empty() { .None } else { .Some(iv[0u64]) }
+            }
+            .None => .None
         }
         other => {
             let idxs = intro_query_indices(intr, other)
@@ -347,9 +519,29 @@ priv fn intro_query_first_idx(intr: Introspector, sel: Selector) -> Option<u64> 
     }
 }
 
+/// Return sorted document-order element indices matching `sel`.
+pub fn Introspector.query_indices(intr: Introspector, sel: Selector) -> Vec<u64> {
+    intro_query_indices(intr, sel)
+}
+
+/// Return sorted document-order element indices for element kind `elem`.
+pub fn Introspector.elem_indices(intr: Introspector, elem: ElemId) -> Vec<u64> {
+    match intr.elem_index.get_view(elem.name()) {
+        .Some(idxs) => {
+            let iv = idxs.view_of()
+            let out: Vec<u64> = Vec.with_capacity(iv.len())
+            for idx in iv {
+                out.push(idx)
+            }
+            out
+        }
+        .None => []
+    }
+}
+
 /// Query all matching introspectable elements in document order.
 pub fn Introspector.query(intr: Introspector, sel: Selector) -> Vec<Content> {
-    let idxs = intro_query_indices(intr.clone(), sel)
+    let idxs = intro_query_indices(intr, sel)
     let out: Vec<Content> = Vec.with_capacity(idxs.len())
     for idx in idxs {
         out.push(intr.elems[idx].content.clone())
@@ -359,7 +551,7 @@ pub fn Introspector.query(intr: Introspector, sel: Selector) -> Vec<Content> {
 
 /// Query the first matching introspectable element in document order.
 pub fn Introspector.query_first(intr: Introspector, sel: Selector) -> Option<Content> {
-    match intro_query_first_idx(intr.clone(), sel) {
+    match intro_query_first_idx(intr, sel) {
         .Some(idx) => .Some(intr.elems[idx].content.clone())
         .None => .None
     }
@@ -367,16 +559,24 @@ pub fn Introspector.query_first(intr: Introspector, sel: Selector) -> Option<Con
 
 /// Query a unique element with the given label name, matching upstream error messages.
 pub fn Introspector.query_label(intr: Introspector, name: str) -> Result<Content, str> {
-    let idxs = intr.labels.lookup(name.clone()) ?? []
-    if idxs.is_empty() {
-        let lbl = Label.new(name.clone()).repr()
-        return .Err("label `$lbl` does not exist in the document")
+    match intr.labels.get_view(name) {
+        .Some(idxs) => {
+            let iv = idxs.view_of()
+            if iv.len() == 1u64 {
+                .Ok(intr.elems[iv[0u64]].content.clone())
+            } else if iv.len() > 1u64 {
+                let lbl = Label.new(name.clone()).repr()
+                .Err("label `$lbl` occurs multiple times in the document")
+            } else {
+                let lbl = Label.new(name.clone()).repr()
+                .Err("label `$lbl` does not exist in the document")
+            }
+        }
+        .None => {
+            let lbl = Label.new(name.clone()).repr()
+            .Err("label `$lbl` does not exist in the document")
+        }
     }
-    if idxs.len() > 1u64 {
-        let lbl = Label.new(name.clone()).repr()
-        return .Err("label `$lbl` occurs multiple times in the document")
-    }
-    .Ok(intr.elems[idxs[0u64]].content.clone())
 }
 
 /// Query a unique matching element, matching upstream Typst error wording exactly.
@@ -388,7 +588,7 @@ pub fn Introspector.query_unique(intr: Introspector, sel: Selector) -> Result<Co
         }
         .Label(name) => intr.query_label(name)
         other => {
-            let idxs = intro_query_indices(intr.clone(), other)
+            let idxs = intro_query_indices(intr, other)
             if idxs.len() > 1u64 {
                 return .Err("selector matches multiple elements")
             }
@@ -413,62 +613,56 @@ pub fn Introspector.query_labelled(intr: Introspector) -> Vec<Content> {
 
 /// Query matching elements strictly before (or at/before when `inclusive`) `end_loc`.
 pub fn Introspector.query_before(intr: Introspector, sel: Selector, end_loc: u64, inclusive: bool) -> Vec<Content> {
-    let list = intro_query_indices(intr.clone(), sel)
-    let end_idx = intr.loc_to_idx.lookup(end_loc)
-    let out: Vec<Content> = []
-    for idx in list {
-        match end_idx {
-            .Some(eidx) => {
-                let keep = if inclusive { idx <= eidx } else { idx < eidx }
-                if !keep { break }
-            }
-            .None => {}
+    let list = intro_query_indices(intr, sel)
+    let limit = match intr.loc_to_idx.lookup(end_loc) {
+        .Some(eidx) => if inclusive {
+            intro_upper_bound(list.view_of(), eidx)
+        } else {
+            intro_lower_bound(list.view_of(), eidx)
         }
-        out.push(intr.elems[idx].content.clone())
+        .None => list.len()
+    }
+    let out: Vec<Content> = Vec.with_capacity(limit)
+    let i: u64 = 0u64
+    while i < limit {
+        out.push(intr.elems[list[i]].content.clone())
+        i += 1u64
     }
     out
 }
 
 /// Query matching elements strictly after (or at/after when `inclusive`) `start_loc`.
 pub fn Introspector.query_after(intr: Introspector, sel: Selector, start_loc: u64, inclusive: bool) -> Vec<Content> {
-    let list = intro_query_indices(intr.clone(), sel)
-    let start_idx = intr.loc_to_idx.lookup(start_loc)
-    let out: Vec<Content> = []
-    for idx in list {
-        match start_idx {
-            .Some(sidx) => {
-                let keep = if inclusive { idx >= sidx } else { idx > sidx }
-                if !keep { continue }
-            }
-            .None => {}
+    let list = intro_query_indices(intr, sel)
+    let start_pos = match intr.loc_to_idx.lookup(start_loc) {
+        .Some(sidx) => if inclusive {
+            intro_lower_bound(list.view_of(), sidx)
+        } else {
+            intro_upper_bound(list.view_of(), sidx)
         }
-        out.push(intr.elems[idx].content.clone())
+        .None => 0u64
+    }
+    let out: Vec<Content> = Vec.with_capacity(list.len() - start_pos)
+    let i = start_pos
+    while i < list.len() {
+        out.push(intr.elems[list[i]].content.clone())
+        i += 1u64
     }
     out
 }
 
 /// Count matching elements at or before `end_loc` (matches upstream `query_count_before`).
 pub fn Introspector.query_count_before(intr: Introspector, sel: Selector, end_loc: u64) -> u64 {
-    let list = intro_query_indices(intr.clone(), sel)
+    let list = intro_query_indices(intr, sel)
     match intr.loc_to_idx.lookup(end_loc) {
-        .Some(eidx) => {
-            let count: u64 = 0u64
-            for idx in list {
-                if idx <= eidx {
-                    count += 1u64
-                } else {
-                    break
-                }
-            }
-            count
-        }
+        .Some(eidx) => intro_upper_bound(list.view_of(), eidx)
         .None => list.len()
     }
 }
 
 /// Return how many times a label occurs in the document.
 pub fn Introspector.label_count(intr: Introspector, name: str) -> u64 {
-    match intr.labels.lookup(name) {
+    match intr.labels.get_view(name) {
         .Some(idxs) => idxs.len()
         .None => 0u64
     }
@@ -662,6 +856,18 @@ pub fn counter_state_step(mut nums: Vec<u64>, level: u64, by: u64) {
     let next = if 0xFFFFFFFFFFFFFFFFu64 - cur < by { 0xFFFFFFFFFFFFFFFFu64 } else { cur + by }
     nums[idx] = next
     nums.truncate(lvl)
+}
+
+/// Build a compact 128-bit hex hash of the introspector state (computed once in `from_elems`).
+pub fn Introspector.fingerprint_hash(intr: Introspector) -> str {
+    if intr.is_empty {
+        return "EMPTY"
+    }
+    let b = std.text.Builder.new()
+    b.push_hex(intr.fp_hi, 16u64, std.enc.Case.Lower)
+    b.push_byte('-')
+    b.push_hex(intr.fp_lo, 16u64, std.enc.Case.Lower)
+    b.finish()
 }
 
 /// Build a canonical string fingerprint of an `Introspector` for convergence checking.
