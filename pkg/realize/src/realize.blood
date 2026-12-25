@@ -306,6 +306,180 @@ priv fn rz_has_loc_sensitive(c: library.Content, depth: u64) -> bool {
     false
 }
 
+priv struct RawCacheEntry {
+    hash: u64
+    text: str
+    lang: str
+    tab_size: i64
+    theme_is_none: bool
+    span_raw: u64
+    line_spans: Vec<i64>
+    lines: library.Value
+}
+
+priv struct RawLinesCache {
+    entries: Vec<RawCacheEntry>
+    evict_idx: u64
+}
+
+priv fn rz_raw_cache_new() -> RawLinesCache {
+    RawLinesCache {
+        entries: []
+        evict_idx: 0u64
+    }
+}
+
+@overflow(wrap)
+priv fn rz_raw_cache_hash(
+    text: str,
+    lang: str,
+    tab_size: i64,
+    theme_is_none: bool,
+    span_raw: u64,
+    line_spans: [i64],
+) -> u64 {
+    let h = 0xcbf29ce484222325u64
+    let n = text.len()
+    h = rz_hash_u64(h, n)
+    let head = if n > 64u64 { 64u64 } else { n }
+    for i in 0..head {
+        h = (h ^ text.byte(i).to_u64()) * 0x100000001b3u64
+    }
+    if n > 64u64 {
+        let start = n - 64u64
+        for i in start..n {
+            h = (h ^ text.byte(i).to_u64()) * 0x100000001b3u64
+        }
+    }
+    h = rz_hash_u64(h, 1u64 + lang.len())
+    h = rz_hash_str(h, lang)
+    h = rz_hash_u64(h, tab_size.to_u64())
+    h = rz_hash_u64(h, if theme_is_none { 1u64 } else { 0u64 })
+    h = rz_hash_u64(h, span_raw)
+    h = rz_hash_u64(h, line_spans.len())
+    for x in line_spans {
+        h = rz_hash_u64(h, x.to_u64())
+    }
+    h
+}
+
+priv fn rz_i64_slice_eq(a: [i64], b: [i64]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn rz_raw_extract_key(
+    out: library.Content,
+    styles: StyleChain,
+) -> Option<(u64, str, str, i64, bool, u64, Vec<i64>)> {
+    // Only cache syntax-highlighted blocks (`lang` is a non-empty string);
+    // plain inline code spans (`lang: none`) are cheap and numerous.
+    let lang: str = match rz_field_idx(out, "lang") {
+        .Some(li) => match out.fields[li].1 {
+            .Str(l) if !l.is_empty() => l.clone()
+            _ => return .None
+        }
+        .None => match styles.resolve_prop(.RawElem, "lang") {
+            .Some(.Str(l)) if !l.is_empty() => l
+            _ => return .None
+        }
+    }
+    let text = match rz_field_idx(out, "text") {
+        .Some(ti) => match out.fields[ti].1 {
+            .Str(t) => if t.len() <= 8192u64 { t.clone() } else { return .None }
+            _ => return .None
+        }
+        .None => return .None
+    }
+    let tab_size: i64 = match rz_field_idx(out, "tab-size") {
+        .Some(tsi) => match out.fields[tsi].1 {
+            .Int(n) => if n >= 0 { n } else { 2 }
+            _ => return .None
+        }
+        .None => match styles.resolve_prop(.RawElem, "tab-size") {
+            .Some(.Int(n)) => if n >= 0 { n } else { 2 }
+            .None => 2
+            _ => return .None
+        }
+    }
+    let theme_is_none: bool = match rz_field_idx(out, "theme") {
+        .Some(thi) => match out.fields[thi].1 {
+            .Auto => false
+            .None => true
+            _ => return .None
+        }
+        .None => match styles.resolve_prop(.RawElem, "theme") {
+            .Some(.Auto) | .None => false
+            .Some(.None) => true
+            _ => return .None
+        }
+    }
+    let line_spans: Vec<i64> = []
+    if rz_field_idx(out, "__line_spans") is .Some(lsi) {
+        match out.fields[lsi].1 {
+            .Array(items) => {
+                line_spans = Vec.with_capacity(items.len())
+                for it in items {
+                    match it {
+                        .Int(v) => line_spans.push(v)
+                        _ => return .None
+                    }
+                }
+            }
+            _ => return .None
+        }
+    }
+    let span_raw = syntax.Span.into_raw(out.span)
+    let h = rz_raw_cache_hash(text, lang, tab_size, theme_is_none, span_raw, line_spans.view_of())
+    .Some((h, text, lang, tab_size, theme_is_none, span_raw, line_spans))
+}
+
+priv fn rz_raw_cache_lookup(
+    cache: RawLinesCache,
+    h: u64,
+    text: str,
+    lang: str,
+    tab_size: i64,
+    theme_is_none: bool,
+    span_raw: u64,
+    line_spans: [i64],
+) -> Option<library.Value> {
+    for e in cache.entries {
+        if e.hash == h
+            && e.tab_size == tab_size
+            && e.theme_is_none == theme_is_none
+            && e.span_raw == span_raw
+            && e.lang == lang
+            && e.text == text
+            && rz_i64_slice_eq(e.line_spans.view_of(), line_spans)
+        {
+            return .Some(e.lines.clone())
+        }
+    }
+    .None
+}
+
+priv fn rz_raw_cache_insert(
+    mut cache: RawLinesCache,
+    move entry: RawCacheEntry,
+) {
+    let max_entries: u64 = 32u64
+    if cache.entries.len() < max_entries {
+        cache.entries.push(move entry)
+    } else {
+        let idx = cache.evict_idx % max_entries
+        cache.evict_idx += 1u64
+        cache.entries[idx] = move entry
+    }
+}
+
 /// Reusable realization session holding world, introspector, caches, and
 /// lazily initialized stdlib/math scopes so repeated calls avoid cloning
 /// `world`/`introspector` and rebuilding the stdlib/math scopes.
@@ -316,6 +490,7 @@ pub struct RealizeSession {
     pub std_scope: Option<library.Scope>
     pub math_scope: Option<library.Scope>
     pub cit_works_cache: Option<Box<CitWorks>>
+    priv raw_cache: Option<Box<RawLinesCache>> = .None
     pub doc_pass: u64 = 0u64
     pub last_fp_hi: u64 = 0u64
     pub last_fp_lo: u64 = 0u64
@@ -380,6 +555,7 @@ pub fn realize_with_session(
     let std_sc = std.mem.replace(mut sess.std_scope, .None)
     let math_sc = std.mem.replace(mut sess.math_scope, .None)
     let cit_cache = std.mem.replace(mut sess.cit_works_cache, .None)
+    let raw_cache = std.mem.replace(mut sess.raw_cache, .None)
     let measure_here: Option<u64> = .None
     if rz_field_idx(content, "__measure_here") is .Some(mi) {
         if content.fields[mi].1 is .Int(n) {
@@ -417,6 +593,9 @@ pub fn realize_with_session(
         }
         frag_par_loc
         frag_all_loc
+        root_is_doc: kind == .LayoutDocument
+        synth_loc: 700_000_000u64
+        in_synth_loc: 0u64
         next_link_id: 1
         eq_counter: 0u64
         world: .Some(w)
@@ -435,6 +614,7 @@ pub fn realize_with_session(
         cached_math_scope: math_sc
         cached_default_ctx_styles: .None
         cit_works_cache: cit_cache
+        raw_cache
         last_full_lids: []
         cached_strip_lids: []
         cached_has_recipes: false
@@ -465,6 +645,7 @@ pub fn realize_with_session(
     sess.std_scope = std.mem.replace(mut s.cached_std_scope, .None)
     sess.math_scope = std.mem.replace(mut s.cached_math_scope, .None)
     sess.cit_works_cache = std.mem.replace(mut s.cit_works_cache, .None)
+    sess.raw_cache = std.mem.replace(mut s.raw_cache, .None)
     match res {
         .Ok(_) => {
             let pairs: Vec<Pair> = if s.allow_measure_skip && !misses.is_empty() {
@@ -1219,6 +1400,7 @@ struct SinkEntry {
 }
 
 struct StripCacheEntry {
+    cached_sid: Option<u64> = .None
     link_ids: Vec<u64>
     has_recipes: bool
     no_recipes_chain: Option<StyleChain>
@@ -1252,6 +1434,9 @@ struct State {
     next_loc: u64
     frag_par_loc: u64
     frag_all_loc: bool
+    root_is_doc: bool = false
+    synth_loc: u64 = 700_000_000u64
+    in_synth_loc: u64 = 0u64
     next_link_id: u64
     eq_counter: u64
     world: Option<eval.EvalWorld>
@@ -1270,7 +1455,9 @@ struct State {
     cached_math_scope: Option<library.Scope>
     cached_default_ctx_styles: Option<Vec<library.Style>>
     cit_works_cache: Option<Box<CitWorks>>
+    raw_cache: Option<Box<RawLinesCache>> = .None
     last_full_lids: Vec<u64> = []
+    last_full_sid: Option<u64> = .None
     cached_strip_lids: Vec<u64> = []
     cached_has_recipes: bool = false
     cached_no_recipes_chain: Option<StyleChain> = .None
@@ -2270,6 +2457,7 @@ priv fn rz_strip_cache_ensure_sid(mut s: State, sid: u64, lids_view: [u64]) -> O
     }
     for si in 0..s.cached_strip_slots.len() {
         if rz_u64_slice_eq(s.cached_strip_slots[si].link_ids.view_of(), lids_view) {
+            s.cached_strip_slots[si].cached_sid = .Some(sid)
             return .Some(si)
         }
     }
@@ -2294,6 +2482,7 @@ priv fn rz_strip_cache_ensure_sid(mut s: State, sid: u64, lids_view: [u64]) -> O
     }
     let entry: StripCacheEntry = if !has_recipes {
         StripCacheEntry {
+            cached_sid: .Some(sid)
             link_ids: lids_owned
             has_recipes: false
             no_recipes_chain: .None
@@ -2384,6 +2573,7 @@ priv fn rz_strip_cache_ensure_sid(mut s: State, sid: u64, lids_view: [u64]) -> O
             .None
         }
         StripCacheEntry {
+            cached_sid: .Some(sid)
             link_ids: lids_owned
             has_recipes: true
             no_recipes_chain: .Some(StyleChain { links: nr_links, link_ids: ids_nr })
@@ -2408,13 +2598,41 @@ priv fn rz_materialize_chain_for_sink(mut s: State, content: library.Content, si
     if s.kind != .LayoutDocument || !s.groupings.is_empty() {
         return rz_pool_materialize_chain(s, sid)
     }
-    let lids = rz_pool_link_ids(s, sid)
-    if !in_layout_strip && !rz_u64_slice_eq(s.last_full_lids.view_of(), lids.view_of()) {
-        s.last_full_lids = lids
-        return rz_pool_materialize_chain(s, sid)
+    let fast_slot: Option<u64> = if in_layout_strip {
+        let found: Option<u64> = .None
+        for si in 0..s.cached_strip_slots.len() {
+            if s.cached_strip_slots[si].cached_sid == .Some(sid) {
+                found = .Some(si)
+                break
+            }
+        }
+        found
+    } else if s.last_full_sid == .Some(sid) {
+        let found: Option<u64> = .None
+        for si in 0..s.cached_strip_slots.len() {
+            if s.cached_strip_slots[si].cached_sid == .Some(sid) {
+                found = .Some(si)
+                break
+            }
+        }
+        found
+    } else {
+        .None
     }
-    let .Some(slot) = rz_strip_cache_ensure_sid(mut s, sid, lids.view_of()) else {
-        return rz_pool_materialize_chain(s, sid)
+    let slot: u64 = match fast_slot {
+        .Some(si) => si
+        .None => {
+            let lids = rz_pool_link_ids(s, sid)
+            if !in_layout_strip && !rz_u64_slice_eq(s.last_full_lids.view_of(), lids.view_of()) {
+                s.last_full_lids = lids
+                s.last_full_sid = .Some(sid)
+                return rz_pool_materialize_chain(s, sid)
+            }
+            let .Some(si) = rz_strip_cache_ensure_sid(mut s, sid, lids.view_of()) else {
+                return rz_pool_materialize_chain(s, sid)
+            }
+            si
+        }
     }
     if !s.cached_strip_slots[slot].has_recipes {
         return rz_pool_materialize_chain(s, sid)
@@ -6746,6 +6964,10 @@ priv fn visit_show_rules(mut s: State, content: library.Content, mut styles: Sty
     let map = v.map
     let output = content.clone()
 
+    if s.allow_measure_skip && !s.measure_misses.is_empty() && (v.step is .Some(.BuiltinRaw) || v.step is .Some(.BuiltinRawLine)) {
+        return .Ok(true)
+    }
+
     let start_tag: Option<library.Content> = .None
     let end_tag: Option<library.Content> = .None
     if !v.prepared {
@@ -6757,6 +6979,7 @@ priv fn visit_show_rules(mut s: State, content: library.Content, mut styles: Sty
     }
 
     let is_recipe_step = false
+    let use_synth_loc = false
     match v.step {
         .Some(.Recipe(recipe, guard)) => {
             is_recipe_step = true
@@ -6862,12 +7085,16 @@ priv fn visit_show_rules(mut s: State, content: library.Content, mut styles: Sty
             output = delay_result(mut s, move res)
         }
         .Some(.BuiltinRef) => {
+            use_synth_loc = true
             let pushed_map = false
             if !map.is_empty() {
                 let tmp_map = std.mem.replace(mut map, library.Styles.new())
                 pushed_map = styles.push_mut(move tmp_map, 0u64)
             }
+            let prev_sl = s.in_synth_loc
+            s.in_synth_loc += 1u64
             let res = mdl_eval_ref(mut s, output, styles)
+            s.in_synth_loc = prev_sl
             if pushed_map {
                 map = styles.pop_mut()
             }
@@ -6984,24 +7211,32 @@ priv fn visit_show_rules(mut s: State, content: library.Content, mut styles: Sty
             output.set_field("__caption_realized", .Bool(true))
         }
         .Some(.BuiltinOutline) => {
+            use_synth_loc = true
             let pushed_map = false
             if !map.is_empty() {
                 let tmp_map = std.mem.replace(mut map, library.Styles.new())
                 pushed_map = styles.push_mut(move tmp_map, 0u64)
             }
+            let prev_sl = s.in_synth_loc
+            s.in_synth_loc += 1u64
             let res = mdl_eval_outline(mut s, output, styles)
+            s.in_synth_loc = prev_sl
             if pushed_map {
                 map = styles.pop_mut()
             }
             output = delay_result(mut s, move res)
         }
         .Some(.BuiltinOutlineEntry) => {
+            use_synth_loc = true
             let pushed_map = false
             if !map.is_empty() {
                 let tmp_map = std.mem.replace(mut map, library.Styles.new())
                 pushed_map = styles.push_mut(move tmp_map, 0u64)
             }
+            let prev_sl = s.in_synth_loc
+            s.in_synth_loc += 1u64
             let res = mdl_eval_outline_entry(mut s, output, styles)
+            s.in_synth_loc = prev_sl
             if pushed_map {
                 map = styles.pop_mut()
             }
@@ -7315,7 +7550,12 @@ priv fn visit_show_rules(mut s: State, content: library.Content, mut styles: Sty
             }
         }
     }
+    let prev_synth = s.in_synth_loc
+    if use_synth_loc {
+        s.in_synth_loc += 1u64
+    }
     let res = visit_styled(mut s, output, map, mut styles)
+    s.in_synth_loc = prev_synth
     s.outside = prev_outside
     s.show_depth -= 1
     res?
@@ -7417,6 +7657,11 @@ priv fn rz_alloc_loc(mut s: State, elem: library.ElemId, span: syntax.Span) -> u
         }
         .None => {}
     }
+    if s.in_synth_loc > 0u64 && s.root_is_doc && s.measure_here is .None && s.frag_par_loc == 0u64 {
+        let loc = s.synth_loc
+        s.synth_loc += 1u64
+        return loc
+    }
     if s.frag_par_loc != 0u64 && (elem == .ParElem || elem == .CiteGroup || elem == .CiteElem || elem == .LinkElem || elem == .DirectLinkElem || s.frag_all_loc) {
         let loc = s.frag_par_loc
         s.frag_par_loc += 1u64
@@ -7469,9 +7714,52 @@ priv fn prepare(
         return .Err(e)
     }
     if out.elem == .RawElem && !out.has("lines") {
-        let w_opt = std.mem.replace(mut s.world, .None)
-        out = materialize_content_with_world(move out, styles, w_opt)
-        s.world = w_opt
+        let key_opt: Option<(u64, str, str, i64, bool, u64, Vec<i64>)> = if s.root_is_doc { rz_raw_extract_key(out, styles) } else { .None }
+        let cache_hit = false
+        match key_opt {
+            .Some((h, text, lang, tab_size, theme_is_none, span_raw, line_spans)) => {
+                match s.raw_cache {
+                    .Some(cb) => match rz_raw_cache_lookup(cb.view(), h, text, lang, tab_size, theme_is_none, span_raw, line_spans.view_of()) {
+                        .Some(lines_v) => {
+                            out.set_field("lines", move lines_v)
+                            out = materialize_content_with_world(move out, styles, .None)
+                            cache_hit = true
+                        }
+                        .None => {}
+                    }
+                    .None => {}
+                }
+                if !cache_hit {
+                    let w_opt = std.mem.replace(mut s.world, .None)
+                    out = materialize_content_with_world(move out, styles, w_opt)
+                    s.world = w_opt
+                    if rz_field_idx(out, "lines") is .Some(li) {
+                        let lines_cloned = out.fields[li].1.clone()
+                        let rc_box = match std.mem.replace(mut s.raw_cache, .None) {
+                            .Some(b) => b
+                            .None => Box.new(rz_raw_cache_new())
+                        }
+                        let rc = rc_box.take()
+                        rz_raw_cache_insert(mut rc, RawCacheEntry {
+                            hash: h
+                            text
+                            lang
+                            tab_size
+                            theme_is_none
+                            span_raw
+                            line_spans
+                            lines: lines_cloned
+                        })
+                        s.raw_cache = .Some(Box.new(move rc))
+                    }
+                }
+            }
+            .None => {
+                let w_opt = std.mem.replace(mut s.world, .None)
+                out = materialize_content_with_world(move out, styles, w_opt)
+                s.world = w_opt
+            }
+        }
     } else {
         out = materialize_content_with_world(move out, styles, .None)
     }
