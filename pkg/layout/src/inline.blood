@@ -16304,6 +16304,33 @@ priv fn inl_tag_val_hash_strict(mut h: utils.SipHasher13, v: library.Value, dept
             mth_hash_str(mut h, library.ElemId.name(el))
             true
         }
+        .Func(.Closure(cb)) => {
+            let cd = cb.view()
+            let sp = if cd.span.raw != 0u64 { cd.span.raw } else { cd.node.span().raw }
+            if sp == 0u64 || depth > 16u64 { return false }
+            utils.SipHasher13.write_u8(mut h, 41u8)
+            utils.SipHasher13.write_u64(mut h, sp)
+            utils.SipHasher13.write_u64(mut h, cd.defaults.len())
+            for dv in cd.defaults {
+                if !inl_tag_val_hash_strict(mut h, dv, depth + 1u64, mut nodes, max_nodes) { return false }
+            }
+            utils.SipHasher13.write_u64(mut h, cd.captured.entries.len())
+            for pair in cd.captured.entries {
+                mth_hash_str(mut h, pair.0)
+                if !inl_tag_val_hash_strict(mut h, pair.1.value, depth + 1u64, mut nodes, max_nodes) { return false }
+            }
+            true
+        }
+        .Module(m) => {
+            let mv = m.view()
+            if mv.file_id is .None && mv.name is .Some(mn) && mn == "calc" {
+                utils.SipHasher13.write_u8(mut h, 47u8)
+                mth_hash_str(mut h, mn)
+                true
+            } else {
+                false
+            }
+        }
         .Dyn(.Counter(_)) => {
             utils.SipHasher13.write_u8(mut h, 44u8)
             mth_hash_str(mut h, v.repr())
@@ -16765,11 +16792,28 @@ priv fn inl_plain_elem_bit(elem: library.ElemId) -> u32 {
         .StrikeElem => 1u32 << 18u32
         .HighlightElem => 1u32 << 19u32
         .TextOverlineElem => 1u32 << 20u32
+        .HElem => 1u32 << 21u32
         _ => 0u32
     }
 }
 
-priv fn inl_content_is_plain_inline_mask(c: library.Content, depth: u64, allow_sp: bool, mut mask: u32, mut has_block_raw: bool) -> bool {
+priv fn inl_helem_collapses_space(c: library.Content, styles: realize.StyleChain) -> bool {
+    for fi in 0..c.fields.len() {
+        let fn_name = c.fields[fi].0
+        if fn_name == "amount" {
+            if c.fields[fi].1 is .Fraction(_) {
+                return true
+            }
+        } else if fn_name == "weak" {
+            if c.fields[fi].1 is .Bool(true) {
+                return true
+            }
+        }
+    }
+    sv(styles, .HElem, "weak") is .Some(.Bool(true))
+}
+
+priv fn inl_content_is_plain_inline_mask(c: library.Content, styles: realize.StyleChain, depth: u64, allow_sp: bool, mut mask: u32, mut has_block_raw: bool) -> bool {
     if depth > 16u64 {
         return false
     }
@@ -16785,7 +16829,7 @@ priv fn inl_content_is_plain_inline_mask(c: library.Content, depth: u64, allow_s
         .StrongElem | .EmphElem | .LinkElem | .SuperElem | .SubElem | .EquationElem
         | .FootnoteElem | .RawElem | .TextUnderlineElem | .StrikeElem
         | .HighlightElem | .TextOverlineElem => {
-            if c.has("__prepared") {
+            if realize.is_prepared(c) {
                 if c.elem == .RawElem && c.field("block") is .Some(.Bool(true)) {
                     has_block_raw = true
                 }
@@ -16823,7 +16867,7 @@ priv fn inl_content_is_plain_inline_mask(c: library.Content, depth: u64, allow_s
         .SmartQuoteElem => {
             c.fields.len() <= 1u64 && (c.fields.is_empty() || c.fields[0].0 == "double")
         }
-        .BoxElem => true
+        .BoxElem | .HElem => true
         .StrongElem | .EmphElem => {
             if c.fields.len() > 2u64 { return false }
             if c.elem == .EmphElem && c.fields.len() != 1u64 { return false }
@@ -16831,7 +16875,7 @@ priv fn inl_content_is_plain_inline_mask(c: library.Content, depth: u64, allow_s
             for fi_b in 0..c.fields.len() {
                 if c.fields[fi_b].0 == "body" {
                     ok_b = match c.fields[fi_b].1 {
-                        .Content(ch) => ch.elem != .SpaceElem && inl_content_is_plain_inline_mask(ch, depth + 1u64, allow_sp, mut mask, mut has_block_raw)
+                        .Content(ch) => ch.elem != .SpaceElem && inl_content_is_plain_inline_mask(ch, styles, depth + 1u64, allow_sp, mut mask, mut has_block_raw)
                         _ => false
                     }
                     break
@@ -16851,17 +16895,19 @@ priv fn inl_content_is_plain_inline_mask(c: library.Content, depth: u64, allow_s
                     ch_idx = .Some(fi_st)
                 }
             }
-            let ok_st = match st_idx {
+            let next_styles = match st_idx {
                 .Some(si) => match c.fields[si].1 {
-                    .Styles(st) => inl_local_styles_plain(st)
-                    _ => false
+                    .Styles(st) => {
+                        if !inl_local_styles_plain(st) { return false }
+                        if st.is_empty() { styles } else { styles.chain(st) }
+                    }
+                    _ => return false
                 }
-                .None => false
+                .None => return false
             }
-            if !ok_st { return false }
             match ch_idx {
                 .Some(ci) => match c.fields[ci].1 {
-                    .Content(ch) => ch.elem != .SpaceElem && inl_content_is_plain_inline_mask(ch, depth + 1u64, allow_sp, mut mask, mut has_block_raw)
+                    .Content(ch) => ch.elem != .SpaceElem && inl_content_is_plain_inline_mask(ch, next_styles, depth + 1u64, allow_sp, mut mask, mut has_block_raw)
                     _ => false
                 }
                 .None => false
@@ -16872,7 +16918,7 @@ priv fn inl_content_is_plain_inline_mask(c: library.Content, depth: u64, allow_s
             for fi_b in 0..c.fields.len() {
                 if c.fields[fi_b].0 == "body" {
                     ok_b = match c.fields[fi_b].1 {
-                        .Content(ch) => ch.elem != .SpaceElem && inl_content_is_plain_inline_mask(ch, depth + 1u64, allow_sp, mut mask, mut has_block_raw)
+                        .Content(ch) => ch.elem != .SpaceElem && inl_content_is_plain_inline_mask(ch, styles, depth + 1u64, allow_sp, mut mask, mut has_block_raw)
                         _ => false
                     }
                     break
@@ -16894,13 +16940,14 @@ priv fn inl_content_is_plain_inline_mask(c: library.Content, depth: u64, allow_s
                                 false
                             } else {
                                 let prev_sp = true
+                                let last_was_sp = false
                                 let saw_non_tag = false
                                 let all_ok = true
                                 for i in 0..n {
                                     match items[i] {
                                         .Content(ch) => {
                                             if ch.elem == .TagElem {
-                                                if !inl_content_is_plain_inline_mask(ch, depth + 1u64, true, mut mask, mut has_block_raw) {
+                                                if !inl_content_is_plain_inline_mask(ch, styles, depth + 1u64, true, mut mask, mut has_block_raw) {
                                                     all_ok = false
                                                     break
                                                 }
@@ -16911,19 +16958,36 @@ priv fn inl_content_is_plain_inline_mask(c: library.Content, depth: u64, allow_s
                                                 }
                                                 mask |= 1u32 << 1u32
                                                 prev_sp = true
+                                                last_was_sp = true
+                                            } else if ch.elem == .HElem {
+                                                if ch.label is .Some(_) || ch.location is .Some(_) || !ch.guarded.is_empty() {
+                                                    all_ok = false
+                                                    break
+                                                }
+                                                mask |= 1u32 << 21u32
+                                                if inl_helem_collapses_space(ch, styles) {
+                                                    if last_was_sp {
+                                                        all_ok = false
+                                                        break
+                                                    }
+                                                    prev_sp = true
+                                                    last_was_sp = false
+                                                    saw_non_tag = true
+                                                }
                                             } else {
-                                                if !inl_content_is_plain_inline_mask(ch, depth + 1u64, true, mut mask, mut has_block_raw) {
+                                                if !inl_content_is_plain_inline_mask(ch, styles, depth + 1u64, true, mut mask, mut has_block_raw) {
                                                     all_ok = false
                                                     break
                                                 }
                                                 saw_non_tag = true
                                                 prev_sp = false
+                                                last_was_sp = false
                                             }
                                         }
                                         _ => { all_ok = false; break }
                                     }
                                 }
-                                all_ok && (!saw_non_tag || !prev_sp)
+                                all_ok && (!saw_non_tag || !last_was_sp)
                             }
                         }
                         _ => false
@@ -16948,18 +17012,17 @@ priv fn inl_is_plain_text_par(content: library.Content, styles: realize.StyleCha
         if content.label is .Some(_) || content.location is .Some(_) || !content.guarded.is_empty() {
             return false
         }
-        if content.fields.len() != 1u64 || content.fields[0].0 != "text" {
-            return false
-        }
-        let ok_t = match content.fields[0].1 {
-            .Str(s) => !inl_str_has_non_ascii(s) || !inl_text_has_rtl(s)
-            _ => false
-        }
-        if !ok_t {
+        if content.fields.len() == 1u64 && content.fields[0].0 == "text" {
+            let ok_t = match content.fields[0].1 {
+                .Str(s) => !inl_str_has_non_ascii(s) || !inl_text_has_rtl(s)
+                _ => false
+            }
+            if !ok_t { return false }
+        } else if !inl_content_is_plain_inline_mask(content, styles, 0u64, true, mut mask, mut has_block_raw) {
             return false
         }
         mask = 1u32 << 0u32
-    } else if !inl_content_is_plain_inline_mask(content, 0u64, true, mut mask, mut has_block_raw) {
+    } else if !inl_content_is_plain_inline_mask(content, styles, 0u64, true, mut mask, mut has_block_raw) {
         return false
     }
     for link in styles.links {
