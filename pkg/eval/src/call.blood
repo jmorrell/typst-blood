@@ -89,7 +89,7 @@ pub fn eval_func_call(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Val
             (t, .None)
         }
 
-        let resolved = match eval_field_callee(mut vm, callee_node, field, field_node.span(), target, false) {
+        let resolved = match eval_field_callee(mut vm, callee_node, field, field_node.span(), move target, false) {
             .Ok(r) => r
             .Err(e) => return .Err(e)
         }
@@ -300,7 +300,7 @@ pub fn eval_math_call(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Val
                     _ => {}
                 }
             }
-            match eval_field_callee(mut vm, callee_node, field, field_node.span(), target, true) {
+            match eval_field_callee(mut vm, callee_node, field, field_node.span(), move target, true) {
                 .Ok(r) => r
                 .Err(e) => return .Err(e)
             }
@@ -370,19 +370,22 @@ priv fn maybe_resolve_mutating(
         .Ok(l) => l
         .Err(e) => return .Err(e)
     }
-    let cur = match lvalue_read(vm, lv.clone()) {
+    let cur = match lvalue_read(vm, lv) {
         .Ok(v) => v
         .Err(e) => return .Err(e)
     }
-    match cur {
-        .Dict(_) if !is_dict_mutating_method(method) => .Ok(.Err((cur, move args))),
-        .Array(_) | .Dict(_) => {
-            match lvalue_call_mut(mut vm, lv, method, move args, span) {
-                .Ok(ret) => .Ok(.Ok(ret))
-                .Err(e) => .Err(add_tracepoint(move e, .Call(.Some(method.clone())), span))
-            }
+    let is_mut_target = match cur {
+        .Array(_) => true
+        .Dict(_) => is_dict_mutating_method(method)
+        _ => false
+    }
+    if is_mut_target {
+        match lvalue_call_mut(mut vm, lv, method, move args, span) {
+            .Ok(ret) => .Ok(.Ok(ret))
+            .Err(e) => .Err(add_tracepoint(move e, .Call(.Some(method.clone())), span))
         }
-        other => .Ok(.Err((other.clone(), move args))),
+    } else {
+        .Ok(.Err((cur, move args)))
     }
 }
 
@@ -398,7 +401,7 @@ priv fn eval_field_callee(
     access_node: syntax.SyntaxNode,
     field: str,
     field_span: syntax.Span,
-    target: library.Value,
+    move target: library.Value,
     in_math: bool,
 ) -> Result<FieldCallee, library.SourceError> {
     let is_method = false
@@ -410,15 +413,15 @@ priv fn eval_field_callee(
         is_method = true
         m
     } else if target is .Symbol(_) | .Type(_) | .Module(_) {
-        match value_field(target.clone(), field) {
+        match value_field(target, field) {
             .Ok(v) => v
             .Err(e) => return .Err(hinted_err_at(field_span, move e))
         }
     } else if target is .Func(func) {
         // Functions can also use field call syntax on non-methods, but not for
         // settable fields accessed from context.
-        check_func_scope_binding(mut vm, target.clone(), field, field_span)?
-        match value_field(target.clone(), field) {
+        check_func_scope_binding(mut vm, target, field, field_span)?
+        match value_field(target, field) {
             .Ok(v) => v
             .Err(err) => {
                 if func is .Element(elem) && vm.context.styles is .Some(styles) {
@@ -430,7 +433,7 @@ priv fn eval_field_callee(
             }
         }
     } else {
-        match value_field(target.clone(), field) {
+        match value_field(target, field) {
             .Ok(v) => {
                 return .Err(single_diag_err(disallowed_field_call_error(v, access_node, field, target, in_math)))
             }
@@ -441,27 +444,27 @@ priv fn eval_field_callee(
         }
     }
 
-    match callee_val {
-        .Func(f) if is_method => .Ok(.Method(f.clone(), target.clone()))
-        .Func(f) => .Ok(.Func(f.clone()))
+    match move callee_val {
+        .Func(f) if is_method => .Ok(.Method(move f, move target))
+        .Func(f) => .Ok(.Func(move f))
         .Type(t) => match type_constructor(t) {
             .Some(cid) => .Ok(.Func(.Native(cid)))
             .None => {
-                let err = expected_type_err("function", callee_val.clone())
-                .Ok(.NonFunc(callee_val.clone(), err))
+                let err = expected_type_err("function", .Type(t))
+                .Ok(.NonFunc(.Type(t), err))
             }
         }
-        .Symbol(sym) if library.symbol_is_callable(sym) => .Ok(.SymbolFunc(sym.clone()))
+        .Symbol(sym) if library.symbol_is_callable(sym) => .Ok(.SymbolFunc(move sym))
         .Symbol(sym) => {
             if target is .Module(_) {
                 return .Err(Vm.error_at(access_node.span(), "symbol ${sym.get() ?? ""} is not callable"))
             }
-            let err = expected_type_err("function", callee_val.clone())
-            .Ok(.NonFunc(callee_val.clone(), err))
+            let err = library.HintedErr.new("expected function, found symbol")
+            .Ok(.NonFunc(.Symbol(sym), err))
         }
         other => {
-            let err = expected_type_err("function", other.clone())
-            .Ok(.NonFunc(other.clone(), err))
+            let err = expected_type_err("function", other)
+            .Ok(.NonFunc(other, err))
         }
     }
 }
@@ -551,7 +554,7 @@ pub fn eval_args(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Args, li
                         }
                     }
                     .Args(ab) => {
-                        let taken = ab.get()
+                        let taken = ab.view()
                         for a in taken.items {
                             items.push(a.clone())
                         }
@@ -618,7 +621,7 @@ pub fn eval_math_args(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Arg
                         }
                     }
                     .Args(ab) => {
-                        let taken = ab.get()
+                        let taken = ab.view()
                         for a in taken.items {
                             if a.name is .None {
                                 pos.push(a.clone())
@@ -832,7 +835,6 @@ pub fn call_func(
         .Err(e) => return .Err(e)
     }
     let f = func.spanned(span)
-    let tp_name = func_name(f.clone())
     vm.call_depth += 1
     let res: Result<library.Value, library.SourceError> = match move f {
         .With { func: inner, args: bound } => {
@@ -840,9 +842,12 @@ pub fn call_func(
             merged.span = span
             call_func(mut vm, inner.take(), move merged, span)
         }
-        .Native(id) => dispatch_native(mut vm, id, mut args, span)
+        .Native(id) => match dispatch_native(mut vm, id, mut args, span) {
+            .Ok(v) => .Ok(v)
+            .Err(e) => .Err(add_tracepoint(move e, .Call(.Some(id.name().clone())), span))
+        }
         .Element(id) => {
-            if id == .BibliographyElem || id == .CiteElem {
+            let eres: Result<library.Value, library.SourceError> = if id == .BibliographyElem || id == .CiteElem {
                 for item in args.items {
                     if item.name is .Some(nm) && nm == "style" {
                         if item.value is .Str(s) {
@@ -854,39 +859,115 @@ pub fn call_func(
                         }
                     }
                 }
+                let ok_bib: Result<(), library.SourceError> = if id == .BibliographyElem {
+                    maybe_validate_bibliography(vm, args, span)
+                } else {
+                    .Ok(())
+                }
+                match ok_bib {
+                    .Ok(_) => match construct_elem(id, mut args, span) {
+                        .Ok(c) => .Ok(.Content(move c))
+                        .Err(e) => .Err(e)
+                    }
+                    .Err(e) => .Err(e)
+                }
+            } else {
+                let pre_ok: Result<(), library.SourceError> = if id == .ImageElem {
+                    check_image_source(vm, args)
+                } else if id == .PdfAttachElem {
+                    maybe_load_pdf_attach_data(vm, mut args)
+                } else {
+                    .Ok(())
+                }
+                match pre_ok {
+                    .Ok(_) => {
+                        if id == .TextElem {
+                            warn_unknown_fonts(mut vm, id, args)
+                        }
+                        match construct_elem(id, mut args, span) {
+                            .Ok(c) => .Ok(.Content(move c))
+                            .Err(e) => .Err(e)
+                        }
+                    }
+                    .Err(e) => .Err(e)
+                }
             }
-            if id == .BibliographyElem {
-                maybe_validate_bibliography(vm, args, span)?
-            }
-            if id == .ImageElem {
-                check_image_source(vm, args)?
-            }
-            if id == .PdfAttachElem {
-                maybe_load_pdf_attach_data(vm, mut args)?
-            }
-            warn_unknown_fonts(mut vm, id, args.clone())
-            match construct_elem(id, mut args, span) {
-                .Ok(c) => .Ok(.Content(move c))
-                .Err(e) => .Err(e)
+            match eres {
+                .Ok(v) => .Ok(v)
+                .Err(e) => .Err(add_tracepoint(move e, .Call(.Some(id.name().clone())), span))
             }
         }
-        .HtmlTag(tag) => library.construct_html_tag(tag, mut args, span)
+        .HtmlTag(tag) => match library.construct_html_tag(tag, mut args, span) {
+            .Ok(v) => .Ok(v)
+            .Err(e) => .Err(add_tracepoint(move e, .Call(.Some(tag)), span))
+        }
         .Closure(cb) => {
-            let self_func = library.Func.Closure(cb.clone())
-            eval_closure_body(mut vm, self_func, cb.take(), move args, span)
+            let cd = cb.take()
+            let self_func_opt: Option<library.Func> = if cd.node.kind() == .Closure {
+                if syntax.closure_name(cd.node) is .Some(nloc) {
+                    let sname = syntax.loc_text(cd.node, nloc)
+                    let bnode = ast_child(cd.node, syntax.closure_body(cd.node))
+                    if node_references_ident(bnode, sname) {
+                        .Some(.Closure(Box.new(cd.clone())))
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            eval_closure_body_opt(mut vm, move self_func_opt, move cd, move args, span)
         }
     }
     vm.call_depth -= 1
-    match res {
-        .Ok(v) => .Ok(v)
-        .Err(e) => .Err(add_tracepoint(move e, .Call(tp_name), span))
+    res
+}
+
+priv fn node_references_ident(node: syntax.SyntaxNode, name: str) -> bool {
+    let k = node.kind()
+    if k == .Ident {
+        return syntax.ident_get(node) == name
     }
+    if k == .MathIdent {
+        return syntax.math_ident_get(node) == name
+    }
+    if k == .FieldAccess {
+        return node_references_ident(ast_child(node, syntax.field_access_target(node)), name)
+    }
+    if k == .MathFieldAccess {
+        let ta = syntax.math_field_access_target(node)
+        let tl = syntax.math_access_to_untyped_loc(ta)
+        return node_references_ident(ast_child(node, tl), name)
+    }
+    if k == .Named {
+        return node_references_ident(ast_child(node, syntax.named_expr(node)), name)
+    }
+    if node.children_opt() is .Some(children) {
+        for child in children {
+            if node_references_ident(child, name) {
+                return true
+            }
+        }
+    }
+    false
 }
 
 /// Evaluate a user-defined closure body inside an isolated scope populated with `captured`.
 pub fn eval_closure_body(
     mut vm: Vm,
     move self_func: library.Func,
+    move cd: library.ClosureData,
+    move args: library.Args,
+    call_span: syntax.Span,
+) -> Result<library.Value, library.SourceError> {
+    eval_closure_body_opt(mut vm, .Some(move self_func), move cd, move args, call_span)
+}
+
+priv fn eval_closure_body_opt(
+    mut vm: Vm,
+    move self_func_opt: Option<library.Func>,
     move cd: library.ClosureData,
     move args: library.Args,
     call_span: syntax.Span,
@@ -903,11 +984,18 @@ pub fn eval_closure_body(
         let body_node = ast_child(cd.node, syntax.closure_body(cd.node))
 
         if name_loc_opt is .Some(nloc) {
-            let nnode = ast_child(cd.node, nloc)
-            vm.define(syntax.loc_text(cd.node, nloc), nnode.span(), .Func(move self_func))
+            if self_func_opt is .Some(self_func) {
+                let nnode = ast_child(cd.node, nloc)
+                vm.define(syntax.loc_text(cd.node, nloc), nnode.span(), .Func(move self_func))
+            }
         }
 
-        let num_pos_args = args.to_pos().len()
+        let num_pos_args: u64 = 0
+        for a in args.items {
+            if a.name is .None {
+                num_pos_args += 1
+            }
+        }
         let sink_size_opt: Option<u64> = if num_pos_args >= cd.num_pos_params {
             .Some(num_pos_args - cd.num_pos_params)
         } else {
@@ -972,7 +1060,7 @@ pub fn eval_closure_body(
                     let name_node = ast_child(nnode, syntax.named_name(nnode))
                     let pname = syntax.ident_get(name_node)
                     let default_val = if def_idx < cd.defaults.len() {
-                        cd.defaults[def_idx].clone()
+                        std.mem.replace(mut cd.defaults[def_idx], .None)
                     } else {
                         library.Value.None
                     }
@@ -992,12 +1080,11 @@ pub fn eval_closure_body(
             if sink_ident_opt is .Some(maybe_name) {
                 let rem_items = std.mem.replace(mut args.items, [])
                 if maybe_name is .Some((sname, sspan)) {
-                    let combined: Vec<library.Arg> = []
-                    for a in move sink_pos_vals {
-                        combined.push(move a)
-                    }
-                    for a in move rem_items {
-                        combined.push(move a)
+                    let combined = if sink_pos_vals.is_empty() {
+                        rem_items
+                    } else {
+                        std.Vec.append_move(mut sink_pos_vals, move rem_items)
+                        sink_pos_vals
                     }
                     let sink_args = library.Args { span: sspan, items: combined }
                     vm.define(sname, sspan, .Args(Box.new(move sink_args)))
@@ -1008,11 +1095,14 @@ pub fn eval_closure_body(
                 .Err(single_diag_err(move d))
             } else {
                 match eval_expr(mut vm, body_node) {
-                    .Ok(body_val) => match vm.flow {
-                        .Some(.Return { value: .Some(explicit), .. }) => .Ok(explicit.clone())
-                        .Some(.Return { value: .None, .. }) => .Ok(body_val)
-                        .Some(ev) => .Err(single_diag_err(ev.forbidden()))
-                        .None => .Ok(body_val)
+                    .Ok(body_val) => {
+                        let flow_out = std.mem.replace(mut vm.flow, .None)
+                        match flow_out {
+                            .Some(.Return { span: _, value: .Some(explicit), conditional: _ }) => .Ok(explicit.clone())
+                            .Some(.Return { span: _, value: .None, conditional: _ }) => .Ok(body_val)
+                            .Some(ev) => .Err(single_diag_err(ev.forbidden()))
+                            .None => .Ok(body_val)
+                        }
                     }
                     .Err(e) => .Err(e)
                 }
@@ -1021,9 +1111,12 @@ pub fn eval_closure_body(
     } else {
         // Context block closure node.
         match eval_expr(mut vm, cd.node) {
-            .Ok(v) => match vm.flow {
-                .Some(ev) => .Err(single_diag_err(ev.forbidden()))
-                .None => .Ok(v)
+            .Ok(v) => {
+                let flow_out = std.mem.replace(mut vm.flow, .None)
+                match move flow_out {
+                    .Some(ev) => .Err(single_diag_err(ev.forbidden()))
+                    .None => .Ok(v)
+                }
             }
             .Err(e) => .Err(e)
         }
@@ -1033,28 +1126,19 @@ pub fn eval_closure_body(
     saved_scopes.math_base = std.mem.replace(mut vm.scopes.math_base, .None)
     vm.scopes = saved_scopes
     vm.flow = saved_flow
-    out
+    match out {
+        .Ok(v) => .Ok(v)
+        .Err(e) => .Err(add_tracepoint(move e, .Call(cd.name), call_span))
+    }
 }
 
 priv fn consume_first_pos_arg(mut args: library.Args) -> Option<library.Arg> {
-    let found: Option<u64> = .None
     for i in 0..args.items.len() {
         if args.items[i].name is .None {
-            found = .Some(i)
-            break
+            return std.Vec.try_remove(mut args.items, i)
         }
     }
-    let .Some(idx) = found else { return .None }
-    let out = args.items[idx].clone()
-    let last = args.items.len() - 1
-    let j = idx
-    while j < last {
-        let next = args.items[j + 1].clone()
-        args.items[j] = next
-        j += 1
-    }
-    let _ = try args.items.pop()
-    .Some(out)
+    .None
 }
 
 // --- CapturesVisitor ---
@@ -1090,33 +1174,33 @@ priv fn capture_ident(
     name: str,
     in_math: bool,
 ) {
-    if st.internal.get_binding(name) is .Some(_) {
+    if scopes_contains(st.internal, name) {
         return
     }
     if st.captures.contains(name) {
         return
     }
-    let binding_opt = if in_math {
-        external.get_binding_in_math(name)
+    let hit_opt = if in_math {
+        scopes_find_binding_in_math(external, name)
     } else {
-        external.get_binding(name)
+        scopes_find_binding(external, name)
     }
-    if binding_opt is .Some(b) {
-        let cb = if !b.is_detached() {
-            let k = match st.capturer {
-                .Function => library.BindingKind.CapturedFunc
-                .Context => library.BindingKind.CapturedContext
-            }
-            library.Binding {
-                value: move b.value
-                span: b.span
-                kind: k
-                deprecation: move b.deprecation
-                feature: move b.feature
-            }
-        } else {
-            b
+    let .Some((hit, idx)) = hit_opt else {
+        return
+    }
+    let cb_opt: Option<library.Binding> = match hit {
+        .Top => .Some(clone_binding_for_capture(external.top.entries[idx].1, st.capturer))
+        .Stack(si) => .Some(clone_binding_for_capture(external.scopes[si].entries[idx].1, st.capturer))
+        .Base => match external.base {
+            .Some(b) => .Some(clone_binding_for_capture(b.entries[idx].1, st.capturer))
+            .None => .None
         }
+        .MathBase => match external.math_base {
+            .Some(mb) => .Some(clone_binding_for_capture(mb.entries[idx].1, st.capturer))
+            .None => .None
+        }
+    }
+    if cb_opt is .Some(cb) {
         st.captures.define_binding(name.clone(), move cb)
     }
 }

@@ -166,25 +166,51 @@ pub fn eval_expr(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Value, l
     }
 }
 
+priv fn eval_ident_from_binding(
+    mut vm: Vm,
+    b: library.Binding,
+    name: str,
+    span: syntax.Span,
+) -> Result<library.Value, library.SourceError> {
+    if !binding_is_enabled(b, vm.world.features.view_of()) {
+        let feat = match b.feature {
+            .Some(f) => f.clone()
+            .None => ""
+        }
+        let d = library.err_at(span, "cannot access variable `$name` because the `$feat` feature is not enabled")
+            .with_hint("try enabling the `$feat` feature")
+            .with_hint("see https://typst.app/help/compiler-features for more details")
+        return .Err(single_diag_err(move d))
+    }
+    if b.deprecation is .Some(msg) {
+        vm.sink.warn_at(span, msg.clone())
+    }
+    .Ok(b.value.clone())
+}
+
 pub fn eval_ident(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Value, library.SourceError> {
     let name = syntax.ident_get(node)
-    match vm.scopes.get_binding(name) {
-        .Some(b) => {
-            if !b.is_enabled(vm.world.features.clone()) {
-                let feat = b.feature ?? ""
-                let d = library.err_at(node.span(), "cannot access variable `$name` because the `$feat` feature is not enabled")
-                    .with_hint("try enabling the `$feat` feature")
-                    .with_hint("see https://typst.app/help/compiler-features for more details")
-                return .Err(single_diag_err(move d))
+    let span = node.span()
+    match scopes_find_binding(vm.scopes, name) {
+        .Some((.Top, idx)) => eval_ident_from_binding(mut vm, vm.scopes.top.entries[idx].1, name, span)
+        .Some((.Stack(si), idx)) => eval_ident_from_binding(mut vm, vm.scopes.scopes[si].entries[idx].1, name, span)
+        .Some((.Base, idx)) => match vm.scopes.base {
+            .Some(b) => eval_ident_from_binding(mut vm, b.entries[idx].1, name, span)
+            .None => match vm.scopes.get(name) {
+                .Ok(v) => .Ok(v)
+                .Err(e) => .Err(hinted_err_at(span, move e))
             }
-            if b.deprecation is .Some(msg) {
-                vm.sink.warn_at(node.span(), msg)
+        }
+        .Some((.MathBase, idx)) => match vm.scopes.math_base {
+            .Some(mb) => eval_ident_from_binding(mut vm, mb.entries[idx].1, name, span)
+            .None => match vm.scopes.get(name) {
+                .Ok(v) => .Ok(v)
+                .Err(e) => .Err(hinted_err_at(span, move e))
             }
-            .Ok(b.value)
         }
         .None => match vm.scopes.get(name) {
             .Ok(v) => .Ok(v)
-            .Err(e) => .Err(hinted_err_at(node.span(), move e))
+            .Err(e) => .Err(hinted_err_at(span, move e))
         }
     }
 }
@@ -246,38 +272,41 @@ pub fn eval_array(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Value, 
                     .None => {}
                     .Array(more) => {
                         all_dict_spreads = false
-                        for m in more {
-                            out.push(m.clone())
+                        for m in move more {
+                            out.push(move m)
                         }
                     }
-                    .Dict(_) if all_dict_spreads => {
-                        let rest_all_dicts = true
-                        let j = i + 1
-                        while j < items.len() {
-                            match items[j] {
-                                .Spread(rloc) => {
-                                    let rn = ast_child(node, rloc)
-                                    let re = ast_child(rn, syntax.spread_expr(rn))
-                                    match eval_expr(mut vm, re) {
-                                        .Ok(.Dict(_)) => {}
-                                        _ => {
-                                            rest_all_dicts = false
-                                            break
+                    .Dict(_) => {
+                        if all_dict_spreads {
+                            let rest_all_dicts = true
+                            let j = i + 1
+                            while j < items.len() {
+                                match items[j] {
+                                    .Spread(rloc) => {
+                                        let rn = ast_child(node, rloc)
+                                        let re = ast_child(rn, syntax.spread_expr(rn))
+                                        match eval_expr(mut vm, re) {
+                                            .Ok(.Dict(_)) => {}
+                                            _ => {
+                                                rest_all_dicts = false
+                                                break
+                                            }
                                         }
                                     }
+                                    .Pos(_) => {
+                                        rest_all_dicts = false
+                                        break
+                                    }
                                 }
-                                .Pos(_) => {
-                                    rest_all_dicts = false
-                                    break
-                                }
+                                j += 1
                             }
-                            j += 1
-                        }
-                        if rest_all_dicts {
-                            let fixed = replace_first_str(node.full_text(), "(", "(: ")
-                            let d = library.err_at(sp_node.span(), "cannot spread dictionary into array")
-                                .with_hint("add a colon to create a dictionary instead: `$fixed`")
-                            return .Err(single_diag_err(move d))
+                            if rest_all_dicts {
+                                let fixed = replace_first_str(node.full_text(), "(", "(: ")
+                                let d = library.err_at(sp_node.span(), "cannot spread dictionary into array")
+                                    .with_hint("add a colon to create a dictionary instead: `$fixed`")
+                                return .Err(single_diag_err(move d))
+                            }
+                            return .Err(Vm.error_at(sp_node.span(), "cannot spread dictionary into array"))
                         }
                         return .Err(Vm.error_at(sp_node.span(), "cannot spread dictionary into array"))
                     }
@@ -737,34 +766,45 @@ priv fn elem_settable_field_in_ctx(
     elem_field_default_in_ctx(elem, field)
 }
 
-priv fn check_func_scope_binding(
+priv fn check_scope_binding_view(
     mut vm: Vm,
-    target: library.Value,
+    scope: library.Scope,
     field: str,
     field_span: syntax.Span,
 ) -> Result<(), library.SourceError> {
-    let scope_binding: Option<library.Binding> = match target {
-        .Module(mb) => mb.view().scope.get_cloned(field)
-        .Type(ty) => library.type_scope(ty).get_cloned(field)
-        .Func(f) => match library.func_scope(f) {
-            .Some(s) => s.get_cloned(field)
-            .None => .None
-        }
-        _ => .None
-    }
-    if scope_binding is .Some(b) {
-        if !b.is_enabled(vm.world.features.clone()) {
-            let feat = b.feature ?? ""
+    if scope.get_view(field) is .Some(b) {
+        if !binding_is_enabled(b, vm.world.features.view_of()) {
+            let feat = match b.feature {
+                .Some(f) => f.clone()
+                .None => ""
+            }
             let d = library.err_at(field_span, "cannot access field `$field` because the `$feat` feature is not enabled")
                 .with_hint("try enabling the `$feat` feature")
                 .with_hint("see https://typst.app/help/compiler-features for more details")
             return .Err(single_diag_err(move d))
         }
         if b.deprecation is .Some(msg) {
-            vm.sink.warn_at(field_span, msg)
+            vm.sink.warn_at(field_span, msg.clone())
         }
     }
     .Ok(())
+}
+
+priv fn check_func_scope_binding(
+    mut vm: Vm,
+    target: library.Value,
+    field: str,
+    field_span: syntax.Span,
+) -> Result<(), library.SourceError> {
+    match target {
+        .Module(mb) => check_scope_binding_view(mut vm, mb.view().scope, field, field_span)
+        .Type(ty) => check_scope_binding_view(mut vm, library.type_scope(ty), field, field_span)
+        .Func(f) => match library.func_scope(f) {
+            .Some(s) => check_scope_binding_view(mut vm, s, field, field_span)
+            .None => .Ok(())
+        }
+        _ => .Ok(())
+    }
 }
 
 pub fn access_field(
@@ -773,9 +813,9 @@ pub fn access_field(
     field: str,
     field_span: syntax.Span,
 ) -> Result<library.Value, library.SourceError> {
-    check_func_scope_binding(mut vm, target.clone(), field, field_span)?
+    check_func_scope_binding(mut vm, target, field, field_span)?
     if target is .Symbol(sym) {
-        if library.Symbol.modifier_deprecation(sym.clone(), field) is .Some(dep) {
+        if library.Symbol.modifier_deprecation(sym, field) is .Some(dep) {
             vm.sink.warn_at(field_span, dep)
         }
     }
@@ -813,17 +853,15 @@ priv fn content_has_state_or_counter_update(c: library.Content) -> bool {
     if c.elem == .StateUpdateElem || c.elem == .CounterUpdateElem {
         return true
     }
-    if c.elem == .SequenceElem {
-        if c.field("children") is .Some(.Array(items)) {
-            for it in items {
-                if it is .Content(child) && content_has_state_or_counter_update(child) {
-                    return true
-                }
+    if c.children_view() is .Some(items) {
+        for it in items {
+            if it is .Content(child) && content_has_state_or_counter_update(child) {
+                return true
             }
         }
     }
     if c.elem == .StyledElem {
-        if c.field("child") is .Some(.Content(child)) {
+        if c.field_view("child") is .Some(.Content(child)) {
             return content_has_state_or_counter_update(child)
         }
     }
