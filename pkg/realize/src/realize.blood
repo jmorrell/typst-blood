@@ -26,10 +26,12 @@ pub enum FragmentKind {
     Block
 }
 
-/// A realized element with its active style chain.
+/// A realized element with its active style chain (inline when `style_idx == 0`,
+/// or pooled at `style_pool[style_idx - 1]` when `style_idx > 0`).
 pub struct Pair {
     pub content: library.Content
     pub styles: StyleChain
+    pub style_idx: u32 = 0u32
 }
 
 pub fn Pair.new(move content: library.Content, move styles: StyleChain) -> Pair {
@@ -147,6 +149,7 @@ priv fn one_or_multiple_strings(v: library.Value) -> Vec<str> {
 /// Complete realization result including metadata and fragment kind.
 pub struct RealizeOutput {
     pub pairs: Vec<Pair>
+    pub style_pool: Vec<StyleChain> = []
     pub info: DocumentInfo
     pub fragment_kind: FragmentKind
     pub warnings: Vec<library.SourceDiagnostic>
@@ -535,6 +538,28 @@ pub fn realize_with_session(
     styles: StyleChain,
     mut sess: RealizeSession,
 ) -> (Result<RealizeOutput, library.SourceError>, Vec<library.SourceDiagnostic>, Vec<library.SourceDiagnostic>) {
+    realize_with_session_impl(kind, content, styles, mut sess, false)
+}
+
+/// Pooled variant of `realize_with_session` that stores deduplicated `StyleChain`s
+/// in `RealizeOutput.style_pool` and references them via `Pair.style_idx` (1-based)
+/// instead of cloning a full `StyleChain` onto every pair.
+pub fn realize_with_session_pooled(
+    kind: RealizationKind,
+    content: library.Content,
+    styles: StyleChain,
+    mut sess: RealizeSession,
+) -> (Result<RealizeOutput, library.SourceError>, Vec<library.SourceDiagnostic>, Vec<library.SourceDiagnostic>) {
+    realize_with_session_impl(kind, content, styles, mut sess, true)
+}
+
+priv fn realize_with_session_impl(
+    kind: RealizationKind,
+    content: library.Content,
+    styles: StyleChain,
+    mut sess: RealizeSession,
+    pooled: bool,
+) -> (Result<RealizeOutput, library.SourceError>, Vec<library.SourceDiagnostic>, Vec<library.SourceDiagnostic>) {
     let rules = rules_for(kind)
     let allow_from_refs = true
     if kind == .LayoutDocument {
@@ -658,15 +683,18 @@ pub fn realize_with_session(
     sess.from_refs_first_grp = std.mem.replace(mut s.from_refs_first_grp, [])
     match res {
         .Ok(_) => {
-            let pairs: Vec<Pair> = if s.allow_measure_skip && !misses.is_empty() {
+            let (pairs, style_pool): (Vec<Pair>, Vec<StyleChain>) = if s.allow_measure_skip && !misses.is_empty() {
                 s.sink.clear()
-                []
+                ([], [])
+            } else if pooled {
+                rz_materialize_sink_pooled(mut s, in_layout_strip)
             } else {
-                rz_materialize_sink(mut s, in_layout_strip)
+                (rz_materialize_sink(mut s, in_layout_strip), [])
             }
             let info = std.mem.replace(mut s.info, DocumentInfo.new())
             let out = RealizeOutput {
                 pairs
+                style_pool
                 info
                 fragment_kind: s.fragment_kind
                 warnings: warnings.clone()
@@ -1419,6 +1447,8 @@ struct StripCacheEntry {
     no_recipes_trunk_safe: bool
     strip_targets: Vec<library.ElemId>
     strip_elem_chain: Option<StyleChain>
+    nr_pool_idx: u32 = 0u32
+    se_pool_idx: u32 = 0u32
 }
 
 struct State {
@@ -2711,6 +2741,134 @@ priv fn rz_materialize_sink(mut s: State, in_layout_strip: bool) -> Vec<Pair> {
         out.push(Pair { content: move entry.content, styles: move st })
     }
     out
+}
+
+priv fn rz_pool_ensure_full_idx(
+    s: State,
+    sid: u64,
+    mut full_idx: Map<u64, u32>,
+    mut style_pool: Vec<StyleChain>,
+) -> u32 {
+    match full_idx.lookup(sid) {
+        .Some(idx) => idx
+        .None => {
+            let ch = rz_pool_materialize_chain(s, sid)
+            style_pool.push(move ch)
+            let idx = style_pool.len().to_u32()
+            full_idx.insert(sid, idx)
+            idx
+        }
+    }
+}
+
+priv fn rz_materialize_idx_for_sink(
+    mut s: State,
+    content: library.Content,
+    sid: u64,
+    in_layout_strip: bool,
+    mut full_idx: Map<u64, u32>,
+    mut style_pool: Vec<StyleChain>,
+) -> u32 {
+    let allow_strip = in_layout_strip && (s.kind == .LayoutDocument || (s.kind == .LayoutFragment && s.allow_measure_skip)) && s.groupings.is_empty()
+    if !allow_strip {
+        return rz_pool_ensure_full_idx(s, sid, mut full_idx, mut style_pool)
+    }
+    let fast_slot: Option<u64> = if in_layout_strip {
+        let found: Option<u64> = .None
+        for si in 0..s.cached_strip_slots.len() {
+            if s.cached_strip_slots[si].cached_sid == .Some(sid) {
+                found = .Some(si)
+                break
+            }
+        }
+        found
+    } else if s.last_full_sid == .Some(sid) {
+        let found: Option<u64> = .None
+        for si in 0..s.cached_strip_slots.len() {
+            if s.cached_strip_slots[si].cached_sid == .Some(sid) {
+                found = .Some(si)
+                break
+            }
+        }
+        found
+    } else {
+        .None
+    }
+    let slot: u64 = match fast_slot {
+        .Some(si) => si
+        .None => {
+            let lids = rz_pool_link_ids(s, sid)
+            if !in_layout_strip && !rz_u64_slice_eq(s.last_full_lids.view_of(), lids.view_of()) {
+                s.last_full_lids = lids
+                s.last_full_sid = .Some(sid)
+                return rz_pool_ensure_full_idx(s, sid, mut full_idx, mut style_pool)
+            }
+            let .Some(si) = rz_strip_cache_ensure_sid(mut s, sid, lids.view_of()) else {
+                return rz_pool_ensure_full_idx(s, sid, mut full_idx, mut style_pool)
+            }
+            si
+        }
+    }
+    if !s.cached_strip_slots[slot].has_recipes {
+        return rz_pool_ensure_full_idx(s, sid, mut full_idx, mut style_pool)
+    }
+    match content.elem {
+        .TagElem => {
+            if s.cached_strip_slots[slot].nr_pool_idx > 0u32 {
+                return s.cached_strip_slots[slot].nr_pool_idx
+            }
+            if s.cached_strip_slots[slot].no_recipes_chain is .Some(nrc) {
+                style_pool.push(nrc.clone())
+                let idx = style_pool.len().to_u32()
+                s.cached_strip_slots[slot].nr_pool_idx = idx
+                return idx
+            }
+            return rz_pool_ensure_full_idx(s, sid, mut full_idx, mut style_pool)
+        }
+        .ParbreakElem | .SpaceElem | .MetadataElem | .CounterUpdateElem | .StateUpdateElem | .ColbreakElem => {
+            if s.cached_strip_slots[slot].no_recipes_trunk_safe {
+                if s.cached_strip_slots[slot].nr_pool_idx > 0u32 {
+                    return s.cached_strip_slots[slot].nr_pool_idx
+                }
+                if s.cached_strip_slots[slot].no_recipes_chain is .Some(nrc) {
+                    style_pool.push(nrc.clone())
+                    let idx = style_pool.len().to_u32()
+                    s.cached_strip_slots[slot].nr_pool_idx = idx
+                    return idx
+                }
+            }
+        }
+        .PagebreakElem => return rz_pool_ensure_full_idx(s, sid, mut full_idx, mut style_pool)
+        _ => {}
+    }
+    if s.cached_strip_slots[slot].strip_elem_chain is .Some(sec) {
+        if rz_content_is_recipe_safe_for_strip(content, s.cached_strip_slots[slot].strip_targets.view_of(), 0u64) {
+            if s.cached_strip_slots[slot].se_pool_idx > 0u32 {
+                return s.cached_strip_slots[slot].se_pool_idx
+            }
+            style_pool.push(sec.clone())
+            let idx = style_pool.len().to_u32()
+            s.cached_strip_slots[slot].se_pool_idx = idx
+            return idx
+        }
+    }
+    rz_pool_ensure_full_idx(s, sid, mut full_idx, mut style_pool)
+}
+
+priv fn rz_materialize_sink_pooled(mut s: State, in_layout_strip: bool) -> (Vec<Pair>, Vec<StyleChain>) {
+    let raw = std.mem.replace(mut s.sink, [])
+    let out: Vec<Pair> = Vec.with_capacity(raw.len())
+    let style_pool: Vec<StyleChain> = []
+    let full_idx: Map<u64, u32> = Map.new()
+    for entry in move raw {
+        let sidx = rz_materialize_idx_for_sink(mut s, entry.content, entry.sid, in_layout_strip, mut full_idx, mut style_pool)
+        out.push(Pair {
+            content: move entry.content
+            styles: StyleChain { links: [], link_ids: [] }
+            style_idx: sidx
+        })
+    }
+    (out, style_pool)
 }
 
 priv fn rz_push_sink_pair(mut s: State, move content: library.Content, styles: StyleChain) {
