@@ -97,22 +97,128 @@ priv fn space_has_newline(c: library.Content) -> bool {
     false
 }
 
-/// Zero-copy `SinkEntry` space collapsing for `realize.blood`.
+priv fn rz_str_starts_no_space(s: str) -> bool {
+    if s.is_empty() || s.byte(0u64) < 0x80u8 {
+        return false
+    }
+    let dec = std.text.decode_char(s, 0u64)
+    let cp: u32 = dec.c
+    unicode.is_no_space_writing(cp)
+}
+
+priv fn rz_str_ends_no_space(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 || s.byte(n - 1u64) < 0x80u8 {
+        return false
+    }
+    let pos = n - 1u64
+    while pos > 0u64 && (s.byte(pos) & 0xC0u8) == 0x80u8 {
+        pos -= 1u64
+    }
+    let dec = std.text.decode_char(s, pos)
+    let cp: u32 = dec.c
+    unicode.is_no_space_writing(cp)
+}
+
+/// Zero-alloc in-place `SinkEntry` space collapsing for `realize.blood`.
 priv fn rz_collapse_spaces_sink(mut s: State, start: u64) {
     let old_len = s.sink.len()
     if start >= old_len {
         return
     }
-    let out: Vec<SinkEntry> = Vec.with_capacity(old_len - start)
-    let prev_space: u64 = 0u64
-    let state = SpaceState.Destructive
+    let write_idx: u64 = start
+    let prev_space: u64 = start
+    // st_kind: 0 = Destructive, 1 = Supportive, 2 = Space
+    let st_kind: u8 = 0u8
+    let st_prev_ns: bool = false
+    let st_had_nl: bool = false
 
     let i = start
     while i < old_len {
-        let entry = std.mem.replace(mut s.sink[i], SinkEntry { content: library.Content.empty(), sid: 0u64 })
-        let trans = rz_collapse_transition_sink(move state, entry.content, s, entry.sid)
-        let action = trans.0
-        state = trans.1
+        let elem = s.sink[i].content.elem
+        let action: SpaceAction = if elem == .TagElem {
+            .Invisible
+        } else if elem == .TextElem {
+            let starts_ns = false
+            let ends_ns = false
+            for fi in 0..s.sink[i].content.fields.len() {
+                if s.sink[i].content.fields[fi].0 == "text" {
+                    if s.sink[i].content.fields[fi].1 is .Str(t) {
+                        if st_kind == 2u8 && st_had_nl && !st_prev_ns {
+                            starts_ns = rz_str_starts_no_space(t)
+                        }
+                        ends_ns = rz_str_ends_no_space(t)
+                    }
+                    break
+                }
+            }
+            let act: SpaceAction = if st_kind == 2u8 && st_had_nl && (st_prev_ns || starts_ns) {
+                .Discard
+            } else {
+                .Keep
+            }
+            st_kind = 1u8
+            st_prev_ns = ends_ns
+            st_had_nl = false
+            act
+        } else if elem == .SpaceElem {
+            let nl = space_has_newline(s.sink[i].content)
+            if st_kind == 0u8 {
+                .Skip
+            } else if st_kind == 1u8 {
+                st_kind = 2u8
+                st_had_nl = nl
+                .Keep
+            } else {
+                st_had_nl = st_had_nl || nl
+                .Skip
+            }
+        } else if elem == .HElem {
+            let fractional = false
+            let weak = false
+            for fi in 0..s.sink[i].content.fields.len() {
+                let fn_name = s.sink[i].content.fields[fi].0
+                if fn_name == "amount" {
+                    if s.sink[i].content.fields[fi].1 is .Fraction(_) {
+                        fractional = true
+                    }
+                } else if fn_name == "weak" {
+                    if s.sink[i].content.fields[fi].1 is .Bool(true) {
+                        weak = true
+                    }
+                }
+            }
+            if !weak {
+                if rz_pool_resolve_prop_bool(s, s.sink[i].sid, .HElem, "weak") == .Some(true) {
+                    weak = true
+                }
+            }
+            if fractional || weak {
+                let act: SpaceAction = if st_kind == 2u8 { .Discard } else { .Keep }
+                st_kind = 0u8
+                st_prev_ns = false
+                st_had_nl = false
+                act
+            } else {
+                .Invisible
+            }
+        } else if elem == .LinebreakElem || is_html_whitespace_collapsing(s.sink[i].content) {
+            let act: SpaceAction = if st_kind == 2u8 { .Discard } else { .Keep }
+            st_kind = 0u8
+            st_prev_ns = false
+            st_had_nl = false
+            act
+        } else {
+            let act: SpaceAction = if st_kind == 2u8 && st_had_nl && st_prev_ns {
+                .Discard
+            } else {
+                .Keep
+            }
+            st_kind = 1u8
+            st_prev_ns = false
+            st_had_nl = false
+            act
+        }
         match action {
             .Invisible => {}
             .Skip => {
@@ -120,40 +226,39 @@ priv fn rz_collapse_spaces_sink(mut s: State, start: u64) {
                 continue
             }
             .Discard => {
-                if prev_space < out.len() {
-                    rz_remove_sink_at(mut out, prev_space)
+                if prev_space < write_idx {
+                    let k = prev_space
+                    while k + 1u64 < write_idx {
+                        let nxt = std.mem.replace(mut s.sink[k + 1u64], SinkEntry { content: library.Content.empty(), sid: 0u64 })
+                        s.sink[k] = move nxt
+                        k += 1u64
+                    }
+                    write_idx -= 1u64
                 }
             }
             .Keep => {
-                prev_space = out.len()
+                prev_space = write_idx
             }
         }
-        out.push(move entry)
-        i += 1u64
-    }
-
-    if state is .Space { .. } {
-        if prev_space < out.len() {
-            rz_remove_sink_at(mut out, prev_space)
+        if write_idx != i {
+            let entry = std.mem.replace(mut s.sink[i], SinkEntry { content: library.Content.empty(), sid: 0u64 })
+            s.sink[write_idx] = move entry
         }
-    }
-
-    s.sink.truncate(start)
-    std.Vec.append_move(mut s.sink, move out)
-}
-
-priv fn rz_remove_sink_at(mut v: Vec<SinkEntry>, idx: u64) {
-    let n = v.len()
-    if idx >= n {
-        return
-    }
-    let i = idx
-    while i + 1u64 < n {
-        let next = std.mem.replace(mut v[i + 1u64], SinkEntry { content: library.Content.empty(), sid: 0u64 })
-        v[i] = move next
+        write_idx += 1u64
         i += 1u64
     }
-    v.truncate(n - 1u64)
+
+    if st_kind == 2u8 && prev_space < write_idx {
+        let k = prev_space
+        while k + 1u64 < write_idx {
+            let nxt = std.mem.replace(mut s.sink[k + 1u64], SinkEntry { content: library.Content.empty(), sid: 0u64 })
+            s.sink[k] = move nxt
+            k += 1u64
+        }
+        write_idx -= 1u64
+    }
+
+    s.sink.truncate(write_idx)
 }
 
 priv fn rz_collapse_spaces_par_sink(mut s: State, start: u64) {
@@ -161,27 +266,38 @@ priv fn rz_collapse_spaces_par_sink(mut s: State, start: u64) {
     if start >= n {
         return
     }
-    let span_len = n - start
-    let drop: Vec<bool> = Vec.with_capacity(span_len)
-    for _ in 0..span_len {
-        drop.push(false)
+    let has_wrapper = false
+    let ck = start
+    while ck < n {
+        let e = s.sink[ck].content.elem
+        if is_par_space_wrapper(e) || e == .StyledElem || e == .SequenceElem {
+            has_wrapper = true
+            break
+        }
+        ck += 1u64
     }
+    if !has_wrapper {
+        rz_collapse_spaces_sink(mut s, start)
+        return
+    }
+    let span_len = n - start
+    let drop: Vec<bool> = []
+    let any_drop = false
     let i = start
     while i < n {
         if s.sink[i].content.elem != .SpaceElem {
             i += 1u64
             continue
         }
-        let sp_idxs: Vec<u64> = []
         let had_nl = false
         let j = i
         while j < n {
-            if s.sink[j].content.elem == .TagElem {
+            let je = s.sink[j].content.elem
+            if je == .TagElem {
                 j += 1u64
                 continue
             }
-            if s.sink[j].content.elem == .SpaceElem {
-                sp_idxs.push(j - start)
+            if je == .SpaceElem {
                 had_nl = had_nl || space_has_newline(s.sink[j].content)
                 j += 1u64
                 continue
@@ -200,34 +316,42 @@ priv fn rz_collapse_spaces_par_sink(mut s: State, start: u64) {
         let next_idx: Option<u64> = if j < n { .Some(j) } else { .None }
         match (prev_idx, next_idx) {
             (.Some(pi), .Some(ni)) => {
-                let pinfo = edge_trailing_info(s.sink[pi].content, 0u64)
-                let ninfo = edge_leading_info(s.sink[ni].content, 0u64)
-                let any_nl = had_nl || pinfo.2 || ninfo.2
-                let wraps = pinfo.1 || ninfo.1
-                if wraps && any_nl && discard_space_between(pinfo.0, ninfo.0) {
-                    for idx in sp_idxs {
-                        drop[idx] = true
-                    }
-                    if pinfo.1 {
-                        let old_p = std.mem.replace(mut s.sink[pi].content, library.Content.empty())
-                        s.sink[pi].content = trim_trailing_space_in(old_p, 0u64)
-                    }
-                    if ninfo.1 {
-                        let old_n = std.mem.replace(mut s.sink[ni].content, library.Content.empty())
-                        s.sink[ni].content = trim_leading_space_in(old_n, 0u64)
+                let pe = s.sink[pi].content.elem
+                let ne = s.sink[ni].content.elem
+                let may_wrap = is_par_space_wrapper(pe) || pe == .StyledElem || pe == .SequenceElem
+                    || is_par_space_wrapper(ne) || ne == .StyledElem || ne == .SequenceElem
+                if may_wrap {
+                    let pinfo = edge_trailing_info(s.sink[pi].content, 0u64)
+                    let ninfo = edge_leading_info(s.sink[ni].content, 0u64)
+                    let any_nl = had_nl || pinfo.2 || ninfo.2
+                    let wraps = pinfo.1 || ninfo.1
+                    if wraps && any_nl && discard_space_between(pinfo.0, ninfo.0) {
+                        if drop.is_empty() {
+                            drop = Vec.with_capacity(span_len)
+                            for _ in 0..span_len { drop.push(false) }
+                        }
+                        let dk = i
+                        while dk < j {
+                            if s.sink[dk].content.elem == .SpaceElem {
+                                drop[dk - start] = true
+                                any_drop = true
+                            }
+                            dk += 1u64
+                        }
+                        if pinfo.1 {
+                            let old_p = std.mem.replace(mut s.sink[pi].content, library.Content.empty())
+                            s.sink[pi].content = trim_trailing_space_in(old_p, 0u64)
+                        }
+                        if ninfo.1 {
+                            let old_n = std.mem.replace(mut s.sink[ni].content, library.Content.empty())
+                            s.sink[ni].content = trim_leading_space_in(old_n, 0u64)
+                        }
                     }
                 }
             }
             _ => {}
         }
         i = j
-    }
-    let any_drop = false
-    for d in drop {
-        if d {
-            any_drop = true
-            break
-        }
     }
     if any_drop {
         let write_idx = start
