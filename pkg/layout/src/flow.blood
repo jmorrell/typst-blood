@@ -9479,6 +9479,17 @@ pub fn layout_document_with_world_owned(
     layout_document_with_world_full_owned(move world, move content, fonts).0
 }
 
+/// Owned SVG/raster layout variant that omits non-introspectable PDF/UA
+/// structural tags (`TableCell`/`GridCell`, `ArtifactElem`, non-locatable tags)
+/// that SVG/PNG export never reads, significantly reducing peak memory and CPU.
+pub fn layout_document_with_world_for_svg_owned(
+    move world: eval.EvalWorld,
+    move content: library.Content,
+    fonts: [otf.Face],
+) -> Result<frame.PagedDocument, library.SourceError> {
+    layout_document_with_world_full_owned_impl(move world, move content, fonts, true).0
+}
+
 priv fn flw_parse_tag_u64(s: str) -> u64 {
     let v: u64 = 0u64
     let i: u64 = 0u64
@@ -9695,7 +9706,8 @@ priv fn flw_discover_frame(
                         let skip_fn = match found_ti {
                             .Some(ti) => {
                                 let tc = f.tag_entries[ti].1
-                                tc.elem == .FootnoteElem && tc.field("body") is .Some(.Label(_)) && !(tc.label is .Some(_))
+                                (tc.elem == .FootnoteElem && tc.field("body") is .Some(.Label(_)) && !(tc.label is .Some(_)))
+                                    || ((tc.elem == .TableCell || tc.elem == .GridCell) && !(tc.label is .Some(_)))
                             }
                             .None => false
                         }
@@ -10944,10 +10956,76 @@ pub fn layout_document_with_world_full(
     layout_document_with_world_full_owned(world.clone(), content.clone(), fonts)
 }
 
+priv fn flw_marg_slots_only_page(slots: [library.Content]) -> bool {
+    for sl in slots {
+        if sl.elem == .ContextElem {
+            match sl.field("func") {
+                .Some(.Func(.Closure(cb))) => {
+                    let sp = FlwMargIntroSpec {
+                        needs_intro: false
+                        keep_all: false
+                        keep_state: false
+                        saw_query: false
+                        saw_page: false
+                        keep_elems: []
+                    }
+                    let budget: u64 = 2048u64
+                    let cd = cb.view()
+                    flw_marg_intro_scan_node(cd.node, mut sp, mut budget)
+                    for dv in cd.defaults {
+                        flw_marg_intro_scan_val(dv, mut sp, mut budget, 0u64)
+                        if sp.keep_all { return false }
+                    }
+                    for pair in cd.captured.entries {
+                        flw_marg_intro_scan_val(pair.1.value, mut sp, mut budget, 0u64)
+                        if sp.keep_all { return false }
+                    }
+                    if sp.keep_all || sp.saw_query || sp.keep_state || !sp.keep_elems.is_empty() {
+                        return false
+                    }
+                }
+                _ => return false
+            }
+        } else if flw_marginal_needs_realize(sl) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn flw_tag_needed_for_svg(c: library.Content, pure_no_elem_queries: bool) -> bool {
+    if c.label is .Some(_) {
+        return true
+    }
+    if pure_no_elem_queries {
+        return match c.elem {
+            .CounterUpdateElem | .StateUpdateElem | .ContextElem
+            | .FootnoteElem | .FootnoteEntry | .HeadingElem
+            | .MetadataElem | .BibliographyElem => true
+            _ => false
+        }
+    }
+    realize.is_locatable(c.elem)
+}
+
 pub fn layout_document_with_world_full_owned(
     move world: eval.EvalWorld,
     move content: library.Content,
     fonts: [otf.Face],
+) -> (
+    Result<frame.PagedDocument, library.SourceError>,
+    Vec<library.SourceDiagnostic>,
+    Vec<library.SourceDiagnostic>,
+    realize.DocumentInfo,
+) {
+    layout_document_with_world_full_owned_impl(move world, move content, fonts, false)
+}
+
+priv fn layout_document_with_world_full_owned_impl(
+    move world: eval.EvalWorld,
+    move content: library.Content,
+    fonts: [otf.Face],
+    omit_pdf_tags: bool,
 ) -> (
     Result<frame.PagedDocument, library.SourceError>,
     Vec<library.SourceDiagnostic>,
@@ -10960,6 +11038,7 @@ pub fn layout_document_with_world_full_owned(
     let measure_delayed_by_key: Map<str, Vec<library.SourceDiagnostic>> = Map.new()
     let prev_fp = library.Introspector.empty().fingerprint()
     let kc = inl_kern_cache_new()
+    kc.omit_pdf_tags = omit_pdf_tags
     let sess = realize.RealizeSession.new(move world, library.Introspector.empty(), .None)
     let final_doc: Result<frame.PagedDocument, library.SourceError> = .Err(library.SourceError.empty())
     let final_warnings: Vec<library.SourceDiagnostic> = []
@@ -10968,6 +11047,7 @@ pub fn layout_document_with_world_full_owned(
     let converged = false
 
     let flw_marg_cache = flw_marg_cache_new()
+    flw_marg_cache.omit_pdf_tags = omit_pdf_tags
     let rz_marg_slots: Vec<library.Content> = []
     let root_content: library.Content = if flw_content_has_page_marg_slot(content, 0u64) && !flw_content_reads_page_marg(content, 0u64) {
         let sc = flw_extract_marg_slots_content(move content, mut rz_marg_slots, 0u64)
@@ -10989,6 +11069,9 @@ pub fn layout_document_with_world_full_owned(
     let intro_pure_nodes: u64 = 0u64
     let intro_pure = flw_content_intro_pure(root_content, 0u64, mut intro_pure_nodes, false)
     let pure_pages_ready = false
+    if omit_pdf_tags && intro_pure && flw_marg_slots_only_page(rz_marg_slots.view_of()) {
+        flw_marg_cache.pure_no_elem_queries = true
+    }
     flw_marg_cache.root_chain_override = .Some(move hydrated_root_chain)
     flw_marg_cache.marg_slots = rz_marg_slots
     let iter: u64 = 0u64
@@ -11954,9 +12037,11 @@ priv fn flw_collect_document_pieces_inner_into(
                         fallback
                     }
                 }
-                let info = tag_info_from(loc, real_content)
-                open_tags.insert(loc_key, tag_end_strip(info))
-                pending_starts.push(move info)
+                if !mc.omit_pdf_tags || flw_tag_needed_for_svg(real_content, mc.pure_no_elem_queries) {
+                    let info = tag_info_from(loc, real_content)
+                    open_tags.insert(loc_key, tag_end_strip(info))
+                    pending_starts.push(move info)
+                }
                 if real_content.elem == .CounterUpdateElem {
                     let is_page = match real_content.field("key") {
                         .Some(kv) => match library.counter_update_key_val(kv) {
@@ -12088,14 +12173,10 @@ priv fn flw_collect_document_pieces_inner_into(
         } else {
             flw_strip_page_marginals(pair_raw_styles)
         }
-        let pair = realize.Pair {
-            content: if pair_is_top_cols { library.Content.empty() } else { pairs[pi].content.clone() }
-            styles: pair_eff_styles
-        }
         // Group consecutive realized inline pairs into a single paragraph-like
         // inline run so inline elements (raw, sub/super, strong/emph, etc.) are
         // not split into separate flow blocks.
-        let pair_has_adj_fn = if pair.content.elem == .ParElem || pair.content.elem == .FootnoteElem {
+        let pair_has_adj_fn = if !pair_is_top_cols && (pair_elem == .ParElem || pair_elem == .FootnoteElem) {
             let la = pi + 1u64
             while la < pairs.len() && pairs[la].content.elem == .TagElem {
                 la += 1u64
@@ -12103,6 +12184,18 @@ priv fn flw_collect_document_pieces_inner_into(
             la < pairs.len() && pairs[la].content.elem == .FootnoteElem
         } else {
             false
+        }
+        let pair_is_inline = !pair_is_top_cols && !pair_has_adj_fn && is_inline_flow_content(pairs[pi].content, pair_eff_styles)
+        let pair_content = if pair_is_top_cols {
+            library.Content.empty()
+        } else if consume_pairs && !pair_has_adj_fn && !pair_is_inline {
+            std.mem.replace(mut pairs[pi].content, library.Content.elem(pair_elem, [], syntax.Span.detached()))
+        } else {
+            pairs[pi].content.clone()
+        }
+        let pair = realize.Pair {
+            content: move pair_content
+            styles: pair_eff_styles
         }
         let fn_group_styles: Option<realize.StyleChain> = .None
         let inline_group: Option<library.Content> = if pair_has_adj_fn {
@@ -12220,7 +12313,7 @@ priv fn flw_collect_document_pieces_inner_into(
             }
             fn_group_styles = .Some(base_styles)
             .Some(library.Content.sequence(move group))
-        } else if is_inline_flow_content(pair.content, pair.styles) {
+        } else if pair_is_inline {
             let group: Vec<library.Content> = []
             let run: Vec<library.Content> = []
             let run_styles: Option<realize.StyleChain> = .None
@@ -12494,8 +12587,9 @@ priv fn flw_collect_document_pieces_inner_into(
                 dp.before_weak = g_weak
                 dp.flw_has_before_explicit = g_exp
                 dp.flw_grid_deferred = true
+                let moved_grid_c = std.mem.replace(mut pair.content, library.Content.elem(pair_elem, [], syntax.Span.detached()))
                 dp.flw_grid_src = .Some(Box.new(FlwGridSrc {
-                    content: pair.content.clone()
+                    content: move moved_grid_c
                     styles: pair.styles.clone()
                     width: col_w
                     height: area_h_hint
@@ -12807,7 +12901,7 @@ priv fn flw_collect_document_pieces_inner_into(
                     gk += 1u64
                 }
             }
-            if cols_depth <= 1u64 && inline_group is .None && (pair.content.elem == .GridElem || pair.content.elem == .TableElem) && pieces.len() > before_len && pieces[before_len].flw_grid_src is .None {
+            if !defer_grid && cols_depth <= 1u64 && inline_group is .None && (pair.content.elem == .GridElem || pair.content.elem == .TableElem) && pieces.len() > before_len && pieces[before_len].flw_grid_src is .None {
                 pieces[before_len].flw_grid_src = .Some(Box.new(FlwGridSrc {
                     content: pair.content.clone()
                     styles: pair.styles.clone()
@@ -17520,6 +17614,8 @@ priv struct FlwMargCache {
     pub marg_slots: Vec<library.Content>
     pub record_pure_pages: bool
     pub skip_pair_memo: bool = false
+    pub omit_pdf_tags: bool = false
+    pub pure_no_elem_queries: bool = false
     pub pure_pages_ok: bool
     pub pure_strict_body_intro: bool
     pub pure_marg_introspected: bool
@@ -20253,6 +20349,10 @@ priv fn flw_build_marginal_frame_kc_mc(
         library.Abs.zero()
     }
     let out = frame.Frame.new(frame.Size.new(area_w, top_h))
+    if mc.omit_pdf_tags {
+        out.push_frame(frame.Point.new(ix, iy), move inner)
+        return .Some(out)
+    }
     let art_kind = if is_header { "header" } else { "footer" }
     let art_loc = if is_header { 900000001u64 } else { 900000002u64 }
     let art_fields: Vec<(str, library.Value)> = [("kind", .Str(art_kind))]
@@ -20510,16 +20610,20 @@ priv fn finalize_page_kc_mc(
     let out = frame.Frame.new(frame.Size.new(final_w, final_h))
     match move eff_bg {
         .Some(bg) => {
-            let bg_loc = 900000003u64
-            let bg_fields: Vec<(str, library.Value)> = [("kind", .Str("background"))]
-            match cfg.background.clone() {
-                .Some(bg_c) => bg_fields.push(("body", .Content(bg_c)))
-                .None => {}
+            if mc.omit_pdf_tags {
+                out.push_frame(bleed_pt, move bg)
+            } else {
+                let bg_loc = 900000003u64
+                let bg_fields: Vec<(str, library.Value)> = [("kind", .Str("background"))]
+                match cfg.background.clone() {
+                    .Some(bg_c) => bg_fields.push(("body", .Content(bg_c)))
+                    .None => {}
+                }
+                let bg_art = library.Content.elem(.ArtifactElem, move bg_fields, syntax.Span.detached())
+                out.push_tag_start(bleed_pt, bg_loc, "artifact", false, true, bg_art)
+                out.push_frame(bleed_pt, move bg)
+                out.push_tag_end(frame.Point.new(bl.left.neg(), final_h.add(bl.bottom)), bg_loc, false, true)
             }
-            let bg_art = library.Content.elem(.ArtifactElem, move bg_fields, syntax.Span.detached())
-            out.push_tag_start(bleed_pt, bg_loc, "artifact", false, true, bg_art)
-            out.push_frame(bleed_pt, move bg)
-            out.push_tag_end(frame.Point.new(bl.left.neg(), final_h.add(bl.bottom)), bg_loc, false, true)
         }
         .None => {}
     }
