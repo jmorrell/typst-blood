@@ -525,10 +525,11 @@ priv fn shp_cov_hits_buf(cov: Coverage, buf: HbBuffer, min_gid: u16, max_gid: u1
     if cov.last < min_gid || cov.first > max_gid {
         return false
     }
-    // Check exact membership for small coverages (e.g. ccmp/liga/calt rules).
-    if cov.glyph_count() <= 16u16 {
+    // Check exact membership for small coverages or short buffers to skip dead lookups.
+    let gc = cov.glyph_count()
+    let n = buf.len
+    if gc <= 16u16 || (n <= 32u64 && gc <= 128u16) {
         let i: u64 = 0u64
-        let n = buf.len
         while i < n {
             if cov.index(buf.info[i].codepoint.to_u16()).is_some() {
                 return true
@@ -598,6 +599,7 @@ priv fn shp_apply_gsub_lookup(
     mut st: ShpGsubState,
     mut min_gid: u16,
     mut max_gid: u16,
+    mut saved_info: Vec<HbGlyphInfo>,
 ) -> bool {
     if !buf.successful || buf.len == 0u64 {
         return false
@@ -606,12 +608,130 @@ priv fn shp_apply_gsub_lookup(
         .Some(l) => l
         .None => return false
     }
+    // Single-subtable fast paths: parse coverage once, avoid duplicate O(N) membership scan.
+    if lk.subtable_count == 1u16 {
+        if lk.subtable_offset(0u16) is .Some(raw_off) {
+            let (ltype, off) = shp_subtable_effective(lt.data, lk, raw_off)
+            if ltype == 1u16 && buf.max_ops > buf.len.to_i64() {
+                let data = lt.data
+                let fmt = otf.read_u16_at(data, off) ?? 0u16
+                let cov_off = (otf.read_u16_at(data, off + 2u64) ?? 0u16).to_u64()
+                if parse_coverage(data, off + cov_off) is .Some(cov) {
+                    if cov.last < min_gid || cov.first > max_gid {
+                        return false
+                    }
+                    if fmt == 1u16 || fmt == 2u16 {
+                        let delta: i32 = if fmt == 1u16 { (otf.read_i16_at(data, off + 4u64) ?? 0i16).to_i32() } else { 0i32 }
+                        let repl_count: u16 = if fmt == 2u16 { otf.read_u16_at(data, off + 4u64) ?? 0u16 } else { 0u16 }
+                        let any_s = false
+                        let n = buf.len
+                        let p: u64 = 0u64
+                        while p < n {
+                            let cur = buf.info[p]
+                            if !shp_skip_glyph(sf.gdef, lk.flag, lk.mark_filtering_set, cur, lm.auto_zwnj, lm.auto_zwj)
+                                && shp_glyph_active(cur, lm)
+                            {
+                                let gid = cur.codepoint.to_u16()
+                                if cov.index(gid) is .Some(ci) {
+                                    let ok = true
+                                    let repl: u16 = if fmt == 1u16 {
+                                        ((gid.to_i32() + delta) & 0xFFFFi32).to_u16()
+                                    } else if ci < repl_count {
+                                        let at = off + 6u64 + ci.to_u64() * 2u64
+                                        if at + 2u64 <= data.len() {
+                                            (data[at].to_u16() << 8u16) | data[at + 1u64].to_u16()
+                                        } else {
+                                            ok = false
+                                            0u16
+                                        }
+                                    } else {
+                                        ok = false
+                                        0u16
+                                    }
+                                    if ok {
+                                        cur.codepoint = repl.to_u32()
+                                        shp_set_subst_props(mut cur, sf.gdef, 0u16)
+                                        buf.info[p] = cur
+                                        any_s = true
+                                    }
+                                }
+                            }
+                            p += 1u64
+                        }
+                        if any_s {
+                            let (mn, mx) = shp_buf_gid_bounds(buf)
+                            min_gid = mn
+                            max_gid = mx
+                        }
+                        return any_s
+                    }
+                }
+            } else if ltype == 4u16 && buf.len >= 2u64 && buf.max_ops > buf.len.to_i64() {
+                let data = lt.data
+                let cov_off = (otf.read_u16_at(data, off + 2u64) ?? 0u16).to_u64()
+                if parse_coverage(data, off + cov_off) is .Some(cov) {
+                    if cov.last < min_gid || cov.first > max_gid {
+                        return false
+                    }
+                    let first_hit: u64 = buf.len
+                    let p: u64 = 0u64
+                    while p + 1u64 < buf.len {
+                        let cur = buf.info[p]
+                        if cov.index(cur.codepoint.to_u16()).is_some()
+                            && !shp_skip_glyph(sf.gdef, lk.flag, lk.mark_filtering_set, cur, lm.auto_zwnj, lm.auto_zwj)
+                            && shp_glyph_active(cur, lm)
+                        {
+                            first_hit = p
+                            break
+                        }
+                        p += 1u64
+                    }
+                    if first_hit >= buf.len {
+                        return false
+                    }
+                    let any_l = false
+                    buf.clear_output()
+                    while buf.idx < first_hit {
+                        buf.next_glyph()
+                    }
+                    while buf.idx < buf.len && buf.successful {
+                        let matched = shp_apply_gsub_at(sf, lt, lk, mut buf, lm, buf.idx, mut st, 0u64, true)
+                        if matched {
+                            any_l = true
+                        } else {
+                            buf.next_glyph()
+                        }
+                    }
+                    if !buf.successful {
+                        buf.have_output = false
+                        buf.out_len = 0u64
+                        buf.idx = 0u64
+                        return true
+                    }
+                    buf.swap_buffers()
+                    if any_l {
+                        let (mn, mx) = shp_buf_gid_bounds(buf)
+                        min_gid = mn
+                        max_gid = mx
+                    }
+                    return any_l
+                }
+            }
+        }
+    }
     let (can_hit, save_needed) = shp_lookup_can_hit_buf(lt.data, lk, buf, min_gid, max_gid, true)
     if !can_hit {
         return false
     }
-    let saved_info = if save_needed { buf.info.clone() } else { [] }
     let saved_len = buf.len
+    if save_needed {
+        saved_info.clear()
+        let si_copy: u64 = 0u64
+        while si_copy < saved_len {
+            saved_info.push(buf.info[si_copy])
+            si_copy += 1u64
+        }
+    }
     let is_rev = if lk.subtable_count > 0u16 {
         match lk.subtable_offset(0u16) {
             .Some(off) => {
@@ -654,7 +774,12 @@ priv fn shp_apply_gsub_lookup(
     }
     if !buf.successful {
         if save_needed {
-            buf.info = move saved_info
+            buf.info.clear()
+            let r: u64 = 0u64
+            while r < saved_len {
+                buf.info.push(saved_info[r])
+                r += 1u64
+            }
             buf.len = saved_len
         }
         buf.have_output = false
@@ -1700,6 +1825,7 @@ priv fn shp_apply_gpos_lookup(
     lm: ShpLookupMap,
     min_gid: u16,
     max_gid: u16,
+    has_mark: bool,
 ) {
     if buf.len == 0u64 {
         return
@@ -1732,7 +1858,7 @@ priv fn shp_apply_gpos_lookup(
             let data = lt.data
             let cov_opt = shp_subtable_first_cov(data, ltype, off, false)
             if cov_opt is .Some(cov) {
-                if !shp_cov_hits_buf(cov, buf, min_gid, max_gid) {
+                if cov.last < min_gid || cov.first > max_gid {
                     return
                 }
                 if ltype == 2u16 {
@@ -1854,12 +1980,14 @@ priv fn shp_apply_gpos_lookup(
                                         }
                                         if horiz {
                                             let rec_at = off + 16u64 + (k1 * c2_count + k2) * 2u64
-                                            let xa = otf.read_i16_at(data, rec_at) ?? 0i16
-                                            if xa != 0i16 {
-                                                let p1 = buf.pos[pos]
-                                                p1.x_advance += xa.to_i32()
-                                                buf.pos[pos] = p1
-                                                buf.unsafe_to_break(pos, nxt + 1u64)
+                                            if rec_at + 2u64 <= data.len() {
+                                                let xa = ((data[rec_at].to_u16() << 8u16) | data[rec_at + 1u64].to_u16()).to_i16()
+                                                if xa != 0i16 {
+                                                    let p1 = buf.pos[pos]
+                                                    p1.x_advance += xa.to_i32()
+                                                    buf.pos[pos] = p1
+                                                    buf.unsafe_to_break(pos, nxt + 1u64)
+                                                }
                                             }
                                         }
                                         pos = nxt
@@ -1871,9 +1999,13 @@ priv fn shp_apply_gpos_lookup(
                         }
                     }
                 }
+                if !shp_cov_hits_buf(cov, buf, min_gid, max_gid) {
+                    return
+                }
             }
         }
     } else {
+        let _ = has_mark
         let (can_hit, _) = shp_lookup_can_hit_buf(lt.data, lk, buf, min_gid, max_gid, false)
         if !can_hit {
             return
@@ -2979,8 +3111,10 @@ priv fn shp_apply_gsub_staged(
     map: ShpOtMap,
     mut buf: HbBuffer,
     mut st: ShpGsubState,
-) {
+) -> bool {
     let (min_gid, max_gid) = shp_buf_gid_bounds(buf)
+    let saved_info: Vec<HbGlyphInfo> = []
+    let any_changed = false
     let prev: u64 = 0u64
     let si: u64 = 0u64
     while si < map.gsub_stages.len() {
@@ -2988,7 +3122,9 @@ priv fn shp_apply_gsub_staged(
         let li = prev
         while li < last && li < map.gsub_lookups.len() {
             let lm = map.gsub_lookups[li]
-            let _ = shp_apply_gsub_lookup(sf, lt, mut buf, lm, mut st, mut min_gid, mut max_gid)
+            if shp_apply_gsub_lookup(sf, lt, mut buf, lm, mut st, mut min_gid, mut max_gid, mut saved_info) {
+                any_changed = true
+            }
             li += 1u64
         }
         prev = last
@@ -2998,15 +3134,19 @@ priv fn shp_apply_gsub_staged(
             let (mn, mx) = shp_buf_gid_bounds(buf)
             min_gid = mn
             max_gid = mx
+            any_changed = true
         }
         si += 1u64
     }
     let li2 = prev
     while li2 < map.gsub_lookups.len() {
         let lm = map.gsub_lookups[li2]
-        let _ = shp_apply_gsub_lookup(sf, lt, mut buf, lm, mut st, mut min_gid, mut max_gid)
+        if shp_apply_gsub_lookup(sf, lt, mut buf, lm, mut st, mut min_gid, mut max_gid, mut saved_info) {
+            any_changed = true
+        }
         li2 += 1u64
     }
+    any_changed
 }
 
 priv fn shp_apply_gsub_pauses_only(
@@ -3037,77 +3177,116 @@ priv fn shp_collect_features(
     let mb = mb_in
     mb.enable_feature(SHP_TAG_RVRN, SHP_FEAT_NONE, 1u32)
     mb.add_gsub_pause(SHP_PAUSE_NONE)
-    if target_dir == SHP_DIR_LTR {
-        mb.enable_feature(SHP_TAG_LTRA, SHP_FEAT_NONE, 1u32)
-        mb.enable_feature(SHP_TAG_LTRM, SHP_FEAT_NONE, 1u32)
-    } else if target_dir == SHP_DIR_RTL {
-        mb.enable_feature(SHP_TAG_RTLA, SHP_FEAT_NONE, 1u32)
-        mb.add_feature(SHP_TAG_RTLM, SHP_FEAT_NONE, 1u32)
-    }
-    mb.add_feature(SHP_TAG_FRAC, SHP_FEAT_NONE, 1u32)
-    mb.add_feature(SHP_TAG_NUMR, SHP_FEAT_NONE, 1u32)
-    mb.add_feature(SHP_TAG_DNOM, SHP_FEAT_NONE, 1u32)
-    mb.enable_feature(SHP_TAG_RAND, SHP_FEAT_RANDOM, SHP_OT_MAX_VALUE)
-    mb.enable_feature(SHP_TAG_TRAK, SHP_FEAT_HAS_FALLBACK, 1u32)
-    if kind == SHP_SHAPER_ARABIC {
-        shp_arabic_collect_features(mut mb, script)
-    } else if kind == SHP_SHAPER_KHMER {
-        shp_khmer_collect_features(mut mb)
-    } else if kind == SHP_SHAPER_USE {
-        shp_use_collect_features(mut mb)
-    } else if kind == SHP_SHAPER_INDIC {
-        shp_indic_collect_features(mut mb)
-    } else if kind == SHP_SHAPER_HANGUL {
-        shp_hangul_collect_features(mut mb)
-    } else if kind == SHP_SHAPER_MYANMAR {
-        shp_myanmar_collect_features(mut mb)
-    }
-    if apply_morx {
-        shp_aat_collect_features(sf, script, lang, mut mb)
-    }
-    let common: [u32; 7] = [
-        SHP_TAG_ABVM,
-        SHP_TAG_BLWM,
-        TAG_CCMP,
-        TAG_LOCL,
-        SHP_TAG_MARK,
-        SHP_TAG_MKMK,
-        SHP_TAG_RLIG,
-    ]
-    let ci: u64 = 0u64
-    while ci < 7u64 {
-        let f = common[ci]
-        let flags: u32 = if f == SHP_TAG_MARK || f == SHP_TAG_MKMK {
-            SHP_FEAT_GLOBAL_MANUAL_JOINERS
-        } else {
-            SHP_FEAT_GLOBAL
+    let horiz_dir = shp_dir_is_horizontal(target_dir)
+    if kind == SHP_SHAPER_DEFAULT && !apply_morx {
+        // Add standard features in ascending tag order so OtMapBuilder.compile skips sorting.
+        mb.enable_feature(SHP_TAG_ABVM, SHP_FEAT_GLOBAL, 1u32)
+        mb.enable_feature(SHP_TAG_BLWM, SHP_FEAT_GLOBAL, 1u32)
+        if horiz_dir { mb.enable_feature(SHP_TAG_CALT, SHP_FEAT_GLOBAL, 1u32) }
+        mb.enable_feature(TAG_CCMP, SHP_FEAT_GLOBAL, 1u32)
+        if horiz_dir {
+            mb.enable_feature(SHP_TAG_CLIG, SHP_FEAT_GLOBAL, 1u32)
+            mb.enable_feature(SHP_TAG_CURS, SHP_FEAT_GLOBAL, 1u32)
+            mb.enable_feature(SHP_TAG_DIST, SHP_FEAT_GLOBAL, 1u32)
         }
-        mb.enable_feature(f, flags, 1u32)
-        ci += 1u64
-    }
-    if shp_dir_is_horizontal(target_dir) {
-        let horiz: [u32; 7] = [
-            SHP_TAG_CALT,
-            SHP_TAG_CLIG,
-            SHP_TAG_CURS,
-            SHP_TAG_DIST,
-            SHP_TAG_KERN,
-            SHP_TAG_LIGA,
-            SHP_TAG_RCLT,
+        mb.add_feature(SHP_TAG_DNOM, SHP_FEAT_NONE, 1u32)
+        mb.add_feature(SHP_TAG_FRAC, SHP_FEAT_NONE, 1u32)
+        if horiz_dir {
+            mb.enable_feature(SHP_TAG_KERN, SHP_FEAT_GLOBAL_HAS_FALLBACK, 1u32)
+            mb.enable_feature(SHP_TAG_LIGA, SHP_FEAT_GLOBAL, 1u32)
+        }
+        mb.enable_feature(TAG_LOCL, SHP_FEAT_GLOBAL, 1u32)
+        if target_dir == SHP_DIR_LTR {
+            mb.enable_feature(SHP_TAG_LTRA, SHP_FEAT_NONE, 1u32)
+            mb.enable_feature(SHP_TAG_LTRM, SHP_FEAT_NONE, 1u32)
+        }
+        mb.enable_feature(SHP_TAG_MARK, SHP_FEAT_GLOBAL_MANUAL_JOINERS, 1u32)
+        mb.enable_feature(SHP_TAG_MKMK, SHP_FEAT_GLOBAL_MANUAL_JOINERS, 1u32)
+        mb.add_feature(SHP_TAG_NUMR, SHP_FEAT_NONE, 1u32)
+        mb.enable_feature(SHP_TAG_RAND, SHP_FEAT_RANDOM, SHP_OT_MAX_VALUE)
+        if horiz_dir { mb.enable_feature(SHP_TAG_RCLT, SHP_FEAT_GLOBAL, 1u32) }
+        mb.enable_feature(SHP_TAG_RLIG, SHP_FEAT_GLOBAL, 1u32)
+        if target_dir == SHP_DIR_RTL {
+            mb.enable_feature(SHP_TAG_RTLA, SHP_FEAT_NONE, 1u32)
+            mb.add_feature(SHP_TAG_RTLM, SHP_FEAT_NONE, 1u32)
+        }
+        mb.enable_feature(SHP_TAG_TRAK, SHP_FEAT_HAS_FALLBACK, 1u32)
+        if !horiz_dir {
+            mb.enable_feature(SHP_TAG_VERT, SHP_FEAT_GLOBAL_SEARCH, 1u32)
+        }
+    } else {
+        if target_dir == SHP_DIR_LTR {
+            mb.enable_feature(SHP_TAG_LTRA, SHP_FEAT_NONE, 1u32)
+            mb.enable_feature(SHP_TAG_LTRM, SHP_FEAT_NONE, 1u32)
+        } else if target_dir == SHP_DIR_RTL {
+            mb.enable_feature(SHP_TAG_RTLA, SHP_FEAT_NONE, 1u32)
+            mb.add_feature(SHP_TAG_RTLM, SHP_FEAT_NONE, 1u32)
+        }
+        mb.add_feature(SHP_TAG_FRAC, SHP_FEAT_NONE, 1u32)
+        mb.add_feature(SHP_TAG_NUMR, SHP_FEAT_NONE, 1u32)
+        mb.add_feature(SHP_TAG_DNOM, SHP_FEAT_NONE, 1u32)
+        mb.enable_feature(SHP_TAG_RAND, SHP_FEAT_RANDOM, SHP_OT_MAX_VALUE)
+        mb.enable_feature(SHP_TAG_TRAK, SHP_FEAT_HAS_FALLBACK, 1u32)
+        if kind == SHP_SHAPER_ARABIC {
+            shp_arabic_collect_features(mut mb, script)
+        } else if kind == SHP_SHAPER_KHMER {
+            shp_khmer_collect_features(mut mb)
+        } else if kind == SHP_SHAPER_USE {
+            shp_use_collect_features(mut mb)
+        } else if kind == SHP_SHAPER_INDIC {
+            shp_indic_collect_features(mut mb)
+        } else if kind == SHP_SHAPER_HANGUL {
+            shp_hangul_collect_features(mut mb)
+        } else if kind == SHP_SHAPER_MYANMAR {
+            shp_myanmar_collect_features(mut mb)
+        }
+        if apply_morx {
+            shp_aat_collect_features(sf, script, lang, mut mb)
+        }
+        let common: [u32; 7] = [
+            SHP_TAG_ABVM,
+            SHP_TAG_BLWM,
+            TAG_CCMP,
+            TAG_LOCL,
+            SHP_TAG_MARK,
+            SHP_TAG_MKMK,
+            SHP_TAG_RLIG,
         ]
-        let hi: u64 = 0u64
-        while hi < 7u64 {
-            let f = horiz[hi]
-            let flags: u32 = if f == SHP_TAG_KERN {
-                SHP_FEAT_GLOBAL_HAS_FALLBACK
+        let ci: u64 = 0u64
+        while ci < 7u64 {
+            let f = common[ci]
+            let flags: u32 = if f == SHP_TAG_MARK || f == SHP_TAG_MKMK {
+                SHP_FEAT_GLOBAL_MANUAL_JOINERS
             } else {
                 SHP_FEAT_GLOBAL
             }
             mb.enable_feature(f, flags, 1u32)
-            hi += 1u64
+            ci += 1u64
         }
-    } else {
-        mb.enable_feature(SHP_TAG_VERT, SHP_FEAT_GLOBAL_SEARCH, 1u32)
+        if horiz_dir {
+            let horiz: [u32; 7] = [
+                SHP_TAG_CALT,
+                SHP_TAG_CLIG,
+                SHP_TAG_CURS,
+                SHP_TAG_DIST,
+                SHP_TAG_KERN,
+                SHP_TAG_LIGA,
+                SHP_TAG_RCLT,
+            ]
+            let hi: u64 = 0u64
+            while hi < 7u64 {
+                let f = horiz[hi]
+                let flags: u32 = if f == SHP_TAG_KERN {
+                    SHP_FEAT_GLOBAL_HAS_FALLBACK
+                } else {
+                    SHP_FEAT_GLOBAL
+                }
+                mb.enable_feature(f, flags, 1u32)
+                hi += 1u64
+            }
+        } else {
+            mb.enable_feature(SHP_TAG_VERT, SHP_FEAT_GLOBAL_SEARCH, 1u32)
+        }
     }
     // User features (may be global or range-scoped).
     for uf in user_features {
@@ -3152,14 +3331,13 @@ pub fn shp_shape_buffer(
     let gmask = map.global_mask
     let hebrew_gpos_tag: u32 = 0x68656272u32
     let disable_gpos = kind == SHP_SHAPER_HEBREW && map.chosen_script_gpos != hebrew_gpos_tag
-    let has_kerx = shp_aat_has_kerx(sf)
     let has_gsub_tbl = !apply_morx && sf.gsub.is_some()
     let has_gpos_tbl = sf.gpos.is_some() && !disable_gpos
-    let apply_kerx = has_kerx && !(has_gsub_tbl && has_gpos_tbl)
+    let apply_kerx = if has_gsub_tbl && has_gpos_tbl { false } else { shp_aat_has_kerx(sf) }
     let apply_gpos = if apply_kerx { false } else { has_gpos_tbl }
     let has_gpos_kern = apply_gpos && map.get_feature_index(SHP_TBL_GPOS, SHP_TAG_KERN) >= 0i32
     let apply_kern = !apply_kerx && (!has_gpos_kern || !apply_gpos) && shp_has_valid_kern(sf)
-    let apply_trak = shp_aat_has_trak(sf) && map.get_mask(SHP_TAG_TRAK).0 != 0u32
+    let apply_trak = map.get_mask(SHP_TAG_TRAK).0 != 0u32 && shp_aat_has_trak(sf)
     let has_machine_kerning = if apply_kern { shp_kern_has_machine(sf) } else { false }
     let has_cross_kerning = if apply_kern && !apply_gpos && !apply_kerx { shp_kern_has_cross(sf) } else { false }
     let adjust_mark_positioning_when_zeroing = !apply_gpos && !apply_kerx
@@ -3279,9 +3457,18 @@ pub fn shp_shape_buffer(
             shp_aat_remove_deleted_glyphs(mut buf)
         }
     } else if sf.gsub is .Some(gsub_lt) {
-        shp_apply_gsub_staged(sf, gsub_lt, map, mut buf, mut st)
+        let _ = shp_apply_gsub_staged(sf, gsub_lt, map, mut buf, mut st)
     } else {
         shp_apply_gsub_pauses_only(sf, map, mut buf)
+    }
+    let has_mark = false
+    let mi_chk: u64 = 0u64
+    while mi_chk < buf.len {
+        if buf.info[mi_chk].is_mark() {
+            has_mark = true
+            break
+        }
+        mi_chk += 1u64
     }
 
     // 9. Initialize positions with HVAR/VVAR-aware advances (in LOGICAL order!).
@@ -3310,7 +3497,7 @@ pub fn shp_shape_buffer(
     }
     let adjust_when_forward = adjust_mark_positioning_when_zeroing && !shp_dir_is_backward(buf.direction)
     let gpos_kern_found = has_gpos_kern
-    if zero_marks_mode == 1u8 {
+    if zero_marks_mode == 1u8 && has_mark {
         shp_zero_mark_widths_by_gdef(mut buf, adjust_when_forward)
     }
     if apply_gpos {
@@ -3319,7 +3506,7 @@ pub fn shp_shape_buffer(
             let li: u64 = 0u64
             while li < map.gpos_lookups.len() {
                 let lm = map.gpos_lookups[li]
-                shp_apply_gpos_lookup(sf, gpos_lt, mut buf, lm, gmin, gmax)
+                shp_apply_gpos_lookup(sf, gpos_lt, mut buf, lm, gmin, gmax, has_mark)
                 li += 1u64
             }
         }
@@ -3334,7 +3521,7 @@ pub fn shp_shape_buffer(
     }
 
     // 11. Propagate attachment offsets & zero marks & fallback mark positioning.
-    if zero_marks_mode == 2u8 {
+    if zero_marks_mode == 2u8 && has_mark {
         shp_zero_mark_widths_by_gdef(mut buf, adjust_when_forward)
     }
     shp_zero_width_default_ignorables(mut buf)
@@ -3401,7 +3588,7 @@ pub fn shape_full(
     buf.push_str(text)
     buf.direction = dir
     buf.script = buffer_script
-    buf.language = lang.clone()
+    buf.language = if lang.is_empty() { "" } else { lang.clone() }
     buf.flags = flags
     buf.cluster_level = cluster_level
     shp_shape_buffer(sf, mut buf, script, lang, features)
@@ -3489,7 +3676,7 @@ pub fn shape_codepoints_hb(
     buf.set_post_context(post_context)
     buf.direction = dir
     buf.script = script
-    buf.language = lang.clone()
+    buf.language = if lang.is_empty() { "" } else { lang.clone() }
     buf.flags = flags
     buf.cluster_level = cluster_level
     buf.not_found_vs_glyph = not_found_vs
