@@ -2,7 +2,7 @@
 
 A full, ownership-checked, zero-GC rewrite of the **[Typst](https://github.com/typst/typst)** typesetting engine (`v0.15.1`, pinned at [`e58a63af0`](UPSTREAM_PIN.txt)) in the **[Blood](https://github.com/anomalyco/blood)** programming language (`v0.0.19`), validated against a Rust differential oracle across **15 compiler, font, shaping, text-breaking, HTML/MathML, layout, SVG, raster render, PDF, PDF/UA tags, and frame stages** (**48,479** test cases) plus a **4-document, 83-page real-world typesetting corpus**.
 
-> **309,983 LoC of pure Blood (`230` files)** · **18 workspace packages** · **297 / 297 unit tests passing** · **9 differential stages at 100.00%** · **`pdf-semantic` 99.65% / `svg` 99.52% / `render` 99.30%** (only **2** non-PDF-image all-3 failures left across 2,299 tests) · **4 / 4 real-world corpus SVGs (`83 / 83` pages, `32,600,596` bytes) 100% byte-for-byte SHA-256 identical to upstream Rust `typst 0.15.1`** · **`256–835 ms` native arm64 / `338–1,176 ms` Wasm32** (`5.9×–11.5×` faster in Round 6, `98.7 MiB` SVG / `90.3 MiB` PDF on `01` & `127.3 MiB` PDF on `02` — under Cloudflare Workers' `128 MiB` limit!) · **Zero-import freestanding `wasm32-unknown-unknown` binary (`11.27 MiB` raw / `4.17 MiB` gzip-9 — 1.84× smaller gzip than Rust WASM and 1.21× smaller than MoonBit WasmGC)** · See **[REPORT.md](REPORT.md)** for full Round 6 engineering report and 3-way benchmarks.
+> **312,940 LoC of pure Blood (`230` files)** · **18 workspace packages** · **297 / 297 unit tests passing** · **9 differential stages at 100.00%** · **`pdf-semantic` 99.65% / `svg` 99.52% / `render` 99.30%** (only **2** non-PDF-image all-3 failures left across 2,299 tests) · **4 / 4 real-world corpus SVGs (`83 / 83` pages, `32,600,596` bytes) 100% byte-for-byte SHA-256 identical to upstream Rust `typst 0.15.1`** · **`237–571 ms` native arm64 (`--lto full`) / `304–833 ms` Wasm32** (Round 7: `1.41×–2.20×` faster than R6; beats MoonBit Linear WASM 4/4 and beats Rust WASM on `04-stress-tables-math`! Both `01` `90.5/82.4 MiB` and `02` `112.0/100.0 MiB` fit under Cloudflare Workers' `128 MiB` limit!) · **Zero-import freestanding `wasm32-unknown-unknown` binary (`11.32 MiB` raw / `4.19 MiB` gzip-9 — 1.83× smaller gzip than Rust WASM)** · See **[REPORT.md](REPORT.md)** for full Round 7 engineering report and 3-way benchmarks.
 
 ## Live Differential Scoreboard
 
@@ -38,8 +38,8 @@ Across all 4 real multi-page documents in `typst-workers-bench/docs-corpus/` (`-
 - **Blood vs. Upstream Rust `typst 0.15.1` SVG SHA-256 Parity (`4 / 4` — 100.00%):** Every page (`83 / 83`) and every byte (`32,600,596 / 32,600,596` B) of all 4 corpus SVGs matches upstream Rust `typst 0.15.1` bit-for-bit (`01-magazine-essay` 11p `a44dd14488b9…`, `02-academic-paper` 11p `532675b61f83…`, `03-magpie-anthology` 41p `536a85efa1b8…`, `04-stress-tables-math` 20p `628f09547f93…`) — on **both** native arm64 and freestanding Wasm32.
 - **Blood Native arm64 vs. Blood Freestanding Wasm32 Parity (`8 / 8` — 100.00%):** All 4 PDFs and all 4 SVGs produced by `_build/typst_blood.opt.wasm` in Node.js/V8 are 100% byte-identical to `_build/typst-blood` on arm64.
 - **Pure-Blood PDF Font Subsetting (TrueType + CFF1) & Compression:** Slashed corpus PDFs **5.8×–14.5×** (`3.16–9.29 MiB → 542 KiB–1.14 MiB`, `0` bad xrefs, `0` replacement chars across `281,172` Apple PDFKit-extracted characters) — beating both Rust (`630,346 B`) and MoonBit (`655,338 B`) on `02-academic-paper.pdf` (`624,929 B`), and beating MoonBit (`1,170,029 B`) on `04-stress-tables-math.pdf` (`1,142,582 B`).
-- **Round 6 CPU & Memory Breakthrough (`5.9×–11.5×` Faster · `2.1×–2.9×` Lower Peak Memory):** Struct diet (`FlowPiece` `4,960→456 B`, `FrameItem` `648→216 B`, `Color` `160→64 B`, `TextStyle` `920→256 B`), interned realize `StylePool`, repo-wide elimination of `Option<view Value>` deep-clones, bounded 2-gen caches with immediate dead-gen eviction, `61×` faster footnote numbering, shaper/textbreak fast paths, and zero-copy chunk-streaming Wasm32 SVG/PDF export slashed native corpus SVG compile times to **`256 / 568 / 835 / 673 ms`** (`8.96×` aggregate vs R5, `53.1×` vs R4), warm Wasm32 SVG compile times to **`338 / 858 / 1,176 / 1,017 ms`** (`8.37×` aggregate vs R5), native peak footprint to **`94 / 122 / 145 / 182 MiB`**, and Wasm32 linear memory to **`98.7 / 139.3 / 167.5 / 221.8 MiB` SVG** (**`90.3 / 127.3 / 155.5 / 209.9 MiB` PDF** — putting both `01` and `02` under Cloudflare Workers' `128 MiB` ceiling!).
-- **Smallest Freestanding WebAssembly Binary (`0` Host Imports):** `_build/typst_blood.opt.wasm` (`--target wasm32-unknown-unknown --emit cdylib` + `wasm-opt -Oz --enable-simd`) is **`11.27 MiB` raw / `4.17 MiB` gzip-9** with `Imports: []` and **`0.15–0.35 ms`** V8 instantiation (`5.71 ms` compile) — **1.84× smaller gzip than Rust WASM (`7.67 MiB`)** and **1.21× smaller than MoonBit WasmGC (`5.06 MiB`)**.
+- **Round 7 CPU & Memory Breakthrough (`237 / 298 / 571 / 308 ms` Native · `304 / 483 / 833 / 509 ms` Wasm32):** Eliminated `02`'s 5→3 pass cascade (`-276 ms`), pruned Knuth-Plass DP active list + inline fast paths, eliminated `03`'s 13-retry `mtry` cascade (`17→6` realizes, `-267 ms`), added compact `MthCachedPool` + dedicated `grid_cache`/`par_cache` split + intro-pure marginal-only refresh (`04` `2.20×` faster native / `2.00×` faster Wasm32, **beating Rust WASM `616 → 509 ms`**!), and enabled `--release --lto full` on native CLI — cutting 4-doc SVG sum `2,355 → 1,413.5 ms` native (`1.47×` Rust 1T) and `3,389 → 2,129.2 ms` Wasm32 (beating MoonBit Linear 4/4!), with Wasm32 linear memory **`90.5 / 112.0 / 163.2 / 197.5 MiB` SVG** (`82.4 / 100.0 / 151.2 / 185.5 MiB` PDF — **both `01` & `02` comfortably under `128 MiB`**!).
+- **Smallest Freestanding WebAssembly Binary (`0` Host Imports):** `_build/typst_blood.opt.wasm` (`--target wasm32-unknown-unknown --emit cdylib` + `wasm-opt -Oz --enable-simd`) is **`11.32 MiB` raw / `4.19 MiB` gzip-9** with `Imports: []` and **`0.15–0.35 ms`** V8 instantiation (`5.71 ms` compile) — **1.83× smaller gzip than Rust WASM (`7.67 MiB`)**.
 
 ## Quickstart
 
@@ -53,7 +53,7 @@ Across all 4 real multi-page documents in `typst-workers-bench/docs-corpus/` (`-
 blood check
 blood test
 mkdir -p _build
-blood build cli.main -o _build/typst-blood
+blood build --release --lto full cli.main -o _build/typst-blood
 
 # Compile a Typst document to SVG, HTML, PDF, or PNG
 ./_build/typst-blood compile doc.typ doc.svg
@@ -92,16 +92,16 @@ blood build runner.main -o _build/runner
 ./_build/runner paged && python3 tools/classify.py paged 25
 ```
 
-## Workspace Architecture (`309,983 LoC` across `230` files, 18 packages)
+## Workspace Architecture (`312,940 LoC` across `230` files, 18 packages)
 
 | Package | Files | Blood LoC | Responsibility |
 | :--- | ---: | ---: | :--- |
-| `pkg/layout` | 10 | 72,599 | Multi-page flow, balanced columns, floats, footnotes, grids/tables, inline shaping/wrapping, budgeted 2-gen convergence-pass memoization, OpenType `MATH` (403/403) |
+| `pkg/layout` | 10 | 74,656 | Multi-page flow, balanced columns, floats, footnotes, grids/tables, pruned KP inline wrapping, dedicated `par_cache`/`grid_cache` + compact `MthCachedPool`, intro-pure page refresh, OpenType `MATH` (403/403) |
 | `pkg/library` | 25 | 43,547 | Standard library (144 elements, 301 functions, 39 types, compact `Color`, `Introspector`, codex symbols, CMYK ICC A2B0 LUT, `calc`, `str`, `array`/`dict`, `color`/`gradient`/`tiling`, JSON/TOML/YAML/CSV/XML/CBOR, 114 typed HTML tags) |
 | `pkg/shape` | 32 | 29,296 | 100% HarfBuzz-conformant OpenType GDEF/GSUB/GPOS shaping with coverage filters & ASCII fast paths |
 | `pkg/render` | 21 | 23,773 | Exact tiny-skia-compatible RGBA8 Bezier/hairline/gradient/tiling/glyph rasterizer, pure-Blood PNG/JPEG/GIF/WebP/SVG/COLR/SVGinOT decoders & DEFLATE/PNG encoder |
+| `pkg/realize` | 13 | 23,272 | Show/set realization with interned `StylePool`, O(1) `StyleChain` stack, swap-cached `ctx.styles`, disjoint `synth_loc`, fast measure-discovery skip, Pass-1 cite/bib synthesis, doc-scoped `raw_cache` |
 | `pkg/pdf` | 6 | 22,884 | Multi-page PDF 1.7 exporter with pure-Blood TTF/CFF1 subset embedding, `FlateDecode`, direct-to-slice `export_pdf_into`, Type 2 axial shadings & `/SMask`, **100% PDF/UA tags (133/133)**, O(1) destinations |
-| `pkg/realize` | 13 | 22,372 | Show/set realization with interned `StylePool`, O(1) `StyleChain` stack, swap-cached `ctx.styles`, regex/text show rules, grid validation, outlines, IEEE/CSL citations, footnotes, syntax highlighting |
 | `pkg/otf` | 23 | 16,048 | 100% byte-identical SFNT, `cmap`, `glyf`, zero-copy `CFF`/`CFF2`, variable font tables, `COLR` v0/v1, `MATH`, SVGinOT, plus pure-Blood TrueType + CFF1 font subsetter (`subset`, `subset_cff`) |
 | `pkg/html` | 12 | 14,967 | 100% byte-identical HTML5 DOM/encoder, full MathML IR, footnotes, tables, BibTeX/CSL citations, base64 images, inline SVG frames |
 | `tools/runner` | 16 | 13,627 | Native Blood 15-stage differential test runner + test prelude & asset preloader |

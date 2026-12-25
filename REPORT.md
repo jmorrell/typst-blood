@@ -1,7 +1,7 @@
-# `typst-blood` — Full Rewrite Engineering Report (Round 6)
+# `typst-blood` — Full Rewrite Engineering Report (Round 7)
 
 > **Upstream target:** `typst/typst` `v0.15.1` (`e58a63af09032a486b12241d08ebd04131483221`)
-> **Language & toolchain:** Blood `v0.0.19` — zero-GC, ownership-checked systems language
+> **Language & toolchain:** Blood `v0.0.19` — zero-GC, ownership-checked systems language (`--release --lto full` native · `--release --lto thin` wasm32)
 > **Repository:** [`jmorrell/typst-blood`](https://github.com/jmorrell/typst-blood) (Apache-2.0)
 
 ---
@@ -10,25 +10,30 @@
 
 `typst-blood` is a ground-up, zero-GC, ownership-checked rewrite of the **Typst** typesetting engine in **Blood**, validated byte-for-byte against a Rust differential oracle compiling directly against upstream `typst 0.15.1` across **48,465 differential test cases** and **4 real multi-page documents (83 pages)**.
 
-Across **18 Blood packages** (`230` `.blood` files, **309,983 LoC**, **483 commits**, **297 / 297** unit tests passing), **Round 6 (Waves 40–46: Pure Memory & CPU Performance Swarm)** ran **7 consecutive profiling-driven, zero-conflict waves** on top of Round 5's correctness baseline (`8c0e527`), slashing compile latency by **`5.9×–11.5×`** on native arm64 and **`6.1×–10.9×`** on freestanding Wasm32 while cutting peak memory by **`2.1×–2.9×`** with **zero correctness regressions** and **zero compiler ICEs**:
+Across **18 Blood packages** (`230` `.blood` files, **312,940 LoC**, **497 commits**, **297 / 297** unit tests passing), **Round 7 (Waves 47–49: Focused Native & Wasm32 Speedup Swarm)** ran **3 consecutive strictly-disjoint profiling-driven waves (10 parallel tracks)** on top of Round 6 (`62100c7`), cutting corpus compile latency by another **`1.13×–2.20×` (`-40.0%` aggregate native · `-37.2%` aggregate Wasm32)** while shrinking peak memory across all 4 documents with **zero correctness regressions** and **zero compiler ICEs**:
 
-- **CPU Breakthrough (`5.9×–11.5×` Native arm64 · `6.1×–10.9×` Node/V8 Wasm32 vs. Round 5):**
-  - Total 4-doc corpus SVG compile time fell from **`20,900 ms → 2,332 ms` (`8.96×` faster vs. R5 · `53.1×` faster vs. R4!)** on native arm64 (`01`: **`256 ms`**, `02`: **`568 ms`**, `03` 41p: **`835 ms`** sub-second!, `04` 20p: **`673 ms`**).
-  - Total 4-doc warm Wasm32 SVG compile time fell from **`28,367 ms → 3,389 ms` (`8.37×` faster vs. R5 · `41.0×` faster vs. R4!)** (`01`: **`338 ms`**, `02`: **`858 ms`**, `03` 41p: **`1,176 ms`**, `04` 20p: **`1,017 ms`**) — beating MoonBit Linear WASM on both `01` (`338` vs `502 ms`) and `04` (`1,017` vs `1,278 ms`), and coming within **`1.12×`** of upstream Rust `workerd` (`302 ms`) on `01-magazine-essay`!
-  - Full 15-stage differential suite (`48,465` tests) dropped from `82.27s` (R5) → **`61.23s`** (`1.34×` faster vs. R5 · `2.72×` faster vs. R4), including `shape` `0.25s → 0.07s` (`3.57×`), `break` `4.95s → 3.03s`, `svg` `9.39s → 5.71s`, `pdf-semantic` `10.52s → 6.46s`, and `paged` `9.70s → 6.13s`.
-- **Memory Breakthrough (`2.09×–2.58×` Native Footprint · `2.19×–2.93×` Wasm32 Linear Memory — Cloudflare Workers `128 MiB` Ready on `01` & `02`!):**
-  - Native arm64 peak memory footprint sum fell **`2.12×`** (`1,149.5 MiB → 543.4 MiB`): `01` **`94.3 MiB`**, `02` **`122.0 MiB`** (`2.58×` lower, under `128 MiB`), `03` (41p) **`145.2 MiB`** (`2.32×` lower), `04` (20p) **`181.9 MiB`** (`2.09×` lower).
-  - Freestanding Wasm32 linear memory (`4 MiB` shadow stack enabled by Round 6's `3×–11×` struct diet, `4×` margin over Blood's `1 MiB` default):
-    - **`01-magazine-essay`:** **`98.7 MiB` SVG / `90.3 MiB` PDF** — **`34.3 MiB` smaller than upstream Rust `workerd` (`133 MiB`)** and `51.3 MiB` smaller than MoonBit Linear (`150 MiB`), comfortably under `128 MiB` even at `16 MiB` stack (`110.7 MiB` SVG / `102.3 MiB` PDF)!
-    - **`02-academic-paper`:** **`127.3 MiB` PDF (under `128 MiB`!) / `139.3 MiB` SVG** (`2.28×–2.50×` lower than R5's `317.8 MiB`, beating MoonBit Linear's `150 MiB`)!
-    - **`03-magpie-anthology` (41p):** **`167.5 MiB` SVG / `155.5 MiB` PDF** (`2.72×–2.93×` lower than R5's `455.8 MiB` and `10.9×` lower than R4's `1.78 GiB` — within `15.5 MiB` of Rust's `140 MiB`)!
-    - **`04-stress-tables-math` (20p):** **`221.8 MiB` SVG / `209.9 MiB` PDF** (`2.19×–2.32×` lower than R5's `486.0 MiB`, **`78.2 MiB` smaller than MoonBit Linear `300 MiB`**)!
-  - Even strictly apples-to-apples with Round 5's `16 MiB` shadow stack, Wasm32 linear memory sum fell **`2.13×`** for SVG (`1,438.5 → 675.3 MiB`) and **`2.28×`** for PDF (`631.0 MiB`).
-  - **Still the smallest freestanding Wasm32 binary of all 3 languages (`11.27 MiB` raw / `4.17 MiB` gzip-9, `Imports: []`):** Even smaller than R5 (`11.31 / 4.19 MiB`), with `5.71 ms` V8 compile and **`0.15–0.35 ms`** V8 instantiation.
+- **Round 7 CPU Breakthrough (`1.67×` Native arm64 · `1.59×` Node/V8 Wasm32 vs. Round 6 · `87.6×` Native / `65.3×` Wasm32 vs. Round 4):**
+  - Total 4-doc corpus SVG compile time fell from **`2,355 ms (R6) → 1,413.5 ms (R7)` (`-941.5 ms` / `-40.0%` vs. R6 · `14.8×` faster vs. R5 · `87.6×` faster vs. R4!)** on native arm64 (`--release --lto full`):
+    - `01-magazine-essay` (11p): **`236.6 ms`** (`1.21×` Rust 1T `196 ms`)
+    - `02-academic-paper` (11p): **`298.2 ms`** (sub-300 ms, **`1.92×` faster** than R6's `574 ms`!)
+    - `03-magpie-anthology` (41p): **`570.9 ms`** (**`1.47×` faster** than R6's `838 ms`!)
+    - `04-stress-tables-math` (20p): **`307.8 ms`** (**`2.20×` faster** than R6's `676 ms`, **`1.10×` of Rust 1T `279 ms`!**)
+  - Total 4-doc warm Wasm32 SVG compile time fell from **`3,389 ms (R6) → 2,129.2 ms (R7)` (`-1,260 ms` / `-37.2%` vs. R6 · `13.3×` faster vs. R5 · `65.3×` faster vs. R4!)**:
+    - `01`: **`304.3 ms`** (**`1.01×` of Rust `workerd` `302 ms`!**) · `02`: **`482.9 ms`** (`1.78×` faster) · `03` (41p): **`833.1 ms`** (`1.41×` faster) · `04` (20p): **`508.9 ms`** (**`2.00×` faster — beating upstream Rust WASM `616 ms` by `1.21×`!**).
+    - Blood Wasm32 now **beats MoonBit Linear WASM on all 4 / 4 documents** (`304 vs 502`, `483 vs 501`, `833 vs 908`, `509 vs 1,278 ms`), ties upstream Rust WASM on `01`, and **beats upstream Rust WASM on `04` (`509 vs 616 ms` SVG, `566 vs 606 ms` PDF)**!
+  - Full 15-stage differential suite (`48,465` tests): **`61.60s`** (`0` crashes, `0` regressions).
+- **Round 7 Memory Breakthrough (Both `01` & `02` Now Comfortably Under Cloudflare Workers `128 MiB` for BOTH SVG & PDF!):**
+  - Native arm64 peak memory footprint sum fell **`543.4 → 506.8 MiB` (`-36.6 MiB` vs. R6 · `2.27×` lower than R5)**: `01` **`90.3 MiB`** (`-4.0 MiB`), `02` **`96.8 MiB`** (**`-25.2 MiB`**, `-20.7%`!), `03` (41p) **`140.4 MiB`** (`-4.8 MiB`), `04` (20p) **`179.3 MiB`** (`-2.6 MiB`).
+  - Freestanding Wasm32 linear memory (`4 MiB` shadow stack):
+    - **`01-magazine-essay`:** **`90.5 MiB` SVG / `82.4 MiB` PDF** (`-8.2 MiB` vs R6, **`42.5 MiB` smaller than Rust `workerd`**!)
+    - **`02-academic-paper`:** **`112.0 MiB` SVG / `100.0 MiB` PDF** (**`-27.3 MiB` vs R6 — BOTH SVG & PDF well under `128 MiB`!**)
+    - **`03-magpie-anthology` (41p):** **`163.2 MiB` SVG / `151.2 MiB` PDF** (`-4.3 MiB` vs R6)
+    - **`04-stress-tables-math` (20p):** **`197.5 MiB` SVG / `185.5 MiB` PDF** (**`-24.3 MiB` vs R6**, `102.5 MiB` smaller than MoonBit Linear `300 MiB`!)
+  - **Still the smallest gzip-9 freestanding Wasm32 binary (`11.32 MiB` raw / `4.19 MiB` gzip-9, `Imports: []`):** `1.83×` smaller gzip than Rust WASM, with `0.15–0.35 ms` V8 instantiation.
 - **Zero Correctness Regressions (Hard Invariant Held 100%):**
   - **4 / 4 exact upstream Rust `0.15.1` SVG SHA-256 parity** (`83 / 83` pages, `32,600,596 / 32,600,596` B) on both native arm64 and freestanding Wasm32.
   - **8 / 8 Native == Wasm32 byte-for-byte parity** (all 4 SVGs & all 4 subsetted PDFs, `542 KB–1.14 MB`, `0` bad xrefs, `0` `__loc_` leaks, `281,172` Apple PDFKit extracted chars with `fffd = 0`).
-  - **All 15 differential stages >= Round 5 baseline (`47,320 / 48,465`, `97.64%`, `+3` on `paged`):** all 9 100%-stages held at 100.00%, `pdf-semantic 2,291/2,299`, `svg 2,288/2,299`, `render 2,283/2,299`, `pdftags 133/133`, `paged 1,206/2,299` (+3), `eval 3,782/3,792` (100% non-plugin), `realize 3,785/3,792`, `297 / 297` Blood unit tests passing.
+  - **All 15 differential stages == Round 6 baseline (`47,320 / 48,465`, `97.64%`):** all 9 100%-stages held at 100.00%, `pdf-semantic 2,291/2,299`, `svg 2,288/2,299`, `render 2,283/2,299`, `pdftags 133/133`, `paged 1,206/2,299`, `eval 3,782/3,792` (100% non-plugin), `realize 3,785/3,792`, `297 / 297` Blood unit tests passing.
 
 ---
 
@@ -90,9 +95,9 @@ TOTAL        [███████████████████▌]  97.
 
 ---
 
-## 2. Real-World 4-Doc Corpus Verification & Round 4 → Round 5 → Round 6 Benchmarks
+## 2. Real-World 4-Doc Corpus Verification & Round 4 → Round 7 Benchmarks
 
-All 4 real multi-page documents from `typst-workers-bench/docs-corpus/` were compiled with `--today 2026-12-17`, the exact 17 corpus fonts (`9.23 MiB`), and 4 embedded assets (`photo.jpg`, `diagram.png`, `chart.svg`, `refs.bib`) on Apple Silicon `arm64`, using both `_build/typst-blood` (`11.42 MiB`) and `_build/typst_blood.opt.wasm` (`11.27 MiB` raw / `4.17 MiB` gzip-9) in Node.js (V8). Native CLI numbers are medians of 3 quiet back-to-back runs (`/usr/bin/time -l`).
+All 4 real multi-page documents from `typst-workers-bench/docs-corpus/` were compiled with `--today 2026-12-17`, the exact 17 corpus fonts (`9.23 MiB`), and 4 embedded assets (`photo.jpg`, `diagram.png`, `chart.svg`, `refs.bib`) on Apple Silicon `arm64`, using both `_build/typst-blood` (`11.54 MiB`, `blood build --release --lto full cli.main`) and `_build/typst_blood.opt.wasm` (`11.32 MiB` raw / `4.19 MiB` gzip-9, `--release --lto thin` + `wasm-opt -Oz --enable-simd`) in Node.js (V8). Native CLI numbers are medians of 3 quiet back-to-back runs (`/usr/bin/time -l`).
 
 ### 2A. Exact Parity Matrix (Blood vs. Rust `0.15.1` AND Blood Native vs. Blood Wasm32)
 
@@ -113,33 +118,33 @@ All 4 real multi-page documents from `typst-workers-bench/docs-corpus/` were com
 | `03-magpie-anthology` | 41 | 6,278,283 B | **1,070,450 B** | **5.87×** | 871,254 B | 910,100 B | `1.229×` | `1,716/1,716` ok · `0` bad · `125,518` chars (`fffd=0`) |
 | `04-stress-tables-math` | 20 | 9,291,965 B | **1,142,582 B** | **8.13×** | 1,127,585 B | 1,170,029 B | `1.013×` (< MoonBit) | `742/742` ok · `0` bad · `56,869` chars (`fffd=0`) |
 
-### 2C. Latency Progression: Round 4 → Round 5 → Round 6 (Native arm64 & Node/V8 Wasm32)
+### 2C. Latency Progression: Round 5 → Round 6 → Round 7 (Native arm64 & Node/V8 Wasm32)
 
-| Document | Format | Native R4 → R5 → **R6** | R5 → R6 / R4 → R6 | Export R5 → **R6** | Wasm32 Warm R4 → R5 → **R6** | R5 → R6 / R4 → R6 | Wasm32 Cold R6 | Wasm32 / Native |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `01-magazine-essay` | PDF | `6,706 → 2,081 →` **`272 ms`** | **7.65×** / **24.7×** | `35 →` **`23 ms`** | `7,237 → 2,883 →` **`364 ms`** | **7.92×** / **19.9×** | `640 ms` | `1.34×` |
-| `01-magazine-essay` | SVG | `7,782 → 2,065 →` **`256 ms`** | **8.07×** / **30.4×** | `9 →` **`7 ms`** | `8,735 → 2,792 →` **`338 ms`** | **8.26×** / **25.8×** | `590 ms` | `1.32×` |
-| `02-academic-paper` | PDF | `15,870 → 5,336 →` **`595 ms`** | **8.97×** / **26.7×** | `82 →` **`35 ms`** | `18,058 → 6,805 →` **`895 ms`** | **7.60×** / **20.2×** | `967 ms` | `1.50×` |
-| `02-academic-paper` | SVG | `18,129 → 5,280 →` **`568 ms`** | **9.30×** / **31.9×** | `8 →` **`8 ms`** | `20,756 → 6,569 →` **`858 ms`** | **7.66×** / **24.2×** | `925 ms` | `1.51×` |
-| `03-magpie-anthology` | PDF | `41,589 → 9,613 →` **`867 ms`** | **11.09×** / **48.0×** | `76 →` **`44 ms`** | `42,913 → 13,184 →` **`1,222 ms`** | **10.79×** / **35.1×** | `1,298 ms` | `1.41×` |
-| `03-magpie-anthology` | SVG | `44,717 → 9,579 →` **`835 ms`** | **11.47×** / **53.6×** | `10 →` **`10 ms`** | `47,446 → 12,853 →` **`1,176 ms`** | **10.93×** / **40.3×** | `1,254 ms` | `1.41×` |
-| `04-stress-tables-math` | PDF | `52,417 → 4,074 →` **`718 ms`** | **5.67×** / **73.0×** | `124 →` **`55 ms`** | `60,932 → 6,318 →` **`1,069 ms`** | **5.91×** / **57.0×** | `1,221 ms` | `1.49×` |
-| `04-stress-tables-math` | SVG | `53,165 → 3,976 →` **`673 ms`** | **5.91×** / **79.0×** | `12 →` **`11 ms`** | `62,063 → 6,153 →` **`1,017 ms`** | **6.05×** / **61.0×** | `1,168 ms` | `1.51×` |
-| **4-Doc SVG Sum** | SVG | `123,793 → 20,900 →` **`2,332 ms`** | **8.96×** / **53.1×** | `39 → 36 ms` | `139,000 → 28,367 →` **`3,389 ms`** | **8.37×** / **41.0×** | `3,937 ms` | `1.45×` |
+| Document | Format | Native R5 → R6 → **R7 (`--lto full`)** | R6 → R7 / R4 → R7 | Wasm32 Warm R5 → R6 → **R7** | R6 → R7 / R4 → R7 | Wasm32 Cold R7 | Wasm32 / Native |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `01-magazine-essay` | PDF | `2,081 → 272 →` **`233.3 ms`** | **1.17×** / **28.7×** | `2,883 → 364 →` **`320.4 ms`** | **1.14×** / **22.6×** | `371 ms` | `1.37×` |
+| `01-magazine-essay` | SVG | `2,065 → 256 →` **`236.6 ms`** | **1.08×** / **32.9×** | `2,792 → 338 →` **`304.3 ms`** | **1.11×** / **28.7×** | `561 ms` | `1.29×` |
+| `02-academic-paper` | PDF | `5,336 → 595 →` **`318.6 ms`** | **1.87×** / **49.8×** | `6,805 → 895 →` **`511.6 ms`** | **1.75×** / **35.3×** | `531 ms` | `1.61×` |
+| `02-academic-paper` | SVG | `5,280 → 568 →` **`298.2 ms`** | **1.90×** / **60.8×** | `6,569 → 858 →` **`482.9 ms`** | **1.78×** / **43.0×** | `529 ms` | `1.62×` |
+| `03-magpie-anthology` | PDF | `9,613 → 867 →` **`595.4 ms`** | **1.46×** / **69.9×** | `13,184 → 1,222 →` **`876.4 ms`** | **1.39×** / **49.0×** | `938 ms` | `1.47×` |
+| `03-magpie-anthology` | SVG | `9,579 → 835 →` **`570.9 ms`** | **1.46×** / **78.3×** | `12,853 → 1,176 →` **`833.1 ms`** | **1.41×** / **57.0×** | `908 ms` | `1.46×` |
+| `04-stress-tables-math` | PDF | `4,074 → 718 →` **`345.8 ms`** | **2.08×** / **151.6×** | `6,318 → 1,069 →` **`566.3 ms`** | **1.89×** / **107.6×** | `662 ms` | `1.64×` |
+| `04-stress-tables-math` | SVG | `3,976 → 673 →` **`307.8 ms`** | **2.19×** / **172.7×** | `6,153 → 1,017 →` **`508.9 ms`** | **2.00×** / **122.0×** | `623 ms` | `1.65×` |
+| **4-Doc SVG Sum** | SVG | `20,900 → 2,332 →` **`1,413.5 ms`** | **1.65×** / **87.6×** | `28,367 → 3,389 →` **`2,129.2 ms`** | **1.59×** / **65.3×** | `2,621 ms` | `1.51×` |
 
-### 2D. Memory Progression: Round 5 → Round 6 (Native Peak Footprint & Wasm32 Linear Memory)
+### 2D. Memory Progression: Round 5 → Round 6 → Round 7 (Native Peak Footprint & Wasm32 Linear Memory)
 
-| Document | Format | Native Footprint R5 → **R6** (Shrink) | Native Max RSS R5 → **R6** | Wasm32 Mem R5 (16M) → **R6 (16M stack)** | Wasm32 Mem **R6 (4M stack)** | R5 → R6 (4M) Shrink |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| `01-magazine-essay` | PDF | `119.7 →` **`94.3 MiB`** (`1.27×`) | `— → 126.1 MiB` | `178.9 →` **`102.3 MiB`** | **`90.3 MiB`** (< 128!) | **1.98×** |
-| `01-magazine-essay` | SVG | `117.3 →` **`94.3 MiB`** (`1.24×`) | `227 → 131.7 MiB` | `178.9 →` **`110.7 MiB`** | **`98.7 MiB`** (< 128!) | **1.81×** |
-| `02-academic-paper` | PDF | `314.1 →` **`122.1 MiB`** (**`2.57×`**) | `— → 175.9 MiB` | `317.8 →` **`139.3 MiB`** | **`127.3 MiB`** (< 128!) | **2.50×** |
-| `02-academic-paper` | SVG | `315.0 →` **`122.0 MiB`** (**`2.58×`**) | `448 → 181.8 MiB` | `317.8 →` **`151.3 MiB`** | **`139.3 MiB`** | **2.28×** |
-| `03-magpie-anthology` | PDF | `336.9 →` **`145.7 MiB`** (**`2.31×`**) | `— → 203.4 MiB` | `455.8 →` **`167.5 MiB`** | **`155.5 MiB`** | **2.93×** |
-| `03-magpie-anthology` | SVG | `336.5 →` **`145.2 MiB`** (**`2.32×`**) | `617 → 222.9 MiB` | `455.8 →` **`179.5 MiB`** | **`167.5 MiB`** | **2.72×** |
-| `04-stress-tables-math` | PDF | `381.7 →` **`182.0 MiB`** (**`2.10×`**) | `— → 282.0 MiB` | `486.0 →` **`221.9 MiB`** | **`209.9 MiB`** | **2.32×** |
-| `04-stress-tables-math` | SVG | `380.7 →` **`181.9 MiB`** (**`2.09×`**) | `634 → 292.5 MiB` | `486.0 →` **`233.8 MiB`** | **`221.8 MiB`** | **2.19×** |
-| **4-Doc SVG Sum** | SVG | **`1,149.5 → 543.4 MiB`** (**`2.12×`**) | **`1,926 → 828.9 MiB`** | **`1,438.5 → 675.3 MiB`** (**`2.13×`**) | **`627.3 MiB`** | **`2.29×`** |
+| Document | Format | Native Footprint R5 → R6 → **R7** | Native Max RSS R6 → **R7** | Wasm32 Mem R5 (16M) → R6 (4M) → **R7 (4M)** | R5 → R7 Shrink |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `01-magazine-essay` | PDF | `119.7 → 94.3 →` **`90.2 MiB`** | `126.1 → 119.9 MiB` | `178.9 → 90.3 →` **`82.4 MiB`** (< 128!) | **2.17×** |
+| `01-magazine-essay` | SVG | `117.3 → 94.3 →` **`90.3 MiB`** | `131.7 → 125.1 MiB` | `178.9 → 98.7 →` **`90.5 MiB`** (< 128!) | **1.98×** |
+| `02-academic-paper` | PDF | `314.1 → 122.1 →` **`95.9 MiB`** | `175.9 → 152.2 MiB` | `317.8 → 127.3 →` **`100.0 MiB`** (< 128!) | **3.18×** |
+| `02-academic-paper` | SVG | `315.0 → 122.0 →` **`96.8 MiB`** | `181.8 → 160.1 MiB` | `317.8 → 139.3 →` **`112.0 MiB`** (< 128!) | **2.84×** |
+| `03-magpie-anthology` | PDF | `336.9 → 145.7 →` **`140.4 MiB`** | `203.4 → 205.3 MiB` | `455.8 → 155.5 →` **`151.2 MiB`** | **3.01×** |
+| `03-magpie-anthology` | SVG | `336.5 → 145.2 →` **`140.4 MiB`** | `222.9 → 225.0 MiB` | `455.8 → 167.5 →` **`163.2 MiB`** | **2.79×** |
+| `04-stress-tables-math` | PDF | `381.7 → 182.0 →` **`179.3 MiB`** | `282.0 → 239.4 MiB` | `486.0 → 209.9 →` **`185.5 MiB`** | **2.62×** |
+| `04-stress-tables-math` | SVG | `380.7 → 181.9 →` **`179.3 MiB`** | `292.5 → 249.5 MiB` | `486.0 → 221.8 →` **`197.5 MiB`** | **2.46×** |
+| **4-Doc SVG Sum** | SVG | **`1,149.5 → 543.4 → 506.8 MiB`** | **`828.9 → 759.7 MiB`** | **`1,438.5 → 627.3 → 563.2 MiB`** | **`2.55×`** |
 
 *(Note on Wasm32 `4 MiB` vs `16 MiB` stack: Round 5 required `-z stack-size=16777216` because `FlowPiece` was `4,960 B`, `TextStyle` was `920 B`, `ShapedWord` was `864 B`, and `FrameItem` was `648 B`. Round 6 shrank those stack-allocated structs by `3×–11×`, so all 4 corpus docs now even run cleanly within Blood's default `1 MiB` stack; `_build/typst_blood.opt.wasm` is linked with `-z stack-size=4194304` (`4 MiB` — 4× headroom), and both `16 MiB` and `4 MiB` numbers are reported above. Also note that the benchmark harness reserves a `16 MiB` caller output buffer for SVG vs `4 MiB` for PDF — a fixed `+12.0 MiB` difference — so after Wave 46C's zero-copy streaming SVG export, SVG export adds `0 MiB` above layout peak on `02`–`04`!)*
 
@@ -154,7 +159,10 @@ All 4 real multi-page documents from `typst-workers-bench/docs-corpus/` were com
 | **Wave 43 (`328924d`)** | `600 / 1,322 / 2,923 / 1,117` | `800 / 2,068 / 3,971 / 1,706` | `129.0 / 173.7 / 253.1 / 264.5` (16M) |
 | **Wave 44 (`cfc4adb`)** | `471 / 798 / 1,297 / 715` | `588 / 1,263 / 1,902 / 1,096` | `118.5 / 164.7 / 206.4 / 258.2` (16M) |
 | **Wave 45 (`9e11fb3`)** | `399 / 746 / 1,295 / 690` | `491 / 1,164 / 1,855 / 1,066` | `118.3 / 162.4 / 197.2 / 243.3` (16M) |
-| **Wave 46 Final (`c1e2597`)** | **`256 / 568 / 835 / 673`** | **`338 / 858 / 1,176 / 1,017`** | **`110.7 / 151.3 / 179.5 / 233.8`** (16M) · **`98.7 / 139.3 / 167.5 / 221.8`** (4M) |
+| **Wave 46 Final (`c1e2597`)** | `256 / 568 / 835 / 673` | `338 / 858 / 1,176 / 1,017` | `98.7 / 139.3 / 167.5 / 221.8` (4M) |
+| **Wave 47 (`18b91fe`, no LTO)** | `253 / 420 / 771 / 649` | — | — |
+| **Wave 48 (`4c5899f`, `--lto full`)** | `231 / 310 / 724 / 325` | `306 / 474 / 1,119 / 523` | `96.9 / 129.7 / 164.3 / 195.4` (4M) |
+| **Wave 49 Final (`fa43475`, `--lto full`)** | **`237 / 298 / 571 / 308`** | **`304 / 483 / 833 / 509`** | **`90.5 / 112.0 / 163.2 / 197.5`** (4M) |
 
 ---
 
@@ -162,28 +170,40 @@ All 4 real multi-page documents from `typst-workers-bench/docs-corpus/` were com
 
 Comparing `typst-blood` (`_build/typst_blood.opt.wasm`, Node.js/V8 on Apple Silicon `arm64`) against the published local `workerd` (V8) numbers for upstream Rust WASM (`opt-level = "z"`, full LTO) and MoonBit (`typst.mbt`, WasmGC & Linear WASM) from `typst-workers-bench/results/local-bench.json`:
 
-| Metric | Rust WASM (`opt-level="z"`, LTO) | MoonBit Linear WASM | MoonBit WasmGC | **Blood (`typst-blood`, Round 6)** |
+| Metric | Rust WASM (`opt-level="z"`, LTO) | MoonBit Linear WASM | MoonBit WasmGC | **Blood (`typst-blood`, Round 7)** |
 | :--- | ---: | ---: | ---: | ---: |
 | Memory Model | Zero-GC ownership (`dlmalloc`) | Linear RC | V8 WasmGC nursery | **Zero-GC ownership (linear)** |
-| Raw `.wasm` (pre-`wasm-opt`) | 21.00 MiB | 26.24 MiB | 17.47 MiB | **12.14 MiB** |
-| **`wasm-opt -Oz` Raw Size** | 19.02 MiB | 23.56 MiB | 15.26 MiB | **11.27 MiB** (smallest!) |
-| **`wasm-opt -Oz` Gzip-9 Size** | 7.67 MiB | 5.34 MiB | 5.06 MiB | **4.17 MiB** (**1.84× smaller than Rust, 1.21× smaller than WasmGC!**) |
-| `code` / `data` Sections Raw | 10.09 / 8.87 MiB | 4.85 / 18.66 MiB | 4.68 / 0.78 MiB (+9.41 MiB) | **9.90 / 1.36 MiB** |
+| **`wasm-opt -Oz` Raw Size** | 19.02 MiB | 23.56 MiB | 15.26 MiB (7.90 opt) | **11.32 MiB** |
+| **`wasm-opt -Oz` Gzip-9 Size** | 7.67 MiB | 5.34 MiB | 5.06 MiB (4.23 opt) | **4.19 MiB** (**smallest gzip-9!**) |
 | Host Imports | `0` | `0` | JS string builtins (`wasm:js-string`) | **`0` (`Imports: []`)** |
-| V8 Instantiation | 1 ms | 6 ms | 29 ms | **`0.15–0.35 ms`** (`5.71 ms` compile) |
+| V8 Instantiation | 1 ms | 6 ms | 29 ms (12 ms opt) | **`0.15–0.35 ms`** |
 | Corpus SVG SHA-256 Parity vs. Rust `0.15.1` | 4 / 4 (baseline) | 4 / 4 | 4 / 4 | **4 / 4 (100% — 83/83 pages)** |
 | Corpus PDF Sizes (`01` / `02` / `03` / `04`) | 527 / 630 / 871 / 1,128 KB | 539 / 655 / 910 / 1,170 KB | 539 / 655 / 910 / 1,170 KB | **542 / 625 / 1,070 / 1,143 KB** |
-| Warm Wasm Compile (`01` / `02` / `03` / `04` SVG) | 302 / 281 / 606 / 616 ms | 502 / 501 / 908 / 1,278 ms | 275 / 274 / 505 / 582 ms | **338 / 858 / 1,176 / 1,017 ms** (R5: `2,792–12,853 ms`) |
-| Wasm Linear Memory (`01` / `02` / `03` / `04` SVG) | 133 / 74 / 140 / 173 MiB | 150 / 150 / 150 / 300 MiB | 5.3 / 6.3 / 12.8 / 7.1 MiB (+V8 GC heap) | **98.7 / 139.3 / 167.5 / 221.8 MiB** (`90.3 / 127.3 / 155.5 / 209.9` PDF) |
+| Warm Wasm Compile (`01` / `02` / `03` / `04` SVG) | 302 / 281 / 606 / 616 ms | 502 / 501 / 908 / 1,278 ms | 275 / 274 / 505 / 582 ms | **304 / 483 / 833 / 509 ms** (**beats Linear 4/4, beats Rust on `04`!**) |
+| Wasm Linear Memory (`01` / `02` / `03` / `04` SVG) | 133 / 74 / 140 / 173 MiB | 150 / 150 / 150 / 300 MiB | 5.3 / 6.3 / 12.8 / 7.1 MiB (+V8 GC heap) | **90.5 / 112.0 / 163.2 / 197.5 MiB** (`82.4 / 100.0 / 151.2 / 185.5` PDF) |
 
-**Honest 3-way architectural takeaway (Round 6):**
-- **Parity + bundle size + startup triple crown:** Blood matches upstream Rust `0.15.1` bit-for-bit on **4 / 4 SVGs (83/83 pages, 32.6 MB)**, beats both Rust and MoonBit on `02-academic-paper.pdf` size, and produces the **smallest standalone Wasm32 binary (`4.17 MiB` gzip-9, `0` host imports, `0.15–0.35 ms` instantiation)** — `1.84×` smaller than Rust WASM and `1.21×` smaller than MoonBit WasmGC.
-- **Now decisively competitive with MoonBit Linear WASM and within `1.1×–3.0×` of Rust `workerd`:** Round 6 closed `~88%` of the Round 5 latency gap! Blood Wasm32 now **beats MoonBit Linear WASM** on `01-magazine-essay` (`338` vs `502 ms`, `98.7` vs `150 MiB`), **beats MoonBit Linear** on `04-stress-tables-math` (`1,017` vs `1,278 ms`, `221.8` vs `300 MiB`), **beats Rust `workerd` on `01-magazine-essay` linear memory (`98.7` vs `133 MiB`)**, and fits both `01` (`98.7 MiB` SVG / `90.3 MiB` PDF) and `02` (`127.3 MiB` PDF) under Cloudflare Workers' `128 MiB` isolate ceiling!
-- **Remaining gap vs. Rust `workerd` (`1.12×–3.05×` latency, `0.74×–1.88×` linear memory):** Blood's `Vec<T>` / `Content` / `Styles` have no `Arc`/`Rc` structural sharing, so multi-pass Typst documents with shifting locations (`02` Passes 1–3) or large realized ASTs (`04` with `78k` realized `Content` nodes + `62k` `tag_entries` + `58k` `Introspector` nodes) still pay owned-tree deep copies where upstream Rust (`comemo` + `Arc<EcoVec>`) shares immutable subtrees in O(1).
+**Honest 3-way architectural takeaway (Round 7):**
+- **Parity + bundle size + startup triple crown:** Blood matches upstream Rust `0.15.1` bit-for-bit on **4 / 4 SVGs (83/83 pages, 32.6 MB)**, beats both Rust and MoonBit on `02-academic-paper.pdf` size, and produces the **smallest standalone gzip-9 Wasm32 binary (`4.19 MiB` gzip-9, `0` host imports, `0.15–0.35 ms` instantiation)**.
+- **Decisively beats MoonBit Linear WASM 4/4 and beats Rust WASM on `04-stress-tables-math`:** Blood Wasm32 now beats MoonBit Linear on every single document (`304 vs 502`, `483 vs 501`, `833 vs 908`, `509 vs 1,278 ms`), matches Rust WASM on `01-magazine-essay` (`304 vs 302 ms` at `90.5 vs 133 MiB`!), **beats Rust WASM on `04-stress-tables-math` (`509 vs 616 ms` SVG, `566 vs 606 ms` PDF)**, and fits **both `01` (`90.5 / 82.4 MiB`) and `02` (`112.0 / 100.0 MiB`)** comfortably under Cloudflare Workers' `128 MiB` limit for both SVG and PDF!
 
 ---
 
-## 4. Major Round 6 Engineering Milestones (Waves 40–46)
+## 4. Major Round 7 Engineering Milestones (Waves 47–49)
+
+1. **Eliminated `02-academic-paper`'s 5-Pass Convergence Cascade (`5 → 3` Passes, `-276 ms` Native / `-375 ms` Wasm32 — Tracks 47A & 48B):**
+   - Synthesized Pass-1 bibliography & citation works from `RefElem`s when `CiteGroup`s haven't been discovered yet (`cite.blood`), isolated `LayoutFragment` / `LinkElem` `loc` namespaces (`realize.blood`), and synthesized transient new-page marginal `loc`s when `page_num > prev_total_pages` (`flow.blood`), collapsing `02` from `5 → 3` passes while shrinking peak memory `-25.2 MiB` (`122.0 → 96.8 MiB` native, `139.3 → 112.0 MiB` Wasm32 SVG).
+2. **Pruned Knuth-Plass DP Active List & Inline Fast Paths (Tracks 47B & 49C):**
+   - Replaced monotonic `active..table.len()` scanning in `inl_compute_breaks` with an in-place compacted `active_idxs` list, precomputed line bounds (`eff_start`/`trim_end`), inlined IEEE-754-exact prefix-width/ratio/cost arithmetic when `!has_hyph_split && !has_cjk_boundary && !has_repeat_pen`, eliminated `hyph_split` deep-clones on cache hits, and added zero-memory ASCII/RTL/CJK fast-paths.
+3. **Eliminated `03-magpie-anthology`'s 13-Retry `mtry` Cascade (`17 → 6` Realizes, `-267 ms` Native / `-343 ms` Wasm32 — Tracks 48C, 49A & 49B):**
+   - Added fast measure-discovery skipping on doomed `.LayoutDocument` passes, stepped `heading_nums` across consuming heading show rules, isolated `BuiltinOutline`/`BuiltinRef` into a disjoint `synth_loc` namespace `[700M, 900M)` (eliminating `03`'s 13 cascading `mtry` retries!), added doc-scoped highlighted-only `raw_cache`, tightened `flw_filter_marg_intro` synthetic loc ranges, deduped `marg_vm_memo` via `frame_key`, cached `flw_strip_page_marginals`, and stream-freed `ColumnsElem` `inner_pairs`.
+4. **Compact `MthCachedPool` + Dedicated `grid_cache` / `par_cache` Split + Intro-Pure Marginal Refresh (`04`: `2.20×` Native / `2.00×` Wasm32 — Tracks 47C, 47D, 48A, 48B & 49C):**
+   - Packed single-glyph math `TextItem`s into a lossless arena (`3.5–4×` smaller, raising `04` math hits `11.5% → 63.1%` / `25.1% → 46.2%`) with CFF eviction on 32-hit streaks (`-2.35 MiB`).
+   - Split `grid`/`shapes` caches out of `kc.par_cache` onto dedicated `kc.grid_cache` with priority reservation (`CELL` vs `RAW`/`GRID`/`BLK`), deduped `CELLM`, height-independent cell/grid cache keys across `collect`/`paginate` retries, and `blk_ck = 256` on `03`.
+   - Fixed `flw_content_intro_pure` depth accounting and added sound marginal-only page refresh (`FlwPurePageSlot`) with immediate post-`collect` and post-`paginate` cache drops — slashing `04-stress-tables-math` from `676 → 307.8 ms` native (`1,017 → 508.9 ms` Wasm32) and `-24.3 MiB` Wasm32 linear memory.
+5. **Enabled `--lto full` on Native Release Builds (`-10%` Free Speedup):**
+   - `blood build --release --lto full cli.main -o _build/typst-blood` cuts another `~10%` across all 4 corpus docs (`1,755 → 1,590 ms` on W48, `1,413.5 ms` final on W49); Wasm32 release builds continue using Blood's built-in `--lto thin` + `wasm-opt -Oz --enable-simd` (`4.19 MiB` gzip-9).
+
+## 4b. Major Round 6 Engineering Milestones (Waves 40–46)
 
 1. **Aggressive Struct Diet (`3×–11×` Smaller Hot Structs — Waves 42B, 42C, 43A):**
    - `FlowPiece`: **`4,960 B → 456 B` (`10.9×` smaller)** by removing dead inline `page_cfg: Option<PageConfig>` (`936 B`) and boxing 8 rare optional fields (`place`, `fr_box`, `flw_float`, `flw_block`, `flw_grid_src`, `flw_cols_enter`, `flw_rel_box`, `flw_fn_styles`).
@@ -225,16 +245,16 @@ Across the entire 2,299-test Typst visual suite, **only 2 non-PDF-image tests fa
 
 ---
 
-## 6. Package Inventory (`309,983 LoC`, `230` Files)
+## 6. Package Inventory (`312,940 LoC`, `230` Files)
 
 | Package | Files | Blood LoC | Role |
 | :--- | ---: | ---: | :--- |
-| `pkg/layout` | 10 | 72,599 | Flow, balanced columns, floats, footnotes, grids/tables, inline shaping/wrapping, budgeted 2-gen convergence-pass memoization, OpenType `MATH` (403/403) |
+| `pkg/layout` | 10 | 74,656 | Flow, balanced columns, floats, footnotes, grids/tables, pruned KP inline wrapping, dedicated `par_cache`/`grid_cache` + compact `MthCachedPool`, intro-pure page refresh, OpenType `MATH` (403/403) |
 | `pkg/library` | 25 | 43,547 | 144 elements, 301 functions, 39 types, compact `Color` (`64 B`), `Introspector`, codex symbols, CMYK ICC A2B0 LUT, 15 colormaps, 114 HTML tags, JSON/TOML/YAML/CSV/XML/CBOR |
 | `pkg/shape` | 32 | 29,296 | 100% HarfBuzz-conformant OpenType GDEF/GSUB/GPOS shaper with coverage filters & ASCII fast paths |
 | `pkg/render` | 21 | 23,773 | Exact RGBA8 Bezier/hairline/gradient/tiling/glyph rasterizer, PNG/JPEG/GIF/WebP/SVG/COLR/SVGinOT decoders, PNG encoder |
+| `pkg/realize` | 13 | 23,272 | Show/set realization with interned `StylePool`, O(1) `StyleChain` stack, swap-cached `ctx.styles`, disjoint `synth_loc`, fast measure-discovery skip, Pass-1 cite/bib synthesis, doc-scoped `raw_cache` |
 | `pkg/pdf` | 6 | 22,884 | PDF 1.7 exporter with pure-Blood TTF/CFF1 subsetting, `FlateDecode`, direct-to-slice `export_pdf_into`, Type 2 shadings & `/SMask`, **100% PDF/UA tags (133/133)** |
-| `pkg/realize` | 13 | 22,372 | Show/set realization with interned `StylePool`, O(1) `StyleChain` stack, swap-cached `ctx.styles`, regex show rules, grid validation, outlines, citations, footnotes, syntax highlighting |
 | `pkg/otf` | 23 | 16,048 | 100% byte-identical SFNT, `cmap`, `glyf`, zero-copy `CFF`/`CFF2`, variable font tables, `COLR` v0/v1, `MATH`, `SVG `, + pure-Blood TTF & CFF1 subsetters |
 | `pkg/html` | 12 | 14,967 | 100% byte-identical HTML5 DOM/encoder, MathML IR, BibTeX/CSL, base64 images, inline SVG frames |
 | `tools/runner` | 16 | 13,627 | 15-stage native Blood differential test runner + test prelude |
@@ -248,4 +268,4 @@ Across the entire 2,299-test Typst visual suite, **only 2 non-PDF-image tests fa
 | `pkg/frame` | 2 | 739 | Compact `Frame`, `FrameItem` (`216 B`), `PagedDocument`, `Transform`, `Curve`, `Shape`, `TextItem` |
 | `pkg/wasm` | 2 | 453 | Zero-import freestanding `wasm32-unknown-unknown` `@export` entrypoints with direct-to-`out` streaming |
 | `workspace.blood` | 1 | 3 | Workspace manifest |
-| **Total** | **230** | **309,983** | **297 / 297 Blood unit tests passing · 483 commits · 0 compiler ICEs** |
+| **Total** | **230** | **312,940** | **297 / 297 Blood unit tests passing · 497 commits · 0 compiler ICEs** |
