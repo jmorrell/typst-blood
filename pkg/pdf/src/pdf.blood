@@ -1399,8 +1399,11 @@ priv fn render_text_pdf(
     let fi_u = fs.fonts[ufi].index.to_u64()
     let has_face = fi_u < fonts.len()
     let upem_f = fs.fonts[ufi].upem
-    let glyph_pos: Vec<(f64, f64, f64)> = Vec.with_capacity(gn)
+    let glyph_pos: Vec<(f64, f64, f64, f64)> = Vec.with_capacity(gn)
     let spans_eff: Vec<TextSpan> = Vec.with_capacity(spans.len())
+    let cur_y_pt: f64 = 0.0
+    let g0_oy: f64 = if gn > 0u64 { text.glyphs[0u64].y_offset.at(size).to_pt() } else { 0.0 }
+    let has_multi_y = false
     for sp in spans {
         let sp_actual = sp.actual
         let sp_emit_text = sp.text.clone()
@@ -1429,6 +1432,13 @@ priv fn render_text_pdf(
             let g = text.glyphs[gi]
             let adv_em = g.x_advance.get()
             let ox_em = g.x_offset.get()
+            let gy_pt = cur_y_pt + g.y_offset.at(size).to_pt()
+            if std.f64.abs(gy_pt - g0_oy) > 1e-6 {
+                has_multi_y = true
+            }
+            if g.y_advance_raw != 0.0 {
+                cur_y_pt += library.Em.new(g.y_advance_raw).at(size).to_pt()
+            }
             // Store the font's un-tracked hmtx advance in /W so tracked/kerned first occurrences
             // do not poison glyph widths across the document; emit per-glyph TJ adjustments below.
             let raw_w: f64 = if has_face && upem_f > 0.0 {
@@ -1447,7 +1457,7 @@ priv fn render_text_pdf(
             } else {
                 adv_em
             }
-            glyph_pos.push((raw_w, adv_em, ox_em))
+            glyph_pos.push((raw_w, adv_em, ox_em, gy_pt))
             let cid = font_add_glyph(mut fs, ufi, gid, raw_w, sp.text)
             remapped_gids.push(cid)
             gi += 1u64
@@ -1455,11 +1465,7 @@ priv fn render_text_pdf(
         spans_eff.push(TextSpan { gids: move remapped_gids, text: sp_emit_text, actual: sp_actual })
     }
     // Krilla encodes horizontal x_offset via TJ adjustments without shifting
-    // the Tm origin, while vertical y_offset shifts Tm vertically.
-    let g0_oy: f64 = 0.0
-    if gn > 0u64 {
-        g0_oy = text.glyphs[0u64].y_offset.at(size).to_pt()
-    }
+    // the Tm origin, while vertical y_offset / y_advance_raw shifts Tm vertically.
     let g0_dy: f64 = 0.0 - g0_oy
     // Page CTM flips Y (1 0 0 -1 0 root_h cm); negate Tm's Y scale so Y-up font glyphs render right-side-up.
     b.push_str("1 0 0 -1 0 ")
@@ -1467,6 +1473,7 @@ priv fn render_text_pdf(
     b.push_str(" Tm\n")
     let cur_pdf_x: f64 = 0.0
     let cur_typst_pen: f64 = 0.0
+    let cur_tm_y: f64 = g0_oy
     let gi_emit: u64 = 0u64
     for sp in spans_eff {
         if sp.actual {
@@ -1474,59 +1481,92 @@ priv fn render_text_pdf(
             push_pdf_string(mut b, sp.text)
             b.push_str(" >> BDC\n")
         }
-        let needs_tj = false
-        let sim_pdf_x = cur_pdf_x
-        let sim_pen = cur_typst_pen
-        let sp_k: u64 = 0u64
-        while sp_k < sp.gids.len() {
-            let (raw_w, adv_em, ox_em) = glyph_pos[gi_emit + sp_k]
-            let want_x = sim_pen + ox_em
-            let shift = want_x - sim_pdf_x
-            let adj_i = std.f64.round((0.0 - shift) * 1000.0).to_i64()
-            if adj_i != 0i64 {
-                needs_tj = true
-                sim_pdf_x -= adj_i.to_f64() / 1000.0
-            }
-            sim_pdf_x += raw_w
-            sim_pen += adv_em
-            sp_k += 1u64
-        }
-        if !needs_tj {
-            push_text_show_gids(mut b, sp.gids.view_of())
-            b.push_str(" Tj\n")
+        if has_multi_y {
             for sp_k2 in 0..sp.gids.len() {
-                let (raw_w, adv_em, _) = glyph_pos[gi_emit + sp_k2]
+                let (raw_w, adv_em, ox_em, gy_pt) = glyph_pos[gi_emit + sp_k2]
+                let want_x = cur_typst_pen + ox_em
+                if std.f64.abs(gy_pt - cur_tm_y) > 1e-6 {
+                    let tx_pt = want_x * size_pt
+                    b.push_str("1 0 0 -1 ")
+                    push_num(mut b, tx_pt)
+                    b.push_byte(' ')
+                    push_num(mut b, 0.0 - gy_pt)
+                    b.push_str(" Tm\n")
+                    cur_tm_y = gy_pt
+                    cur_pdf_x = want_x
+                }
+                let shift = want_x - cur_pdf_x
+                let adj_i = std.f64.round((0.0 - shift) * 1000.0).to_i64()
+                if adj_i != 0i64 {
+                    b.push_byte('[')
+                    b.push_i64(adj_i)
+                    b.push_byte('<')
+                    push_hex4(mut b, sp.gids[sp_k2])
+                    b.push_str(">] TJ\n")
+                    cur_pdf_x -= adj_i.to_f64() / 1000.0
+                } else {
+                    b.push_byte('<')
+                    push_hex4(mut b, sp.gids[sp_k2])
+                    b.push_str("> Tj\n")
+                }
                 cur_pdf_x += raw_w
                 cur_typst_pen += adv_em
             }
         } else {
-            b.push_byte('[')
-            let run_open = false
-            for sp_k2 in 0..sp.gids.len() {
-                let (raw_w, adv_em, ox_em) = glyph_pos[gi_emit + sp_k2]
-                let want_x = cur_typst_pen + ox_em
-                let shift = want_x - cur_pdf_x
+            let needs_tj = false
+            let sim_pdf_x = cur_pdf_x
+            let sim_pen = cur_typst_pen
+            let sp_k: u64 = 0u64
+            while sp_k < sp.gids.len() {
+                let (raw_w, adv_em, ox_em, _) = glyph_pos[gi_emit + sp_k]
+                let want_x = sim_pen + ox_em
+                let shift = want_x - sim_pdf_x
                 let adj_i = std.f64.round((0.0 - shift) * 1000.0).to_i64()
                 if adj_i != 0i64 {
-                    if run_open {
-                        b.push_byte('>')
-                        run_open = false
+                    needs_tj = true
+                    sim_pdf_x -= adj_i.to_f64() / 1000.0
+                }
+                sim_pdf_x += raw_w
+                sim_pen += adv_em
+                sp_k += 1u64
+            }
+            if !needs_tj {
+                push_text_show_gids(mut b, sp.gids.view_of())
+                b.push_str(" Tj\n")
+                for sp_k2 in 0..sp.gids.len() {
+                    let (raw_w, adv_em, _, _) = glyph_pos[gi_emit + sp_k2]
+                    cur_pdf_x += raw_w
+                    cur_typst_pen += adv_em
+                }
+            } else {
+                b.push_byte('[')
+                let run_open = false
+                for sp_k2 in 0..sp.gids.len() {
+                    let (raw_w, adv_em, ox_em, _) = glyph_pos[gi_emit + sp_k2]
+                    let want_x = cur_typst_pen + ox_em
+                    let shift = want_x - cur_pdf_x
+                    let adj_i = std.f64.round((0.0 - shift) * 1000.0).to_i64()
+                    if adj_i != 0i64 {
+                        if run_open {
+                            b.push_byte('>')
+                            run_open = false
+                        }
+                        b.push_i64(adj_i)
+                        cur_pdf_x -= adj_i.to_f64() / 1000.0
                     }
-                    b.push_i64(adj_i)
-                    cur_pdf_x -= adj_i.to_f64() / 1000.0
+                    if !run_open {
+                        b.push_byte('<')
+                        run_open = true
+                    }
+                    push_hex4(mut b, sp.gids[sp_k2])
+                    cur_pdf_x += raw_w
+                    cur_typst_pen += adv_em
                 }
-                if !run_open {
-                    b.push_byte('<')
-                    run_open = true
+                if run_open {
+                    b.push_byte('>')
                 }
-                push_hex4(mut b, sp.gids[sp_k2])
-                cur_pdf_x += raw_w
-                cur_typst_pen += adv_em
+                b.push_str("] TJ\n")
             }
-            if run_open {
-                b.push_byte('>')
-            }
-            b.push_str("] TJ\n")
         }
         gi_emit += sp.gids.len()
         if sp.actual {
