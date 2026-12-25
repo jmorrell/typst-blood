@@ -14126,6 +14126,18 @@ priv fn export_pdf_analyzed_inner(
     opts: PdfExportOptions,
     want_analysis: bool,
 ) -> PdfExportResult {
+    let empty_out: [u8; 0] = []
+    export_pdf_core(doc, fonts, opts, want_analysis, mut empty_out, false).0
+}
+
+priv fn export_pdf_core(
+    doc: frame.PagedDocument,
+    fonts: [otf.Face],
+    opts: PdfExportOptions,
+    want_analysis: bool,
+    mut out_slice: [u8],
+    stream_out: bool,
+) -> (PdfExportResult, i32) {
     let n = doc.pages.len()
     let (structure, tag_contents, tag_contents_by_key, tag_pages) = scan_document_structure(doc, opts.lang)
     let dests_map: Map<str, NamedDest> = Map.new<str, NamedDest>()
@@ -14624,6 +14636,7 @@ priv fn export_pdf_analyzed_inner(
                 lj += 1u64
             }
         }
+        pc_new.data = push_stream_body_compressed("<<", pc_new.data.view_of())
         contents.push(pc_new)
         p += 1u64
     }
@@ -14843,8 +14856,7 @@ priv fn export_pdf_analyzed_inner(
         page_dict.push_str(" >>")
         o.set(page_obj, page_dict.into_vec())
 
-        o.set(content_obj, push_stream_body_compressed("<<", contents[pi].data.view_of()))
-        contents[pi].data = Vec.with_capacity(0u64)
+        o.set(content_obj, std.mem.replace(mut contents[pi].data, Vec.with_capacity(0u64)))
         annots_by_page.push(annot_refs)
         pi += 1u64
     }
@@ -15072,6 +15084,14 @@ priv fn export_pdf_analyzed_inner(
     cat.push_str(" 0 R >>")
     o.set(catalog_obj, cat.into_vec())
 
+    if stream_out {
+        let written = pdf_serialize_to_slice(mut o, opts.pdf_version, catalog_obj, info_obj, mut out_slice)
+        return (PdfExportResult {
+            bytes: Vec.with_capacity(0u64)
+            semantic: if want_analysis { sem.out.finish() } else { "" }
+            tags_yaml
+        }, written)
+    }
     // Serialize with exact pre-sized output buffer and drop each object body as emitted.
     let total = o.bodies.len()
     let total_est: u64 = 128u64 + opts.pdf_version.len() + (total + 1u64) * 20u64
@@ -15114,11 +15134,140 @@ priv fn export_pdf_analyzed_inner(
     out.push_str(" 0 R >>\nstartxref\n")
     out.push_u64(xref_offset)
     out.push_str("\n%%EOF\n")
-    PdfExportResult {
+    (PdfExportResult {
         bytes: out.into_vec()
         semantic: if want_analysis { sem.out.finish() } else { "" }
         tags_yaml
+    }, 0i32)
+}
+
+priv fn pdf_u64_len(v: u64) -> u64 {
+    let n: u64 = 1u64
+    let x = v
+    while x >= 10u64 {
+        x /= 10u64
+        n += 1u64
     }
+    n
+}
+
+priv fn pdf_slice_push_byte(mut dst: [u8], mut pos: u64, b: u8) {
+    dst[pos] = b
+    pos += 1u64
+}
+
+priv fn pdf_slice_push_bytes(mut dst: [u8], mut pos: u64, src: [u8]) {
+    let n = src.len()
+    if n > 0u64 {
+        let _ = std.slice.copy_bytes(mut dst[pos..pos + n], src)
+        pos += n
+    }
+}
+
+priv fn pdf_slice_push_str(mut dst: [u8], mut pos: u64, s: str) {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        dst[pos + i] = s.byte(i)
+        i += 1u64
+    }
+    pos += n
+}
+
+priv fn pdf_slice_push_u64(mut dst: [u8], mut pos: u64, v: u64) {
+    let digits = pdf_u64_len(v)
+    let end = pos + digits
+    let x = v
+    let idx = end
+    while idx > pos {
+        idx -= 1u64
+        dst[idx] = '0' + (x % 10u64).to_u8()
+        x /= 10u64
+    }
+    pos = end
+}
+
+priv fn pdf_slice_push_padded(mut dst: [u8], mut pos: u64, v: u64, width: u64) {
+    let digits = pdf_u64_len(v)
+    let pad = if width > digits { width - digits } else { 0u64 }
+    let i: u64 = 0u64
+    while i < pad {
+        dst[pos + i] = '0'
+        i += 1u64
+    }
+    pos += pad
+    pdf_slice_push_u64(mut dst, mut pos, v)
+}
+
+priv fn pdf_serialize_to_slice(
+    mut o: PdfObjects,
+    pdf_version: str,
+    catalog_obj: u64,
+    info_obj: u64,
+    mut out: [u8],
+) -> i32 {
+    let total = o.bodies.len()
+    let offsets: Vec<u64> = Vec.with_capacity(total)
+    let pos: u64 = "%PDF-".len() + pdf_version.len() + "\n".len()
+    let oi: u64 = 0u64
+    while oi < total {
+        offsets.push(pos)
+        pos += pdf_u64_len(oi + 1u64) + " 0 obj\n".len() + o.bodies[oi].len() + "\nendobj\n".len()
+        oi += 1u64
+    }
+    let xref_offset = pos
+    pos += "xref\n0 ".len() + pdf_u64_len(total + 1u64) + "\n0000000000 65535 f \n".len() + total * 20u64
+    pos += "trailer\n<< /Size ".len()
+        + pdf_u64_len(total + 1u64)
+        + " /Root ".len()
+        + pdf_u64_len(catalog_obj)
+        + " 0 R /Info ".len()
+        + pdf_u64_len(info_obj)
+        + " 0 R >>\nstartxref\n".len()
+        + pdf_u64_len(xref_offset)
+        + "\n%%EOF\n".len()
+    let needed = pos
+    if needed > out.len() {
+        if needed > 2147483647u64 {
+            return -1
+        }
+        if needed == 1u64 {
+            return -2
+        }
+        return -(needed.to_i32())
+    }
+    pos = 0u64
+    pdf_slice_push_str(mut out, mut pos, "%PDF-")
+    pdf_slice_push_str(mut out, mut pos, pdf_version)
+    pdf_slice_push_byte(mut out, mut pos, '\n')
+    oi = 0u64
+    while oi < total {
+        pdf_slice_push_u64(mut out, mut pos, oi + 1u64)
+        pdf_slice_push_str(mut out, mut pos, " 0 obj\n")
+        pdf_slice_push_bytes(mut out, mut pos, o.bodies[oi].view_of())
+        o.bodies[oi] = Vec.with_capacity(0u64)
+        pdf_slice_push_str(mut out, mut pos, "\nendobj\n")
+        oi += 1u64
+    }
+    pdf_slice_push_str(mut out, mut pos, "xref\n0 ")
+    pdf_slice_push_u64(mut out, mut pos, total + 1u64)
+    pdf_slice_push_str(mut out, mut pos, "\n0000000000 65535 f \n")
+    let xi: u64 = 0u64
+    while xi < offsets.len() {
+        pdf_slice_push_padded(mut out, mut pos, offsets[xi], 10u64)
+        pdf_slice_push_str(mut out, mut pos, " 00000 n \n")
+        xi += 1u64
+    }
+    pdf_slice_push_str(mut out, mut pos, "trailer\n<< /Size ")
+    pdf_slice_push_u64(mut out, mut pos, total + 1u64)
+    pdf_slice_push_str(mut out, mut pos, " /Root ")
+    pdf_slice_push_u64(mut out, mut pos, catalog_obj)
+    pdf_slice_push_str(mut out, mut pos, " 0 R /Info ")
+    pdf_slice_push_u64(mut out, mut pos, info_obj)
+    pdf_slice_push_str(mut out, mut pos, " 0 R >>\nstartxref\n")
+    pdf_slice_push_u64(mut out, mut pos, xref_offset)
+    pdf_slice_push_str(mut out, mut pos, "\n%%EOF\n")
+    pos.to_i32()
 }
 
 pub fn export_pdf_with_options(
@@ -15167,6 +15316,29 @@ pub fn export_pdf(doc: frame.PagedDocument, fonts: [otf.Face]) -> Vec<u8> {
         attachments: []
     }
     export_pdf_with_options(doc, fonts, opts)
+}
+
+/// Export a paged document to a pure-Blood PDF 1.7 byte stream directly into `out`.
+/// Returns written bytes, `-1` if output exceeds `i32::MAX`, or `-needed` when `out` is too small.
+pub fn export_pdf_into(move doc: frame.PagedDocument, fonts: [otf.Face], mut out: [u8]) -> i32 {
+    let opts = PdfExportOptions {
+        title: doc.title.clone()
+        creator: .Some("typst-blood 0.15.1")
+        authors: Vec.with_capacity(0u64)
+        description: .None
+        keywords: Vec.with_capacity(0u64)
+        creation_date: .None
+        lang: "en"
+        tagged: true
+        display_doc_title: false
+        pdfa_part: .None
+        pdfa_conformance: .None
+        pdfua_part: .None
+        embed_font_files: true
+        pdf_version: "1.7"
+        attachments: []
+    }
+    export_pdf_core(doc, fonts, opts, false, mut out, true).1
 }
 
 test "pdf writer emits header, objects, and eof" {

@@ -2231,7 +2231,91 @@ priv fn render_text_stroke_attrs(
     }
 }
 
-priv fn render_text(mut r: Renderer, mut d: Doc, state: State, text: frame.TextItem) {
+priv fn svg_flush_to_slice(mut d: Doc, mut out: [u8], mut out_pos: u64) {
+    if d.out.is_empty() {
+        return
+    }
+    let src = d.out.view_of()
+    let n = src.len()
+    let out_len = out.len()
+    if out_pos <= out_len && n <= out_len - out_pos {
+        let _ = std.slice.copy_bytes(mut out[out_pos..out_pos + n], src)
+    }
+    out_pos += n
+    d.out.clear()
+}
+
+priv fn svg_flush_if_full(mut d: Doc, mut out: [u8], mut out_pos: u64, stream_out: bool) {
+    if stream_out && d.out.len() >= 24576u64 {
+        svg_flush_to_slice(mut d, mut out, mut out_pos)
+    }
+}
+
+priv fn svg_flush_final(move d: Doc, mut out: [u8], mut out_pos: u64) -> i32 {
+    let src = d.out.view_of()
+    let n = src.len()
+    let out_len = out.len()
+    if out_pos <= out_len && n <= out_len - out_pos {
+        let _ = std.slice.copy_bytes(mut out[out_pos..out_pos + n], src)
+    }
+    out_pos += n
+    if out_pos > out_len {
+        if out_pos > 2147483647u64 {
+            return -1
+        }
+        if out_pos == 1u64 {
+            return -2
+        }
+        return -(out_pos.to_i32())
+    }
+    out_pos.to_i32()
+}
+
+priv fn svg_render_image_elem_into(
+    mut d: Doc,
+    transform: frame.Transform,
+    mime: str,
+    data: [u8],
+    size: frame.Size,
+    scaling: u8,
+    mut out: [u8],
+    mut out_pos: u64,
+    stream_out: bool,
+) {
+    if !stream_out {
+        svg_render_image_elem(mut d, transform, mime, data, size, scaling)
+        return
+    }
+    d.open("image")
+    if !transform.is_identity() {
+        d.attr_transform("transform", transform)
+    }
+    d.out.push_str(" xlink:href=\"data:")
+    push_escaped(mut d.out, mime)
+    d.out.push_str(";base64,")
+    svg_flush_to_slice(mut d, mut out, mut out_pos)
+    let n = data.len()
+    let off: u64 = 0u64
+    while off < n {
+        // 12288 bytes (divisible by 3) -> 16384 base64 chars, fitting cleanly in 32 KiB.
+        let end = if off + 12288u64 < n { off + 12288u64 } else { n }
+        svg_push_base64(mut d.out, data[off..end])
+        svg_flush_to_slice(mut d, mut out, mut out_pos)
+        off = end
+    }
+    d.out.push_byte('"')
+    svg_write_image_attrs(mut d, size, scaling)
+}
+
+priv fn render_text_into(
+    mut r: Renderer,
+    mut d: Doc,
+    state: State,
+    text: frame.TextItem,
+    mut out: [u8],
+    mut out_pos: u64,
+    stream_out: bool,
+) {
     d.open("g")
     let text_state = state.pre_concat(frame.Transform.scale(1.0, -1.0))
     d.attr_transform("transform", text_state.transform)
@@ -2365,6 +2449,7 @@ priv fn render_text(mut r: Renderer, mut d: Doc, state: State, text: frame.TextI
             if g.y_advance_raw != 0.0 {
                 y = y.add(library.Em.new(g.y_advance_raw).at(size))
             }
+            svg_flush_if_full(mut d, mut out, mut out_pos, stream_out)
         }
     }
     if emitted {
@@ -2374,13 +2459,25 @@ priv fn render_text(mut r: Renderer, mut d: Doc, state: State, text: frame.TextI
     }
 }
 
-priv fn render_frame_item(mut r: Renderer, mut d: Doc, st: State, item: frame.FrameItem) {
+priv fn render_frame_item_into(
+    mut r: Renderer,
+    mut d: Doc,
+    st: State,
+    item: frame.FrameItem,
+    mut out: [u8],
+    mut out_pos: u64,
+    stream_out: bool,
+) {
     match item {
-        .Group(group) => render_group(mut r, mut d, st, group)
-        .Text(text) => render_text(mut r, mut d, st, text)
-        .Shape(shape) => render_shape(mut r, mut d, st, shape)
+        .Group(group) => render_group_into(mut r, mut d, st, group, mut out, mut out_pos, stream_out)
+        .Text(text) => render_text_into(mut r, mut d, st, text, mut out, mut out_pos, stream_out)
+        .Shape(shape) => {
+            render_shape(mut r, mut d, st, shape)
+            svg_flush_if_full(mut d, mut out, mut out_pos, stream_out)
+        }
         .Image(img) => {
-            svg_render_image_elem(mut d, st.transform, img.mime, img.data.view_of(), img.size, img.scaling)
+            svg_render_image_elem_into(mut d, st.transform, img.mime, img.data.view_of(), img.size, img.scaling, mut out, mut out_pos, stream_out)
+            svg_flush_if_full(mut d, mut out, mut out_pos, stream_out)
         }
         .Link(size, dest) => {
             if !dest.starts_with("@@TG") {
@@ -2403,19 +2500,34 @@ priv fn render_frame_item(mut r: Renderer, mut d: Doc, st: State, item: frame.Fr
                 d.out.push_str(" fill=\"transparent\" stroke=\"none\"")
                 d.end_empty()
                 d.close("a")
+                svg_flush_if_full(mut d, mut out, mut out_pos, stream_out)
             }
         }
     }
 }
 
-priv fn render_frame(mut r: Renderer, mut d: Doc, state: State, f: frame.Frame) {
+priv fn render_frame_into(
+    mut r: Renderer,
+    mut d: Doc,
+    state: State,
+    f: frame.Frame,
+    mut out: [u8],
+    mut out_pos: u64,
+    stream_out: bool,
+) {
     let i: u64 = 0u64
     while i < f.items.len() {
         let pos = f.items[i].0
         let st = state.pre_translate(pos)
-        render_frame_item(mut r, mut d, st, f.items[i].1)
+        render_frame_item_into(mut r, mut d, st, f.items[i].1, mut out, mut out_pos, stream_out)
         i += 1u64
     }
+}
+
+priv fn render_frame(mut r: Renderer, mut d: Doc, state: State, f: frame.Frame) {
+    let empty: [u8; 0] = []
+    let pos: u64 = 0u64
+    render_frame_into(mut r, mut d, state, f, mut empty, mut pos, false)
 }
 
 priv fn svg_frame_has_output(f: frame.Frame) -> bool {
@@ -2448,7 +2560,15 @@ priv fn svg_frame_has_output(f: frame.Frame) -> bool {
     false
 }
 
-priv fn render_group(mut r: Renderer, mut d: Doc, state: State, group: frame.GroupItem) {
+priv fn render_group_into(
+    mut r: Renderer,
+    mut d: Doc,
+    state: State,
+    group: frame.GroupItem,
+    mut out: [u8],
+    mut out_pos: u64,
+    stream_out: bool,
+) {
     // Empty clip curve marks a hard frame (a group boundary).
     let empty_clip_marker = match group.clip {
         .Some(c) => c.items.is_empty()
@@ -2483,7 +2603,7 @@ priv fn render_group(mut r: Renderer, mut d: Doc, state: State, group: frame.Gro
             return
         }
         d.end_open()
-        render_frame(mut r, mut d, inner_state, group.frame)
+        render_frame_into(mut r, mut d, inner_state, group.frame, mut out, mut out_pos, stream_out)
         d.close("g")
         return
     }
@@ -2507,7 +2627,7 @@ priv fn render_group(mut r: Renderer, mut d: Doc, state: State, group: frame.Gro
                 return
             }
             d.end_open()
-            render_frame(mut r, mut d, child_state, group.frame)
+            render_frame_into(mut r, mut d, child_state, group.frame, mut out, mut out_pos, stream_out)
             d.close("g")
         }
         .None => {
@@ -2521,21 +2641,24 @@ priv fn render_group(mut r: Renderer, mut d: Doc, state: State, group: frame.Gro
                     return
                 }
                 d.end_open()
-                render_frame(mut r, mut d, child_state, group.frame)
+                render_frame_into(mut r, mut d, child_state, group.frame, mut out, mut out_pos, stream_out)
                 d.close("g")
             } else {
-                render_frame(mut r, mut d, child_state, group.frame)
+                render_frame_into(mut r, mut d, child_state, group.frame, mut out, mut out_pos, stream_out)
             }
         }
     }
 }
 
-priv fn render_page_inner(
+priv fn render_page_inner_into(
     mut r: Renderer,
     mut d: Doc,
     state: State,
     ts: frame.Transform,
     page: frame.Page,
+    mut out: [u8],
+    mut out_pos: u64,
+    stream_out: bool,
 ) {
     let wrapped = !ts.is_identity()
     if wrapped {
@@ -2577,13 +2700,31 @@ priv fn render_page_inner(
         }
         .None => {}
     }
-    render_frame(mut r, mut d, state, page.frame)
+    render_frame_into(mut r, mut d, state, page.frame, mut out, mut out_pos, stream_out)
     if wrapped {
         d.close("g")
     }
 }
 
-priv fn write_defs(mut r: Renderer, mut d: Doc) {
+priv fn render_page_inner(
+    mut r: Renderer,
+    mut d: Doc,
+    state: State,
+    ts: frame.Transform,
+    page: frame.Page,
+) {
+    let empty: [u8; 0] = []
+    let pos: u64 = 0u64
+    render_page_inner_into(mut r, mut d, state, ts, page, mut empty, mut pos, false)
+}
+
+priv fn write_defs_into(
+    mut r: Renderer,
+    mut d: Doc,
+    mut out: [u8],
+    mut out_pos: u64,
+    stream_out: bool,
+) {
     if r.glyphs.len() > 0u64 {
         let glyphs = std.mem.replace(mut r.glyphs, Vec.with_capacity(0u64))
         d.open("defs")
@@ -2602,7 +2743,7 @@ priv fn write_defs(mut r: Renderer, mut d: Doc) {
                             library.Abs.pt(gf.pos_y),
                         )
                         let sz = frame.Size.new(library.Abs.pt(gf.size_x), library.Abs.pt(gf.size_y))
-                        svg_render_image_elem(mut d, ts, gf.mime, gf.data.view_of(), sz, 0u8)
+                        svg_render_image_elem_into(mut d, ts, gf.mime, gf.data.view_of(), sz, 0u8, mut out, mut out_pos, stream_out)
                     } else {
                         let pb = std.text.Builder.new()
                         pb.push_str("M 0 0v ")
@@ -2635,6 +2776,10 @@ priv fn write_defs(mut r: Renderer, mut d: Doc) {
                 }
             }
             d.close("symbol")
+            glyphs[i].path = ""
+            glyphs[i].id = ""
+            glyphs[i].frame = .None
+            svg_flush_if_full(mut d, mut out, mut out_pos, stream_out)
             i += 1u64
         }
         d.close("defs")
@@ -2654,6 +2799,9 @@ priv fn write_defs(mut r: Renderer, mut d: Doc) {
             d.attr("d", clips[j].path)
             d.end_empty()
             d.close("clipPath")
+            clips[j].path = ""
+            clips[j].id = ""
+            svg_flush_if_full(mut d, mut out, mut out_pos, stream_out)
             j += 1u64
         }
         d.close("defs")
@@ -2765,6 +2913,7 @@ priv fn write_defs(mut r: Renderer, mut d: Doc) {
                         d.out.push_str(sub_id)
                         d.out.push_str(")\" stroke=\"none\" shape-rendering=\"optimizeSpeed\"")
                         d.end_empty()
+                        svg_flush_if_full(mut d, mut out, mut out_pos, stream_out)
                         n += 1u64
                     }
                     d.close("pattern")
@@ -2796,6 +2945,7 @@ priv fn write_defs(mut r: Renderer, mut d: Doc) {
             d.out.push_str(grad_refs[i].source_id)
             d.out.push_byte('"')
             d.end_empty()
+            svg_flush_if_full(mut d, mut out, mut out_pos, stream_out)
             i += 1u64
         }
         d.close("defs")
@@ -2825,6 +2975,7 @@ priv fn write_defs(mut r: Renderer, mut d: Doc) {
             d.attr("stop-color", conic_subs[i].c1.to_hex())
             d.end_empty()
             d.close("linearGradient")
+            svg_flush_if_full(mut d, mut out, mut out_pos, stream_out)
             i += 1u64
         }
         d.close("defs")
@@ -2851,8 +3002,10 @@ priv fn write_defs(mut r: Renderer, mut d: Doc) {
             d.attr("viewBox", vb.finish())
             d.end_open()
             let st = State.new(tilings[i].cell_size)
-            render_frame(mut r, mut d, st, tilings[i].frame)
+            render_frame_into(mut r, mut d, st, tilings[i].frame, mut out, mut out_pos, stream_out)
             d.close("pattern")
+            tilings[i].frame.items = Vec.with_capacity(0u64)
+            svg_flush_if_full(mut d, mut out, mut out_pos, stream_out)
             i += 1u64
         }
         d.close("defs")
@@ -2874,12 +3027,19 @@ priv fn write_defs(mut r: Renderer, mut d: Doc) {
             d.out.push_str(tiling_refs[i].source_id)
             d.out.push_byte('"')
             d.end_empty()
+            svg_flush_if_full(mut d, mut out, mut out_pos, stream_out)
             i += 1u64
         }
         d.close("defs")
         r.glyphs_taken = true
         r.glyph_map.clear()
     }
+}
+
+priv fn write_defs(mut r: Renderer, mut d: Doc) {
+    let empty: [u8; 0] = []
+    let pos: u64 = 0u64
+    write_defs_into(mut r, mut d, mut empty, mut pos, false)
 }
 
 priv fn svg_correct_tiling_pos(x: f64, y: f64) -> frame.Point {
@@ -3062,6 +3222,59 @@ pub fn export_svg_merged_compact(
     fonts: [otf.Face],
 ) -> str {
     export_svg_merged_inner(doc, padding, fonts, false)
+}
+
+/// Export a multi-page document to a compact merged SVG directly into `out`,
+/// streaming output in 32 KiB chunks and releasing each page after rendering.
+/// Returns written bytes, `-1` if output exceeds `i32::MAX`, or `-needed` when `out` is too small.
+pub fn export_svg_merged_compact_into(
+    move doc: frame.PagedDocument,
+    padding: library.Abs,
+    fonts: [otf.Face],
+    mut out: [u8],
+) -> i32 {
+    let r = Renderer.new(fonts)
+    let n = doc.pages.len()
+    let d = Doc.new_compact_with_capacity(32768u64)
+    let out_pos: u64 = 0u64
+    let gaps: f64 = if n > 0u64 { (n - 1u64).to_f64() } else { 0.0 }
+    let total_x: f64 = 0.0
+    let total_y: f64 = gaps * padding.to_pt()
+    let idx: u64 = 0u64
+    while idx < n {
+        let ps = doc.pages[idx].frame.size
+        if ps.x.to_pt() > total_x {
+            total_x = ps.x.to_pt()
+        }
+        total_y += ps.y.to_pt()
+        idx += 1u64
+    }
+    let size = header_size(frame.Size.new(library.Abs.pt(total_x), library.Abs.pt(total_y)))
+    d.open("svg")
+    d.attr("viewBox", make_viewbox(size))
+    d.attr("width", make_pt(size.x.to_pt()))
+    d.attr("height", make_pt(size.y.to_pt()))
+    d.attr("xmlns", "http://www.w3.org/2000/svg")
+    d.attr("xmlns:xlink", "http://www.w3.org/1999/xlink")
+    d.attr("xmlns:h5", "http://www.w3.org/1999/xhtml")
+    d.end_open()
+    let y = 0.0
+    let i: u64 = 0u64
+    while i < n {
+        let ps = doc.pages[i].frame.size
+        let state = State.new(ps)
+        render_page_inner_into(mut r, mut d, state, frame.Transform.translate(library.Abs.zero(), library.Abs.pt(y)), doc.pages[i], mut out, mut out_pos, true)
+        svg_flush_to_slice(mut d, mut out, mut out_pos)
+        doc.pages[i].frame.items = Vec.with_capacity(0u64)
+        doc.pages[i].fill = .None
+        doc.pages[i].tiling_fill = .None
+        doc.pages[i].numbering = .None
+        y += ps.y.to_pt() + padding.to_pt()
+        i += 1u64
+    }
+    write_defs_into(mut r, mut d, mut out, mut out_pos, true)
+    d.close("svg")
+    svg_flush_final(move d, mut out, mut out_pos)
 }
 
 priv fn make_viewbox(size: frame.Size) -> str {
