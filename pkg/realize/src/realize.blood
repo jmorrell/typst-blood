@@ -442,6 +442,7 @@ pub fn realize_with_session(
         cached_no_recipes_trunk_safe: false
         cached_strip_targets: []
         cached_strip_elem_chain: .None
+        allow_measure_skip: kind == .LayoutDocument
     }
     let work_styles = styles.clone()
     let res = visit(mut s, content, mut work_styles)
@@ -466,7 +467,12 @@ pub fn realize_with_session(
     sess.cit_works_cache = std.mem.replace(mut s.cit_works_cache, .None)
     match res {
         .Ok(_) => {
-            let pairs = rz_materialize_sink(mut s, in_layout_strip)
+            let pairs: Vec<Pair> = if s.allow_measure_skip && !misses.is_empty() {
+                s.sink.clear()
+                []
+            } else {
+                rz_materialize_sink(mut s, in_layout_strip)
+            }
             let info = std.mem.replace(mut s.info, DocumentInfo.new())
             let out = RealizeOutput {
                 pairs
@@ -1280,6 +1286,12 @@ struct State {
     cached_recipe_lids: Vec<u64> = []
     cached_recipe_all_elem: bool = false
     cached_recipe_elems: Vec<library.ElemId> = []
+    allow_measure_skip: bool = false
+    heading_step_stamp: u64 = 0u64
+    cached_mscan_lids: Vec<u64> = []
+    cached_mscan_wildcard: bool = false
+    cached_mscan_elems: Vec<library.ElemId> = []
+    cached_mscan_skip_len: bool = false
 }
 
 pub fn is_prepared(c: library.Content) -> bool {
@@ -2443,6 +2455,9 @@ priv fn rz_materialize_sink(mut s: State, in_layout_strip: bool) -> Vec<Pair> {
 }
 
 priv fn rz_push_sink_pair(mut s: State, move content: library.Content, styles: StyleChain) {
+    if s.allow_measure_skip && !s.measure_misses.is_empty() {
+        return
+    }
     let sid = rz_intern_style(mut s, styles)
     s.sink.push(SinkEntry { content, sid })
 }
@@ -2522,9 +2537,267 @@ priv fn rz_finish_visit_leaf(mut s: State, move final_content: library.Content, 
     rz_push_sink_pair(mut s, move final_content, styles)
 }
 
+priv fn rz_node_may_call_measure(n: syntax.SyntaxNode, depth: u64) -> bool {
+    if depth >= 24u64 {
+        return true
+    }
+    if n.is_leaf() {
+        if n.kind() == .Ident {
+            let t = n.leaf_text()
+            if t == "measure" || t == "heading" || t == "outline" {
+                return true
+            }
+        }
+        return false
+    }
+    if n.children_opt() is .Some(children) {
+        for ch in children {
+            if rz_node_may_call_measure(ch, depth + 1u64) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn rz_context_may_measure(c: library.Content) -> bool {
+    if rz_field_idx(c, "func") is .Some(fi) {
+        match c.fields[fi].1 {
+            .Func(.Closure(cb)) => return rz_node_may_call_measure(cb.view().node, 0u64)
+            _ => return true
+        }
+    }
+    false
+}
+
+priv fn rz_may_measure_elem(elem: library.ElemId) -> bool {
+    match elem {
+        .HeadingElem | .OutlineElem | .ContextElem | .LayoutElem
+        | .CounterUpdateElem | .StateUpdateElem | .DocumentElem => true
+        _ => false
+    }
+}
+
+priv fn rz_recipe_may_measure(recipe: library.Recipe, elem: library.ElemId, allow_ast_skip: bool) -> bool {
+    if elem == .HeadingElem || elem == .OutlineElem || elem == .DocumentElem {
+        return true
+    }
+    if !allow_ast_skip {
+        return true
+    }
+    match recipe.transform {
+        .Func(.Closure(cb)) => rz_node_may_call_measure(cb.view().node, 0u64)
+        .Content(c) => rz_content_may_measure_ast(c, 0u64)
+        _ => true
+    }
+}
+
+priv fn rz_mscan_ensure(mut s: State, styles: StyleChain) {
+    let allow_ast_skip = s.measure_misses.len() < 128u64
+    let cacheable = rz_chain_lids_cacheable(s, styles)
+    if cacheable && s.cached_mscan_skip_len == allow_ast_skip && !s.cached_mscan_lids.is_empty() && rz_u64_slice_eq(s.cached_mscan_lids.view_of(), styles.link_ids.view_of()) {
+        return
+    }
+    let wildcard = false
+    let elems: Vec<library.ElemId> = []
+    for link in styles.links {
+        for item in link.items {
+            if item is .Recipe(recipe) {
+                if recipe.transform is .Style(_) {
+                    continue
+                }
+                match recipe.selector {
+                    .Some(.Elem { elem, .. }) => {
+                        if rz_recipe_may_measure(recipe, elem, allow_ast_skip) && !elems.contains(elem) {
+                            elems.push(elem)
+                        }
+                    }
+                    _ => {
+                        wildcard = true
+                        break
+                    }
+                }
+            }
+        }
+        if wildcard {
+            break
+        }
+    }
+    s.cached_mscan_lids = if cacheable { styles.link_ids.clone() } else { [] }
+    s.cached_mscan_wildcard = wildcard
+    s.cached_mscan_elems = elems
+    s.cached_mscan_skip_len = allow_ast_skip
+}
+
+priv fn rz_elem_slice_contains(elems: [library.ElemId], target: library.ElemId) -> bool {
+    for e in elems {
+        if e == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rz_content_may_measure_ast(c: library.Content, depth: u64) -> bool {
+    if depth >= 16u64 {
+        return true
+    }
+    if c.elem == .ContextElem {
+        return rz_context_may_measure(c)
+    }
+    if rz_may_measure_elem(c.elem) {
+        return true
+    }
+    for pair in c.fields {
+        match pair.1 {
+            .Content(ch) => {
+                if rz_content_may_measure_ast(ch, depth + 1u64) {
+                    return true
+                }
+            }
+            .Array(items) => {
+                for it in items {
+                    if it is .Content(ch) && rz_content_may_measure_ast(ch, depth + 1u64) {
+                        return true
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn rz_subtree_may_measure(c: library.Content, depth: u64, recipe_elems: [library.ElemId], skip_ctx_ast: bool) -> bool {
+    if depth >= 16u64 {
+        return true
+    }
+    if rz_elem_slice_contains(recipe_elems, c.elem) {
+        return true
+    }
+    if c.elem == .ContextElem {
+        return if skip_ctx_ast { rz_context_may_measure(c) } else { true }
+    }
+    if rz_may_measure_elem(c.elem) {
+        return true
+    }
+    if c.elem == .SequenceElem {
+        if rz_field_idx(c, "children") is .Some(ci) {
+            if c.fields[ci].1 is .Array(items) {
+                for it in items {
+                    if it is .Content(ch) && rz_subtree_may_measure(ch, depth + 1u64, recipe_elems, skip_ctx_ast) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+    if c.elem == .StyledElem {
+        if rz_field_idx(c, "styles") is .Some(si) {
+            if c.fields[si].1 is .Styles(st) {
+                for sit in st.items {
+                    if sit is .Recipe(r) {
+                        if !(r.transform is .Style(_)) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        if rz_field_idx(c, "child") is .Some(ci) {
+            if c.fields[ci].1 is .Content(ch) {
+                return rz_subtree_may_measure(ch, depth + 1u64, recipe_elems, skip_ctx_ast)
+            }
+        }
+        return false
+    }
+    for pair in c.fields {
+        match pair.1 {
+            .Content(ch) => {
+                if rz_subtree_may_measure(ch, depth + 1u64, recipe_elems, skip_ctx_ast) {
+                    return true
+                }
+            }
+            .Array(items) => {
+                for it in items {
+                    if it is .Content(ch) && rz_subtree_may_measure(ch, depth + 1u64, recipe_elems, skip_ctx_ast) {
+                        return true
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 priv fn visit(mut s: State, content0: library.Content, mut styles: StyleChain) -> Result<(), library.SourceError> {
     if content0.elem == .TagElem {
         rz_push_sink_pair(mut s, content0.clone(), styles)
+        return .Ok(())
+    }
+    let measure_skip = s.allow_measure_skip && !s.measure_misses.is_empty()
+    if measure_skip {
+        if content0.elem == .SequenceElem {
+            if rz_field_idx(content0, "children") is .Some(ci) {
+                if content0.fields[ci].1 is .Array(items) {
+                    for item in items {
+                        if item is .Content(child) {
+                            visit(mut s, child, mut styles)?
+                        }
+                    }
+                }
+            }
+            return .Ok(())
+        }
+        if content0.elem == .StyledElem {
+            let child_idx: Option<u64> = .None
+            let styles_idx: Option<u64> = .None
+            for fi in 0..content0.fields.len() {
+                if content0.fields[fi].0 == "child" {
+                    child_idx = .Some(fi)
+                } else if content0.fields[fi].0 == "styles" {
+                    styles_idx = .Some(fi)
+                }
+            }
+            if child_idx is .Some(ci) {
+                if content0.fields[ci].1 is .Content(ch) {
+                    if styles_idx is .Some(si) {
+                        if content0.fields[si].1 is .Styles(st) {
+                            if st.is_empty() {
+                                return visit(mut s, ch, mut styles)
+                            }
+                            return visit_styled(mut s, ch, st, mut styles)
+                        }
+                    }
+                    return visit(mut s, ch, mut styles)
+                }
+            }
+            return .Ok(())
+        }
+        rz_mscan_ensure(mut s, styles)
+        let skip_ctx_ast = s.measure_misses.len() < 128u64
+        if !s.cached_mscan_wildcard && !rz_subtree_may_measure(content0, 0u64, s.cached_mscan_elems.view_of(), skip_ctx_ast) {
+            return .Ok(())
+        }
+        if visit_show_rules(mut s, content0, mut styles)? {
+            return .Ok(())
+        }
+        let in_layout_ms = s.measure_cache is .Some(_) || !s.introspector.is_empty
+        if in_layout_ms && s.world is .Some(_) && s.show_depth < 32 {
+            if content0.elem == .AlignElem && !content0.has("__inner_realized") {
+                let _ = rz_push_align_realized(mut s, content0, mut styles)?
+            } else if rz_is_container_elem(content0.elem) && !content0.has("__inner_realized") {
+                let _ = rz_realize_container_body_opt(mut s, content0, mut styles)?
+            } else if content0.elem == .HeadingElem && !content0.has("__inner_realized") {
+                let _ = rz_realize_container_body_opt(mut s, content0, mut styles)?
+            } else if content0.elem == .ParElem && !content0.has("__inner_realized") {
+                let _ = rz_realize_par_body(mut s, content0, mut styles)?
+            } else if rz_is_inline_wrapper(content0.elem) && !content0.has("__inner_realized") {
+                let _ = rz_realize_inline_wrapper_body(mut s, content0, styles)?
+            }
+        }
         return .Ok(())
     }
     let in_layout = s.measure_cache is .Some(_) || !s.introspector.is_empty
@@ -3128,7 +3401,8 @@ priv fn rz_realize_subcontent_mut(
     s.show_depth += 1
     let prev_misses = s.measure_misses.len()
     let res = visit(mut s, sub, mut styles)
-    if res is .Ok(_) && s.measure_misses.len() == prev_misses {
+    let hit_skip = s.allow_measure_skip && !s.measure_misses.is_empty()
+    if res is .Ok(_) && !hit_skip && s.measure_misses.len() == prev_misses {
         res = finish(mut s, mut styles)
     }
     s.show_depth -= 1
@@ -3141,6 +3415,9 @@ priv fn rz_realize_subcontent_mut(
     s.saw_parbreak = saved_saw_parbreak
     s.fragment_kind = saved_frag
     res?
+    if hit_skip {
+        return .Ok(library.Content.empty())
+    }
     let base_depth = styles.links.len()
     let kept: Vec<SinkEntry> = []
     for rp in move realized_pairs {
@@ -6479,8 +6756,10 @@ priv fn visit_show_rules(mut s: State, content: library.Content, mut styles: Sty
         end_tag = prep.3
     }
 
+    let is_recipe_step = false
     match v.step {
         .Some(.Recipe(recipe, guard)) => {
+            is_recipe_step = true
             let is_heading_recipe = output.elem == .HeadingElem
             let is_raw_recipe = output.elem == .RawElem
             if is_heading_recipe && s.measure_cache is .Some(_) && !map.is_empty() {
@@ -6619,6 +6898,9 @@ priv fn visit_show_rules(mut s: State, content: library.Content, mut styles: Sty
             output = delay_result(mut s, move res)
         }
         .Some(.BuiltinRaw) => {
+            if s.allow_measure_skip && !s.measure_misses.is_empty() {
+                return .Ok(true)
+            }
             output = if map.is_empty() {
                 rl_eval_raw(output, styles, styles)
             } else {
@@ -6627,6 +6909,9 @@ priv fn visit_show_rules(mut s: State, content: library.Content, mut styles: Sty
             }
         }
         .Some(.BuiltinRawLine) => {
+            if s.allow_measure_skip && !s.measure_misses.is_empty() {
+                return .Ok(true)
+            }
             output = rl_eval_raw_line(output)
         }
         .Some(.BuiltinStrong) => {
@@ -6994,10 +7279,50 @@ priv fn visit_show_rules(mut s: State, content: library.Content, mut styles: Sty
                 .with_hint("maybe there are too deeply nested elements")
         ))
     }
+    let track_hstep = false
+    let pre_hstep: u64 = 0u64
+    let track_hlvl: u64 = 1u64
+    if s.introspector.is_empty && s.measure_cache is .Some(_) && content.elem == .HeadingElem && !content.has("__numbered") && is_recipe_step {
+        let has_num = match rz_field_idx(content, "numbering") {
+            .Some(ni) => !(content.fields[ni].1 is .None)
+            .None => {
+                let map_hnum: Option<bool> = .None
+                for mit in map.items {
+                    match mit {
+                        .Property { elem: .HeadingElem, field: "numbering", value: .None, .. } => map_hnum = .Some(false)
+                        .Property { elem: .HeadingElem, field: "numbering", .. } => map_hnum = .Some(true)
+                        _ => {}
+                    }
+                }
+                match map_hnum {
+                    .Some(b) => b
+                    .None => match styles.resolve_prop(.HeadingElem, "numbering") {
+                        .Some(.None) | .None => false
+                        .Some(_) => true
+                    }
+                }
+            }
+        }
+        if has_num {
+            track_hstep = true
+            pre_hstep = s.heading_step_stamp
+            track_hlvl = match output.field("level") {
+                .Some(.Int(l)) if l > 0 => l.to_u64()
+                _ => match content.field("level") {
+                    .Some(.Int(l)) if l > 0 => l.to_u64()
+                    _ => resolve_heading_level(content, styles).to_u64()
+                }
+            }
+        }
+    }
     let res = visit_styled(mut s, output, map, mut styles)
     s.outside = prev_outside
     s.show_depth -= 1
     res?
+    if track_hstep && s.heading_step_stamp == pre_hstep {
+        library.counter_state_step(mut s.heading_nums, track_hlvl, 1u64)
+        s.heading_step_stamp += 1u64
+    }
 
     match end_tag {
         .Some(tag) => visit(mut s, tag, mut styles)?,
@@ -7344,6 +7669,47 @@ priv fn visit_styled(mut s: State, content: library.Content, local: library.Styl
             let next_local = if pushed_kept { outer.pop_mut() } else { library.Styles.new() }
             return visit_styled(mut s, cur, next_local, mut outer)
         }
+    }
+
+    if s.allow_measure_skip && !s.measure_misses.is_empty() {
+        let eff_skip_opt: Option<library.Styles> = if (s.measure_cache is .Some(_) || !s.introspector.is_empty) && s.kind != .HtmlDocument && s.kind != .HtmlFragment && content.elem != .HeadingElem {
+            rz_fold_local_text_size(local, outer)
+        } else {
+            .None
+        }
+        match eff_skip_opt {
+            .Some(el) => {
+                let lid = if el.link_group != 0u64 {
+                    el.link_group
+                } else {
+                    let next = s.next_link_id
+                    s.next_link_id += 1
+                    next
+                }
+                let pushed_el = outer.push_mut(move el, lid)
+                let vres = visit(mut s, content, mut outer)
+                if pushed_el {
+                    let _ = outer.pop_mut()
+                }
+                vres?
+            }
+            .None => {
+                let lid = if local.link_group != 0u64 {
+                    local.link_group
+                } else {
+                    let next = s.next_link_id
+                    s.next_link_id += 1
+                    next
+                }
+                let pushed_loc = outer.push_mut(local.clone(), lid)
+                let vres = visit(mut s, content, mut outer)
+                if pushed_loc {
+                    let _ = outer.pop_mut()
+                }
+                vres?
+            }
+        }
+        return .Ok(())
     }
 
     let pagebreak = false
