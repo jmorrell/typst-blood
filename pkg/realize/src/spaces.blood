@@ -86,14 +86,244 @@ priv fn is_par_space_wrapper(elem: library.ElemId) -> bool {
 }
 
 priv fn space_has_newline(c: library.Content) -> bool {
-    match c.field("had-newline") {
+    match c.field_view("had-newline") {
         .Some(.Bool(true)) => return true
         _ => {}
     }
-    match c.field("had_newline") {
+    match c.field_view("had_newline") {
         .Some(.Bool(true)) => true
         _ => false
     }
+}
+
+/// Zero-copy `SinkEntry` space collapsing for `realize.blood`.
+priv fn rz_collapse_spaces_sink(mut s: State, start: u64) {
+    let old_len = s.sink.len()
+    if start >= old_len {
+        return
+    }
+    let out: Vec<SinkEntry> = Vec.with_capacity(old_len - start)
+    let prev_space: u64 = 0u64
+    let state = SpaceState.Destructive
+
+    let i = start
+    while i < old_len {
+        let entry = std.mem.replace(mut s.sink[i], SinkEntry { content: library.Content.empty(), sid: 0u64 })
+        let trans = rz_collapse_transition_sink(move state, entry.content, s, entry.sid)
+        let action = trans.0
+        state = trans.1
+        match action {
+            .Invisible => {}
+            .Skip => {
+                i += 1u64
+                continue
+            }
+            .Discard => {
+                if prev_space < out.len() {
+                    rz_remove_sink_at(mut out, prev_space)
+                }
+            }
+            .Keep => {
+                prev_space = out.len()
+            }
+        }
+        out.push(move entry)
+        i += 1u64
+    }
+
+    if state is .Space { .. } {
+        if prev_space < out.len() {
+            rz_remove_sink_at(mut out, prev_space)
+        }
+    }
+
+    s.sink.truncate(start)
+    std.Vec.append_move(mut s.sink, move out)
+}
+
+priv fn rz_remove_sink_at(mut v: Vec<SinkEntry>, idx: u64) {
+    let n = v.len()
+    if idx >= n {
+        return
+    }
+    let i = idx
+    while i + 1u64 < n {
+        let next = std.mem.replace(mut v[i + 1u64], SinkEntry { content: library.Content.empty(), sid: 0u64 })
+        v[i] = move next
+        i += 1u64
+    }
+    v.truncate(n - 1u64)
+}
+
+priv fn rz_collapse_spaces_par_sink(mut s: State, start: u64) {
+    let n = s.sink.len()
+    if start >= n {
+        return
+    }
+    let span_len = n - start
+    let drop: Vec<bool> = Vec.with_capacity(span_len)
+    for _ in 0..span_len {
+        drop.push(false)
+    }
+    let i = start
+    while i < n {
+        if s.sink[i].content.elem != .SpaceElem {
+            i += 1u64
+            continue
+        }
+        let sp_idxs: Vec<u64> = []
+        let had_nl = false
+        let j = i
+        while j < n {
+            if s.sink[j].content.elem == .TagElem {
+                j += 1u64
+                continue
+            }
+            if s.sink[j].content.elem == .SpaceElem {
+                sp_idxs.push(j - start)
+                had_nl = had_nl || space_has_newline(s.sink[j].content)
+                j += 1u64
+                continue
+            }
+            break
+        }
+        let prev_idx: Option<u64> = .None
+        let p = i
+        while p > start {
+            p -= 1u64
+            if s.sink[p].content.elem != .TagElem {
+                prev_idx = .Some(p)
+                break
+            }
+        }
+        let next_idx: Option<u64> = if j < n { .Some(j) } else { .None }
+        match (prev_idx, next_idx) {
+            (.Some(pi), .Some(ni)) => {
+                let pinfo = edge_trailing_info(s.sink[pi].content, 0u64)
+                let ninfo = edge_leading_info(s.sink[ni].content, 0u64)
+                let any_nl = had_nl || pinfo.2 || ninfo.2
+                let wraps = pinfo.1 || ninfo.1
+                if wraps && any_nl && discard_space_between(pinfo.0, ninfo.0) {
+                    for idx in sp_idxs {
+                        drop[idx] = true
+                    }
+                    if pinfo.1 {
+                        let old_p = std.mem.replace(mut s.sink[pi].content, library.Content.empty())
+                        s.sink[pi].content = trim_trailing_space_in(old_p, 0u64)
+                    }
+                    if ninfo.1 {
+                        let old_n = std.mem.replace(mut s.sink[ni].content, library.Content.empty())
+                        s.sink[ni].content = trim_leading_space_in(old_n, 0u64)
+                    }
+                }
+            }
+            _ => {}
+        }
+        i = j
+    }
+    let any_drop = false
+    for d in drop {
+        if d {
+            any_drop = true
+            break
+        }
+    }
+    if any_drop {
+        let write_idx = start
+        for k in 0..span_len {
+            if !drop[k] {
+                let src = start + k
+                if write_idx != src {
+                    let moved = std.mem.replace(mut s.sink[src], SinkEntry { content: library.Content.empty(), sid: 0u64 })
+                    s.sink[write_idx] = move moved
+                }
+                write_idx += 1u64
+            }
+        }
+        s.sink.truncate(write_idx)
+    }
+    rz_collapse_spaces_sink(mut s, start)
+}
+
+priv fn rz_collapse_transition_sink(move state: SpaceState, content: library.Content, s: State, sid: u64) -> (SpaceAction, SpaceState) {
+    if content.elem == .TagElem {
+        return (.Invisible, state)
+    }
+    if content.elem == .HElem {
+        let fractional = match content.field_view("amount") {
+            .Some(.Fraction(_)) => true
+            _ => false
+        }
+        let weak = match content.field_view("weak") {
+            .Some(.Bool(true)) => true
+            _ => false
+        }
+        if !weak {
+            match rz_pool_resolve_prop_bool(s, sid, .HElem, "weak") {
+                .Some(true) => weak = true
+                _ => {}
+            }
+        }
+        if fractional || weak {
+            return for_destructive(state)
+        }
+        return (.Invisible, state)
+    }
+    if content.elem == .LinebreakElem || is_html_whitespace_collapsing(content) {
+        return for_destructive(state)
+    }
+    if content.elem == .SpaceElem {
+        return for_space(state, space_has_newline(content))
+    }
+    if content.elem == .TextElem {
+        let text = match content.field_view("text") {
+            .Some(.Str(t)) => t.clone()
+            _ => ""
+        }
+        return for_supportive(state, text)
+    }
+    for_supportive(state, "")
+}
+
+priv fn rz_collapse_transition_textual_sink(
+    move state: SpaceState,
+    content: library.Content,
+    s: State,
+    sid: u64,
+) -> (SpaceAction, SpaceState, str) {
+    if content.elem == .TagElem {
+        return (.Invisible, state, "")
+    }
+    if content.elem == .LinebreakElem {
+        let t = for_destructive(state)
+        return (t.0, t.1, "\n")
+    }
+    if content.elem == .SpaceElem {
+        let t = for_space(state, space_has_newline(content))
+        return (t.0, t.1, " ")
+    }
+    if content.elem == .TextElem {
+        let text = match content.field_view("text") {
+            .Some(.Str(t)) => t.clone()
+            _ => ""
+        }
+        let t = for_supportive(state, text.clone())
+        return (t.0, t.1, text)
+    }
+    if content.elem == .SmartQuoteElem {
+        let double = match content.field_view("double") {
+            .Some(.Bool(b)) => b
+            _ => match rz_pool_resolve_prop_bool(s, sid, .SmartQuoteElem, "double") {
+                .Some(b) => b
+                _ => true
+            }
+        }
+        let q = if double { "\"" } else { "'" }
+        let t = for_supportive(state, q)
+        return (t.0, t.1, q)
+    }
+    let t = for_supportive(state, "")
+    (t.0, t.1, "")
 }
 
 /// Extract `(last_non_space_text, ends_with_space, saw_newline)` from a wrapper or text node.

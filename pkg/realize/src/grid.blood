@@ -68,32 +68,31 @@ priv fn grid_err_hint(span: syntax.Span, move msg: str, move hint: str) -> libra
 }
 
 priv fn read_track_count(c: library.Content, field: str, styles: StyleChain) -> u64 {
-    let val = match c.field(field) {
-        .Some(v) => v
-        .None => match styles.resolve_prop(c.elem, field) {
-            .Some(v) => v
-            .None => return 0
-        }
+    match c.field_view(field) {
+        .Some(.Array(items)) => return items.len()
+        .Some(.Int(n)) => return if n > 0 { n.to_u64() } else { 0 }
+        .Some(.Auto) => return 1
+        .Some(_) => return 1
+        .None => {}
     }
-    match val {
-        .Array(items) => items.len()
-        .Int(n) => if n > 0 { n.to_u64() } else { 0 }
-        .Auto => 1
-        _ => 1
+    match styles.resolve_prop_style_view(c.elem, field) {
+        .Some(.Property { value: .Array(items), .. }) => items.len()
+        .Some(.Property { value: .Int(n), .. }) => if n > 0 { n.to_u64() } else { 0 }
+        .Some(.Property { value: .Auto, .. }) => 1
+        .Some(.Property { .. }) => 1
+        _ => 0
     }
 }
 
 priv fn read_opt_u64(c: library.Content, field: str, styles: StyleChain) -> Option<u64> {
-    let val = match c.field(field) {
-        .Some(v) => v
-        .None => match styles.resolve_prop(c.elem, field) {
-            .Some(v) => v
-            .None => return .None
-        }
+    match c.field_view(field) {
+        .Some(.Int(n)) => return if n >= 0 { .Some(n.to_u64()) } else { .None }
+        .Some(.Auto) | .Some(.None) => return .None
+        .Some(_) => return .None
+        .None => {}
     }
-    match val {
-        .Int(n) => if n >= 0 { .Some(n.to_u64()) } else { .None }
-        .Auto | .None => .None
+    match styles.resolve_prop_style_view(c.elem, field) {
+        .Some(.Property { value: .Int(n), .. }) => if n >= 0 { .Some(n.to_u64()) } else { .None }
         _ => .None
     }
 }
@@ -106,24 +105,49 @@ priv fn read_pos_span(c: library.Content, field: str, styles: StyleChain) -> u64
 }
 
 priv fn is_rtl_dir(styles: StyleChain) -> bool {
-    match styles.resolve_prop(.TextElem, "dir") {
-        .Some(.Dyn(.Dir(.RTL))) => true
-        .Some(.Str(s)) => s == "rtl"
+    match styles.resolve_prop_style_view(.TextElem, "dir") {
+        .Some(.Property { value: .Dyn(.Dir(.RTL)), .. }) => true
+        .Some(.Property { value: .Str(s), .. }) => s == "rtl"
         _ => false
     }
 }
 
 priv fn read_line_pos(c: library.Content, field: str, styles: StyleChain, is_hline: bool) -> LinePos {
-    let val = match c.field(field) {
-        .Some(v) => v
-        .None => match styles.resolve_prop(c.elem, field) {
-            .Some(v) => v
-            .None => return .Before
-        }
-    }
     let rtl = !is_hline && is_rtl_dir(styles)
-    match val {
-        .Dyn(.Alignment(a)) => {
+    match c.field_view(field) {
+        .Some(.Dyn(.Alignment(a))) => {
+            return if is_hline {
+                match a.y {
+                    .Some(.Bottom) => .After
+                    _ => .Before
+                }
+            } else {
+                match a.x {
+                    .Some(.Left) => if rtl { .After } else { .Before }
+                    .Some(.Right) => if rtl { .Before } else { .After }
+                    .Some(.End) => .After
+                    _ => .Before
+                }
+            }
+        }
+        .Some(.Str(s)) => {
+            return if is_hline {
+                if s == "bottom" { .After } else { .Before }
+            } else if s == "left" {
+                if rtl { .After } else { .Before }
+            } else if s == "right" {
+                if rtl { .Before } else { .After }
+            } else if s == "end" {
+                .After
+            } else {
+                .Before
+            }
+        }
+        .Some(_) => return .Before
+        .None => {}
+    }
+    match styles.resolve_prop_style_view(c.elem, field) {
+        .Some(.Property { value: .Dyn(.Alignment(a)), .. }) => {
             if is_hline {
                 match a.y {
                     .Some(.Bottom) => .After
@@ -138,7 +162,7 @@ priv fn read_line_pos(c: library.Content, field: str, styles: StyleChain, is_hli
                 }
             }
         }
-        .Str(s) => {
+        .Some(.Property { value: .Str(s), .. }) => {
             if is_hline {
                 if s == "bottom" { .After } else { .Before }
             } else if s == "left" {
@@ -380,29 +404,160 @@ priv fn is_cell_elem(e: library.ElemId) -> bool {
     e == .GridCell || e == .TableCell
 }
 
-priv fn unwrap_styled(c: library.Content, styles: StyleChain) -> (library.Content, StyleChain) {
-    let cur = c.clone()
-    let cur_styles = styles.clone()
-    let steps: u64 = 0
-    while cur.elem == .StyledElem && steps < 64 {
-        let local = match cur.field("styles") {
-            .Some(.Styles(st)) => st
-            _ => library.Styles.new()
+priv fn grid_has_relevant_style(st: library.Styles) -> bool {
+    for item in st.items {
+        if item is .Property { elem, field, .. } {
+            if elem == .GridCell || elem == .TableCell
+                || elem == .GridHLine || elem == .TableHLine
+                || elem == .GridVLine || elem == .TableVLine
+                || (elem == .TextElem && field == "dir")
+            {
+                return true
+            }
         }
-        cur_styles = cur_styles.chain(local)
-        cur = match cur.field("child") {
-            .Some(.Content(ch)) => ch
-            _ => break
-        }
-        steps += 1
     }
-    (cur, cur_styles)
+    false
 }
 
-priv fn process_grid_item(
+priv fn grid_read_opt_u64(c: library.Content, field: str, styles: StyleChain, extras: [library.Styles]) -> Option<u64> {
+    match c.field_view(field) {
+        .Some(.Int(n)) => return if n >= 0 { .Some(n.to_u64()) } else { .None }
+        .Some(.Auto) | .Some(.None) => return .None
+        .Some(_) => return .None
+        .None => {}
+    }
+    let ei = extras.len()
+    while ei > 0u64 {
+        ei -= 1u64
+        let items = extras[ei].items
+        let ii = items.len()
+        while ii > 0u64 {
+            ii -= 1u64
+            match items[ii] {
+                .Property { elem, field: f, value, .. } if elem == c.elem && f == field => {
+                    return match value {
+                        .Int(n) => if n >= 0 { .Some(n.to_u64()) } else { .None }
+                        _ => .None
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    match styles.resolve_prop_style_view(c.elem, field) {
+        .Some(.Property { value: .Int(n), .. }) => if n >= 0 { .Some(n.to_u64()) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn grid_read_pos_span(c: library.Content, field: str, styles: StyleChain, extras: [library.Styles]) -> u64 {
+    match grid_read_opt_u64(c, field, styles, extras) {
+        .Some(n) => if n > 0 { n } else { 1 }
+        .None => 1
+    }
+}
+
+priv fn grid_is_rtl_dir(styles: StyleChain, extras: [library.Styles]) -> bool {
+    let ei = extras.len()
+    while ei > 0u64 {
+        ei -= 1u64
+        let items = extras[ei].items
+        let ii = items.len()
+        while ii > 0u64 {
+            ii -= 1u64
+            match items[ii] {
+                .Property { elem: .TextElem, field: "dir", value, .. } => {
+                    return match value {
+                        .Dyn(.Dir(.RTL)) => true
+                        .Str(s) => s == "rtl"
+                        _ => false
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    is_rtl_dir(styles)
+}
+
+priv fn grid_read_line_pos(c: library.Content, field: str, styles: StyleChain, extras: [library.Styles], is_hline: bool) -> LinePos {
+    let rtl = !is_hline && grid_is_rtl_dir(styles, extras)
+    match c.field_view(field) {
+        .Some(.Dyn(.Alignment(a))) => {
+            return if is_hline {
+                match a.y { .Some(.Bottom) => .After, _ => .Before }
+            } else {
+                match a.x {
+                    .Some(.Left) => if rtl { .After } else { .Before }
+                    .Some(.Right) => if rtl { .Before } else { .After }
+                    .Some(.End) => .After
+                    _ => .Before
+                }
+            }
+        }
+        .Some(.Str(s)) => {
+            return if is_hline {
+                if s == "bottom" { .After } else { .Before }
+            } else if s == "left" {
+                if rtl { .After } else { .Before }
+            } else if s == "right" {
+                if rtl { .Before } else { .After }
+            } else if s == "end" {
+                .After
+            } else {
+                .Before
+            }
+        }
+        .Some(_) => return .Before
+        .None => {}
+    }
+    let ei = extras.len()
+    while ei > 0u64 {
+        ei -= 1u64
+        let items = extras[ei].items
+        let ii = items.len()
+        while ii > 0u64 {
+            ii -= 1u64
+            match items[ii] {
+                .Property { elem, field: f, value, .. } if elem == c.elem && f == field => {
+                    return match value {
+                        .Dyn(.Alignment(a)) => if is_hline {
+                            match a.y { .Some(.Bottom) => .After, _ => .Before }
+                        } else {
+                            match a.x {
+                                .Some(.Left) => if rtl { .After } else { .Before }
+                                .Some(.Right) => if rtl { .Before } else { .After }
+                                .Some(.End) => .After
+                                _ => .Before
+                            }
+                        }
+                        .Str(s) => if is_hline {
+                            if s == "bottom" { .After } else { .Before }
+                        } else if s == "left" {
+                            if rtl { .After } else { .Before }
+                        } else if s == "right" {
+                            if rtl { .Before } else { .After }
+                        } else if s == "end" {
+                            .After
+                        } else {
+                            .Before
+                        }
+                        _ => .Before
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    read_line_pos(c, field, styles, is_hline)
+}
+
+priv fn grid_dispatch_styled(
     mut st: GridValState,
     raw_item: library.Content,
     outer_styles: StyleChain,
+    mut extras: Vec<library.Styles>,
+    depth: u64,
     in_row_group: bool,
     group_kind: RowGroupKind,
     first_available_row: u64,
@@ -411,12 +566,213 @@ priv fn process_grid_item(
     mut top_hlines_end: Option<u64>,
     mut had_auto_cells: bool,
 ) -> Result<(), library.SourceError> {
-    let (item, styles) = unwrap_styled(raw_item, outer_styles)
+    if raw_item.elem == .StyledElem && depth < 64u64 {
+        let pushed = false
+        if rz_field_idx(raw_item, "styles") is .Some(si) {
+            if raw_item.fields[si].1 is .Styles(loc_st) && grid_has_relevant_style(loc_st) {
+                extras.push(loc_st.clone())
+                pushed = true
+            }
+        }
+        let res: Result<(), library.SourceError> = if rz_field_idx(raw_item, "child") is .Some(ci) {
+            if raw_item.fields[ci].1 is .Content(ch) {
+                grid_dispatch_styled(
+                    mut st,
+                    ch,
+                    outer_styles,
+                    mut extras,
+                    depth + 1u64,
+                    in_row_group,
+                    group_kind,
+                    first_available_row,
+                    mut local_auto_index,
+                    mut group_range,
+                    mut top_hlines_end,
+                    mut had_auto_cells,
+                )
+            } else {
+                grid_process_item_inner(
+                    mut st,
+                    raw_item,
+                    outer_styles,
+                    extras.view_of(),
+                    in_row_group,
+                    group_kind,
+                    first_available_row,
+                    mut local_auto_index,
+                    mut group_range,
+                    mut top_hlines_end,
+                    mut had_auto_cells,
+                )
+            }
+        } else {
+            .Ok(())
+        }
+        if pushed {
+            let _ = try extras.pop()
+        }
+        return res
+    }
+    grid_process_item_inner(
+        mut st,
+        raw_item,
+        outer_styles,
+        extras.view_of(),
+        in_row_group,
+        group_kind,
+        first_available_row,
+        mut local_auto_index,
+        mut group_range,
+        mut top_hlines_end,
+        mut had_auto_cells,
+    )
+}
+
+priv fn grid_dispatch_top(
+    mut st: GridValState,
+    raw_child: library.Content,
+    outer_styles: StyleChain,
+    mut extras: Vec<library.Styles>,
+    depth: u64,
+    cols: u64,
+) -> Result<(), library.SourceError> {
+    if raw_child.elem == .StyledElem && depth < 64u64 {
+        let pushed = false
+        if rz_field_idx(raw_child, "styles") is .Some(si) {
+            if raw_child.fields[si].1 is .Styles(loc_st) && grid_has_relevant_style(loc_st) {
+                extras.push(loc_st.clone())
+                pushed = true
+            }
+        }
+        let res: Result<(), library.SourceError> = if rz_field_idx(raw_child, "child") is .Some(ci) {
+            if raw_child.fields[ci].1 is .Content(ch) {
+                grid_dispatch_top(mut st, ch, outer_styles, mut extras, depth + 1u64, cols)
+            } else {
+                .Ok(())
+            }
+        } else {
+            .Ok(())
+        }
+        if pushed {
+            let _ = try extras.pop()
+        }
+        return res
+    }
+    if is_header_elem(raw_child.elem) || is_footer_elem(raw_child.elem) {
+        let is_footer = is_footer_elem(raw_child.elem)
+        if is_footer && st.footer is .Some(_) {
+            return .Err(grid_err(raw_child.span, "cannot have more than one footer"))
+        }
+        let kind: RowGroupKind = if is_footer { .Footer } else { .Header }
+        let top_hlines_start = st.pending_hlines.len()
+        let top_hlines_end: Option<u64> = .None
+        let first_available_row = find_next_empty_row(st.cells, st.auto_index, cols)
+        let local_auto = first_available_row * cols
+        let group_range: Option<(u64, u64)> = .None
+        let had_auto_cells = false
+
+        if rz_field_idx(raw_child, "children") is .Some(sci) {
+            if raw_child.fields[sci].1 is .Array(sub_items) {
+                for sv in sub_items {
+                    if sv is .Content(sub) {
+                        grid_dispatch_styled(
+                            mut st,
+                            sub,
+                            outer_styles,
+                            mut extras,
+                            0u64,
+                            true,
+                            kind,
+                            first_available_row,
+                            mut local_auto,
+                            mut group_range,
+                            mut top_hlines_end,
+                            mut had_auto_cells,
+                        )?
+                    }
+                }
+            }
+        }
+
+        let final_range: (u64, u64) = match group_range {
+            .Some(r) => r
+            .None => {
+                local_auto = first_available_row * cols
+                had_auto_cells = true
+                let gs = first_available_row
+                let ge = gs + 1
+                if st.cells.len() <= cols * gs {
+                    ensure_cells_len(mut st.cells, cols * (gs + 1))
+                }
+                st.cells[local_auto] = 1
+                (gs, ge)
+            }
+        }
+
+        let th_end = top_hlines_end ?? st.pending_hlines.len()
+        if top_hlines_start < th_end && th_end <= st.pending_hlines.len() {
+            for hi in top_hlines_start..th_end {
+                if st.pending_hlines[hi].has_auto_y {
+                    st.pending_hlines[hi].y = final_range.0
+                }
+            }
+        }
+
+        if had_auto_cells {
+            st.auto_index = final_range.1 * cols
+        }
+
+        if is_footer {
+            st.footer = .Some((final_range.0, final_range.1, raw_child.span))
+        } else {
+            st.headers.push(final_range)
+            for r in final_range.0..final_range.1 {
+                if !st.header_rows.contains(r) {
+                    st.header_rows.push(r)
+                }
+            }
+        }
+        return .Ok(())
+    }
+    let local_auto = st.auto_index
+    let dummy_range: Option<(u64, u64)> = .None
+    let dummy_top: Option<u64> = .None
+    let dummy_had_auto = false
+    grid_process_item_inner(
+        mut st,
+        raw_child,
+        outer_styles,
+        extras.view_of(),
+        false,
+        .Header,
+        0,
+        mut local_auto,
+        mut dummy_range,
+        mut dummy_top,
+        mut dummy_had_auto,
+    )?
+    st.auto_index = local_auto
+    .Ok(())
+}
+
+priv fn grid_process_item_inner(
+    mut st: GridValState,
+    item: library.Content,
+    styles: StyleChain,
+    extras: [library.Styles],
+    in_row_group: bool,
+    group_kind: RowGroupKind,
+    first_available_row: u64,
+    mut local_auto_index: u64,
+    mut group_range: Option<(u64, u64)>,
+    mut top_hlines_end: Option<u64>,
+    mut had_auto_cells: bool,
+) -> Result<(), library.SourceError> {
     let span = if item.elem == .TextElem { shrink_markup_span(item.span) } else { item.span }
     let cols = st.columns
 
     if is_hline_elem(item.elem) {
-        let y_opt = read_opt_u64(item, "y", styles.clone())
+        let y_opt = grid_read_opt_u64(item, "y", styles, extras)
         let has_auto_y = y_opt is .None
         let y = match y_opt {
             .Some(v) => v
@@ -429,21 +785,21 @@ priv fn process_grid_item(
                 }
             }
         }
-        let start_val = read_opt_u64(item, "start", styles.clone()) ?? 0
-        let end_opt = read_opt_u64(item, "end", styles.clone())
+        let start_val = grid_read_opt_u64(item, "start", styles, extras) ?? 0
+        let end_opt = grid_read_opt_u64(item, "end", styles, extras)
         match end_opt {
             .Some(e) if e < start_val => {
                 return .Err(grid_err(span, "line cannot end before it starts"))
             }
             _ => {}
         }
-        let pos = read_line_pos(item, "position", styles, true)
+        let pos = grid_read_line_pos(item, "position", styles, extras, true)
         st.pending_hlines.push(PendingHLine { span, y, has_auto_y, pos })
         return .Ok(())
     }
 
     if is_vline_elem(item.elem) {
-        let x_opt = read_opt_u64(item, "x", styles.clone())
+        let x_opt = grid_read_opt_u64(item, "x", styles, extras)
         let x = match x_opt {
             .Some(v) => v
             .None => {
@@ -454,24 +810,24 @@ priv fn process_grid_item(
                 }
             }
         }
-        let start_val = read_opt_u64(item, "start", styles.clone()) ?? 0
-        let end_opt = read_opt_u64(item, "end", styles.clone())
+        let start_val = grid_read_opt_u64(item, "start", styles, extras) ?? 0
+        let end_opt = grid_read_opt_u64(item, "end", styles, extras)
         match end_opt {
             .Some(e) if e < start_val => {
                 return .Err(grid_err(span, "line cannot end before it starts"))
             }
             _ => {}
         }
-        let pos = read_line_pos(item, "position", styles, false)
+        let pos = grid_read_line_pos(item, "position", styles, extras, false)
         st.pending_vlines.push(PendingVLine { span, x, pos })
         return .Ok(())
     }
 
     let is_cell = is_cell_elem(item.elem)
-    let cell_x: Option<u64> = if is_cell { read_opt_u64(item, "x", styles.clone()) } else { .None }
-    let cell_y: Option<u64> = if is_cell { read_opt_u64(item, "y", styles.clone()) } else { .None }
-    let colspan: u64 = if is_cell { read_pos_span(item, "colspan", styles.clone()) } else { 1 }
-    let rowspan: u64 = if is_cell { read_pos_span(item, "rowspan", styles.clone()) } else { 1 }
+    let cell_x: Option<u64> = if is_cell { grid_read_opt_u64(item, "x", styles, extras) } else { .None }
+    let cell_y: Option<u64> = if is_cell { grid_read_opt_u64(item, "y", styles, extras) } else { .None }
+    let colspan: u64 = if is_cell { grid_read_pos_span(item, "colspan", styles, extras) } else { 1 }
+    let rowspan: u64 = if is_cell { grid_read_pos_span(item, "rowspan", styles, extras) } else { 1 }
 
     if cell_x is .None && cell_y is .None {
         had_auto_cells = true
@@ -593,16 +949,18 @@ pub fn validate_grid(content: library.Content, styles: StyleChain) -> Result<(),
         return .Ok(())
     }
 
-    let raw_cols = read_track_count(content, "columns", styles.clone())
+    let raw_cols = read_track_count(content, "columns", styles)
     let cols: u64 = if raw_cols > 0 { raw_cols } else { 1 }
-    let explicit_rows = read_track_count(content, "rows", styles.clone())
-    let col_gutter = read_track_count(content, "column-gutter", styles.clone())
-    let row_gutter = read_track_count(content, "row-gutter", styles.clone())
+    let explicit_rows = read_track_count(content, "rows", styles)
+    let col_gutter = read_track_count(content, "column-gutter", styles)
+    let row_gutter = read_track_count(content, "row-gutter", styles)
     let has_gutter = col_gutter > 0 || row_gutter > 0
 
-    let children: Vec<library.Value> = match content.field("children") {
-        .Some(.Array(items)) => items
-        _ => return .Ok(())
+    let .Some(ci) = rz_field_idx(content, "children") else {
+        return .Ok(())
+    }
+    let .Array(children) = content.fields[ci].1 else {
+        return .Ok(())
     }
 
     let st = GridValState {
@@ -618,100 +976,10 @@ pub fn validate_grid(content: library.Content, styles: StyleChain) -> Result<(),
         pending_vlines: []
     }
 
+    let extras: Vec<library.Styles> = []
     for cv in children {
         let .Content(raw_child) = cv else { continue }
-        let (child, child_styles) = unwrap_styled(raw_child, styles.clone())
-        if is_header_elem(child.elem) || is_footer_elem(child.elem) {
-            let is_footer = is_footer_elem(child.elem)
-            if is_footer && st.footer is .Some(_) {
-                return .Err(grid_err(child.span, "cannot have more than one footer"))
-            }
-            let kind: RowGroupKind = if is_footer { .Footer } else { .Header }
-            let top_hlines_start = st.pending_hlines.len()
-            let top_hlines_end: Option<u64> = .None
-            let first_available_row = find_next_empty_row(st.cells, st.auto_index, cols)
-            let local_auto = first_available_row * cols
-            let group_range: Option<(u64, u64)> = .None
-            let had_auto_cells = false
-
-            let sub_items: Vec<library.Value> = match child.field("children") {
-                .Some(.Array(items)) => items
-                _ => []
-            }
-            for sv in sub_items {
-                if sv is .Content(sub) {
-                    process_grid_item(
-                        mut st,
-                        sub,
-                        child_styles.clone(),
-                        true,
-                        kind,
-                        first_available_row,
-                        mut local_auto,
-                        mut group_range,
-                        mut top_hlines_end,
-                        mut had_auto_cells,
-                    )?
-                }
-            }
-
-            let final_range: (u64, u64) = match group_range {
-                .Some(r) => r
-                .None => {
-                    local_auto = first_available_row * cols
-                    had_auto_cells = true
-                    let gs = first_available_row
-                    let ge = gs + 1
-                    if st.cells.len() <= cols * gs {
-                        ensure_cells_len(mut st.cells, cols * (gs + 1))
-                    }
-                    st.cells[local_auto] = 1
-                    (gs, ge)
-                }
-            }
-
-            let th_end = top_hlines_end ?? st.pending_hlines.len()
-            if top_hlines_start < th_end && th_end <= st.pending_hlines.len() {
-                for hi in top_hlines_start..th_end {
-                    if st.pending_hlines[hi].has_auto_y {
-                        st.pending_hlines[hi].y = final_range.0
-                    }
-                }
-            }
-
-            if had_auto_cells {
-                st.auto_index = final_range.1 * cols
-            }
-
-            if is_footer {
-                st.footer = .Some((final_range.0, final_range.1, child.span))
-            } else {
-                st.headers.push(final_range)
-                for r in final_range.0..final_range.1 {
-                    if !st.header_rows.contains(r) {
-                        st.header_rows.push(r)
-                    }
-                }
-            }
-        } else {
-            let local_auto = st.auto_index
-            let dummy_range: Option<(u64, u64)> = .None
-            let dummy_top: Option<u64> = .None
-            let dummy_had_auto = false
-            process_grid_item(
-                mut st,
-                child,
-                child_styles,
-                false,
-                .Header,
-                0,
-                mut local_auto,
-                mut dummy_range,
-                mut dummy_top,
-                mut dummy_had_auto,
-            )?
-            st.auto_index = local_auto
-        }
+        grid_dispatch_top(mut st, raw_child, styles, mut extras, 0u64, cols)?
     }
 
     let min_cells = cols * explicit_rows
