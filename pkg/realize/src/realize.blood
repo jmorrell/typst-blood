@@ -358,9 +358,13 @@ pub fn realize_with_session(
     let std_sc = std.mem.replace(mut sess.std_scope, .None)
     let math_sc = std.mem.replace(mut sess.math_scope, .None)
     let cit_cache = std.mem.replace(mut sess.cit_works_cache, .None)
-    let measure_here: Option<u64> = match content.field_view("__measure_here") {
-        .Some(.Int(n)) if n >= 0 => .Some(n.to_u64())
-        _ => .None
+    let measure_here: Option<u64> = .None
+    if rz_field_idx(content, "__measure_here") is .Some(mi) {
+        if content.fields[mi].1 is .Int(n) {
+            if n >= 0 {
+                measure_here = .Some(n.to_u64())
+            }
+        }
     }
     let frag_par_loc: u64 = if (kind == .LayoutFragment || kind == .LayoutPar) && measure_here is .None && !rz_has_marg_loc(content, 0u64) {
         rz_frag_loc_base(content)
@@ -415,11 +419,12 @@ pub fn realize_with_session(
     let work_styles = styles.clone()
     let res = visit(mut s, content, mut work_styles)
     if res is .Ok(_) && s.measure_misses.is_empty() {
-        res = finish(mut s)
+        res = finish(mut s, mut work_styles)
     }
     if res is .Ok(_) && s.measure_misses.is_empty() && s.kind == .LayoutFragment && s.sink.len() > 1u64 {
         rz_wrap_layout_fragment_pairs(mut s, content)
     }
+    let in_layout_strip = s.measure_cache is .Some(_) || !s.introspector.is_empty
     let warnings = std.mem.replace(mut s.warnings, [])
     let delayed = std.mem.replace(mut s.delayed, [])
     let misses = std.mem.replace(mut s.measure_misses, [])
@@ -434,7 +439,7 @@ pub fn realize_with_session(
     sess.cit_works_cache = std.mem.replace(mut s.cit_works_cache, .None)
     match res {
         .Ok(_) => {
-            let pairs = std.mem.replace(mut s.sink, [])
+            let pairs = rz_materialize_sink(mut s, in_layout_strip)
             let info = std.mem.replace(mut s.info, DocumentInfo.new())
             let out = RealizeOutput {
                 pairs
@@ -464,9 +469,13 @@ pub fn realize_with_world_introspector(
     let w = world.clone()
     w.introspector = .None
     w.measure_cache = .None
-    let measure_here: Option<u64> = match content.field_view("__measure_here") {
-        .Some(.Int(n)) if n >= 0 => .Some(n.to_u64())
-        _ => .None
+    let measure_here: Option<u64> = .None
+    if rz_field_idx(content, "__measure_here") is .Some(mi) {
+        if content.fields[mi].1 is .Int(n) {
+            if n >= 0 {
+                measure_here = .Some(n.to_u64())
+            }
+        }
     }
     let frag_par_loc: u64 = if (kind == .LayoutFragment || kind == .LayoutPar) && measure_here is .None && !rz_has_marg_loc(content, 0u64) {
         rz_frag_loc_base(content)
@@ -521,14 +530,14 @@ pub fn realize_with_world_introspector(
     let work_styles = styles.clone()
     let res = visit(mut s, content, mut work_styles)
     if res is .Ok(_) && s.measure_misses.is_empty() {
-        res = finish(mut s)
+        res = finish(mut s, mut work_styles)
     }
     let warnings = std.mem.replace(mut s.warnings, [])
     let delayed = std.mem.replace(mut s.delayed, [])
     let misses = std.mem.replace(mut s.measure_misses, [])
     match res {
         .Ok(_) => {
-            let pairs = std.mem.replace(mut s.sink, [])
+            let pairs = rz_materialize_sink(mut s, false)
             let info = std.mem.replace(mut s.info, DocumentInfo.new())
             let out = RealizeOutput {
                 pairs
@@ -616,11 +625,11 @@ priv fn realize_inner(
     }
     let work_styles = styles.clone()
     visit(mut s, content, mut work_styles)?
-    finish(mut s)?
+    finish(mut s, mut work_styles)?
     if s.world is .None && s.kind == .LayoutFragment && s.sink.len() > 1u64 {
         rz_wrap_layout_fragment_pairs(mut s, content)
     }
-    let pairs = std.mem.replace(mut s.sink, [])
+    let pairs = rz_materialize_sink(mut s, false)
     let info = std.mem.replace(mut s.info, DocumentInfo.new())
     let warnings = std.mem.replace(mut s.warnings, [])
     let delayed = std.mem.replace(mut s.delayed, [])
@@ -649,7 +658,7 @@ priv fn rz_wrap_layout_fragment_pairs(mut s: State, content: library.Content) {
     match first_idx {
         .Some(fi) => {
             for pi in (fi + 1u64)..s.sink.len() {
-                if s.sink[pi].content.elem != .TagElem && !chain_eq(s.sink[fi].styles, s.sink[pi].styles) {
+                if s.sink[pi].content.elem != .TagElem && !rz_pool_chain_eq(s, s.sink[fi].sid, s.sink[pi].sid) {
                     any_diff = true
                     break
                 }
@@ -664,11 +673,11 @@ priv fn rz_wrap_layout_fragment_pairs(mut s: State, content: library.Content) {
     // `StyleChain::trunk_from_pairs`) instead of stripping all the way back to
     // `s.root_styles`, so callers like `flow.blood` resolve paragraph-level
     // properties (e.g. `par.leading: 0.58em`) against the shared inner `text.size`.
-    let base_styles = match trunk_from_pairs(s.sink.view_of()) {
-        .Some(t) if t.links.len() > root_depth => t
-        _ => s.root_styles.clone()
+    let base_sid: u64 = match rz_pool_trunk_from_entries(s, s.sink.view_of()) {
+        .Some(tsid) if s.style_pool[tsid].depth > root_depth => tsid
+        _ => rz_intern_style(mut s, s.root_styles.clone())
     }
-    let base_depth = base_styles.links.len()
+    let base_depth = s.style_pool[base_sid].depth
     // Wrap each item individually so callers expecting leaf inline items
     // (e.g. `flow.blood`) never see a `SequenceElem` wrapper, while
     // stamping a shared `link_group` on contiguous `chain_eq` runs so
@@ -677,28 +686,28 @@ priv fn rz_wrap_layout_fragment_pairs(mut s: State, content: library.Content) {
     // `text-font-variable-custom-soft` without merging distinct links).
     let group_base = (rz_frag_loc_base(content) & 0xFFFFFFFFu64) << 16u64
     let group_seq: u64 = 1u64
-    let prev_chain_opt: Option<StyleChain> = .None
+    let prev_sid_opt: Option<u64> = .None
     for pi in 0..s.sink.len() {
         if s.sink[pi].content.elem == .TagElem {
-            prev_chain_opt = .None
+            prev_sid_opt = .None
             continue
         }
-        let same_run = match prev_chain_opt {
-            .Some(pc) => chain_eq(pc, s.sink[pi].styles)
+        let same_run = match prev_sid_opt {
+            .Some(psid) => rz_pool_chain_eq(s, psid, s.sink[pi].sid)
             .None => false
         }
         if !same_run {
             group_seq += 1u64
-            prev_chain_opt = .Some(s.sink[pi].styles.clone())
+            prev_sid_opt = .Some(s.sink[pi].sid)
         }
-        let delta = s.sink[pi].styles.suffix(base_depth)
+        let delta = rz_pool_suffix(s, s.sink[pi].sid, base_depth)
         let orig_content = std.mem.replace(mut s.sink[pi].content, library.Content.empty())
         if !delta.is_empty() {
             delta.link_group = group_base | group_seq
             let wrapped = library.Content.styled(move orig_content, move delta)
-            s.sink[pi] = Pair { content: move wrapped, styles: base_styles.clone() }
+            s.sink[pi] = SinkEntry { content: move wrapped, sid: base_sid }
         } else {
-            s.sink[pi] = Pair { content: move orig_content, styles: base_styles.clone() }
+            s.sink[pi] = SinkEntry { content: move orig_content, sid: base_sid }
         }
     }
 }
@@ -809,10 +818,12 @@ priv fn rz_is_inline_quote(c: library.Content) -> bool {
     if c.elem != .QuoteElem {
         return false
     }
-    match c.field_view("block") {
-        .Some(.Bool(true)) => false
-        _ => true
+    if rz_field_idx(c, "block") is .Some(bi) {
+        if c.fields[bi].1 is .Bool(true) {
+            return false
+        }
     }
+    true
 }
 
 priv fn rz_wrapper_has_parbreak(c: library.Content, depth: u64) -> bool {
@@ -1079,20 +1090,29 @@ priv fn grouping_effect(rule: RuleId, content: library.Content, in_layout: bool)
             {
                 .Trigger
             } else if in_layout && content.elem == .EquationElem {
-                match content.field_view("block") {
-                    .Some(.Bool(true)) => .Interrupt
-                    _ => .Trigger
+                let is_block = false
+                if rz_field_idx(content, "block") is .Some(bi) {
+                    if content.fields[bi].1 is .Bool(true) {
+                        is_block = true
+                    }
                 }
+                if is_block { .Interrupt } else { .Trigger }
             } else if in_layout && content.elem == .RawElem {
-                match content.field_view("block") {
-                    .Some(.Bool(true)) => .Interrupt
-                    _ => .Trigger
+                let is_block = false
+                if rz_field_idx(content, "block") is .Some(bi) {
+                    if content.fields[bi].1 is .Bool(true) {
+                        is_block = true
+                    }
                 }
+                if is_block { .Interrupt } else { .Trigger }
             } else if in_layout && content.elem == .QuoteElem {
-                match content.field_view("block") {
-                    .Some(.Bool(true)) => .Interrupt
-                    _ => .Trigger
+                let is_block = false
+                if rz_field_idx(content, "block") is .Some(bi) {
+                    if content.fields[bi].1 is .Bool(true) {
+                        is_block = true
+                    }
                 }
+                if is_block { .Interrupt } else { .Trigger }
             } else if in_layout && (
                 content.elem == .LinkElem
                 || content.elem == .DirectLinkElem
@@ -1150,6 +1170,19 @@ struct CtxMapCacheEntry {
     styles: Option<library.Styles>
 }
 
+struct StylePoolNode {
+    parent: Option<u64>
+    link_id: u64
+    styles: library.Styles
+    depth: u64
+    has_regex: bool
+}
+
+struct SinkEntry {
+    content: library.Content
+    sid: u64
+}
+
 struct StripCacheEntry {
     link_ids: Vec<u64>
     has_recipes: bool
@@ -1162,7 +1195,13 @@ struct StripCacheEntry {
 struct State {
     kind: RealizationKind
     rules: Vec<RuleId>
-    sink: Vec<Pair>
+    sink: Vec<SinkEntry>
+    style_pool: Vec<StylePoolNode> = []
+    root_top_sid: u64 = 0u64
+    root_depth: u64 = 0u64
+    pool_by_edge: Map<u64, u64> = Map.new<u64, u64>()
+    last_intern_lids: Vec<u64> = []
+    last_intern_sid: u64 = 0u64
     groupings: Vec<Grouping>
     outside: bool
     may_attach: bool
@@ -1651,12 +1690,12 @@ priv fn rz_strip_cache_ensure(mut s: State, styles: StyleChain) -> Option<u64> {
             strip_elem_chain: se_chain
         }
     }
-    if s.cached_strip_slots.len() < 2u64 {
+    if s.cached_strip_slots.len() < 8u64 {
         let idx = s.cached_strip_slots.len()
         s.cached_strip_slots.push(move entry)
         .Some(idx)
     } else {
-        let idx = s.strip_evict_idx % 2u64
+        let idx = s.strip_evict_idx % 8u64
         s.strip_evict_idx += 1u64
         s.cached_strip_slots[idx] = move entry
         .Some(idx)
@@ -1705,9 +1744,677 @@ priv fn rz_styles_for_sink_pair(mut s: State, content: library.Content, styles: 
     styles.clone()
 }
 
+@overflow(wrap)
+priv fn rz_pool_edge_key(parent: Option<u64>, lid: u64) -> u64 {
+    let p = match parent {
+        .Some(v) => v + 1u64
+        .None => 0u64
+    }
+    let h = p * 0x9e3779b97f4a7c15u64
+    (h ^ lid) * 0x100000001b3u64
+}
+
+priv fn rz_link_has_regex(st: library.Styles) -> bool {
+    for item in st.items {
+        if item is .Recipe(recipe) {
+            if recipe.selector is .Some(.Regex(_)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn rz_pool_init_root(mut s: State) {
+    if !s.style_pool.is_empty() {
+        return
+    }
+    let n = s.root_styles.links.len()
+    if n == 0u64 {
+        s.style_pool.push(StylePoolNode {
+            parent: .None
+            link_id: 0u64
+            styles: library.Styles.new()
+            depth: 1u64
+            has_regex: false
+        })
+        s.root_top_sid = 0u64
+        s.root_depth = 0u64
+        return
+    }
+    let cur_parent: Option<u64> = .None
+    let cur_depth: u64 = 0u64
+    let cur_rx = false
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let lid = if i < s.root_styles.link_ids.len() { s.root_styles.link_ids[i] } else { 0u64 }
+        let st = s.root_styles.links[i].clone()
+        cur_rx = cur_rx || rz_link_has_regex(st)
+        cur_depth += 1u64
+        let sid = s.style_pool.len()
+        s.style_pool.push(StylePoolNode {
+            parent: cur_parent
+            link_id: lid
+            styles: move st
+            depth: cur_depth
+            has_regex: cur_rx
+        })
+        cur_parent = .Some(sid)
+    }
+    s.root_top_sid = cur_parent ?? 0u64
+    s.root_depth = n
+}
+
+priv fn rz_intern_style(mut s: State, styles: StyleChain) -> u64 {
+    if s.style_pool.is_empty() {
+        rz_pool_init_root(mut s)
+    }
+    let n = styles.links.len()
+    if n == 0u64 {
+        return s.root_top_sid
+    }
+    let cacheable = rz_chain_lids_cacheable(s, styles)
+    if cacheable && !s.last_intern_lids.is_empty() && rz_u64_slice_eq(s.last_intern_lids.view_of(), styles.link_ids.view_of()) {
+        return s.last_intern_sid
+    }
+    let rd = s.root_depth
+    let matches_root = rd > 0u64 && n >= rd && styles.link_ids.len() == n && s.root_styles.link_ids.len() == rd
+    if matches_root {
+        let off = n - rd
+        for k in 0..rd {
+            if styles.link_ids[off + k] != s.root_styles.link_ids[k] {
+                matches_root = false
+                break
+            }
+        }
+    }
+    let cur_parent: Option<u64> = if matches_root { .Some(s.root_top_sid) } else { .None }
+    let cur_depth: u64 = if matches_root { rd } else { 0u64 }
+    let cur_rx: bool = if matches_root { s.style_pool[s.root_top_sid].has_regex } else { false }
+    let i: u64 = if matches_root { n - rd } else { n }
+    while i > 0u64 {
+        i -= 1u64
+        let lid = if i < styles.link_ids.len() { styles.link_ids[i] } else { 0u64 }
+        let reused: Option<u64> = .None
+        if lid != 0u64 && lid < s.next_link_id {
+            let ek = rz_pool_edge_key(cur_parent, lid)
+            match s.pool_by_edge.lookup(ek) {
+                .Some(cand) if cand < s.style_pool.len() => {
+                    if s.style_pool[cand].parent == cur_parent && s.style_pool[cand].link_id == lid {
+                        reused = .Some(cand)
+                    }
+                }
+                _ => {}
+            }
+        }
+        match reused {
+            .Some(sid) => {
+                cur_depth = s.style_pool[sid].depth
+                cur_rx = s.style_pool[sid].has_regex
+                cur_parent = .Some(sid)
+            }
+            .None => {
+                let st = styles.links[i].clone()
+                cur_rx = cur_rx || rz_link_has_regex(st)
+                cur_depth += 1u64
+                let sid = s.style_pool.len()
+                s.style_pool.push(StylePoolNode {
+                    parent: cur_parent
+                    link_id: lid
+                    styles: move st
+                    depth: cur_depth
+                    has_regex: cur_rx
+                })
+                if lid != 0u64 && lid < s.next_link_id {
+                    let ek = rz_pool_edge_key(cur_parent, lid)
+                    s.pool_by_edge.insert(ek, sid)
+                }
+                cur_parent = .Some(sid)
+            }
+        }
+    }
+    let out_sid = cur_parent ?? s.root_top_sid
+    if cacheable {
+        s.last_intern_lids = styles.link_ids.clone()
+        s.last_intern_sid = out_sid
+    }
+    out_sid
+}
+
+priv fn rz_pool_chain_eq(s: State, a: u64, b: u64) -> bool {
+    if a == b {
+        return true
+    }
+    if a >= s.style_pool.len() || b >= s.style_pool.len() {
+        return false
+    }
+    if s.style_pool[a].depth != s.style_pool[b].depth {
+        return false
+    }
+    let ca: Option<u64> = .Some(a)
+    let cb: Option<u64> = .Some(b)
+    while true {
+        match (ca, cb) {
+            (.Some(ia), .Some(ib)) => {
+                if ia == ib {
+                    return true
+                }
+                let la = s.style_pool[ia].link_id
+                let lb = s.style_pool[ib].link_id
+                let eq = if la != 0u64 || lb != 0u64 {
+                    la == lb
+                } else {
+                    styles_eq(s.style_pool[ia].styles, s.style_pool[ib].styles)
+                }
+                if !eq {
+                    return false
+                }
+                ca = s.style_pool[ia].parent
+                cb = s.style_pool[ib].parent
+            }
+            (.None, .None) => return true
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn rz_pool_path_outer_first(s: State, sid: u64) -> Vec<u64> {
+    if sid >= s.style_pool.len() {
+        return []
+    }
+    let d = s.style_pool[sid].depth
+    let path: Vec<u64> = Vec.with_capacity(d)
+    let cur: Option<u64> = .Some(sid)
+    while cur is .Some(id) {
+        path.push(id)
+        cur = s.style_pool[id].parent
+    }
+    path.reverse()
+    path
+}
+
+priv fn rz_pool_trunk_from_entries(s: State, entries: [SinkEntry]) -> Option<u64> {
+    let base_sid_opt: Option<u64> = .None
+    let all_same = true
+    for e in entries {
+        if e.content.elem == .TagElem {
+            continue
+        }
+        match base_sid_opt {
+            .None => base_sid_opt = .Some(e.sid)
+            .Some(bsid) => {
+                if e.sid != bsid {
+                    all_same = false
+                    break
+                }
+            }
+        }
+    }
+    let .Some(first_sid) = base_sid_opt else {
+        return .None
+    }
+    if all_same {
+        return .Some(first_sid)
+    }
+    let base_path = rz_pool_path_outer_first(s, first_sid)
+    let common_len = base_path.len()
+    for e in entries {
+        if e.content.elem == .TagElem {
+            continue
+        }
+        if e.sid == first_sid {
+            continue
+        }
+        let other_path = rz_pool_path_outer_first(s, e.sid)
+        let lim = if common_len < other_path.len() { common_len } else { other_path.len() }
+        let matched: u64 = 0u64
+        while matched < lim {
+            let ia = base_path[matched]
+            let ib = other_path[matched]
+            if ia == ib {
+                matched += 1u64
+                continue
+            }
+            let la = s.style_pool[ia].link_id
+            let lb = s.style_pool[ib].link_id
+            let eq = if la != 0u64 || lb != 0u64 {
+                la == lb
+            } else {
+                styles_eq(s.style_pool[ia].styles, s.style_pool[ib].styles)
+            }
+            if !eq {
+                break
+            }
+            matched += 1u64
+        }
+        common_len = matched
+        if common_len == 0u64 {
+            return .None
+        }
+    }
+    if common_len == 0u64 {
+        .None
+    } else {
+        .Some(base_path[common_len - 1u64])
+    }
+}
+
+priv fn rz_pool_trunk_sids(s: State, sids: [u64]) -> Option<u64> {
+    if sids.is_empty() {
+        return .None
+    }
+    let first_sid = sids[0u64]
+    let all_same = true
+    for i in 1u64..sids.len() {
+        if sids[i] != first_sid {
+            all_same = false
+            break
+        }
+    }
+    if all_same {
+        return .Some(first_sid)
+    }
+    let base_path = rz_pool_path_outer_first(s, first_sid)
+    let common_len = base_path.len()
+    for i in 1u64..sids.len() {
+        if sids[i] == first_sid {
+            continue
+        }
+        let other_path = rz_pool_path_outer_first(s, sids[i])
+        let lim = if common_len < other_path.len() { common_len } else { other_path.len() }
+        let matched: u64 = 0u64
+        while matched < lim {
+            let ia = base_path[matched]
+            let ib = other_path[matched]
+            if ia == ib {
+                matched += 1u64
+                continue
+            }
+            let la = s.style_pool[ia].link_id
+            let lb = s.style_pool[ib].link_id
+            let eq = if la != 0u64 || lb != 0u64 {
+                la == lb
+            } else {
+                styles_eq(s.style_pool[ia].styles, s.style_pool[ib].styles)
+            }
+            if !eq {
+                break
+            }
+            matched += 1u64
+        }
+        common_len = matched
+        if common_len == 0u64 {
+            return .None
+        }
+    }
+    if common_len == 0u64 {
+        .None
+    } else {
+        .Some(base_path[common_len - 1u64])
+    }
+}
+
+priv fn rz_pool_suffix(s: State, sid: u64, base_depth: u64) -> library.Styles {
+    if sid >= s.style_pool.len() || s.style_pool[sid].depth <= base_depth {
+        return library.Styles.new()
+    }
+    let take_ids: Vec<u64> = []
+    let total: u64 = 0u64
+    let cur: Option<u64> = .Some(sid)
+    while cur is .Some(id) {
+        if s.style_pool[id].depth <= base_depth {
+            break
+        }
+        take_ids.push(id)
+        total += s.style_pool[id].styles.items.len()
+        cur = s.style_pool[id].parent
+    }
+    if take_ids.is_empty() {
+        return library.Styles.new()
+    }
+    let items: Vec<library.Style> = Vec.with_capacity(total)
+    let k = take_ids.len()
+    while k > 0u64 {
+        k -= 1u64
+        for style in s.style_pool[take_ids[k]].styles.items {
+            items.push(style.clone())
+        }
+    }
+    library.Styles { items }
+}
+
+priv fn rz_pool_has_regex(s: State, sid: u64) -> bool {
+    sid < s.style_pool.len() && s.style_pool[sid].has_regex
+}
+
+priv fn rz_pool_resolve_prop_bool(s: State, sid: u64, elem: library.ElemId, field: str) -> Option<bool> {
+    if sid >= s.style_pool.len() {
+        return .None
+    }
+    let cur: Option<u64> = .Some(sid)
+    while cur is .Some(id) {
+        let items = s.style_pool[id].styles.items
+        let i = items.len()
+        while i > 0u64 {
+            i -= 1u64
+            match items[i] {
+                .Property { elem: e, field: f, value: .Bool(b), .. } if e == elem && f == field => {
+                    return .Some(b)
+                }
+                .Property { elem: e, field: f, .. } if e == elem && f == field => {
+                    return .None
+                }
+                _ => {}
+            }
+        }
+        cur = s.style_pool[id].parent
+    }
+    .None
+}
+
+priv fn rz_pool_link_ids(s: State, sid: u64) -> Vec<u64> {
+    if sid >= s.style_pool.len() {
+        return [0u64]
+    }
+    let ids: Vec<u64> = Vec.with_capacity(s.style_pool[sid].depth)
+    let cur: Option<u64> = .Some(sid)
+    while cur is .Some(id) {
+        ids.push(s.style_pool[id].link_id)
+        cur = s.style_pool[id].parent
+    }
+    ids
+}
+
+priv fn rz_pool_link_matches_chain(node: StylePoolNode, active: StyleChain, idx: u64) -> bool {
+    let alid = active.link_ids[idx]
+    if node.link_id != 0u64 && node.link_id == alid {
+        return true
+    }
+    if node.link_id != alid {
+        return false
+    }
+    styles_eq(node.styles, active.links[idx])
+}
+
+priv fn rz_pool_align_and_visit(
+    mut s: State,
+    move content: library.Content,
+    target_sid: u64,
+    mut active: StyleChain,
+) -> Result<(), library.SourceError> {
+    if target_sid >= s.style_pool.len() {
+        return visit(mut s, content, mut active)
+    }
+    let target_path = rz_pool_path_outer_first(s, target_sid)
+    let tn = target_path.len()
+    let an = active.links.len()
+    if tn == 0u64 || an == 0u64 || active.link_ids.len() != an {
+        let fallback = rz_pool_materialize_chain(s, target_sid)
+        return visit(mut s, content, mut fallback)
+    }
+    let lim = if tn < an { tn } else { an }
+    let common: u64 = 0u64
+    while common < lim {
+        if rz_pool_link_matches_chain(s.style_pool[target_path[common]], active, an - 1u64 - common) {
+            common += 1u64
+        } else {
+            break
+        }
+    }
+    if common == 0u64 {
+        let fallback = rz_pool_materialize_chain(s, target_sid)
+        return visit(mut s, content, mut fallback)
+    }
+    let pop_count = an - common
+    let saved_links: Vec<library.Styles> = Vec.with_capacity(pop_count)
+    let saved_ids: Vec<u64> = Vec.with_capacity(pop_count)
+    for _ in 0..pop_count {
+        saved_ids.push(active.link_ids[0u64])
+        let old_st = active.pop_mut()
+        saved_links.push(move old_st)
+    }
+    let pushed: u64 = 0u64
+    for k in common..tn {
+        let nid = target_path[k]
+        let st_copy = s.style_pool[nid].styles.clone()
+        if active.push_mut(move st_copy, s.style_pool[nid].link_id) {
+            pushed += 1u64
+        }
+    }
+    let res = visit(mut s, content, mut active)
+    for _ in 0..pushed {
+        let _ = active.pop_mut()
+    }
+    let j = saved_links.len()
+    while j > 0u64 {
+        j -= 1u64
+        let back_st = std.mem.replace(mut saved_links[j], library.Styles.new())
+        let _ = active.push_mut(move back_st, saved_ids[j])
+    }
+    res
+}
+
+priv fn rz_pool_materialize_chain(s: State, sid: u64) -> StyleChain {
+    if sid >= s.style_pool.len() {
+        return s.root_styles.clone()
+    }
+    let d = s.style_pool[sid].depth
+    let links: Vec<library.Styles> = Vec.with_capacity(d)
+    let link_ids: Vec<u64> = Vec.with_capacity(d)
+    let cur: Option<u64> = .Some(sid)
+    while cur is .Some(id) {
+        links.push(s.style_pool[id].styles.clone())
+        link_ids.push(s.style_pool[id].link_id)
+        cur = s.style_pool[id].parent
+    }
+    StyleChain { links, link_ids }
+}
+
+priv fn rz_strip_cache_ensure_sid(mut s: State, sid: u64, lids_view: [u64]) -> Option<u64> {
+    let n = lids_view.len()
+    if n == 0u64 || sid >= s.style_pool.len() {
+        return .None
+    }
+    for i in 0..(n - 1u64) {
+        let id = lids_view[i]
+        if id == 0u64 || id >= s.next_link_id {
+            return .None
+        }
+    }
+    if lids_view[n - 1u64] >= s.next_link_id {
+        return .None
+    }
+    for si in 0..s.cached_strip_slots.len() {
+        if rz_u64_slice_eq(s.cached_strip_slots[si].link_ids.view_of(), lids_view) {
+            return .Some(si)
+        }
+    }
+    let node_ids: Vec<u64> = Vec.with_capacity(n)
+    let cur: Option<u64> = .Some(sid)
+    let has_recipes = false
+    while cur is .Some(id) {
+        node_ids.push(id)
+        if !has_recipes {
+            for item in s.style_pool[id].styles.items {
+                if item is .Recipe(_) {
+                    has_recipes = true
+                    break
+                }
+            }
+        }
+        cur = s.style_pool[id].parent
+    }
+    let lids_owned: Vec<u64> = Vec.with_capacity(n)
+    for id in lids_view {
+        lids_owned.push(id)
+    }
+    let entry: StripCacheEntry = if !has_recipes {
+        StripCacheEntry {
+            link_ids: lids_owned
+            has_recipes: false
+            no_recipes_chain: .None
+            no_recipes_trunk_safe: false
+            strip_targets: []
+            strip_elem_chain: .None
+        }
+    } else {
+        let nr_links: Vec<library.Styles> = Vec.with_capacity(n)
+        let se_links: Vec<library.Styles> = Vec.with_capacity(n)
+        let targets: Vec<library.ElemId> = []
+        let stripped_any = false
+        let kept_any_recipe = false
+        let first_stripped_li: u64 = 0u64
+        let saw_pin_nr = false
+        let saw_pin_se = false
+        let nr_trunk_safe = true
+        for li in 0..node_ids.len() {
+            let nid = node_ids[li]
+            let src_items = s.style_pool[nid].styles.items
+            let nr_items: Vec<library.Style> = Vec.with_capacity(src_items.len())
+            let se_rev: Vec<library.Style> = Vec.with_capacity(src_items.len())
+            let ii = src_items.len()
+            while ii > 0u64 {
+                ii -= 1u64
+                let item = src_items[ii]
+                match item {
+                    .Recipe(r) => {
+                        if saw_pin_nr {
+                            nr_trunk_safe = false
+                        }
+                        if !saw_pin_se {
+                            if rz_is_strippable_recipe(r) is .Some(target_elem) {
+                                if !stripped_any {
+                                    first_stripped_li = li
+                                }
+                                stripped_any = true
+                                if !targets.contains(target_elem) {
+                                    targets.push(target_elem)
+                                }
+                            } else {
+                                saw_pin_se = true
+                                kept_any_recipe = true
+                                se_rev.push(item.clone())
+                            }
+                        } else {
+                            kept_any_recipe = true
+                            se_rev.push(item.clone())
+                        }
+                    }
+                    .Property { elem, outside, .. } => {
+                        if elem == .PageElem || (outside && elem == .TextElem) {
+                            saw_pin_nr = true
+                            saw_pin_se = true
+                        }
+                        nr_items.push(item.clone())
+                        se_rev.push(item.clone())
+                    }
+                    .Revocation(_) => {
+                        saw_pin_nr = true
+                        saw_pin_se = true
+                        nr_items.push(item.clone())
+                        se_rev.push(item.clone())
+                    }
+                }
+            }
+            nr_items.reverse()
+            se_rev.reverse()
+            nr_links.push(library.Styles { items: nr_items, link_group: s.style_pool[nid].styles.link_group })
+            se_links.push(library.Styles { items: se_rev, link_group: s.style_pool[nid].styles.link_group })
+        }
+        let ids_nr = lids_owned.clone()
+        let se_chain: Option<StyleChain> = if stripped_any {
+            if !kept_any_recipe {
+                se_links[first_stripped_li].items.push(.Recipe(library.Recipe {
+                    selector: .Some(.Elem {
+                        elem: .HeadingElem
+                        fields: [("__never_match", .Bool(true))]
+                    })
+                    transform: .Content(library.Content.empty())
+                    span: syntax.Span.detached()
+                    outside: false
+                }))
+            }
+            let ids_se = lids_owned.clone()
+            .Some(StyleChain { links: se_links, link_ids: ids_se })
+        } else {
+            .None
+        }
+        StripCacheEntry {
+            link_ids: lids_owned
+            has_recipes: true
+            no_recipes_chain: .Some(StyleChain { links: nr_links, link_ids: ids_nr })
+            no_recipes_trunk_safe: nr_trunk_safe
+            strip_targets: targets
+            strip_elem_chain: se_chain
+        }
+    }
+    if s.cached_strip_slots.len() < 8u64 {
+        let idx = s.cached_strip_slots.len()
+        s.cached_strip_slots.push(move entry)
+        .Some(idx)
+    } else {
+        let idx = s.strip_evict_idx % 8u64
+        s.strip_evict_idx += 1u64
+        s.cached_strip_slots[idx] = move entry
+        .Some(idx)
+    }
+}
+
+priv fn rz_materialize_chain_for_sink(mut s: State, content: library.Content, sid: u64, in_layout_strip: bool) -> StyleChain {
+    if s.kind != .LayoutDocument || !s.groupings.is_empty() {
+        return rz_pool_materialize_chain(s, sid)
+    }
+    let lids = rz_pool_link_ids(s, sid)
+    if !in_layout_strip && !rz_u64_slice_eq(s.last_full_lids.view_of(), lids.view_of()) {
+        s.last_full_lids = lids
+        return rz_pool_materialize_chain(s, sid)
+    }
+    let .Some(slot) = rz_strip_cache_ensure_sid(mut s, sid, lids.view_of()) else {
+        return rz_pool_materialize_chain(s, sid)
+    }
+    if !s.cached_strip_slots[slot].has_recipes {
+        return rz_pool_materialize_chain(s, sid)
+    }
+    match content.elem {
+        .TagElem => {
+            if s.cached_strip_slots[slot].no_recipes_chain is .Some(nrc) {
+                return nrc.clone()
+            }
+            return rz_pool_materialize_chain(s, sid)
+        }
+        .ParbreakElem | .SpaceElem | .MetadataElem | .CounterUpdateElem | .StateUpdateElem | .ColbreakElem => {
+            if s.cached_strip_slots[slot].no_recipes_trunk_safe {
+                if s.cached_strip_slots[slot].no_recipes_chain is .Some(nrc) {
+                    return nrc.clone()
+                }
+            }
+        }
+        .PagebreakElem => return rz_pool_materialize_chain(s, sid)
+        _ => {}
+    }
+    if s.cached_strip_slots[slot].strip_elem_chain is .Some(sec) {
+        if rz_content_is_recipe_safe_for_strip(content, s.cached_strip_slots[slot].strip_targets.view_of(), 0u64) {
+            return sec.clone()
+        }
+    }
+    rz_pool_materialize_chain(s, sid)
+}
+
+priv fn rz_materialize_sink(mut s: State, in_layout_strip: bool) -> Vec<Pair> {
+    let raw = std.mem.replace(mut s.sink, [])
+    let out: Vec<Pair> = Vec.with_capacity(raw.len())
+    for entry in move raw {
+        let st = rz_materialize_chain_for_sink(mut s, entry.content, entry.sid, in_layout_strip)
+        out.push(Pair { content: move entry.content, styles: move st })
+    }
+    out
+}
+
 priv fn rz_push_sink_pair(mut s: State, move content: library.Content, styles: StyleChain) {
-    let ps = rz_styles_for_sink_pair(mut s, content, styles)
-    s.sink.push(Pair { content, styles: ps })
+    let sid = rz_intern_style(mut s, styles)
+    s.sink.push(SinkEntry { content, sid })
 }
 
 priv fn rz_finish_visit_leaf(mut s: State, move final_content: library.Content, styles: StyleChain, in_layout: bool) {
@@ -1747,12 +2454,23 @@ priv fn rz_finish_visit_leaf(mut s: State, move final_content: library.Content, 
                 let fig_locs: Vec<u64> = []
                 let hoisted = rz_hoist_figure_tags_place(final_content, styles, mut fig_locs, mut pre_tags, mut post_tags)
                 let pair_styles = styles.clone()
-                let unwrap_st: Option<(library.Content, library.Styles)> = match hoisted.field_view("body") {
-                    .Some(.Content(hb)) if hb.elem == .StyledElem => match (hb.field_view("child"), hb.field_view("styles")) {
-                        (.Some(.Content(ch)), .Some(.Styles(st))) if ch.elem == .FigureElem => .Some((ch.clone(), st.clone()))
-                        _ => .None
+                let unwrap_st: Option<(library.Content, library.Styles)> = .None
+                if rz_field_idx(hoisted, "body") is .Some(bi) {
+                    if hoisted.fields[bi].1 is .Content(hb) {
+                        if hb.elem == .StyledElem {
+                            match (rz_field_idx(hb, "child"), rz_field_idx(hb, "styles")) {
+                                (.Some(ci), .Some(si)) => {
+                                    match (hb.fields[ci].1, hb.fields[si].1) {
+                                        (.Content(ch), .Styles(st)) if ch.elem == .FigureElem => {
+                                            unwrap_st = .Some((ch.clone(), st.clone()))
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                     }
-                    _ => .None
                 }
                 if unwrap_st is .Some((ch, st)) {
                     hoisted.set_field("body", .Content(ch))
@@ -1796,11 +2514,16 @@ priv fn visit(mut s: State, content0: library.Content, mut styles: StyleChain) -
     }
     if in_layout && s.kind != .Math && content0.elem == .EquationElem && !content0.has("__eq_number") {
         if rz_field_bool(content0, "block") == .Some(true) {
-            let pat_opt: Option<str> = match content0.field_view("numbering") {
-                .Some(.Str(p)) => Option.Some(p.clone()),
-                _ => match styles.resolve_prop(.EquationElem, "numbering") {
-                    .Some(.Str(p)) => Option.Some(p),
-                    _ => Option.None
+            let pat_opt: Option<str> = .None
+            if rz_field_idx(content0, "numbering") is .Some(ni) {
+                if content0.fields[ni].1 is .Str(p) {
+                    pat_opt = .Some(p.clone())
+                }
+            }
+            if pat_opt is .None {
+                match styles.resolve_prop(.EquationElem, "numbering") {
+                    .Some(.Str(p)) => pat_opt = Option.Some(p),
+                    _ => {}
                 }
             }
             if pat_opt is .Some(pat) {
@@ -1901,7 +2624,7 @@ priv fn visit(mut s: State, content0: library.Content, mut styles: StyleChain) -
     }) {
         rz_realize_container_body_opt(mut s, content0, mut styles)?
     } else if in_layout && s.kind != .HtmlDocument && s.kind != .HtmlFragment && s.world is .Some(_) && s.show_depth < 32 && content0.elem == .ParElem && !content0.has("__inner_realized") {
-        rz_realize_par_body(mut s, content0, styles)?
+        rz_realize_par_body(mut s, content0, mut styles)?
     } else if in_layout && s.kind != .HtmlDocument && s.kind != .HtmlFragment && s.world is .Some(_) && s.show_depth < 32 && rz_is_inline_wrapper(content0.elem) && !content0.has("__inner_realized") {
         rz_realize_inline_wrapper_body(mut s, content0, styles)?
     } else {
@@ -2335,13 +3058,26 @@ priv fn rz_realize_subcontent(
     sub: library.Content,
     styles: StyleChain,
 ) -> Result<library.Content, library.SourceError> {
-    rz_realize_subcontent_ex(mut s, sub, styles, .LayoutFragment, true, true)
+    let st = styles.clone()
+    rz_realize_subcontent_mut(mut s, sub, mut st, .LayoutFragment, true, true)
 }
 
 priv fn rz_realize_subcontent_ex(
     mut s: State,
     sub: library.Content,
     styles: StyleChain,
+    sub_kind: RealizationKind,
+    keep_tags: bool,
+    wrap_styles: bool,
+) -> Result<library.Content, library.SourceError> {
+    let st = styles.clone()
+    rz_realize_subcontent_mut(mut s, sub, mut st, sub_kind, keep_tags, wrap_styles)
+}
+
+priv fn rz_realize_subcontent_mut(
+    mut s: State,
+    sub: library.Content,
+    mut styles: StyleChain,
     sub_kind: RealizationKind,
     keep_tags: bool,
     wrap_styles: bool,
@@ -2360,10 +3096,10 @@ priv fn rz_realize_subcontent_ex(
     s.saw_parbreak = false
     s.fragment_kind = .Block
     s.show_depth += 1
-    let st_copy = styles.clone()
-    let res = visit(mut s, sub, mut st_copy)
-    if res is .Ok(_) && s.measure_misses.is_empty() {
-        res = finish(mut s)
+    let prev_misses = s.measure_misses.len()
+    let res = visit(mut s, sub, mut styles)
+    if res is .Ok(_) && s.measure_misses.len() == prev_misses {
+        res = finish(mut s, mut styles)
     }
     s.show_depth -= 1
     let realized_pairs = std.mem.replace(mut s.sink, saved_sink)
@@ -2376,7 +3112,7 @@ priv fn rz_realize_subcontent_ex(
     s.fragment_kind = saved_frag
     res?
     let base_depth = styles.links.len()
-    let kept: Vec<Pair> = []
+    let kept: Vec<SinkEntry> = []
     for rp in move realized_pairs {
         if !keep_tags && rp.content.elem == .TagElem {
             continue
@@ -2401,11 +3137,11 @@ priv fn rz_realize_subcontent_ex(
     // container do not interrupt paragraph grouping between every sibling item.
     let outer_suffix = library.Styles.new()
     let inner_depth = base_depth
-    match trunk_from_pairs(kept.view_of()) {
-        .Some(tk) => {
-            if tk.links.len() > base_depth {
-                outer_suffix = tk.suffix(base_depth)
-                inner_depth = tk.links.len()
+    match rz_pool_trunk_from_entries(s, kept.view_of()) {
+        .Some(tsid) => {
+            if s.style_pool[tsid].depth > base_depth {
+                outer_suffix = rz_pool_suffix(s, tsid, base_depth)
+                inner_depth = s.style_pool[tsid].depth
             }
         }
         .None => {}
@@ -2419,11 +3155,11 @@ priv fn rz_realize_subcontent_ex(
             continue
         }
         let j = i + 1u64
-        while j < kept.len() && kept[j].content.elem != .TagElem && chain_eq(kept[i].styles, kept[j].styles) {
+        while j < kept.len() && kept[j].content.elem != .TagElem && rz_pool_chain_eq(s, kept[i].sid, kept[j].sid) {
             j += 1u64
         }
-        let suffix = if kept[i].styles.links.len() > inner_depth {
-            kept[i].styles.suffix(inner_depth)
+        let suffix = if s.style_pool[kept[i].sid].depth > inner_depth {
+            rz_pool_suffix(s, kept[i].sid, inner_depth)
         } else {
             library.Styles.new()
         }
@@ -2489,7 +3225,7 @@ priv fn rz_warn_parbreaks_in_par(mut s: State, body: library.Content, depth: u64
 priv fn rz_realize_par_body(
     mut s: State,
     content: library.Content,
-    styles: StyleChain,
+    mut styles: StyleChain,
 ) -> Result<Option<library.Content>, library.SourceError> {
     if rz_field_idx(content, "body") is .Some(bi) {
         if content.fields[bi].1 is .Content(body) {
@@ -2499,7 +3235,7 @@ priv fn rz_realize_par_body(
             if rz_has_context_or_counter_descendant(body, 0u64) || rz_has_block_equation_descendant(body, 0u64) {
                 let out = content.clone()
                 out.set_field("__inner_realized", .Bool(true))
-                let rbody = rz_realize_subcontent_ex(mut s, body, styles, .LayoutPar, true, true)?
+                let rbody = rz_realize_subcontent_mut(mut s, body, mut styles, .LayoutPar, true, true)?
                 out.set_field("body", .Content(rbody))
                 return .Ok(.Some(out))
             }
@@ -2676,10 +3412,10 @@ priv fn rz_push_align_realized(
         if rz_has_par_recipe(styles) && parent_has_par {
             let saved_kind2 = s.kind
             s.kind = .LayoutDocument
-            res = finish(mut s)
+            res = finish(mut s, mut styles)
             s.kind = saved_kind2
         } else {
-            res = finish(mut s)
+            res = finish(mut s, mut styles)
         }
     }
     s.show_depth -= 1
@@ -2695,13 +3431,13 @@ priv fn rz_push_align_realized(
     s.saw_parbreak = saved_saw_parbreak
     s.fragment_kind = saved_frag
     res?
-    let tags: Vec<Pair> = []
+    let tags: Vec<SinkEntry> = []
     let out_parts: Vec<library.Content> = []
     for rp in move realized_pairs {
         if rp.content.elem == .TagElem {
             tags.push(move rp)
         } else {
-            let suffix = rp.styles.suffix(inner_depth)
+            let suffix = rz_pool_suffix(s, rp.sid, inner_depth)
             if suffix.is_empty() {
                 out_parts.push(rp.content)
             } else {
@@ -2721,7 +3457,7 @@ priv fn rz_push_align_realized(
     out.set_field("body", .Content(inner))
     for tp in tags {
         if rz_field_str_eq(tp.content, "kind", "start") {
-            rz_push_sink_pair(mut s, tp.content.clone(), tp.styles)
+            s.sink.push(SinkEntry { content: tp.content.clone(), sid: tp.sid })
         }
     }
     let tags_before_align = has_par_r && parent_has_par
@@ -2730,7 +3466,7 @@ priv fn rz_push_align_realized(
     }
     for tp in move tags {
         if rz_field_str_eq(tp.content, "kind", "end") {
-            rz_push_sink_pair(mut s, move tp.content, tp.styles)
+            s.sink.push(move tp)
         }
     }
     if tags_before_align {
@@ -2902,7 +3638,7 @@ priv fn rz_realize_container_body_opt(
                         .Content(ch) if ch.elem == .TableCell => {
                             if rz_field_idx(ch, "body") is .Some(bi) {
                                 if ch.fields[bi].1 is .Content(cb) && (cb.elem == .ParElem || (has_par_r && rz_table_cell_may_form_par(cb, 0u64))) {
-                                    let rbody = rz_realize_subcontent_ex(mut s, cb, styles, .LayoutFragment, false, true)?
+                                    let rbody = rz_realize_subcontent_mut(mut s, cb, mut styles, .LayoutFragment, false, true)?
                                     let nch = ch.clone()
                                     nch.set_field("body", .Content(rbody))
                                     new_items.push(.Content(nch))
@@ -3026,7 +3762,7 @@ priv fn rz_realize_container_body_opt(
     if content.elem == .HeadingElem {
         s.in_heading_body = true
     }
-    let rbody_res = rz_realize_subcontent_ex(mut s, body, styles, sub_kind, true, true)
+    let rbody_res = rz_realize_subcontent_mut(mut s, body, mut styles, sub_kind, true, true)
     s.in_heading_body = saved_in_heading
     if pushed_fn {
         let _ = styles.pop_mut()
@@ -3046,9 +3782,9 @@ priv fn rz_realize_container_body_opt(
                         && tag_loc(s.sink[ki].content) == .Some(floc)
                         && rz_field_str_eq(s.sink[ki].content, "kind", "start")
                     {
-                        s.sink[ki] = Pair {
+                        s.sink[ki] = SinkEntry {
                             content: make_tag_start_with_content(floc, out.clone())
-                            styles: s.sink[ki].styles.clone()
+                            sid: s.sink[ki].sid
                         }
                         break
                     }
@@ -3310,11 +4046,13 @@ priv fn visit_kind_rules(mut s: State, content: library.Content, mut styles: Sty
             return .Ok(true)
         }
         if content.elem == .SymbolElem || content.elem == .TextElem {
-            let txt: view str = match content.field_view("text") {
-                .Some(.Str(t)) => t
-                _ => ""
+            let rx_m: Option<RegexMatch> = .None
+            if rz_field_idx(content, "text") is .Some(ti) {
+                if content.fields[ti].1 is .Str(t) {
+                    rx_m = find_regex_match_in_str(t, styles)
+                }
             }
-            if find_regex_match_in_str(txt, styles) is .Some(m) {
+            if rx_m is .Some(m) {
                 let elems: Vec<Pair> = [Pair { content: content.clone(), styles: styles.clone() }]
                 visit_regex_match(mut s, elems, move m)?
                 return .Ok(true)
@@ -3330,9 +4068,11 @@ priv fn visit_kind_rules(mut s: State, content: library.Content, mut styles: Sty
     }
 
     if content.elem == .SymbolElem {
-        let txt = match content.field_view("text") {
-            .Some(.Str(t)) => t.clone()
-            _ => ""
+        let txt = ""
+        if rz_field_idx(content, "text") is .Some(ti) {
+            if content.fields[ti].1 is .Str(t) {
+                txt = t.clone()
+            }
         }
         let text = library.Content.elem(.TextElem, [("text", .Str(txt))], content.span)
         match content.label {
@@ -4989,9 +5729,11 @@ priv fn rz_realize_list_item_bodies(
     content_in: library.Content,
     mut styles: StyleChain,
 ) -> Result<library.Content, library.SourceError> {
-    let tight = match content_in.field_view("tight") {
-        .Some(.Bool(b)) => b
-        _ => true
+    let tight = true
+    if rz_field_idx(content_in, "tight") is .Some(ti) {
+        if content_in.fields[ti].1 is .Bool(b) {
+            tight = b
+        }
     }
     let items = match content_in.field("children") {
         .Some(.Array(xs)) => xs
@@ -5018,16 +5760,18 @@ priv fn expr_wrap_tight_list(content_in: library.Content, full: StyleChain, with
         return content
     }
     content.set_field("__list_wrapped", .Bool(true))
-    let tight = match content.field_view("tight") {
-        .Some(.Bool(b)) => b
-        _ => true
+    let tight = true
+    if rz_field_idx(content, "tight") is .Some(ti) {
+        if content.fields[ti].1 is .Bool(b) {
+            tight = b
+        }
     }
     if !tight {
         return content
     }
-    let custom_spacing = match content.field_view("spacing") {
-        .Some(v) => !(v is .Auto) && !(v is .None),
-        .None => false
+    let custom_spacing = false
+    if rz_field_idx(content, "spacing") is .Some(si) {
+        custom_spacing = !(content.fields[si].1 is .Auto) && !(content.fields[si].1 is .None)
     }
     let spacing_v: library.Value = if custom_spacing {
         content.field("spacing") ?? .Length(library.Length.from_em(library.Em.new(0.65)))
@@ -5574,14 +6318,28 @@ priv fn apply_context_elem(
 }
 
 priv fn rz_dedup_queried_footnote(s: State, move c: library.Content) -> library.Content {
-    if c.elem == .FootnoteElem && !(c.field_view("body") is .Some(.Label(_))) {
+    let c_is_lbl = false
+    if c.elem == .FootnoteElem {
+        if rz_field_idx(c, "body") is .Some(bi) {
+            if c.fields[bi].1 is .Label(_) {
+                c_is_lbl = true
+            }
+        }
+    }
+    if c.elem == .FootnoteElem && !c_is_lbl {
         match (c.location, c.label.clone()) {
             (.Some(loc), .Some(lbl)) => {
                 if s.introspector.get_by_loc(loc) is .Some(orig) && orig.elem == .FootnoteElem {
                     let fn_num: i64 = 0
                     for idx in s.introspector.elem_indices(.FootnoteElem) {
                         let ie = s.introspector.elems[idx]
-                        if !(ie.content.field_view("body") is .Some(.Label(_))) {
+                        let ie_is_lbl = false
+                        if rz_field_idx(ie.content, "body") is .Some(bi) {
+                            if ie.content.fields[bi].1 is .Label(_) {
+                                ie_is_lbl = true
+                            }
+                        }
+                        if !ie_is_lbl {
                             fn_num += 1
                         }
                         if ie.loc == loc {
@@ -5875,12 +6633,15 @@ priv fn visit_show_rules(mut s: State, content: library.Content, mut styles: Sty
             }
         }
         .Some(.BuiltinFigure) => {
-            let orig_cap_body: Option<library.Content> = match output.field_view("caption") {
-                .Some(.Content(c)) if c.elem == .FigureCaption => match c.field("body") {
-                    .Some(.Content(b)) => .Some(b),
-                    _ => .None
-                },
-                _ => .None
+            let orig_cap_body: Option<library.Content> = .None
+            if rz_field_idx(output, "caption") is .Some(ci) {
+                if output.fields[ci].1 is .Content(c) {
+                    if c.elem == .FigureCaption {
+                        if c.field("body") is .Some(.Content(b)) {
+                            orig_cap_body = .Some(b)
+                        }
+                    }
+                }
             }
             let pushed_map = false
             if !map.is_empty() {
@@ -6065,9 +6826,11 @@ priv fn visit_show_rules(mut s: State, content: library.Content, mut styles: Sty
             }
         }
         .Some(.BuiltinLinkLoc) => {
-            let loc_opt: Option<u64> = match output.field_view("dest") {
-                .Some(.Dyn(.Location(loc))) => .Some(loc)
-                _ => .None
+            let loc_opt: Option<u64> = .None
+            if rz_field_idx(output, "dest") is .Some(di) {
+                if output.fields[di].1 is .Dyn(.Location(loc)) {
+                    loc_opt = .Some(loc)
+                }
             }
             if loc_opt is .Some(loc) {
                 output.set_field("dest", .Str("@@LOC|$loc"))
@@ -6081,7 +6844,7 @@ priv fn visit_show_rules(mut s: State, content: library.Content, mut styles: Sty
                         let tmp_map = std.mem.replace(mut map, library.Styles.new())
                         pushed_map = styles.push_mut(move tmp_map, 0u64)
                     }
-                    let rres = rz_realize_subcontent_ex(mut s, bb, styles, .LayoutFragment, true, true)
+                    let rres = rz_realize_subcontent_mut(mut s, bb, mut styles, .LayoutFragment, true, true)
                     if pushed_map {
                         map = styles.pop_mut()
                     }
@@ -6116,7 +6879,7 @@ priv fn visit_show_rules(mut s: State, content: library.Content, mut styles: Sty
                     let base_depth = styles.links.len()
                     let sub_res = visit(mut s, bb, mut styles)
                     if sub_res is .Ok(_) {
-                        sub_res = finish(mut s)
+                        sub_res = finish(mut s, mut styles)
                     }
                     if pushed_map {
                         map = styles.pop_mut()
@@ -6133,7 +6896,7 @@ priv fn visit_show_rules(mut s: State, content: library.Content, mut styles: Sty
                         .Ok(_) => {
                             let children: Vec<library.Content> = []
                             for pair in move sub_pairs {
-                                let delta = pair.styles.suffix(base_depth)
+                                let delta = rz_pool_suffix(s, pair.sid, base_depth)
                                 let item = if !delta.is_empty() {
                                     library.Content.styled(pair.content, move delta)
                                 } else {
@@ -6365,13 +7128,17 @@ priv fn prepare(
     }
     let in_layout_prep = s.measure_cache is .Some(_) || !s.introspector.is_empty
     if in_layout_prep && out.elem == .FigureElem {
-        let scope_parent = match out.field_view("scope") {
-            .Some(.Str(sc)) => sc == "parent",
-            _ => false
+        let scope_parent = false
+        if rz_field_idx(out, "scope") is .Some(si) {
+            if out.fields[si].1 is .Str(sc) {
+                scope_parent = sc == "parent"
+            }
         }
-        let not_floating = match out.field_view("placement") {
-            .Some(.None) | .None => true,
-            _ => false
+        let not_floating = true
+        if rz_field_idx(out, "placement") is .Some(pi) {
+            if !(out.fields[pi].1 is .None) {
+                not_floating = false
+            }
         }
         if scope_parent && not_floating {
             let err = library.err_at(out.span, "parent-scoped placement is only available for floating figures")
@@ -6380,20 +7147,23 @@ priv fn prepare(
         }
     }
     if in_layout_prep && out.elem == .FootnoteEntry {
-        match out.field_view("note") {
-            .Some(.Content(n)) if n.elem == .FootnoteElem && n.location is .None => {
-                let err = library.err_at(out.span, "footnote entry must have a location")
-                    .with_hint("try using a query or a show rule to customize the footnote instead")
-                return .Err(library.SourceError.single(move err))
+        if rz_field_idx(out, "note") is .Some(ni) {
+            if out.fields[ni].1 is .Content(n) {
+                if n.elem == .FootnoteElem && n.location is .None {
+                    let err = library.err_at(out.span, "footnote entry must have a location")
+                        .with_hint("try using a query or a show rule to customize the footnote instead")
+                    return .Err(library.SourceError.single(move err))
+                }
             }
-            _ => {}
         }
     }
 
     if s.measure_cache is .Some(_) && s.kind != .HtmlDocument && s.kind != .HtmlFragment && out.elem == .LinkElem {
-        let lbl_name_opt: Option<str> = match out.field_view("dest") {
-            .Some(.Label(l)) => .Some(l.name.clone())
-            _ => .None
+        let lbl_name_opt: Option<str> = .None
+        if rz_field_idx(out, "dest") is .Some(di) {
+            if out.fields[di].1 is .Label(l) {
+                lbl_name_opt = .Some(l.name.clone())
+            }
         }
         if lbl_name_opt is .Some(lname) {
             s.introspected = true
@@ -6410,9 +7180,11 @@ priv fn prepare(
     }
 
     if out.elem == .RefElem && !s.introspector.is_empty {
-        let lbl_name_opt: Option<str> = match out.field_view("target") {
-            .Some(.Label(l)) => .Some(l.name.clone())
-            _ => .None
+        let lbl_name_opt: Option<str> = .None
+        if rz_field_idx(out, "target") is .Some(ti) {
+            if out.fields[ti].1 is .Label(l) {
+                lbl_name_opt = .Some(l.name.clone())
+            }
         }
         if lbl_name_opt is .Some(lname) {
             s.introspected = true
@@ -6442,8 +7214,8 @@ priv fn prepare(
 }
 
 priv fn push_heading_numbering_warning(mut s: State, content: library.Content) {
-    match content.field_view("numbering") {
-        .Some(.Str(pat)) => {
+    if rz_field_idx(content, "numbering") is .Some(ni) {
+        if content.fields[ni].1 is .Str(pat) {
             let first: u8 = 0u8
             let found = false
             for cp in pat.chars() {
@@ -6468,7 +7240,6 @@ priv fn push_heading_numbering_warning(mut s: State, content: library.Content) {
                 s.warnings.push(d)
             }
         }
-        _ => {}
     }
 }
 
@@ -6660,7 +7431,7 @@ priv fn visit_styled(mut s: State, content: library.Content, local: library.Styl
 
     match eff_local_opt {
         .Some(el) => {
-            finish_interrupted(mut s, el)?
+            finish_interrupted(mut s, el, mut outer)?
             let lid = if el.link_group != 0u64 {
                 el.link_group
             } else {
@@ -6672,10 +7443,10 @@ priv fn visit_styled(mut s: State, content: library.Content, local: library.Styl
             let vres = visit(mut s, content, mut outer)
             let el_back = if pushed_el { outer.pop_mut() } else { library.Styles.new() }
             vres?
-            finish_interrupted(mut s, el_back)?
+            finish_interrupted(mut s, el_back, mut outer)?
         }
         .None => {
-            finish_interrupted(mut s, local)?
+            finish_interrupted(mut s, local, mut outer)?
             let lid = if local.link_group != 0u64 {
                 local.link_group
             } else {
@@ -6687,7 +7458,7 @@ priv fn visit_styled(mut s: State, content: library.Content, local: library.Styl
             let vres = visit(mut s, content, mut outer)
             let loc_back = if pushed_loc { outer.pop_mut() } else { library.Styles.new() }
             vres?
-            finish_interrupted(mut s, loc_back)?
+            finish_interrupted(mut s, loc_back, mut outer)?
         }
     }
 
@@ -6872,7 +7643,7 @@ priv fn s_last_page_style(local: library.Styles) -> Option<u64> {
     last
 }
 
-priv fn finish_interrupted(mut s: State, local: library.Styles) -> Result<(), library.SourceError> {
+priv fn finish_interrupted(mut s: State, local: library.Styles, mut active: StyleChain) -> Result<(), library.SourceError> {
     let last: Option<library.ElemId> = .None
     for i in 0..local.items.len() {
         let maybe_elem = style_element(local.items[i])
@@ -6903,7 +7674,7 @@ priv fn finish_interrupted(mut s: State, local: library.Styles) -> Result<(), li
                 }
                 break
             }
-            finish_innermost_grouping(mut s)?
+            finish_innermost_grouping(mut s, mut active)?
             work += 1
             if work > 512 {
                 return .Err(max_group_error())
@@ -6979,11 +7750,12 @@ priv fn visit_grouping_rules(mut s: State, content: library.Content, mut styles:
             } else {
                 content.clone()
             }
-            s.sink.push(Pair { content: item, styles: styles.clone() })
+            let sid = rz_intern_style(mut s, styles)
+            s.sink.push(SinkEntry { content: item, sid })
             return .Ok(true)
         }
 
-        finish_innermost_grouping(mut s)?
+        finish_innermost_grouping(mut s, mut styles)?
         i += 1
         if i > 512 || s.par_depth > 48u64 {
             return .Err(library.SourceError.single(library.err_at(content.span, "maximum grouping depth exceeded")))
@@ -6999,7 +7771,8 @@ priv fn visit_grouping_rules(mut s: State, content: library.Content, mut styles:
             } else {
                 content.clone()
             }
-            s.sink.push(Pair { content: item, styles: styles.clone() })
+            let sid = rz_intern_style(mut s, styles)
+            s.sink.push(SinkEntry { content: item, sid })
             .Ok(true)
         }
         .None => .Ok(false)
@@ -7024,9 +7797,10 @@ priv fn visit_filter_rules(mut s: State, content: library.Content, styles: Style
     }
     if !s.may_attach && content.elem == .VElem {
         let attach = false
-        match content.field_view("attach") {
-            .Some(.Bool(true)) => attach = true
-            _ => {}
+        if rz_field_idx(content, "attach") is .Some(ai) {
+            if content.fields[ai].1 is .Bool(true) {
+                attach = true
+            }
         }
         if !attach {
             match styles.resolve_prop(.VElem, "attach") {
@@ -7043,7 +7817,7 @@ priv fn visit_filter_rules(mut s: State, content: library.Content, styles: Style
     .Ok(false)
 }
 
-priv fn finish(mut s: State) -> Result<(), library.SourceError> {
+priv fn finish(mut s: State, mut active: StyleChain) -> Result<(), library.SourceError> {
     let i: u64 = 0
     while !s.groupings.is_empty() {
         if is_fully_inline_or_neutral(s) {
@@ -7052,10 +7826,10 @@ priv fn finish(mut s: State) -> Result<(), library.SourceError> {
             }
             let nl = s.groupings.len() - 1
             s.groupings.truncate(nl)
-            collapse_spaces(mut s.sink, 0)
+            rz_collapse_spaces_sink(mut s, 0)
             break
         }
-        finish_innermost_grouping(mut s)?
+        finish_innermost_grouping(mut s, mut active)?
         i += 1
         if i > 512 {
             return .Err(max_group_error())
@@ -7063,9 +7837,9 @@ priv fn finish(mut s: State) -> Result<(), library.SourceError> {
     }
 
     if s.kind == .LayoutPar {
-        collapse_spaces_par(mut s.sink, 0)
+        rz_collapse_spaces_par_sink(mut s, 0)
     } else if s.kind == .Math {
-        collapse_spaces(mut s.sink, 0)
+        rz_collapse_spaces_sink(mut s, 0)
     }
 
     .Ok(())
@@ -7121,7 +7895,21 @@ priv fn slice_from(sink: [Pair], start: u64) -> Vec<Pair> {
     out
 }
 
-priv fn finish_innermost_grouping(mut s: State) -> Result<(), library.SourceError> {
+priv fn rz_drain_sink_from(mut sink: Vec<SinkEntry>, start: u64) -> Vec<SinkEntry> {
+    let n = sink.len()
+    if start >= n {
+        return []
+    }
+    let out: Vec<SinkEntry> = Vec.with_capacity(n - start)
+    for i in start..n {
+        let e = std.mem.replace(mut sink[i], SinkEntry { content: library.Content.empty(), sid: 0u64 })
+        out.push(move e)
+    }
+    sink.truncate(start)
+    out
+}
+
+priv fn finish_innermost_grouping(mut s: State, mut active: StyleChain) -> Result<(), library.SourceError> {
     let gi = s.groupings.len() - 1
     let g_rule = s.groupings[gi].rule
     let g_start = s.groupings[gi].start
@@ -7130,8 +7918,7 @@ priv fn finish_innermost_grouping(mut s: State) -> Result<(), library.SourceErro
 
     let in_layout = s.measure_cache is .Some(_) || !s.introspector.is_empty || (s.world is .None && s.kind == .LayoutFragment)
     if g_contains_neutral {
-        let elems = slice_from(s.sink.view_of(), g_start)
-        s.sink.truncate(g_start)
+        let elems = rz_drain_sink_from(mut s.sink, g_start)
         let i = 0
         while i < elems.len() {
             let is_neutral = grouping_effect(g_rule, elems[i].content, in_layout) == .Neutral
@@ -7145,8 +7932,8 @@ priv fn finish_innermost_grouping(mut s: State) -> Result<(), library.SourceErro
             }
             if is_neutral {
                 for k in i..j {
-                    let st_k = elems[k].styles.clone()
-                    visit(mut s, elems[k].content, mut st_k)?
+                    let mv = std.mem.replace(mut elems[k], SinkEntry { content: library.Content.empty(), sid: 0u64 })
+                    rz_pool_align_and_visit(mut s, move mv.content, mv.sid, mut active)?
                 }
             } else {
                 let split = i
@@ -7157,26 +7944,27 @@ priv fn finish_innermost_grouping(mut s: State) -> Result<(), library.SourceErro
                     split += 1
                 }
                 for k in i..split {
-                    let st_k = elems[k].styles.clone()
-                    visit(mut s, elems[k].content, mut st_k)?
+                    let mv = std.mem.replace(mut elems[k], SinkEntry { content: library.Content.empty(), sid: 0u64 })
+                    rz_pool_align_and_visit(mut s, move mv.content, mv.sid, mut active)?
                 }
                 if split < j {
                     let start2 = s.sink.len()
                     for k in split..j {
-                        s.sink.push(elems[k].clone())
+                        let mv = std.mem.replace(mut elems[k], SinkEntry { content: library.Content.empty(), sid: 0u64 })
+                        s.sink.push(move mv)
                     }
-                    finish_grouping(mut s, g_rule, start2)?
+                    finish_grouping(mut s, g_rule, start2, mut active)?
                 }
             }
             i = j
         }
         .Ok(())
     } else {
-        finish_grouping(mut s, g_rule, g_start)
+        finish_grouping(mut s, g_rule, g_start, mut active)
     }
 }
 
-priv fn finish_grouping(mut s: State, rule: RuleId, start_in: u64) -> Result<(), library.SourceError> {
+priv fn finish_grouping(mut s: State, rule: RuleId, start_in: u64, mut active: StyleChain) -> Result<(), library.SourceError> {
     let in_layout = s.measure_cache is .Some(_) || !s.introspector.is_empty || (s.world is .None && s.kind == .LayoutFragment)
     let start = start_in
     let len = s.sink.len() - start
@@ -7196,7 +7984,7 @@ priv fn finish_grouping(mut s: State, rule: RuleId, start_in: u64) -> Result<(),
             for i in end..s.sink.len() {
                 if s.sink[i].content.elem != .SpaceElem {
                     if write_idx != i {
-                        let moved = s.sink[i].clone()
+                        let moved = std.mem.replace(mut s.sink[i], SinkEntry { content: library.Content.empty(), sid: 0u64 })
                         s.sink[write_idx] = move moved
                     }
                     write_idx += 1
@@ -7261,21 +8049,18 @@ priv fn finish_grouping(mut s: State, rule: RuleId, start_in: u64) -> Result<(),
         }
     }
 
-    let tail: Vec<Pair> = []
-    for i in end..s.sink.len() {
-        tail.push(s.sink[i].clone())
-    }
-    s.sink.truncate(end)
+    let tail = rz_drain_sink_from(mut s.sink, end)
 
-    let tags: Vec<Pair> = []
+    let tags: Vec<SinkEntry> = []
     if !rule_tags(rule) {
         let write_idx = start
         for i in start..end {
             if s.sink[i].content.elem == .TagElem {
-                tags.push(s.sink[i].clone())
+                let moved = std.mem.replace(mut s.sink[i], SinkEntry { content: library.Content.empty(), sid: 0u64 })
+                tags.push(move moved)
             } else {
                 if write_idx != i {
-                    let moved = s.sink[i].clone()
+                    let moved = std.mem.replace(mut s.sink[i], SinkEntry { content: library.Content.empty(), sid: 0u64 })
                     s.sink[write_idx] = move moved
                 }
                 write_idx += 1
@@ -7284,49 +8069,46 @@ priv fn finish_grouping(mut s: State, rule: RuleId, start_in: u64) -> Result<(),
         s.sink.truncate(write_idx)
     }
 
-    finish_grouping_rule(mut s, rule, start)?
+    finish_grouping_rule(mut s, rule, start, mut active)?
 
     for p in move tags {
-        visit(mut s, p.content, mut p.styles)?
+        rz_pool_align_and_visit(mut s, move p.content, p.sid, mut active)?
     }
     for p in move tail {
-        visit(mut s, p.content, mut p.styles)?
+        rz_pool_align_and_visit(mut s, move p.content, p.sid, mut active)?
     }
     .Ok(())
 }
 
-priv fn finish_grouping_rule(mut s: State, rule: RuleId, start: u64) -> Result<(), library.SourceError> {
+priv fn finish_grouping_rule(mut s: State, rule: RuleId, start: u64, mut active: StyleChain) -> Result<(), library.SourceError> {
     match rule {
-        .Textual => finish_textual(mut s, start)
-        .Par => finish_par(mut s, start)
-        .Cites => finish_cites(mut s, start)
-        .List => finish_list_like(mut s, start, .List)
-        .Enum => finish_list_like(mut s, start, .Enum)
-        .Terms => finish_list_like(mut s, start, .Terms)
+        .Textual => finish_textual(mut s, start, mut active)
+        .Par => finish_par(mut s, start, mut active)
+        .Cites => finish_cites(mut s, start, mut active)
+        .List => finish_list_like(mut s, start, .List, mut active)
+        .Enum => finish_list_like(mut s, start, .Enum, mut active)
+        .Terms => finish_list_like(mut s, start, .Terms, mut active)
     }
 }
 
-priv fn finish_textual(mut s: State, start_in: u64) -> Result<(), library.SourceError> {
+priv fn finish_textual(mut s: State, start_in: u64, mut active: StyleChain) -> Result<(), library.SourceError> {
     if visit_textual(mut s, start_in)? {
         return .Ok(())
     }
 
     let start = start_in
     if in_non_par_grouping(s) {
-        let elems = slice_from(s.sink.view_of(), start)
-        s.sink.truncate(start)
+        let elems = rz_drain_sink_from(mut s.sink, start)
         let work: u64 = 0
         while in_non_par_grouping(s) {
-            finish_innermost_grouping(mut s)?
+            finish_innermost_grouping(mut s, mut active)?
             work += 1
             if work > 512 {
                 return .Err(max_group_error())
             }
         }
         start = s.sink.len()
-        for p in move elems {
-            s.sink.push(move p)
-        }
+        std.Vec.append_move(mut s.sink, move elems)
     }
 
     if s.groupings.is_empty() && rules_contains(s.rules, .Par) {
@@ -7354,9 +8136,13 @@ struct RegexMatch {
 
 priv fn visit_textual(mut s: State, start: u64) -> Result<bool, library.SourceError> {
     if find_regex_match_in_elems(s, start) is .Some(m) {
-        collapse_spaces(mut s.sink, start)
-        let elems = slice_from(s.sink.view_of(), start)
-        s.sink.truncate(start)
+        rz_collapse_spaces_sink(mut s, start)
+        let entries = rz_drain_sink_from(mut s.sink, start)
+        let elems: Vec<Pair> = Vec.with_capacity(entries.len())
+        for e in move entries {
+            let st = rz_pool_materialize_chain(s, e.sid)
+            elems.push(Pair { content: move e.content, styles: move st })
+        }
         visit_regex_match(mut s, elems, move m)?
         return .Ok(true)
     }
@@ -7366,7 +8152,7 @@ priv fn visit_textual(mut s: State, start: u64) -> Result<bool, library.SourceEr
 priv fn find_regex_match_in_elems(s: State, start: u64) -> Option<RegexMatch> {
     let any_regex = false
     for i in start..s.sink.len() {
-        if s.sink[i].styles.has_regex_recipe() {
+        if rz_pool_has_regex(s, s.sink[i].sid) {
             any_regex = true
             break
         }
@@ -7377,14 +8163,14 @@ priv fn find_regex_match_in_elems(s: State, start: u64) -> Option<RegexMatch> {
     let buf = std.bytes.Bytes.new()
     let base: u64 = 0
     let leftmost: Option<RegexMatch> = .None
-    let current = StyleChain.default_chain()
+    let current_sid: u64 = 0u64
     let has_current = false
     let state = SpaceState.Destructive
 
     for i in start..s.sink.len() {
         let content = s.sink[i].content
-        let styles = s.sink[i].styles
-        let trans = collapse_transition_textual(move state, content, styles)
+        let esid = s.sink[i].sid
+        let trans = rz_collapse_transition_textual_sink(move state, content, s, esid)
         let action = trans.0
         state = trans.1
         let text = trans.2
@@ -7399,9 +8185,10 @@ priv fn find_regex_match_in_elems(s: State, start: u64) -> Option<RegexMatch> {
             .Keep => {}
         }
 
-        if has_current && !chain_eq(styles, current) && buf.len() > 0 {
+        if has_current && !rz_pool_chain_eq(s, esid, current_sid) && buf.len() > 0 {
             let cur_str = (try buf.to_str()).ok() ?? ""
-            leftmost = find_regex_match_in_str(cur_str, current)
+            let cur_chain = rz_pool_materialize_chain(s, current_sid)
+            leftmost = find_regex_match_in_str(cur_str, cur_chain)
             if leftmost is .Some(_) {
                 break
             }
@@ -7409,14 +8196,15 @@ priv fn find_regex_match_in_elems(s: State, start: u64) -> Option<RegexMatch> {
             buf.clear()
         }
 
-        current = styles.clone()
+        current_sid = esid
         has_current = true
         buf.push_str(text)
     }
 
     if leftmost is .None && buf.len() > 0 {
         let cur_str = (try buf.to_str()).ok() ?? ""
-        leftmost = find_regex_match_in_str(cur_str, current)
+        let cur_chain = rz_pool_materialize_chain(s, current_sid)
+        leftmost = find_regex_match_in_str(cur_str, cur_chain)
     }
 
     match move leftmost {
@@ -7606,10 +8394,13 @@ priv fn visit_regex_match(mut s: State, elems: Vec<Pair>, move m: RegexMatch) ->
         }
 
         let len: u64 = if content.elem == .TextElem || content.elem == .SymbolElem {
-            match content.field_view("text") {
-                .Some(.Str(t)) => t.len()
-                _ => 0
+            let l: u64 = 0u64
+            if rz_field_idx(content, "text") is .Some(ti) {
+                if content.fields[ti].1 is .Str(t) {
+                    l = t.len()
+                }
             }
+            l
         } else {
             1
         }
@@ -7671,74 +8462,128 @@ priv fn styled_with_map(content: library.Content, styles: library.Styles) -> lib
     library.Content.styled(content.clone(), styles.clone())
 }
 
-priv fn finish_par(mut s: State, start: u64) -> Result<(), library.SourceError> {
+priv fn rz_select_span_sink(elems: [SinkEntry]) -> syntax.Span {
+    for p in elems {
+        if !p.content.span.is_detached() {
+            return p.content.span
+        }
+    }
+    syntax.Span.detached()
+}
+
+priv fn rz_repack_sink(s: State, move elems: Vec<SinkEntry>) -> (library.Content, u64) {
+    let trunk_sid = match rz_pool_trunk_from_entries(s, elems.view_of()) {
+        .Some(t) => t
+        .None => s.root_top_sid
+    }
+    let depth = if trunk_sid < s.style_pool.len() { s.style_pool[trunk_sid].depth } else { 0u64 }
+    let seq: Vec<library.Content> = []
+    let i: u64 = 0u64
+    let n = elems.len()
+    while i < n {
+        let j = i + 1u64
+        while j < n && rz_pool_chain_eq(s, elems[i].sid, elems[j].sid) {
+            j += 1u64
+        }
+        let suffix = rz_pool_suffix(s, elems[i].sid, depth)
+        let sp = split_hidden_suffix(suffix)
+        let is_hid = sp.0
+        let clean_suffix = sp.1
+        if !is_hid && clean_suffix.is_empty() {
+            for k in i..j {
+                let c = std.mem.replace(mut elems[k].content, library.Content.empty())
+                seq.push(move c)
+            }
+        } else {
+            let inner = if j == i + 1u64 {
+                std.mem.replace(mut elems[i].content, library.Content.empty())
+            } else {
+                let children: Vec<library.Content> = Vec.with_capacity(j - i)
+                for k in i..j {
+                    let c = std.mem.replace(mut elems[k].content, library.Content.empty())
+                    children.push(move c)
+                }
+                library.Content.sequence(move children)
+            }
+            let wrapped = if clean_suffix.is_empty() {
+                inner
+            } else {
+                library.Content.styled(move inner, move clean_suffix)
+            }
+            if is_hid {
+                let dsp = rz_select_span_sink(elems.view_of())
+                wrapped = library.Content.elem(.HideElem, [("body", .Content(wrapped)), ("__hide_leaf", .Bool(true))], dsp)
+            }
+            seq.push(move wrapped)
+        }
+        i = j
+    }
+    (library.Content.sequence(move seq), trunk_sid)
+}
+
+priv fn finish_par(mut s: State, start: u64, mut active: StyleChain) -> Result<(), library.SourceError> {
     let in_layout = s.measure_cache is .Some(_) || !s.introspector.is_empty
     if in_layout {
-        collapse_spaces_par(mut s.sink, start)
+        rz_collapse_spaces_par_sink(mut s, start)
     } else {
-        collapse_spaces(mut s.sink, start)
+        rz_collapse_spaces_sink(mut s, start)
     }
-    let elems = slice_from(s.sink.view_of(), start)
-    let span = select_span(elems)
+    let elems = rz_drain_sink_from(mut s.sink, start)
+    let span = rz_select_span_sink(elems.view_of())
     if s.par_depth > 64u64 {
         return .Err(library.SourceError.single(library.err_at(span, "maximum grouping depth exceeded")))
     }
     s.par_depth += 1u64
-    let packed = repack(elems)
+    let packed = rz_repack_sink(s, move elems)
     let body = packed.0
-    let trunk = packed.1
-    s.sink.truncate(start)
+    let trunk_sid = packed.1
     let elem = library.Content.elem(.ParElem, [("body", .Content(body))], span)
-    visit(mut s, elem, mut trunk)
+    rz_pool_align_and_visit(mut s, move elem, trunk_sid, mut active)
 }
 
-priv fn finish_cites(mut s: State, start: u64) -> Result<(), library.SourceError> {
-    let elems = slice_from(s.sink.view_of(), start)
-    let span = select_span(elems)
-    let trunk = elems[0].styles.clone()
-    let children: Vec<library.Value> = []
-    for p in elems {
-        children.push(.Content(p.content.clone()))
+priv fn finish_cites(mut s: State, start: u64, mut active: StyleChain) -> Result<(), library.SourceError> {
+    let elems = rz_drain_sink_from(mut s.sink, start)
+    let span = rz_select_span_sink(elems.view_of())
+    let trunk_sid = elems[0].sid
+    let children: Vec<library.Value> = Vec.with_capacity(elems.len())
+    for p in move elems {
+        children.push(.Content(move p.content))
     }
-    s.sink.truncate(start)
     let elem = library.Content.elem(.CiteGroup, [("children", .Array(children))], span)
-    visit(mut s, elem, mut trunk)
+    rz_pool_align_and_visit(mut s, move elem, trunk_sid, mut active)
 }
 
-priv fn finish_list_like(mut s: State, start: u64, rule: RuleId) -> Result<(), library.SourceError> {
-    let elems = slice_from(s.sink.view_of(), start)
-    let span = select_span(elems)
+priv fn finish_list_like(mut s: State, start: u64, rule: RuleId, mut active: StyleChain) -> Result<(), library.SourceError> {
+    let elems = rz_drain_sink_from(mut s.sink, start)
+    let span = rz_select_span_sink(elems.view_of())
     let item_elem = item_elem_for(rule)
     let tight = true
+    let item_sids: Vec<u64> = []
     for p in elems {
         if p.content.elem == .ParbreakElem {
             tight = false
         }
-    }
-    let chains: Vec<StyleChain> = []
-    for p in elems {
         if p.content.elem == item_elem {
-            chains.push(p.styles.clone())
+            item_sids.push(p.sid)
         }
     }
-    let trunk = match trunk(chains) {
-        .Some(t) => t,
-        .None => StyleChain.default_chain()
+    let trunk_sid = match rz_pool_trunk_sids(s, item_sids.view_of()) {
+        .Some(t) => t
+        .None => s.root_top_sid
     }
-    let depth = trunk.links.len()
+    let depth = if trunk_sid < s.style_pool.len() { s.style_pool[trunk_sid].depth } else { 0u64 }
     let in_layout = s.measure_cache is .Some(_) || !s.introspector.is_empty
     let children: Vec<library.Value> = []
-    for p in elems {
+    for p in move elems {
         if p.content.elem == item_elem {
-            let local = p.styles.suffix(depth)
-            let styled_item = style_list_item(p.content.clone(), rule, local, in_layout)
+            let local = rz_pool_suffix(s, p.sid, depth)
+            let styled_item = style_list_item(p.content, rule, local, in_layout)
             children.push(.Content(styled_item))
         }
     }
-    s.sink.truncate(start)
     let out_elem = list_elem_for(rule)
     let elem = library.Content.elem(out_elem, [("tight", .Bool(tight)), ("children", .Array(children))], span)
-    visit(mut s, elem, mut trunk)
+    rz_pool_align_and_visit(mut s, move elem, trunk_sid, mut active)
 }
 
 priv fn rz_wrap_hide_item_body(c: library.Content, span: syntax.Span) -> library.Content {
@@ -8047,8 +8892,8 @@ pub fn selector_matches(sel: library.Selector, content: library.Content, styles:
                         return false
                     }
                 } else {
-                    let matched = match content.field_view(pair.0) {
-                        .Some(v) => library.Value.eq_val(v, pair.1)
+                    let matched = match rz_field_idx(content, pair.0) {
+                        .Some(fi) => library.Value.eq_val(content.fields[fi].1, pair.1)
                         .None => opt_val_eq(resolve_folded_prop(styles, elem, pair.0), pair.1)
                     }
                     if !matched {
@@ -8109,9 +8954,10 @@ pub fn plain_text(c: library.Content) -> str {
 priv fn plain_text_into(c: library.Content, mut out: std.text.Builder) {
     match c.elem {
         .TextElem | .SymbolElem => {
-            match c.field_view("text") {
-                .Some(.Str(s)) => out.push_str(s),
-                _ => {}
+            if rz_field_idx(c, "text") is .Some(ti) {
+                if c.fields[ti].1 is .Str(s) {
+                    out.push_str(s)
+                }
             }
         }
         .SpaceElem => out.push_byte(' ')
