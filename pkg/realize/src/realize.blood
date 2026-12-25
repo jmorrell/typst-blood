@@ -692,12 +692,13 @@ priv fn rz_wrap_layout_fragment_pairs(mut s: State, content: library.Content) {
             prev_chain_opt = .Some(s.sink[pi].styles.clone())
         }
         let delta = s.sink[pi].styles.suffix(base_depth)
+        let orig_content = std.mem.replace(mut s.sink[pi].content, library.Content.empty())
         if !delta.is_empty() {
             delta.link_group = group_base | group_seq
-            let wrapped = library.Content.styled(s.sink[pi].content.clone(), move delta)
-            s.sink[pi] = Pair { content: wrapped, styles: base_styles.clone() }
+            let wrapped = library.Content.styled(move orig_content, move delta)
+            s.sink[pi] = Pair { content: move wrapped, styles: base_styles.clone() }
         } else {
-            s.sink[pi] = Pair { content: s.sink[pi].content.clone(), styles: base_styles.clone() }
+            s.sink[pi] = Pair { content: move orig_content, styles: base_styles.clone() }
         }
     }
 }
@@ -1144,6 +1145,20 @@ priv fn grouping_effect(rule: RuleId, content: library.Content, in_layout: bool)
 // State.
 // ---------------------------------------------------------------------------
 
+struct CtxMapCacheEntry {
+    link_ids: Vec<u64>
+    styles: Option<library.Styles>
+}
+
+struct StripCacheEntry {
+    link_ids: Vec<u64>
+    has_recipes: bool
+    no_recipes_chain: Option<StyleChain>
+    no_recipes_trunk_safe: bool
+    strip_targets: Vec<library.ElemId>
+    strip_elem_chain: Option<StyleChain>
+}
+
 struct State {
     kind: RealizationKind
     rules: Vec<RuleId>
@@ -1187,6 +1202,15 @@ struct State {
     cached_no_recipes_trunk_safe: bool = false
     cached_strip_targets: Vec<library.ElemId> = []
     cached_strip_elem_chain: Option<StyleChain> = .None
+    cached_strip_slots: Vec<StripCacheEntry> = []
+    strip_evict_idx: u64 = 0u64
+    cached_ctx_map_slots: Vec<CtxMapCacheEntry> = []
+    active_ctx_map_slot: Option<u64> = .None
+    active_ctx_base_trunc: Option<u64> = .None
+    ctx_map_evict_idx: u64 = 0u64
+    cached_recipe_lids: Vec<u64> = []
+    cached_recipe_all_elem: bool = false
+    cached_recipe_elems: Vec<library.ElemId> = []
 }
 
 pub fn is_prepared(c: library.Content) -> bool {
@@ -1464,27 +1488,52 @@ priv fn rz_content_is_recipe_safe_for_strip(c: library.Content, targets: [librar
     true
 }
 
-priv fn rz_strip_cache_ensure(mut s: State, styles: StyleChain) -> bool {
+priv fn rz_chain_lids_cacheable(s: State, styles: StyleChain) -> bool {
     let n = styles.links.len()
-    if n == 0u64 || styles.link_ids.len() != n {
+    let root_depth = s.root_styles.links.len()
+    if n == 0u64 || styles.link_ids.len() != n || n < root_depth || s.root_styles.link_ids.len() != root_depth {
         return false
     }
-    // Only cache when every non-root link has a unique monotonic `next_link_id`
-    // (never `0` and never a `LayoutFragment` `link_group` hash).
-    for i in 0..(n - 1u64) {
+    let prefix_len = n - root_depth
+    // Only cache when every link pushed inside this `State` has a unique
+    // monotonic `next_link_id` (never `0` and never a `LayoutFragment`
+    // `link_group` hash) and the tail matches the immutable `s.root_styles`.
+    for i in 0..prefix_len {
         let id = styles.link_ids[i]
         if id == 0u64 || id >= s.next_link_id {
             return false
         }
     }
-    let root_id = styles.link_ids[n - 1u64]
-    if root_id >= s.next_link_id {
-        return false
+    for i in 0..root_depth {
+        if styles.link_ids[prefix_len + i] != s.root_styles.link_ids[i] {
+            return false
+        }
     }
-    if rz_u64_slice_eq(s.cached_strip_lids.view_of(), styles.link_ids.view_of()) {
-        return true
+    true
+}
+
+priv fn rz_strip_cache_ensure(mut s: State, styles: StyleChain) -> Option<u64> {
+    let n = styles.links.len()
+    if n == 0u64 || styles.link_ids.len() != n {
+        return .None
     }
-    s.cached_strip_lids = styles.link_ids.clone()
+    // Preserve exact `realize` dump parity: only cache/strip when every
+    // non-root link has a unique monotonic `next_link_id`.
+    for i in 0..(n - 1u64) {
+        let id = styles.link_ids[i]
+        if id == 0u64 || id >= s.next_link_id {
+            return .None
+        }
+    }
+    if styles.link_ids[n - 1u64] >= s.next_link_id {
+        return .None
+    }
+    let lids_view = styles.link_ids.view_of()
+    for si in 0..s.cached_strip_slots.len() {
+        if rz_u64_slice_eq(s.cached_strip_slots[si].link_ids.view_of(), lids_view) {
+            return .Some(si)
+        }
+    }
     let has_recipes = false
     for link in styles.links {
         for item in link.items {
@@ -1497,130 +1546,150 @@ priv fn rz_strip_cache_ensure(mut s: State, styles: StyleChain) -> bool {
             break
         }
     }
-    s.cached_has_recipes = has_recipes
-    if !has_recipes {
-        s.cached_no_recipes_chain = .None
-        s.cached_no_recipes_trunk_safe = false
-        s.cached_strip_targets = []
-        s.cached_strip_elem_chain = .None
-        return true
-    }
-    // Build `no_recipes_chain` (same link count & exact `link_ids`, all `.Recipe(_)` removed)
-    // and `strip_elem_chain` (omit strippable `.Elem` recipes only when no `outside`/`PageElem`/
-    // `Revocation`/kept `.Recipe` appears strictly innermost to them, preserving `flw_page_run_trunk`).
-    let nr_links: Vec<library.Styles> = Vec.with_capacity(n)
-    let se_links: Vec<library.Styles> = Vec.with_capacity(n)
-    let targets: Vec<library.ElemId> = []
-    let stripped_any = false
-    let kept_any_recipe = false
-    let first_stripped_li: u64 = 0u64
-    let saw_pin_nr = false
-    let saw_pin_se = false
-    let nr_trunk_safe = true
-    for li in 0..n {
-        let src_items = styles.links[li].items
-        let nr_items: Vec<library.Style> = Vec.with_capacity(src_items.len())
-        let se_rev: Vec<library.Style> = Vec.with_capacity(src_items.len())
-        let ii = src_items.len()
-        while ii > 0u64 {
-            ii -= 1u64
-            let item = src_items[ii]
-            match item {
-                .Recipe(r) => {
-                    if saw_pin_nr {
-                        nr_trunk_safe = false
-                    }
-                    if !saw_pin_se {
-                        if rz_is_strippable_recipe(r) is .Some(target_elem) {
-                            if !stripped_any {
-                                first_stripped_li = li
-                            }
-                            stripped_any = true
-                            if !targets.contains(target_elem) {
-                                targets.push(target_elem)
+    let entry: StripCacheEntry = if !has_recipes {
+        StripCacheEntry {
+            link_ids: styles.link_ids.clone()
+            has_recipes: false
+            no_recipes_chain: .None
+            no_recipes_trunk_safe: false
+            strip_targets: []
+            strip_elem_chain: .None
+        }
+    } else {
+        // Build `no_recipes_chain` (same link count & exact `link_ids`, all `.Recipe(_)` removed)
+        // and `strip_elem_chain` (omit strippable `.Elem` recipes only when no `outside`/`PageElem`/
+        // `Revocation`/kept `.Recipe` appears strictly innermost to them, preserving `flw_page_run_trunk`).
+        let nr_links: Vec<library.Styles> = Vec.with_capacity(n)
+        let se_links: Vec<library.Styles> = Vec.with_capacity(n)
+        let targets: Vec<library.ElemId> = []
+        let stripped_any = false
+        let kept_any_recipe = false
+        let first_stripped_li: u64 = 0u64
+        let saw_pin_nr = false
+        let saw_pin_se = false
+        let nr_trunk_safe = true
+        for li in 0..n {
+            let src_items = styles.links[li].items
+            let nr_items: Vec<library.Style> = Vec.with_capacity(src_items.len())
+            let se_rev: Vec<library.Style> = Vec.with_capacity(src_items.len())
+            let ii = src_items.len()
+            while ii > 0u64 {
+                ii -= 1u64
+                let item = src_items[ii]
+                match item {
+                    .Recipe(r) => {
+                        if saw_pin_nr {
+                            nr_trunk_safe = false
+                        }
+                        if !saw_pin_se {
+                            if rz_is_strippable_recipe(r) is .Some(target_elem) {
+                                if !stripped_any {
+                                    first_stripped_li = li
+                                }
+                                stripped_any = true
+                                if !targets.contains(target_elem) {
+                                    targets.push(target_elem)
+                                }
+                            } else {
+                                saw_pin_se = true
+                                kept_any_recipe = true
+                                se_rev.push(item.clone())
                             }
                         } else {
-                            saw_pin_se = true
                             kept_any_recipe = true
                             se_rev.push(item.clone())
                         }
-                    } else {
-                        kept_any_recipe = true
+                    }
+                    .Property { elem, outside, .. } => {
+                        if elem == .PageElem || (outside && elem == .TextElem) {
+                            saw_pin_nr = true
+                            saw_pin_se = true
+                        }
+                        nr_items.push(item.clone())
+                        se_rev.push(item.clone())
+                    }
+                    .Revocation(_) => {
+                        saw_pin_nr = true
+                        saw_pin_se = true
+                        nr_items.push(item.clone())
                         se_rev.push(item.clone())
                     }
                 }
-                .Property { elem, outside, .. } => {
-                    if elem == .PageElem || (outside && elem == .TextElem) {
-                        saw_pin_nr = true
-                        saw_pin_se = true
-                    }
-                    nr_items.push(item.clone())
-                    se_rev.push(item.clone())
-                }
-                .Revocation(_) => {
-                    saw_pin_nr = true
-                    saw_pin_se = true
-                    nr_items.push(item.clone())
-                    se_rev.push(item.clone())
-                }
             }
+            nr_items.reverse()
+            se_rev.reverse()
+            nr_links.push(library.Styles { items: nr_items, link_group: styles.links[li].link_group })
+            se_links.push(library.Styles { items: se_rev, link_group: styles.links[li].link_group })
         }
-        nr_items.reverse()
-        se_rev.reverse()
-        nr_links.push(library.Styles { items: nr_items, link_group: styles.links[li].link_group })
-        se_links.push(library.Styles { items: se_rev, link_group: styles.links[li].link_group })
+        let ids_nr = styles.link_ids.clone()
+        let se_chain: Option<StyleChain> = if stripped_any {
+            // Keep one tiny closure-free unreachable `.Recipe` when all recipes were
+            // stripped so `inline.blood`'s `inl_is_plain_text_par` keeps matching
+            // pre-existing Rust parity for adjacent `TextElem` runs inside `StyledElem`.
+            if !kept_any_recipe {
+                se_links[first_stripped_li].items.push(.Recipe(library.Recipe {
+                    selector: .Some(.Elem {
+                        elem: .HeadingElem
+                        fields: [("__never_match", .Bool(true))]
+                    })
+                    transform: .Content(library.Content.empty())
+                    span: syntax.Span.detached()
+                    outside: false
+                }))
+            }
+            let ids_se = styles.link_ids.clone()
+            .Some(StyleChain { links: se_links, link_ids: ids_se })
+        } else {
+            .None
+        }
+        StripCacheEntry {
+            link_ids: styles.link_ids.clone()
+            has_recipes: true
+            no_recipes_chain: .Some(StyleChain { links: nr_links, link_ids: ids_nr })
+            no_recipes_trunk_safe: nr_trunk_safe
+            strip_targets: targets
+            strip_elem_chain: se_chain
+        }
     }
-    let ids_nr = styles.link_ids.clone()
-    s.cached_no_recipes_chain = .Some(StyleChain { links: nr_links, link_ids: ids_nr })
-    s.cached_no_recipes_trunk_safe = nr_trunk_safe
-    s.cached_strip_targets = targets
-    if stripped_any {
-        // Keep one tiny closure-free unreachable `.Recipe` when all recipes were
-        // stripped so `inline.blood`'s `inl_is_plain_text_par` keeps matching
-        // pre-existing Rust parity for adjacent `TextElem` runs inside `StyledElem`.
-        if !kept_any_recipe {
-            se_links[first_stripped_li].items.push(.Recipe(library.Recipe {
-                selector: .Some(.Elem {
-                    elem: .HeadingElem
-                    fields: [("__never_match", .Bool(true))]
-                })
-                transform: .Content(library.Content.empty())
-                span: syntax.Span.detached()
-                outside: false
-            }))
-        }
-        let ids_se = styles.link_ids.clone()
-        s.cached_strip_elem_chain = .Some(StyleChain { links: se_links, link_ids: ids_se })
+    if s.cached_strip_slots.len() < 2u64 {
+        let idx = s.cached_strip_slots.len()
+        s.cached_strip_slots.push(move entry)
+        .Some(idx)
     } else {
-        s.cached_strip_elem_chain = .None
+        let idx = s.strip_evict_idx % 2u64
+        s.strip_evict_idx += 1u64
+        s.cached_strip_slots[idx] = move entry
+        .Some(idx)
     }
-    true
 }
 
 priv fn rz_styles_for_sink_pair(mut s: State, content: library.Content, styles: StyleChain) -> StyleChain {
     if s.kind != .LayoutDocument || !s.groupings.is_empty() {
         return styles.clone()
     }
-    if !rz_strip_cache_ensure(mut s, styles) {
-        return styles.clone()
-    }
-    if !s.cached_has_recipes {
-        return styles.clone()
-    }
+    // Check `last_full_lids` FIRST so the first pair in every style run keeps
+    // full styles (preserving exact `realize` dump parity) and single-pair
+    // chains never build a `StripCacheEntry`.
     if !rz_u64_slice_eq(s.last_full_lids.view_of(), styles.link_ids.view_of()) {
         s.last_full_lids = styles.link_ids.clone()
         return styles.clone()
     }
+    let .Some(slot) = rz_strip_cache_ensure(mut s, styles) else {
+        return styles.clone()
+    }
+    if !s.cached_strip_slots[slot].has_recipes {
+        return styles.clone()
+    }
     match content.elem {
         .TagElem => {
-            if s.cached_no_recipes_chain is .Some(nrc) {
+            if s.cached_strip_slots[slot].no_recipes_chain is .Some(nrc) {
                 return nrc.clone()
             }
             return styles.clone()
         }
         .ParbreakElem | .SpaceElem | .MetadataElem | .CounterUpdateElem | .StateUpdateElem | .ColbreakElem => {
-            if s.cached_no_recipes_trunk_safe {
-                if s.cached_no_recipes_chain is .Some(nrc) {
+            if s.cached_strip_slots[slot].no_recipes_trunk_safe {
+                if s.cached_strip_slots[slot].no_recipes_chain is .Some(nrc) {
                     return nrc.clone()
                 }
             }
@@ -1628,8 +1697,8 @@ priv fn rz_styles_for_sink_pair(mut s: State, content: library.Content, styles: 
         .PagebreakElem => return styles.clone()
         _ => {}
     }
-    if s.cached_strip_elem_chain is .Some(sec) {
-        if rz_content_is_recipe_safe_for_strip(content, s.cached_strip_targets.view_of(), 0u64) {
+    if s.cached_strip_slots[slot].strip_elem_chain is .Some(sec) {
+        if rz_content_is_recipe_safe_for_strip(content, s.cached_strip_slots[slot].strip_targets.view_of(), 0u64) {
             return sec.clone()
         }
     }
@@ -2316,13 +2385,13 @@ priv fn rz_realize_subcontent_ex(
     }
     if !wrap_styles {
         let out_parts: Vec<library.Content> = Vec.with_capacity(kept.len())
-        for rp in kept {
-            out_parts.push(rp.content.clone())
+        for rp in move kept {
+            out_parts.push(move rp.content)
         }
         if out_parts.is_empty() {
             return .Ok(library.Content.empty())
         } else if out_parts.len() == 1u64 {
-            return .Ok(out_parts[0u64].clone())
+            return .Ok(std.mem.replace(mut out_parts[0u64], library.Content.empty()))
         } else {
             return .Ok(library.Content.sequence(move out_parts).spanned(sub.span))
         }
@@ -2345,7 +2414,7 @@ priv fn rz_realize_subcontent_ex(
     let i: u64 = 0u64
     while i < kept.len() {
         if kept[i].content.elem == .TagElem {
-            out_parts.push(kept[i].content.clone())
+            out_parts.push(std.mem.replace(mut kept[i].content, library.Content.empty()))
             i += 1u64
             continue
         }
@@ -2360,26 +2429,26 @@ priv fn rz_realize_subcontent_ex(
         }
         if suffix.is_empty() {
             for k in i..j {
-                out_parts.push(kept[k].content.clone())
+                out_parts.push(std.mem.replace(mut kept[k].content, library.Content.empty()))
             }
         } else {
             let inner = if j == i + 1u64 {
-                kept[i].content.clone()
+                std.mem.replace(mut kept[i].content, library.Content.empty())
             } else {
                 let children: Vec<library.Content> = Vec.with_capacity(j - i)
                 for k in i..j {
-                    children.push(kept[k].content.clone())
+                    children.push(std.mem.replace(mut kept[k].content, library.Content.empty()))
                 }
                 library.Content.sequence(move children)
             }
-            out_parts.push(library.Content.styled(inner, suffix))
+            out_parts.push(library.Content.styled(move inner, move suffix))
         }
         i = j
     }
     let seq = if out_parts.is_empty() {
         library.Content.empty()
     } else if out_parts.len() == 1u64 {
-        out_parts[0u64].clone()
+        std.mem.replace(mut out_parts[0u64], library.Content.empty())
     } else {
         library.Content.sequence(move out_parts).spanned(sub.span)
     }
@@ -3304,10 +3373,52 @@ priv fn verdict(s: State, content: library.Content, styles: StyleChain) -> Optio
     verdict_inner(s, content, content, styles, prepared)
 }
 
+priv fn rz_recipe_scan_ensure(mut s: State, styles: StyleChain) {
+    if !rz_chain_lids_cacheable(s, styles) {
+        s.cached_recipe_all_elem = false
+        return
+    }
+    if rz_u64_slice_eq(s.cached_recipe_lids.view_of(), styles.link_ids.view_of()) {
+        return
+    }
+    s.cached_recipe_lids = styles.link_ids.clone()
+    let all_elem = true
+    let elems: Vec<library.ElemId> = []
+    for link in styles.links {
+        for item in link.items {
+            if item is .Recipe(recipe) {
+                match recipe.selector {
+                    .Some(.Elem { elem, .. }) => {
+                        if !elems.contains(elem) {
+                            elems.push(elem)
+                        }
+                    }
+                    .Some(.Regex(_)) | .Some(.Can(_)) | .Some(.Before { .. }) | .Some(.After { .. }) | .None => {}
+                    _ => {
+                        all_elem = false
+                        break
+                    }
+                }
+            }
+        }
+        if !all_elem {
+            break
+        }
+    }
+    s.cached_recipe_all_elem = all_elem
+    s.cached_recipe_elems = elems
+}
+
 priv fn verdict_inner(s: State, content: library.Content, match_content: library.Content, styles: StyleChain, prepared: bool) -> Option<Verdict> {
     let map = library.Styles.new()
     let step: Option<ShowStep> = .None
 
+    let skip_recipes = s.cached_recipe_all_elem
+        && !s.cached_recipe_lids.is_empty()
+        && rz_u64_slice_eq(s.cached_recipe_lids.view_of(), styles.link_ids.view_of())
+        && !s.cached_recipe_elems.contains(match_content.elem)
+
+    if !skip_recipes {
     let has_depth = false
     let depth: u64 = 0
     let r: u64 = 0
@@ -3376,6 +3487,7 @@ priv fn verdict_inner(s: State, content: library.Content, match_content: library
         if prepared && step is .Some(_) {
             break
         }
+    }
     }
 
     let heading_has_num = if content.elem == .HeadingElem && !content.has("__numbered") {
@@ -3806,13 +3918,14 @@ priv fn rz_eval_mathml_show_paged(
     let .Some((recipe, guard)) = matched else {
         return .Ok(.None)
     }
+    let recipe_span = recipe.span
     let guarded_in = guard_content(content.clone(), guard)
     let saved_warn = s.warnings.len()
     let saved_del = s.delayed.len()
-    let res = apply_recipe_with_state(mut s, recipe.clone(), guarded_in, styles.clone())
+    let res = apply_recipe_with_state(mut s, move recipe, guarded_in, styles.clone())
     match move res {
         .Ok(result) if result.elem == .HtmlElem => {
-            let warn_span = if result.span.is_detached() { recipe.span } else { result.span }
+            let warn_span = if result.span.is_detached() { recipe_span } else { result.span }
             s.warnings.push(library.warn_at(warn_span, "MathML element was ignored during paged export"))
             .Ok(.Some(library.Content.empty()))
         }
@@ -4988,7 +5101,75 @@ priv fn delay_result(mut s: State, move res: Result<library.Content, library.Sou
     }
 }
 
+priv fn rz_ctx_extra_safe(styles: StyleChain, extra_count: u64) -> bool {
+    for li in 0..extra_count {
+        for item in styles.links[li].items {
+            match item {
+                .Property { elem: .TextElem, field: "costs" | "variations", .. } => return false
+                .Property { elem: .ParElem, field: "first-line-indent", .. } => return false
+                .Property { elem: .RectElem, field: "stroke", .. } => return false
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
+priv fn rz_ctx_push_extra(mut target: library.Styles, styles: StyleChain, extra_count: u64) {
+    let font_seen = false
+    let font_val: library.Value = .None
+    let li = extra_count
+    while li > 0u64 {
+        li -= 1u64
+        for item in styles.links[li].items {
+            target.items.push(item.clone())
+            match item {
+                .Property { elem: .TextElem, field: "font", value: v, .. } => {
+                    font_seen = true
+                    font_val = normalize_font_value(v.clone())
+                }
+                _ => {}
+            }
+        }
+    }
+    if font_seen {
+        target.items.push(.Property {
+            elem: .TextElem
+            field: "font"
+            value: move font_val
+            span: syntax.Span.detached()
+        })
+    }
+}
+
+priv fn rz_ctx_cacheable_start(s: State, styles: StyleChain) -> Option<u64> {
+    let n = styles.links.len()
+    let rd = s.root_styles.links.len()
+    if n == 0u64 || styles.link_ids.len() != n || n < rd || s.root_styles.link_ids.len() != rd {
+        return .None
+    }
+    let pl = n - rd
+    for i in 0..rd {
+        if styles.link_ids[pl + i] != s.root_styles.link_ids[i] {
+            return .None
+        }
+    }
+    let start: u64 = pl
+    while start > 0u64 {
+        let id = styles.link_ids[start - 1u64]
+        if id == 0u64 || id >= s.next_link_id {
+            break
+        }
+        start -= 1u64
+    }
+    .Some(start)
+}
+
 priv fn acquire_vm(mut s: State, loc: Option<u64>, styles: StyleChain) -> Option<eval.Vm> {
+    acquire_vm_ex(mut s, loc, styles, true)
+}
+
+priv fn acquire_vm_ex(mut s: State, loc: Option<u64>, styles: StyleChain, need_styles: bool) -> Option<eval.Vm> {
     let .Some(world) = std.mem.replace(mut s.world, .None) else {
         return .None
     }
@@ -5004,10 +5185,115 @@ priv fn acquire_vm(mut s: State, loc: Option<u64>, styles: StyleChain) -> Option
     world.introspector = .Some(Box.new(intr))
     world.measure_cache = std.mem.replace(mut s.measure_cache, .None)
     let scopes = library.Scopes.new_with_math(.Some(std_scope), .Some(math_scope))
-    let ctx_styles = context_styles_map_cached(mut s, styles)
+    if !need_styles {
+        s.active_ctx_map_slot = .None
+        s.active_ctx_base_trunc = .None
+        let ctx = library.Context {
+            location: loc
+            styles: .None
+            introspector: .None
+        }
+        return .Some(eval.Vm.new(world, scopes, ctx, library.Sink.new(), [], 0))
+    }
+    let ctx_styles_opt: Option<library.Styles> = match rz_ctx_cacheable_start(s, styles) {
+        .Some(start_li) => {
+            let n = styles.links.len()
+            let best_slot: Option<u64> = .None
+            let best_len: u64 = 0u64
+            let lids = styles.link_ids.view_of()
+            for ci in 0..s.cached_ctx_map_slots.len() {
+                if !(s.cached_ctx_map_slots[ci].styles is .Some(_)) {
+                    continue
+                }
+                let slids = s.cached_ctx_map_slots[ci].link_ids.view_of()
+                let m = slids.len()
+                if m == 0u64 || m > n - start_li || m <= best_len {
+                    continue
+                }
+                let offset = n - m
+                let matched = true
+                for j in 0..m {
+                    if slids[j] != lids[offset + j] {
+                        matched = false
+                        break
+                    }
+                }
+                if matched {
+                    let extra = offset
+                    if extra == 0u64 || rz_ctx_extra_safe(styles, extra) {
+                        best_slot = .Some(ci)
+                        best_len = m
+                        if extra == 0u64 {
+                            break
+                        }
+                    }
+                }
+            }
+            match best_slot {
+                .Some(ci) => {
+                    let extra = n - best_len
+                    let st = match std.mem.replace(mut s.cached_ctx_map_slots[ci].styles, .None) {
+                        .Some(cached) => cached
+                        .None => context_styles_map_cached(mut s, styles)
+                    }
+                    s.active_ctx_map_slot = .Some(ci)
+                    if extra > 0u64 {
+                        s.active_ctx_base_trunc = .Some(st.items.len())
+                        rz_ctx_push_extra(mut st, styles, extra)
+                    } else {
+                        s.active_ctx_base_trunc = .None
+                    }
+                    .Some(move st)
+                }
+                .None => {
+                    let store_start = if start_li == 0u64 || rz_ctx_extra_safe(styles, start_li) {
+                        start_li
+                    } else {
+                        n
+                    }
+                    if store_start < n {
+                        let built = context_styles_map_cached_slice(mut s, styles, store_start)
+                        let tail_lids: Vec<u64> = Vec.with_capacity(n - store_start)
+                        for j in store_start..n {
+                            tail_lids.push(styles.link_ids[j])
+                        }
+                        let entry = CtxMapCacheEntry { link_ids: tail_lids, styles: .None }
+                        let slot_idx: u64 = if s.cached_ctx_map_slots.len() < 4u64 {
+                            let idx = s.cached_ctx_map_slots.len()
+                            s.cached_ctx_map_slots.push(move entry)
+                            idx
+                        } else {
+                            // Keep slot 0 pinned (usually the shared document/root trunk).
+                            let idx = 1u64 + (s.ctx_map_evict_idx % 3u64)
+                            s.ctx_map_evict_idx += 1u64
+                            s.cached_ctx_map_slots[idx] = move entry
+                            idx
+                        }
+                        s.active_ctx_map_slot = .Some(slot_idx)
+                        if store_start > 0u64 {
+                            s.active_ctx_base_trunc = .Some(built.items.len())
+                            rz_ctx_push_extra(mut built, styles, store_start)
+                        } else {
+                            s.active_ctx_base_trunc = .None
+                        }
+                        .Some(move built)
+                    } else {
+                        s.active_ctx_map_slot = .None
+                        s.active_ctx_base_trunc = .None
+                        .Some(context_styles_map_cached(mut s, styles))
+                    }
+                }
+            }
+        }
+        .None => {
+            s.active_ctx_map_slot = .None
+            s.active_ctx_base_trunc = .None
+            .Some(context_styles_map_cached(mut s, styles))
+        }
+    }
     let ctx = library.Context {
         location: loc
-        styles: .Some(ctx_styles)
+        styles: move ctx_styles_opt
         introspector: .None
     }
     .Some(eval.Vm.new(world, scopes, ctx, library.Sink.new(), [], 0))
@@ -5022,6 +5308,21 @@ priv fn release_vm(mut s: State, move vm: eval.Vm) {
     }
     for w in move vm.sink.warnings {
         s.warnings.push(move w)
+    }
+    let trunc_opt = std.mem.replace(mut s.active_ctx_base_trunc, .None)
+    match std.mem.replace(mut s.active_ctx_map_slot, .None) {
+        .Some(k) => {
+            if k < s.cached_ctx_map_slots.len() {
+                let st_opt = std.mem.replace(mut vm.context.styles, .None)
+                if st_opt is .Some(st) {
+                    if trunc_opt is .Some(base_len) {
+                        st.items.truncate(base_len)
+                    }
+                    s.cached_ctx_map_slots[k].styles = .Some(move st)
+                }
+            }
+        }
+        .None => {}
     }
     s.cached_std_scope = vm.scopes.base
     s.cached_math_scope = vm.scopes.math_base
@@ -5066,7 +5367,8 @@ priv fn eval_counter_display_in_realize(
         .Some(.Bool(b)) => b
         _ => false
     }
-    let .Some(vm) = acquire_vm(mut s, .Some(loc), styles) else {
+    let need_styles = (numbering is .Auto) || (numbering is .Func(_))
+    let .Some(vm) = acquire_vm_ex(mut s, .Some(loc), styles, need_styles) else {
         return .Ok(content.clone())
     }
     let res = eval.eval_counter_display(mut vm, key, loc, numbering, both, false, content.span)
@@ -5109,6 +5411,10 @@ priv fn default_context_styles() -> Vec<library.Style> {
 }
 
 priv fn context_styles_map_cached(mut s: State, styles: StyleChain) -> library.Styles {
+    context_styles_map_cached_slice(mut s, styles, 0u64)
+}
+
+priv fn context_styles_map_cached_slice(mut s: State, styles: StyleChain, start_li: u64) -> library.Styles {
     let defaults = match s.cached_default_ctx_styles {
         .Some(d) => d.clone()
         .None => {
@@ -5118,17 +5424,26 @@ priv fn context_styles_map_cached(mut s: State, styles: StyleChain) -> library.S
             ret
         }
     }
-    build_context_styles_map(move defaults, styles)
+    build_context_styles_map_slice(move defaults, styles, start_li)
 }
 
 priv fn context_styles_map(styles: StyleChain) -> library.Styles {
-    build_context_styles_map(default_context_styles(), styles)
+    build_context_styles_map_slice(default_context_styles(), styles, 0u64)
 }
 
 priv fn build_context_styles_map(move defaults: Vec<library.Style>, styles: StyleChain) -> library.Styles {
-    let items = defaults
+    build_context_styles_map_slice(move defaults, styles, 0u64)
+}
+
+priv fn build_context_styles_map_slice(move defaults: Vec<library.Style>, styles: StyleChain, start_li: u64) -> library.Styles {
+    let total_cap = defaults.len()
+    for li_cap in start_li..styles.links.len() {
+        total_cap += styles.links[li_cap].items.len()
+    }
+    let items: Vec<library.Style> = Vec.with_capacity(total_cap + 5u64)
+    std.Vec.append_move(mut items, move defaults)
     let sp = syntax.Span.detached()
-    // Walk outermost-to-innermost directly over `styles.links` (same order as `styles.to_map()`).
+    // Walk outermost-to-innermost directly over `styles.links[start_li..]` (same order as `styles.to_map()`).
     let costs_seen = false
     let costs = library.Dict.new()
     let vars_seen = false
@@ -5140,7 +5455,7 @@ priv fn build_context_styles_map(move defaults: Vec<library.Style>, styles: Styl
     let fli_all: library.Value = .Bool(false)
     let stroke_count: u64 = 0
     let li = styles.links.len()
-    while li > 0u64 {
+    while li > start_li {
         li -= 1u64
         for item in styles.links[li].items {
             items.push(item.clone())
@@ -5206,7 +5521,7 @@ priv fn build_context_styles_map(move defaults: Vec<library.Style>, styles: Styl
     if stroke_count >= 2 {
         let stroke = library.Stroke.empty()
         let lj = styles.links.len()
-        while lj > 0u64 {
+        while lj > start_li {
             lj -= 1u64
             for item in styles.links[lj].items {
                 match item {
@@ -5244,30 +5559,29 @@ priv fn apply_context_elem(
         .Some(.Func(f)) => f
         _ => return .Ok(library.Content.empty())
     }
-    match func.clone() {
-        .Closure(cb) => {
-            if cb.view().node.kind() == .Closure {
-                let val = library.Value.Func(.Closure(cb))
-                return .Ok(val.display().spanned(content.span))
-            }
-        }
-        _ => {}
+    let is_closure_val = match func {
+        .Closure(cb) => cb.view().node.kind() == .Closure
+        _ => false
+    }
+    if is_closure_val {
+        let val = library.Value.Func(move func)
+        return .Ok(val.display().spanned(content.span))
     }
     let args = library.Args { span: content.span, items: [] }
     let val = eval_func_in_realize(mut s, move func, move args, content.location, chained, content.span)?
     let disp = val.display().spanned(content.span)
-    .Ok(rz_dedup_queried_footnote(s, disp))
+    .Ok(rz_dedup_queried_footnote(s, move disp))
 }
 
-priv fn rz_dedup_queried_footnote(s: State, c: library.Content) -> library.Content {
-    if c.elem == .FootnoteElem && !(c.field("body") is .Some(.Label(_))) {
+priv fn rz_dedup_queried_footnote(s: State, move c: library.Content) -> library.Content {
+    if c.elem == .FootnoteElem && !(c.field_view("body") is .Some(.Label(_))) {
         match (c.location, c.label.clone()) {
             (.Some(loc), .Some(lbl)) => {
                 if s.introspector.get_by_loc(loc) is .Some(orig) && orig.elem == .FootnoteElem {
                     let fn_num: i64 = 0
                     for idx in s.introspector.elem_indices(.FootnoteElem) {
                         let ie = s.introspector.elems[idx]
-                        if !(ie.content.field("body") is .Some(.Label(_))) {
+                        if !(ie.content.field_view("body") is .Some(.Label(_))) {
                             fn_num += 1
                         }
                         if ie.loc == loc {
@@ -5299,11 +5613,12 @@ priv fn rz_dedup_queried_footnote(s: State, c: library.Content) -> library.Conte
                 let out: Vec<library.Content> = Vec.with_capacity(items.len())
                 for it in items {
                     if it is .Content(ch) {
-                        let rc = rz_dedup_queried_footnote(s, ch)
-                        if rc.elem == .FootnoteElem && ch.elem == .FootnoteElem && rz_field_is_label(rc, "body") && !rz_field_is_label(ch, "body") {
+                        let ch_was_unlabelled_fn = ch.elem == .FootnoteElem && !rz_field_is_label(ch, "body")
+                        let rc = rz_dedup_queried_footnote(s, ch.clone())
+                        if ch_was_unlabelled_fn && rc.elem == .FootnoteElem && rz_field_is_label(rc, "body") {
                             changed = true
                         }
-                        out.push(rc)
+                        out.push(move rc)
                     }
                 }
                 if changed {
@@ -5312,7 +5627,7 @@ priv fn rz_dedup_queried_footnote(s: State, c: library.Content) -> library.Conte
             }
         }
     }
-    c.clone()
+    c
 }
 
 priv fn rz_fold_heading_recipe_map(mut styles: StyleChain, move map: library.Styles) -> library.Styles {
@@ -5356,6 +5671,7 @@ priv fn rz_fold_heading_recipe_map(mut styles: StyleChain, move map: library.Sty
 }
 
 priv fn visit_show_rules(mut s: State, content: library.Content, mut styles: StyleChain) -> Result<bool, library.SourceError> {
+    rz_recipe_scan_ensure(mut s, styles)
     let maybe_verdict = verdict(s, content, styles)
     let v = match maybe_verdict {
         .Some(verdict) => verdict,
@@ -5388,7 +5704,8 @@ priv fn visit_show_rules(mut s: State, content: library.Content, mut styles: Sty
                 pushed_map = styles.push_mut(move tmp_map, 0u64)
             }
             let guarded_in = guard_content(move output, guard)
-            let res = apply_recipe_with_state(mut s, recipe.clone(), guarded_in, styles)
+            let recipe_span = recipe.span
+            let res = apply_recipe_with_state(mut s, move recipe, guarded_in, styles)
             let raw_pt_opt: Option<f64> = if is_raw_recipe && s.measure_cache is .Some(_) {
                 rl_fold_text_size_pt(styles)
             } else {
@@ -5399,7 +5716,7 @@ priv fn visit_show_rules(mut s: State, content: library.Content, mut styles: Sty
             }
             let result = delay_result(mut s, move res)
             if result.span.is_detached() && !result.is_empty() {
-                result = result.spanned(recipe.span)
+                result = result.spanned(recipe_span)
             }
             if raw_pt_opt is .Some(pt) {
                 let sz_st = library.Styles.new()
@@ -5899,11 +6216,13 @@ priv fn visit_show_rules(mut s: State, content: library.Content, mut styles: Sty
 
 priv fn apply_recipe_with_state(
     mut s: State,
-    recipe: library.Recipe,
+    move recipe: library.Recipe,
     content: library.Content,
     chained: StyleChain,
 ) -> Result<library.Content, library.SourceError> {
-    match recipe.transform.clone() {
+    let recipe_span = recipe.span
+    let has_selector = recipe.selector is .Some(_)
+    match move recipe.transform {
         .Content(c) => .Ok(c)
         .Style(styles) => .Ok(styled_with_map(content, styles))
         .Func(func) => {
@@ -5911,13 +6230,13 @@ priv fn apply_recipe_with_state(
                 return apply_show_func(func, content, chained)
             }
             let args = library.Args {
-                span: recipe.span
+                span: recipe_span
                 items: [library.Arg { span: content.span, name: .None, value: .Content(content.clone()) }]
             }
-            let val = match eval_func_in_realize(mut s, move func, move args, content.location, chained, recipe.span) {
+            let val = match eval_func_in_realize(mut s, move func, move args, content.location, chained, recipe_span) {
                 .Ok(v) => v
                 .Err(e) => {
-                    if recipe.selector is .Some(_) {
+                    if has_selector {
                         let diags: Vec<library.SourceDiagnostic> = Vec.with_capacity(e.diags.len())
                         for d in move e.diags {
                             diags.push(d.with_tracepoint(.Show(content.elem.name().clone()), content.span))
@@ -5929,7 +6248,7 @@ priv fn apply_recipe_with_state(
             }
             let out = val.display()
             if out.span.is_detached() {
-                out = out.spanned(recipe.span)
+                out = out.spanned(recipe_span)
             }
             .Ok(out)
         }
@@ -6217,11 +6536,8 @@ priv fn visit_styled(mut s: State, content: library.Content, local: library.Styl
             let cur = content.clone()
             let kept_styles = library.Styles { items: kept }
             let pushed_kept = outer.push_mut(move kept_styles, 0u64)
-            let idx = sel_none.len()
-            while idx > 0 {
-                idx -= 1
-                let r = sel_none[idx].clone()
-                let res = apply_recipe_with_state(mut s, r, cur, outer)
+            while (try sel_none.pop()).ok() is .Some(r) {
+                let res = apply_recipe_with_state(mut s, move r, cur, outer)
                 cur = delay_result(mut s, move res)
             }
             let next_local = if pushed_kept { outer.pop_mut() } else { library.Styles.new() }
@@ -7322,7 +7638,7 @@ priv fn visit_regex_match(mut s: State, elems: Vec<Pair>, move m: RegexMatch) ->
                 } else {
                     library.Content.text(rm.text.clone()).spanned(content.span)
                 }
-                let output = apply_recipe_with_state(mut s, rm.recipe.clone(), matched_text, rm.styles.clone())?
+                let output = apply_recipe_with_state(mut s, move rm.recipe, matched_text, rm.styles.clone())?
                 let rev_styles = library.Styles { items: [.Revocation(rm.id)] }
                 let lid = s.next_link_id
                 s.next_link_id += 1
