@@ -1,0 +1,2502 @@
+namespace layout
+
+// Native multi-core parallel layout entrypoints using `std.tasks` (`par_for_chunks_mut`, `Atomic`).
+// Strictly gated behind `needs { std.tasks.Tasks }` so freestanding `pkg/wasm` never reaches
+// any threading or scheduler code (`caps: []`, zero host imports).
+
+priv struct ParPairTask {
+    pair: realize.Pair
+    inline_group: Option<library.Content>
+    fn_group_styles: Option<realize.StyleChain>
+    pair_cfg_idx: u32
+    col_w: library.Abs
+    area_h_hint: library.Abs
+    is_w_auto: bool
+    cols_depth: u64
+    prev_was_par: bool
+    next_is_outline_row: bool
+    exiting_heading_below: bool
+    pm_key: Option<utils.Hash128>
+    is_top_grid: bool
+}
+
+priv enum ParCollectAction {
+    TagStart(TagItem)
+    TagEnd(u64)
+    Metadata
+    CounterUpdate(FlowPiece)
+    Columns {
+        enter_fp: FlowPiece
+        inner_pairs: Vec<realize.Pair>
+        inner_col_w: library.Abs
+        bal_c: bool
+    }
+    MemoHit {
+        pieces: Vec<FlowPiece>
+        pair: realize.Pair
+        inline_group_is_none: bool
+        pair_cfg_idx: u32
+        col_w: library.Abs
+        area_h_hint: library.Abs
+        cols_depth: u64
+    }
+    ParSlot(u64)
+    HeavySlot(u64)
+    SeqTask(ParPairTask)
+}
+
+priv struct ParWorkerSlot {
+    kc: InlKernCache
+    gs: GrdCellSession
+    pair_results: Vec<(u64, Result<(Vec<FlowPiece>, bool), library.SourceError>)>
+    cell_results: Vec<(u64, Result<(frame.Frame, Vec<FlowPiece>), library.SourceError>)>
+}
+
+priv fn par_worker_slot_new() -> ParWorkerSlot {
+    ParWorkerSlot {
+        kc: inl_kern_cache_new()
+        gs: grd_cell_session_new()
+        pair_results: []
+        cell_results: []
+    }
+}
+
+priv fn par_ensure_worker_slots(mut slots: Vec<ParWorkerSlot>, w: u64) {
+    while slots.len() < w {
+        slots.push(par_worker_slot_new())
+    }
+}
+
+// Merge cross-pass frame/image caches from a persistent worker slot back into parent `kc`,
+// clearing the worker's frame/image maps so only one copy lives in memory while keeping
+// shaping, kerning, hyphenation, math, and font-selection caches hot across passes.
+priv fn par_drain_slot_caches(mut kc: InlKernCache, mut slot: ParWorkerSlot) {
+    if slot.kc.grid_introspected {
+        kc.grid_introspected = true
+        slot.kc.grid_introspected = false
+    }
+    match std.mem.replace(mut slot.kc.img_info_cache, .None) {
+        .Some(wb) => {
+            let dst = match std.mem.replace(mut kc.img_info_cache, .None) {
+                .Some(b) => b.take()
+                .None => Map.new<utils.Hash128, ImageInfo>()
+            }
+            wb.view().for_each { k, v =>
+                if !dst.contains(k) {
+                    dst.insert(k, v.clone())
+                }
+            }
+            kc.img_info_cache = .Some(Box.new(move dst))
+        }
+        .None => {}
+    }
+    match std.mem.replace(mut slot.kc.grid_cache, .None) {
+        .Some(wb) => {
+            let dst = match std.mem.replace(mut kc.grid_cache, .None) {
+                .Some(b) => b.take()
+                .None => Map.new<utils.Hash128, Vec<frame.Frame>>()
+            }
+            let max_e = grd_grid_cache_max_entries()
+            wb.view().for_each { k, v =>
+                if dst.len() < max_e && !dst.contains(k) {
+                    dst.insert(k, v.clone())
+                }
+            }
+            kc.grid_cache_last_len = dst.len()
+            kc.grid_cache = .Some(Box.new(move dst))
+        }
+        .None => {}
+    }
+    slot.kc.grid_cache_items = 0u64
+    slot.kc.grid_cache_last_len = 0u64
+    match std.mem.replace(mut slot.kc.par_cache, .None) {
+        .Some(wb) => {
+            let dst = match std.mem.replace(mut kc.par_cache, .None) {
+                .Some(b) => b.take()
+                .None => Map.new<utils.Hash128, Vec<frame.Frame>>()
+            }
+            wb.view().for_each { k, v =>
+                if dst.len() < 8192u64 && !dst.contains(k) {
+                    dst.insert(k, v.clone())
+                }
+            }
+            kc.par_cache_last_len = dst.len()
+            if !dst.is_empty() {
+                if slot.kc.par_cache_has_par || slot.kc.par_cache_par_ever {
+                    kc.par_cache_has_par = true
+                    kc.par_cache_par_ever = true
+                }
+                if slot.kc.par_cache_has_atoms || slot.kc.par_cache_atoms_ever {
+                    kc.par_cache_has_atoms = true
+                    kc.par_cache_atoms_ever = true
+                }
+            }
+            kc.par_cache = .Some(Box.new(move dst))
+        }
+        .None => {}
+    }
+    slot.kc.par_cache_inl_items = 0u64
+    slot.kc.par_cache_last_len = 0u64
+    slot.kc.par_cache_has_par = false
+    slot.kc.par_cache_has_atoms = false
+    slot.gs = grd_cell_session_new()
+}
+
+// ---------------------------------------------------------------------------
+// Parallel Grid / Table Cell Layout (using persistent warm worker slots)
+// ---------------------------------------------------------------------------
+
+priv fn par_decode_cached_cell(
+    v: [frame.Frame],
+    width: library.Abs,
+    align_x: library.HAlign,
+) -> Option<(frame.Frame, Vec<FlowPiece>)> {
+    if v.len() == 2u64 {
+        let mf0 = v[0].clone()
+        let out0 = frame.Frame.new(frame.Size.new(width, mf0.size.y))
+        out0.baseline = mf0.baseline
+        let extra0 = grd_align_extra_x_frame(align_x, width, mf0)
+        out0.push_frame(frame.Point.new(extra0, library.Abs.zero()), mf0.clone())
+        return .Some((out0, [grd_decode_piece_from_cache(move mf0, v[1])]))
+    }
+    if v.len() >= 4u64 && v.len() % 2u64 == 0u64 {
+        let n_pcs = v.len() / 2u64
+        let pcs_m: Vec<FlowPiece> = Vec.with_capacity(n_pcs)
+        for pi_m in 0..n_pcs {
+            pcs_m.push(grd_decode_piece_from_cache(v[2u64 * pi_m].clone(), v[2u64 * pi_m + 1u64]))
+        }
+        let items_m = flw_build_region_items(pcs_m, false)
+        let out_h_m = library.Abs.zero()
+        for it_m in items_m {
+            match it_m {
+                .Abs(av, _) => out_h_m = out_h_m.add(av)
+                .Frame(fi_m) => out_h_m = out_h_m.add(pcs_m[fi_m].frame.size.y)
+                _ => {}
+            }
+        }
+        let out_m = frame.Frame.new(frame.Size.new(width, out_h_m))
+        let y_m = library.Abs.zero()
+        let first_m = true
+        for it_m in items_m {
+            match it_m {
+                .Abs(av, _) => y_m = y_m.add(av)
+                .Frame(fi_m) => {
+                    let f_m = pcs_m[fi_m].frame.clone()
+                    let h_m = f_m.size.y
+                    if first_m {
+                        out_m.baseline = f_m.baseline
+                        first_m = false
+                    }
+                    let extra_m = grd_align_extra_x_frame(align_x, width, f_m)
+                    out_m.push_frame(frame.Point.new(extra_m, y_m), move f_m)
+                    y_m = y_m.add(h_m)
+                }
+                _ => {}
+            }
+        }
+        return .Some((out_m, pcs_m))
+    }
+    .None
+}
+
+priv fn par_layout_cells_with_pool(
+    move prep_cells: Vec<GrdPrepCell>,
+    book: FontBook,
+    cached_base_hash: Option<(Vec<u64>, u64, utils.Hash128)>,
+    mut kc: InlKernCache,
+    mut gs: GrdCellSession,
+    mut worker_slots: Vec<ParWorkerSlot>,
+    jobs: u64,
+) -> Result<(Vec<frame.Frame>, Vec<Vec<FlowPiece>>, Vec<GrdCellMeta>), library.SourceError> needs { std.tasks.Tasks } {
+    let n = prep_cells.len()
+    if jobs <= 1u64 || n < 8u64 {
+        return grd_layout_cells_seq(move prep_cells, book, cached_base_hash, mut kc, mut gs)
+    }
+
+    // Classify cells: fast O(1) cache hits on parent `kc.grid_cache`, pure misses -> parallel,
+    // stateful/recipe cells -> sequential on parent `kc`/`gs`.
+    let built_slots: Vec<Option<(frame.Frame, Vec<FlowPiece>)>> = Vec.with_capacity(n)
+    for _ in 0..n {
+        built_slots.push(.None)
+    }
+    let par_indices: Vec<u64> = []
+    let seq_indices: Vec<u64> = []
+    let has_gc = kc.grid_cache is .Some(_) || kc.grid_cache_prev is .Some(_)
+    for ci in 0..n {
+        let is_pure = !grd_cell_needs_realize(prep_cells[ci].body, 0u64)
+            && !grd_cell_realize_has_recipe(prep_cells[ci].layout_styles, prep_cells[ci].body)
+        if !is_pure {
+            seq_indices.push(ci)
+            continue
+        }
+        let hit_opt: Option<(frame.Frame, Vec<FlowPiece>)> = if has_gc {
+            let eff_exp_k = if prep_cells[ci].inner_w.to_pt() < 1.0e8 { true } else { kc.expand }
+            match grd_cell_frame_cache_key_ext(
+                prep_cells[ci].body, prep_cells[ci].layout_styles, prep_cells[ci].inner_w,
+                prep_cells[ci].measure_h, prep_cells[ci].align_x, book, prep_cells[ci].tag_loc,
+                eff_exp_k, kc.in_natural_h, cached_base_hash,
+            ) {
+                .Some(k) => match grd_grid_cache_lookup(mut kc, k) {
+                    .Some(v) => par_decode_cached_cell(v.view_of(), prep_cells[ci].inner_w, prep_cells[ci].align_x)
+                    .None => .None
+                }
+                .None => .None
+            }
+        } else {
+            .None
+        }
+        match move hit_opt {
+            .Some(pair) => {
+                built_slots[ci] = .Some(move pair)
+            }
+            .None => {
+                par_indices.push(ci)
+            }
+        }
+    }
+
+    let n_par = par_indices.len()
+    if n_par >= 4u64 {
+        let w = if n_par < jobs { n_par } else { jobs }
+        par_ensure_worker_slots(mut worker_slots, w)
+        let cells_v = prep_cells.view_of()
+        let pidx_v = par_indices.view_of()
+        let base_expand = kc.expand
+        let base_natural_h = kc.in_natural_h
+        let next_i = std.sync.Atomic.new<u64>(0u64)
+        std.tasks.par_for_chunks_mut(mut worker_slots[0..w], 1u64, { _cid, mut slice =>
+            slice[0u64].kc.expand = base_expand
+            slice[0u64].kc.in_natural_h = base_natural_h
+            slice[0u64].kc.grid_introspected = false
+            slice[0u64].cell_results = []
+            loop {
+                let k = next_i.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                if k >= n_par {
+                    break
+                }
+                let ci = pidx_v[k]
+                let pc = cells_v[ci]
+                let r = grd_layout_cell_frame_pieces_kc_ext(
+                    pc.body, pc.layout_styles, pc.inner_w, pc.measure_h, .None, pc.align_x,
+                    book, pc.tag_loc, mut slice[0u64].kc, mut slice[0u64].gs, cached_base_hash,
+                )
+                slice[0u64].cell_results.push((ci, move r))
+            }
+        })
+        let first_err: Option<library.SourceError> = .None
+        for wi in 0..w {
+            let wres = std.mem.replace(mut worker_slots[wi].cell_results, [])
+            for item in move wres {
+                match move item.1 {
+                    .Ok(pair) => { built_slots[item.0] = .Some(move pair) }
+                    .Err(e) => if first_err is .None { first_err = .Some(e) }
+                }
+            }
+            par_drain_slot_caches(mut kc, mut worker_slots[wi])
+        }
+        match first_err {
+            .Some(e) => return .Err(e)
+            .None => {}
+        }
+    } else {
+        for ci in par_indices {
+            let r = grd_layout_cell_frame_pieces_kc_ext(
+                prep_cells[ci].body, prep_cells[ci].layout_styles, prep_cells[ci].inner_w,
+                prep_cells[ci].measure_h, .None, prep_cells[ci].align_x, book, prep_cells[ci].tag_loc,
+                mut kc, mut gs, cached_base_hash,
+            )?
+            built_slots[ci] = .Some(move r)
+        }
+    }
+
+    for ci in seq_indices {
+        let r = grd_layout_cell_frame_pieces_kc_ext(
+            prep_cells[ci].body, prep_cells[ci].layout_styles, prep_cells[ci].inner_w,
+            prep_cells[ci].measure_h, .None, prep_cells[ci].align_x, book, prep_cells[ci].tag_loc,
+            mut kc, mut gs, cached_base_hash,
+        )?
+        built_slots[ci] = .Some(move r)
+    }
+
+    let init_frames: Vec<frame.Frame> = Vec.with_capacity(n)
+    let meta_pieces: Vec<Vec<FlowPiece>> = Vec.with_capacity(n)
+    let metas: Vec<GrdCellMeta> = Vec.with_capacity(n)
+    let ci: u64 = 0u64
+    for pc in move prep_cells {
+        let slot = std.mem.replace(mut built_slots[ci], .None)
+        let .Some(built0) = slot else {
+            return .Err(library.SourceError.empty())
+        }
+        let frame0 = built0.0
+        let pieces0 = built0.1
+        let height_natural = frame0.size.y.add(pc.inset.vertical())
+        init_frames.push(move frame0)
+        meta_pieces.push(move pieces0)
+        metas.push(GrdCellMeta {
+            body: pc.body
+            styles: pc.layout_styles
+            inset: pc.inset
+            align_x: pc.align_x
+            align_y: pc.align_y
+            span_w: pc.span_w
+            inner_w: pc.inner_w
+            measure_h: pc.measure_h
+            height_natural
+            tag_cell: pc.tag_cell
+            tag_loc: pc.tag_loc
+        })
+        ci += 1u64
+    }
+    .Ok((move init_frames, move meta_pieces, move metas))
+}
+
+priv fn par_layout_grid_regions_kc(
+    content: library.Content,
+    styles: realize.StyleChain,
+    width: library.Abs,
+    first_height: library.Abs,
+    height: library.Abs,
+    book: FontBook,
+    mut kc: InlKernCache,
+    mut worker_slots: Vec<ParWorkerSlot>,
+    eff_jobs: u64,
+) -> Result<Vec<FlowPiece>, library.SourceError> needs { std.tasks.Tasks } {
+    let gs = grd_cell_session_new()
+    grd_layout_grid_regions_aligned_clamp_kc_ex(
+        content, styles, width, first_height, height, library.Abs.pt(1.0e9), book, !kc.in_natural_h, mut kc, mut gs,
+        { move pc, bk, bh, mut k, mut g => par_layout_cells_with_pool(move pc, bk, bh, mut k, mut g, mut worker_slots, eff_jobs) },
+    )
+}
+
+priv fn par_grid_split_cached(
+    gs: FlwGridSrc,
+    try_first_h: library.Abs,
+    try_next_h: library.Abs,
+    book: FontBook,
+    mut kc: InlKernCache,
+    mut mc: FlwMargCache,
+    mut worker_slots: Vec<ParWorkerSlot>,
+    eff_jobs: u64,
+) -> Result<Vec<FlowPiece>, library.SourceError> needs { std.tasks.Tasks } {
+    flw_grid_split_cached_ex(
+        gs, try_first_h, try_next_h, book, mut kc, mut mc,
+        { c, s, w, fh, nh, bk, mut k => par_layout_grid_regions_kc(c, s, w, fh, nh, bk, mut k, mut worker_slots, eff_jobs) },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Purity Analysis for Top-Level & Columns-Body Flow Collection
+// ---------------------------------------------------------------------------
+
+priv fn par_val_needs_world(v: library.Value, depth: u64, inline_mode: bool) -> bool {
+    if depth > 64u64 {
+        return true
+    }
+    match v {
+        .Content(ch) => par_content_needs_world_rec(ch, depth, inline_mode)
+        .Array(items) => {
+            for it in items {
+                if par_val_needs_world(it, depth, inline_mode) {
+                    return true
+                }
+            }
+            false
+        }
+        .Dict(d) => {
+            for kv in d.entries {
+                if par_val_needs_world(kv.1, depth, inline_mode) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn par_content_needs_world_rec(c: library.Content, depth: u64, inline_mode: bool) -> bool {
+    if depth > 64u64 {
+        return true
+    }
+    if c.elem == .TagElem {
+        return false
+    }
+    match c.elem {
+        .ContextElem | .CounterDisplayElem | .LayoutElem | .BibliographyElem
+        | .OutlineElem | .FigureCaption => return true
+        .CounterUpdateElem | .StateUpdateElem | .CiteElem | .CiteGroup
+        | .RefElem | .HeadingElem | .MetadataElem => {
+            // Inside `ParElem` / inline runs, `flw_push_inline_pieces_kc` never invokes
+            // `kc.world` on already-realized inline refs/cites/counters/metadata.
+            if !inline_mode {
+                return true
+            }
+        }
+        .FootnoteElem => {
+            for fi in 0..c.fields.len() {
+                if c.fields[fi].0 == "body" {
+                    if c.fields[fi].1 is .Label(_) {
+                        return true
+                    }
+                    break
+                }
+            }
+        }
+        .StyledElem => {
+            for fi in 0..c.fields.len() {
+                if c.fields[fi].0 == "styles" {
+                    if c.fields[fi].1 is .Styles(st) {
+                        for si in st.items {
+                            if si is .Recipe(_) {
+                                return true
+                            }
+                        }
+                    }
+                    break
+                }
+            }
+        }
+        _ => {}
+    }
+    let next_inline = if c.elem == .GridElem || c.elem == .TableElem || c.elem == .BlockElem || c.elem == .BoxElem || c.elem == .ListElem || c.elem == .EnumElem || c.elem == .TermsElem {
+        false
+    } else {
+        inline_mode
+    }
+    for fv in c.fields {
+        if par_val_needs_world(fv.1, depth + 1u64, next_inline) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn par_content_has_grid_or_list(c: library.Content, depth: u64) -> bool {
+    if depth > 48u64 {
+        return true
+    }
+    if c.elem == .TagElem {
+        return false
+    }
+    if c.elem == .GridElem || c.elem == .TableElem || c.elem == .ListElem || c.elem == .EnumElem || c.elem == .TermsElem {
+        return true
+    }
+    for fv in c.fields {
+        match fv.1 {
+            .Content(ch) => {
+                if par_content_has_grid_or_list(ch, depth + 1u64) {
+                    return true
+                }
+            }
+            .Array(items) => {
+                for it in items {
+                    if it is .Content(ch) && par_content_has_grid_or_list(ch, depth + 1u64) {
+                        return true
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn par_list_styles_stateful(elem: library.ElemId, styles: realize.StyleChain) -> bool {
+    if elem == .ListElem {
+        match sv(styles, .ListElem, "marker") {
+            .Some(.Content(mc)) => return par_content_needs_world_rec(mc, 0u64, false)
+            .Some(.Array(arr)) => {
+                for it in arr {
+                    if it is .Content(mc) && par_content_needs_world_rec(mc, 0u64, false) {
+                        return true
+                    }
+                }
+            }
+            .Some(.Func(_)) => return true
+            _ => {}
+        }
+    } else if elem == .EnumElem {
+        match sv(styles, .EnumElem, "numbering") {
+            .Some(.Func(_)) => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn par_task_needs_world(task: ParPairTask) -> bool {
+    match task.inline_group {
+        .Some(gc) => {
+            if par_content_needs_world_rec(gc, 0u64, true) || flw_is_figure_caption(gc) {
+                return true
+            }
+            if par_content_has_grid_or_list(gc, 0u64) {
+                match task.fn_group_styles {
+                    .Some(fgs) => {
+                        if grd_cell_realize_has_recipe(fgs, gc) {
+                            return true
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            false
+        }
+        .None => {
+            let c = task.pair.content
+            let st = task.pair.styles
+            if c.elem == .ParElem {
+                if par_content_needs_world_rec(c, 0u64, true) {
+                    return true
+                }
+                if par_content_has_grid_or_list(c, 0u64) && grd_cell_realize_has_recipe(st, c) {
+                    return true
+                }
+                return false
+            }
+            if par_content_needs_world_rec(c, 0u64, false) || flw_is_figure_caption(c) {
+                return true
+            }
+            if c.elem == .ListElem || c.elem == .EnumElem || c.elem == .TermsElem {
+                if par_list_styles_stateful(c.elem, st) || grd_cell_realize_has_recipe(st, c) {
+                    return true
+                }
+                return false
+            }
+            if par_content_has_grid_or_list(c, 0u64) && grd_cell_realize_has_recipe(st, c) {
+                return true
+            }
+            false
+        }
+    }
+}
+
+priv fn par_task_is_cheap_seq(task: ParPairTask) -> bool {
+    if task.inline_group is .Some(_) {
+        return false
+    }
+    match task.pair.content.elem {
+        .VElem | .HElem | .ParbreakElem | .SpaceElem | .PagebreakElem
+        | .ColbreakElem | .LineElem | .RectElem | .MetadataElem => true
+        _ => false
+    }
+}
+
+priv fn par_predict_next_prev_was_par(task: ParPairTask) -> bool {
+    match task.inline_group {
+        .Some(_) => task.fn_group_styles is .Some(_)
+        .None => {
+            let e = task.pair.content.elem
+            if e == .ParElem {
+                true
+            } else if e == .AlignElem && !task.area_h_hint.is_zero() && task.area_h_hint.to_pt() < 1.0e8 {
+                false
+            } else if e != .ParbreakElem && e != .SpaceElem && e != .MetadataElem && e != .CounterUpdateElem && e != .StateUpdateElem && e != .ContextElem {
+                false
+            } else {
+                task.prev_was_par
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-Pair Execution (with optional read-only `prev_par_map` & parallel grids)
+// ---------------------------------------------------------------------------
+
+priv fn par_seed_par_cache_ro(
+    pbody: library.Content,
+    pstyles: realize.StyleChain,
+    col_w: library.Abs,
+    book: FontBook,
+    prev_par_map: Map<utils.Hash128, Vec<frame.Frame>>,
+    mut kc: InlKernCache,
+) {
+    if prev_par_map.is_empty() {
+        return
+    }
+    if inl_par_key_strict(pbody, pstyles, col_w, book, kc.expand, kc.in_natural_h) is .Some(pk) {
+        if prev_par_map.get_view(pk) is .Some(cached_lines) {
+            let _ = inl_par_cache_insert_budgeted_ok(
+                mut kc, pk, cached_lines.view_of(), 64u64, inl_par_cache_max_items(), inl_par_cache_max_entries(),
+            )
+            kc.par_cache_has_par = true
+            kc.par_cache_par_ever = true
+        }
+    }
+}
+
+priv fn par_grid_children_ge(c: library.Content, min_children: u64) -> bool {
+    if c.elem != .GridElem && c.elem != .TableElem {
+        return false
+    }
+    match c.field("children") {
+        .Some(.Array(arr)) => arr.len() >= min_children
+        _ => false
+    }
+}
+
+priv fn par_is_heavy_grid_task(task: ParPairTask) -> bool {
+    if task.inline_group is .Some(_) {
+        return false
+    }
+    let (uc, us) = grd_unwrap_styled(task.pair.content, task.pair.styles)
+    if uc.elem == .GridElem || uc.elem == .TableElem {
+        return par_grid_children_ge(uc, 64u64)
+    }
+    if uc.elem == .FigureElem {
+        let is_floating = match cv(uc, us, "placement") {
+            .Some(.Auto) => true
+            .Some(.None) | .None => false
+            .Some(v) => alignment_from_value(v) is .Some(_)
+        }
+        if is_floating {
+            return false
+        }
+        let body = resolve_opt_content(uc, us, "body") ?? library.Content.empty()
+        let (bc, _) = grd_unwrap_styled(body, us)
+        if par_grid_children_ge(bc, 64u64) {
+            return true
+        }
+        if bc.elem == .SequenceElem {
+            match bc.children_view() {
+                .Some(items) => {
+                    for it in items {
+                        match it {
+                            .Content(ch) => {
+                                let (cc, _) = grd_unwrap_styled(ch, us)
+                                if par_grid_children_ge(cc, 64u64) {
+                                    return true
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    false
+}
+
+priv fn par_execute_heavy_grid_task_kc(
+    task: ParPairTask,
+    book: FontBook,
+    mut kc: InlKernCache,
+    mut worker_slots: Vec<ParWorkerSlot>,
+    eff_jobs: u64,
+) -> Result<(Vec<FlowPiece>, bool), library.SourceError> needs { std.tasks.Tasks } {
+    let pieces: Vec<FlowPiece> = []
+    let (uc, us) = grd_unwrap_styled(task.pair.content, task.pair.styles)
+    if uc.elem == .GridElem || uc.elem == .TableElem {
+        let (before, g_weak, g_exp) = flw_block_style_above(us, task.col_w)
+        let gp = par_layout_grid_regions_kc(
+            uc, us, task.col_w, task.area_h_hint, task.area_h_hint, book, mut kc, mut worker_slots, eff_jobs,
+        )?
+        flw_attach_extracted_footnotes(mut gp, uc, us)
+        let g_len = gp.len()
+        let gi: u64 = 0u64
+        for p in move gp {
+            let mut_pp = p
+            mut_pp.before = before.clone()
+            mut_pp.before_weak = g_weak
+            mut_pp.flw_has_before_explicit = g_exp
+            if gi == 0u64 && task.col_w.to_pt() < 1.0e8 {
+                mut_pp.flw_grid_src = .Some(Box.new(FlwGridSrc {
+                    content: uc.clone()
+                    styles: us.clone()
+                    width: task.col_w
+                    height: task.area_h_hint
+                    count: g_len
+                }))
+            }
+            pieces.push(move mut_pp)
+            gi += 1u64
+        }
+        if g_len > 0u64 {
+            match flw_block_style_below_piece(us, task.col_w) {
+                .Some(bp) => pieces.push(move bp)
+                .None => {
+                    let bp = FlowPiece.new(frame.Frame.zero(), resolve_par_spacing(us))
+                    bp.spacing = true
+                    bp.before_weak = 4u8
+                    pieces.push(move bp)
+                }
+            }
+        }
+    } else if uc.elem == .FigureElem {
+        let fig_fns: Vec<library.Content> = []
+        flw_extract_footnotes(uc, mut fig_fns)
+        let before_fig = pieces.len()
+        let f_pcs = grd_layout_figure_elem_kc_ex(
+            uc, us, task.col_w, book, mut kc,
+            { move pc, bk, bh, mut k, mut g => par_layout_cells_with_pool(move pc, bk, bh, mut k, mut g, mut worker_slots, eff_jobs) },
+        )?
+        for p in move f_pcs {
+            pieces.push(move p)
+        }
+        if !fig_fns.is_empty() && pieces.len() > before_fig {
+            let attach = before_fig
+            let k = before_fig
+            while k < pieces.len() {
+                if !pieces[k].spacing && !pieces[k].break_before && !pieces[k].flw_tag_only {
+                    attach = k
+                    break
+                }
+                k += 1u64
+            }
+            pieces[attach].flw_footnotes = fig_fns
+            pieces[attach].flw_fn_styles = .Some(Box.new(us.clone()))
+        }
+        if pieces.len() > before_fig {
+            match flw_block_style_below_piece(us, task.col_w) {
+                .Some(bp) => pieces.push(move bp)
+                .None => {
+                    let bp = FlowPiece.new(frame.Frame.zero(), resolve_par_spacing(us))
+                    bp.spacing = true
+                    bp.before_weak = 4u8
+                    pieces.push(move bp)
+                }
+            }
+        }
+    } else {
+        flw_collect_into_ex_kc(mut pieces, task.pair.content, task.pair.styles, task.col_w, task.area_h_hint, book, mut kc, true)?
+    }
+    flw_hide_pieces_if_styled(mut pieces, 0u64, task.pair.styles)
+    .Ok((move pieces, false))
+}
+
+priv fn par_execute_pair_task_kc(
+    task: ParPairTask,
+    book: FontBook,
+    prev_par_map: Map<utils.Hash128, Vec<frame.Frame>>,
+    mut kc: InlKernCache,
+) -> Result<(Vec<FlowPiece>, bool), library.SourceError> {
+    let pieces: Vec<FlowPiece> = []
+    let emit_trail_sp: Option<library.Abs> = .None
+    let next_prev_was_par = task.prev_was_par
+    match task.inline_group {
+        .Some(gc) => {
+            match task.fn_group_styles {
+                .Some(fgs) => {
+                    let fgs_use = fgs.clone()
+                    if task.prev_was_par {
+                        let (fli_amt, fli_all) = flw_resolve_fli(fgs_use, task.col_w)
+                        if !fli_all && fli_amt.to_pt() > 0.0 {
+                            let d_fli: Vec<(str, library.Value)> = [
+                                ("amount", .Length(library.Length.from_abs(fli_amt))),
+                                ("all", .Bool(true)),
+                            ]
+                            fgs_use = chain_prop(fgs_use, .ParElem, "first-line-indent", .Dict(library.Dict { entries: move d_fli }))
+                        }
+                    }
+                    par_seed_par_cache_ro(gc, fgs_use, task.col_w, book, prev_par_map, mut kc)
+                    flw_push_inline_pieces_kc(mut pieces, gc, fgs_use, task.col_w, book, mut kc)?
+                    if !task.is_w_auto {
+                        flw_expand_inline_pieces(mut pieces, 0u64, task.col_w)
+                    }
+                    emit_trail_sp = .Some(resolve_par_spacing(fgs_use))
+                    next_prev_was_par = true
+                }
+                .None => {
+                    flw_collect_into_kc(mut pieces, gc, default_root_chain(), task.col_w, task.area_h_hint, book, mut kc)?
+                    next_prev_was_par = false
+                }
+            }
+        }
+        .None => {
+            let pair = task.pair
+            if pair.content.elem == .ParElem {
+                let pbody = resolve_opt_content(pair.content, pair.styles, "body") ?? library.Content.empty()
+                let pstyles = pair.styles.clone()
+                match pair.content.field("justify") { .Some(v) => pstyles = chain_prop(pstyles, .ParElem, "justify", v), .None => {} }
+                match pair.content.field("leading") {
+                    .Some(v) => {
+                        let outer_lead_v = sv(pstyles, .ParElem, "leading") ?? .Length(library.Length.from_em(library.Em.new(DEFAULT_LEADING_EM)))
+                        pstyles = chain_prop(pstyles, .ParElem, "__link_leading", outer_lead_v)
+                        pstyles = chain_prop(pstyles, .ParElem, "leading", v)
+                    }
+                    .None => {}
+                }
+                match pair.content.field("spacing") { .Some(v) => pstyles = chain_prop(pstyles, .ParElem, "spacing", v), .None => {} }
+                match pair.content.field("linebreaks") { .Some(v) => pstyles = chain_prop(pstyles, .ParElem, "linebreaks", v), .None => {} }
+                match pair.content.field("first-line-indent") { .Some(v) => pstyles = chain_prop(pstyles, .ParElem, "first-line-indent", v), .None => {} }
+                match pair.content.field("hanging-indent") { .Some(v) => pstyles = chain_prop(pstyles, .ParElem, "hanging-indent", v), .None => {} }
+                if task.prev_was_par {
+                    let (fli_amt, fli_all) = flw_resolve_fli(pstyles, task.col_w)
+                    if !fli_all && fli_amt.to_pt() > 0.0 {
+                        let d_fli: Vec<(str, library.Value)> = [
+                            ("amount", .Length(library.Length.from_abs(fli_amt))),
+                            ("all", .Bool(true)),
+                        ]
+                        pstyles = chain_prop(pstyles, .ParElem, "first-line-indent", .Dict(library.Dict { entries: move d_fli }))
+                    }
+                }
+                if flw_has_place_elem(pbody) {
+                    flw_emit_par_with_place_kc(mut pieces, pbody, pstyles, task.col_w, task.area_h_hint, book, mut kc)?
+                } else if flw_par_has_block_hide(pbody, pstyles) {
+                    flw_emit_par_with_block_hide_kc(mut pieces, pbody, pstyles, task.col_w, task.area_h_hint, book, mut kc)?
+                } else {
+                    par_seed_par_cache_ro(pbody, pstyles, task.col_w, book, prev_par_map, mut kc)
+                    flw_push_inline_pieces_kc(mut pieces, pbody, pstyles, task.col_w, book, mut kc)?
+                    if !task.is_w_auto {
+                        flw_expand_inline_pieces(mut pieces, 0u64, task.col_w)
+                    }
+                    emit_trail_sp = .Some(resolve_par_spacing(pstyles))
+                }
+                next_prev_was_par = true
+            } else if pair.content.elem == .AlignElem && !task.area_h_hint.is_zero() && task.area_h_hint.to_pt() < 1.0e8 {
+                let av_top = cv(pair.content, pair.styles, "alignment")
+                let a_top = match av_top {
+                    .Some(v) => alignment_from_value(v) ?? library.Alignment.start()
+                    .None => library.Alignment.start()
+                }
+                let top_va: u8 = match a_top.y {
+                    .Some(.Horizon) => 1u8
+                    .Some(.Bottom) => 2u8
+                    _ => 0u8
+                }
+                if top_va > 0u8 {
+                    let h_only = library.Alignment { x: a_top.x, y: .None }
+                    let inner_b = resolve_opt_content(pair.content, pair.styles, "body") ?? library.Content.empty()
+                    let h_st = chain_prop(pair.styles, .AlignElem, "alignment", .Dyn(.Alignment(h_only)))
+                    flw_collect_into_kc(mut pieces, inner_b, h_st, task.col_w, task.area_h_hint, book, mut kc)?
+                    let vk: u64 = 0u64
+                    while vk < pieces.len() {
+                        if !pieces[vk].spacing && !pieces[vk].flw_tag_only && !pieces[vk].break_before && top_va > pieces[vk].flw_v_align {
+                            pieces[vk].flw_v_align = top_va
+                        }
+                        vk += 1u64
+                    }
+                } else {
+                    flw_collect_into_ex_kc(mut pieces, pair.content, pair.styles, task.col_w, task.area_h_hint, book, mut kc, true)?
+                }
+                next_prev_was_par = false
+            } else {
+                flw_collect_into_ex_kc(mut pieces, pair.content, pair.styles, task.col_w, task.area_h_hint, book, mut kc, true)?
+                if pair.content.elem == .EquationElem && resolve_bool_field(pair.content, pair.styles, "block", false) {
+                    emit_trail_sp = .Some(resolve_par_spacing(pair.styles))
+                }
+                if pair.content.elem == .BlockElem
+                    && pair.content.field("__outline_row") is .Some(.Bool(true))
+                    && !pair.styles.has_prop(.BlockElem, "below")
+                    && !pair.styles.has_prop(.BlockElem, "spacing")
+                    && !pieces.is_empty()
+                    && pieces[pieces.len() - 1u64].spacing
+                {
+                    if !task.next_is_outline_row {
+                        pieces[pieces.len() - 1u64].before = resolve_par_spacing(pair.styles)
+                    }
+                }
+                if pair.content.elem == .VElem
+                    && !resolve_bool_field(pair.content, pair.styles, "weak", false)
+                    && pair.styles.has_prop(.BlockElem, "below")
+                    && pair.styles.has_prop(.BlockElem, "sticky")
+                {
+                    if task.exiting_heading_below {
+                        match flw_block_style_below_piece(pair.styles, task.col_w) {
+                            .Some(bp_h) => pieces.push(move bp_h)
+                            .None => {}
+                        }
+                    }
+                }
+                if pair.content.elem != .ParbreakElem && pair.content.elem != .SpaceElem && pair.content.elem != .MetadataElem && pair.content.elem != .CounterUpdateElem && pair.content.elem != .StateUpdateElem && pair.content.elem != .ContextElem {
+                    next_prev_was_par = false
+                }
+            }
+        }
+    }
+    flw_hide_pieces_if_styled(mut pieces, 0u64, task.pair.styles)
+    match emit_trail_sp {
+        .Some(ts_val) => {
+            let has_vis = false
+            let tk: u64 = 0u64
+            while tk < pieces.len() {
+                if !pieces[tk].spacing && !pieces[tk].flw_tag_only && !pieces[tk].break_before && pieces[tk].place is .None && pieces[tk].flw_float is .None {
+                    has_vis = true
+                    break
+                }
+                tk += 1u64
+            }
+            if has_vis {
+                let bp = FlowPiece.new(frame.Frame.zero(), ts_val)
+                bp.spacing = true
+                bp.before_weak = 4u8
+                pieces.push(move bp)
+            }
+        }
+        .None => {}
+    }
+    .Ok((move pieces, next_prev_was_par))
+}
+
+priv fn par_save_pair_memo(
+    mut mc: FlwMargCache,
+    pm_key: Option<utils.Hash128>,
+    is_top_grid: bool,
+    next_prev_was_par: bool,
+    pieces: [FlowPiece],
+    before_len: u64,
+) {
+    match pm_key {
+        .Some(pk) => {
+            let n_gen = pieces.len() - before_len
+            if n_gen <= 64u64 && mc.pm_cur_items < 8000u64 && mc.pm_cur_tag_nodes < 1200u64 {
+                let can_save = true
+                let entry_items: u64 = 0u64
+                let entry_tags: u64 = 0u64
+                let entry_tag_nodes: u64 = 0u64
+                let pk_chk = before_len
+                while pk_chk < pieces.len() {
+                    let grid_ok = is_top_grid && pk_chk == before_len
+                    if !grid_ok && pieces[pk_chk].flw_grid_src is .Some(_) {
+                        can_save = false
+                        break
+                    }
+                    match pieces[pk_chk].flw_block {
+                        .Some(blk_pm) => {
+                            if !flw_block_can_memo(blk_pm.view()) {
+                                can_save = false
+                                break
+                            }
+                        }
+                        .None => {}
+                    }
+                    if !flw_piece_memo_budget_accum(pieces[pk_chk], mut entry_items, mut entry_tags, mut entry_tag_nodes, 1024u64, 10u64, 256u64) {
+                        can_save = false
+                        break
+                    }
+                    pk_chk += 1u64
+                }
+                if can_save && mc.pm_cur_items + entry_items <= 8000u64 && mc.pm_cur_tag_nodes + entry_tag_nodes <= 1200u64 {
+                    let saved_ps: Vec<FlowPiece> = Vec.with_capacity(n_gen)
+                    let pk_i = before_len
+                    while pk_i < pieces.len() {
+                        let sp_copy = pieces[pk_i].clone()
+                        sp_copy.flw_fn_styles = .None
+                        if is_top_grid {
+                            sp_copy.flw_grid_src = .None
+                        }
+                        saved_ps.push(move sp_copy)
+                        pk_i += 1u64
+                    }
+                    let pm_map = match std.mem.replace(mut mc.pair_memo, .None) {
+                        .Some(b) => b.take()
+                        .None => Map.new<utils.Hash128, FlwPairMemoEntry>()
+                    }
+                    if pm_map.len() < 1024u64 {
+                        pm_map.insert(pk, FlwPairMemoEntry { pieces: move saved_ps, next_prev_was_par })
+                        mc.pm_cur_items += entry_items
+                        mc.pm_cur_tag_nodes += entry_tag_nodes
+                    }
+                    mc.pair_memo = .Some(Box.new(move pm_map))
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn par_finalize_pair_pieces(
+    mut pieces: Vec<FlowPiece>,
+    before_len: u64,
+    pair: realize.Pair,
+    inline_group_is_none: bool,
+    pair_cfg_idx: u32,
+    col_w: library.Abs,
+    area_h_hint: library.Abs,
+    cols_depth: u64,
+) {
+    let k = before_len
+    let pdepth = pair.styles.depth()
+    let pbal = match sv(pair.styles, .ColumnsElem, "balanced") {
+        .Some(.Bool(true)) => true
+        _ => false
+    }
+    let pva: u8 = match resolve_v_align(pair.styles) {
+        .Horizon => 1u8
+        .Bottom => 2u8
+        .Top => 0u8
+    }
+    while k < pieces.len() {
+        if cols_depth == 0u64 {
+            pieces[k].page_cfg_idx = pair_cfg_idx
+            pieces[k].page_cfg_depth = pdepth
+            pieces[k].flw_page_cfg_keep_outer = false
+        } else if cols_depth > 1u64 {
+            pieces[k].flw_grid_src = .None
+        }
+        pieces[k].flw_balanced = pbal
+        if pva > pieces[k].flw_v_align {
+            pieces[k].flw_v_align = pva
+        }
+        if !pieces[k].flw_footnotes.is_empty() || pieces[k].flw_float is .Some(_) || pieces[k].place is .Some(_) || pieces[k].flw_grid_src is .Some(_) || pieces[k].flw_block is .Some(_) {
+            pieces[k].flw_fn_styles = .Some(Box.new(pair.styles.clone()))
+        }
+        k += 1u64
+    }
+    if inline_group_is_none && (pair.content.elem == .GridElem || pair.content.elem == .TableElem) && col_w.to_pt() < 1.0e8 {
+        let gk = before_len
+        while gk < pieces.len() {
+            if !pieces[gk].spacing && !pieces[gk].break_before && !pieces[gk].flw_tag_only && pieces[gk].place is .None {
+                let f0 = std.mem.replace(mut pieces[gk].frame, frame.Frame.zero())
+                pieces[gk].frame = align_block_frame(move f0, pair.styles, col_w)
+            } else if cols_depth == 1u64 && pieces[gk].break_before && !pieces[gk].weak_break {
+                pieces[gk].is_colbreak = true
+            }
+            gk += 1u64
+        }
+    }
+    if cols_depth <= 1u64 && inline_group_is_none && (pair.content.elem == .GridElem || pair.content.elem == .TableElem) && pieces.len() > before_len && pieces[before_len].flw_grid_src is .None {
+        pieces[before_len].flw_grid_src = .Some(Box.new(FlwGridSrc {
+            content: pair.content.clone()
+            styles: pair.styles.clone()
+            width: col_w
+            height: area_h_hint
+            count: pieces.len() - before_len
+        }))
+    }
+}
+
+priv fn par_attach_pending_starts(
+    mut pieces: Vec<FlowPiece>,
+    before_len: u64,
+    mut pending_starts: Vec<TagItem>,
+) {
+    if pieces.len() > before_len && !pending_starts.is_empty() {
+        let attach_idx: Option<u64> = .None
+        let ai = before_len
+        while ai < pieces.len() {
+            let cand = pieces[ai]
+            if !cand.spacing && !cand.break_before && !cand.flw_tag_only {
+                attach_idx = .Some(ai)
+                break
+            }
+            ai += 1u64
+        }
+        match attach_idx {
+            .Some(idx) => {
+                let old_starts = std.mem.replace(mut pending_starts, [])
+                for ts in move old_starts {
+                    let match_idx: Option<u64> = .None
+                    let ei: u64 = 0u64
+                    while ei < pieces[idx].tags_start.len() {
+                        if pieces[idx].tags_start[ei].loc == ts.loc && pieces[idx].tags_start[ei].elem_name == ts.elem_name {
+                            match_idx = .Some(ei)
+                            break
+                        }
+                        ei += 1u64
+                    }
+                    match match_idx {
+                        .Some(ei) => pieces[idx].tags_start[ei] = move ts
+                        .None => pieces[idx].tags_start.push(move ts)
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn par_task_lpt_bucket(task: ParPairTask) -> u8 {
+    if task.inline_group is .Some(_) {
+        return 1u8
+    }
+    match task.pair.content.elem {
+        .BlockElem | .StyledElem | .FigureElem | .RawElem | .GridElem | .TableElem | .QuoteElem => 0u8
+        .EquationElem | .ParElem => 1u8
+        _ => 2u8
+    }
+}
+
+priv fn par_collect_document_pieces_inner_into(
+    content: library.Content,
+    mut pairs: Vec<realize.Pair>,
+    consume_pairs: bool,
+    initial_cfg: PageConfig,
+    root: realize.StyleChain,
+    book: FontBook,
+    width_override: Option<library.Abs>,
+    cols_depth: u64,
+    mut kc: InlKernCache,
+    mut mc: FlwMargCache,
+    mut page_cfg_pool: Vec<PageConfig>,
+    mut pieces: Vec<FlowPiece>,
+    mut worker_slots: Vec<ParWorkerSlot>,
+    eff_jobs: u64,
+    skip_memo: bool,
+) -> Result<(), library.SourceError> needs { std.tasks.Tasks } {
+    if eff_jobs <= 1u64 || pairs.len() < 4u64 {
+        return flw_collect_document_pieces_inner_into(
+            content, mut pairs, consume_pairs, initial_cfg, root, book,
+            width_override, cols_depth, mut kc, mut mc, mut page_cfg_pool, mut pieces,
+        )
+    }
+
+    // Phase 1: Sequential pre-scan over `pairs` to resolve page configs, inline groups,
+    // `pair_memo` cache hits, tag actions, heavy tables, and pure parallelizable layout tasks.
+    let actions: Vec<ParCollectAction> = Vec.with_capacity(pairs.len())
+    let par_tasks: Vec<ParPairTask> = []
+    let heavy_tasks: Vec<ParPairTask> = []
+
+    let flw_run_initial: realize.StyleChain = root.clone()
+    let flw_cached_trunk_start: u64 = 18446744073709551615u64
+    let flw_cached_trunk: realize.StyleChain = root.clone()
+    let flw_cached_cfg_idx: u32 = 0u32
+    let flw_cur_run_start: u64 = 0u64
+    let flw_col_prev_was_par = false
+    let flw_last_strip_ids: Vec<u64> = []
+    let flw_last_stripped: Option<realize.StyleChain> = .None
+    let pi: u64 = 0u64
+    while pi < pairs.len() {
+        if pairs[pi].content.elem == .TagElem {
+            let kind = tag_kind(pairs[pi].content)
+            let loc = realize.tag_loc(pairs[pi].content) ?? 0u64
+            if kind == "start" {
+                let real_content = match realize.tag_content(pairs[pi].content) {
+                    .Some(c) => c
+                    .None => {
+                        let fallback = library.Content.empty()
+                        let k = pi + 1u64
+                        while k < pairs.len() && pairs[k].content.elem == .TagElem {
+                            k += 1u64
+                        }
+                        if k < pairs.len() {
+                            fallback = pairs[k].content.clone()
+                        }
+                        fallback
+                    }
+                }
+                let info = tag_info_from(loc, real_content.clone())
+                actions.push(.TagStart(move info))
+                if real_content.elem == .CounterUpdateElem {
+                    let is_page = match real_content.field("key") {
+                        .Some(kv) => match library.counter_update_key_val(kv) {
+                            .Some(.Page) => true
+                            _ => false
+                        }
+                        .None => false
+                    }
+                    if is_page {
+                        let upd_n: Option<u64> = match real_content.field("update") {
+                            .Some(.Int(n)) if n >= 0 => .Some(n.to_u64())
+                            .Some(.Array(arr)) if arr.len() == 1u64 => match arr[0] {
+                                .Int(n) if n >= 0 => .Some(n.to_u64())
+                                _ => .None
+                            }
+                            _ => .None
+                        }
+                        match upd_n {
+                            .Some(nu) => {
+                                let fp_u = FlowPiece.new(frame.Frame.zero(), library.Abs.zero())
+                                fp_u.flw_page_num_update = .Some(nu)
+                                if has_page_props(pairs[pi].styles) {
+                                    let pc_u = resolve_page_config(pairs[pi].styles)
+                                    flw_restore_page_cfg_slots(mut pc_u, mc.marg_slots)
+                                    fp_u.page_cfg_idx = flw_pool_push_cfg(mut page_cfg_pool, move pc_u)
+                                    fp_u.page_cfg_depth = pairs[pi].styles.depth()
+                                }
+                                actions.push(.CounterUpdate(move fp_u))
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+            } else {
+                actions.push(.TagEnd(loc))
+            }
+            pi += 1u64
+            continue
+        }
+        let pair_elem = pairs[pi].content.elem
+        if pair_elem == .MetadataElem {
+            actions.push(.Metadata)
+            pi += 1u64
+            continue
+        }
+        let pair_raw_styles = pairs[pi].styles
+        let pair_is_top_cols = pair_elem == .ColumnsElem && cols_depth == 0u64
+        let pair_keep_marginals = pair_elem == .PagebreakElem || pair_elem == .ColumnsElem || pair_elem == .LayoutElem || pair_elem == .ContextElem || flw_marginal_needs_realize(pairs[pi].content)
+        let pair_eff_styles = if pair_keep_marginals {
+            pair_raw_styles.clone()
+        } else if flw_all_nonzero_ids(pair_raw_styles.link_ids.view_of()) {
+            match flw_last_stripped {
+                .Some(ls) if flw_link_ids_eq(flw_last_strip_ids, pair_raw_styles.link_ids) => ls.clone()
+                _ => {
+                    let st = flw_strip_page_marginals(pair_raw_styles)
+                    flw_last_strip_ids = pair_raw_styles.link_ids.clone()
+                    flw_last_stripped = .Some(st.clone())
+                    st
+                }
+            }
+        } else {
+            flw_strip_page_marginals(pair_raw_styles)
+        }
+        let pair_has_adj_fn = if !pair_is_top_cols && (pair_elem == .ParElem || pair_elem == .FootnoteElem) {
+            let la = pi + 1u64
+            while la < pairs.len() && pairs[la].content.elem == .TagElem {
+                la += 1u64
+            }
+            la < pairs.len() && pairs[la].content.elem == .FootnoteElem
+        } else {
+            false
+        }
+        let pair_is_inl = !pair_is_top_cols && !pair_has_adj_fn && is_inline_flow_content(pairs[pi].content, pair_eff_styles)
+        let fn_group_styles: Option<realize.StyleChain> = .None
+        let inline_group: Option<library.Content> = if pair_has_adj_fn {
+            let group: Vec<library.Content> = []
+            let open_in_group: Vec<u64> = []
+            let base_styles = pair_eff_styles.clone()
+            let base_depth = base_styles.depth()
+            let last_was_fn = false
+            while pi < pairs.len() {
+                let gp = pairs[pi].clone()
+                if gp.content.elem == .TagElem {
+                    let t_kind = tag_kind(gp.content)
+                    let t_loc = realize.tag_loc(gp.content) ?? 0u64
+                    let found_idx: Option<u64> = .None
+                    if t_kind != "start" {
+                        let oi = open_in_group.len()
+                        while oi > 0u64 {
+                            oi -= 1u64
+                            if open_in_group[oi] == t_loc {
+                                found_idx = .Some(oi)
+                                break
+                            }
+                        }
+                    }
+                    if found_idx is .Some(ri) {
+                        let last_oi = open_in_group.len() - 1u64
+                        let ki = ri
+                        while ki < last_oi {
+                            open_in_group[ki] = open_in_group[ki + 1u64]
+                            ki += 1u64
+                        }
+                        let _ = try open_in_group.pop()
+                        group.push(gp.content.clone())
+                        pi += 1u64
+                        continue
+                    }
+                    let la = pi + 1u64
+                    while la < pairs.len() && pairs[la].content.elem == .TagElem {
+                        la += 1u64
+                    }
+                    let cont = if la < pairs.len() {
+                        let nxt = pairs[la].content.elem
+                        nxt == .FootnoteElem || (last_was_fn && nxt == .ParElem)
+                    } else {
+                        false
+                    }
+                    if cont {
+                        if t_kind == "start" {
+                            open_in_group.push(t_loc)
+                            group.push(gp.content.clone())
+                        }
+                        pi += 1u64
+                        continue
+                    } else {
+                        break
+                    }
+                }
+                if gp.content.elem == .ParElem {
+                    let body = match gp.content.field("body") {
+                        .Some(.Content(b)) => b
+                        _ => library.Content.empty()
+                    }
+                    let starts_lb = body.elem == .LinebreakElem || match body.to_sequence_children() {
+                        .Some(ch) => !ch.is_empty() && match ch[0] {
+                            .Content(c0) => c0.elem == .LinebreakElem
+                            _ => false
+                        }
+                        .None => false
+                    }
+                    if last_was_fn && !starts_lb && !flw_starts_with_closing_punct(body) {
+                        group.push(library.Content.space())
+                    }
+                    let pstyles = inherit_par_justify(gp.styles, base_styles)
+                    let delta = pstyles.suffix(base_depth)
+                    match body.to_sequence_children() {
+                        .Some(items) => {
+                            for it in move items {
+                                match move it {
+                                    .Content(ch) => {
+                                        if delta.is_empty() {
+                                            group.push(move ch)
+                                        } else {
+                                            group.push(library.Content.styled(move ch, delta.clone()))
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        .None => {
+                            if delta.is_empty() {
+                                group.push(body)
+                            } else {
+                                group.push(library.Content.styled(body, move delta))
+                            }
+                        }
+                    }
+                    last_was_fn = false
+                    pi += 1u64
+                } else if gp.content.elem == .FootnoteElem {
+                    let pstyles = inherit_par_justify(gp.styles, base_styles)
+                    let delta = pstyles.suffix(base_depth)
+                    if delta.is_empty() {
+                        group.push(gp.content.clone())
+                    } else {
+                        group.push(library.Content.styled(gp.content.clone(), move delta))
+                    }
+                    last_was_fn = true
+                    pi += 1u64
+                } else {
+                    break
+                }
+            }
+            fn_group_styles = .Some(base_styles)
+            .Some(library.Content.sequence(move group))
+        } else if pair_is_inl {
+            let group: Vec<library.Content> = []
+            let run: Vec<library.Content> = []
+            let run_styles: Option<realize.StyleChain> = .None
+            let base_styles = default_root_chain()
+            let base_depth = base_styles.depth()
+            while pi < pairs.len() {
+                let gp = pairs[pi].clone()
+                if gp.content.elem == .TagElem { break }
+                if !is_inline_flow_content(gp.content, gp.styles) { break }
+                let pstyles = inherit_par_justify(gp.styles, base_styles)
+                flw_push_styled_run(mut group, mut run, mut run_styles, gp.content.clone(), pstyles, base_depth)
+                pi += 1u64
+            }
+            flw_flush_styled_run(mut group, mut run, run_styles, base_depth)
+            .Some(library.Content.sequence(move group))
+        } else {
+            .None
+        }
+        let pair_cfg_idx: u32 = if !pair_is_top_cols && inline_group is .None && pair_elem == .PagebreakElem && cols_depth == 0u64 {
+            flw_run_initial = pair_eff_styles.clone()
+            let has_to = pairs[pi].content.has("to")
+            let la = pi + 1u64
+            let hit_cu = false
+            while la < pairs.len() && pairs[la].content.elem == .TagElem {
+                match realize.tag_content(pairs[la].content.clone()) {
+                    .Some(tc) if tc.elem == .CounterUpdateElem => {
+                        hit_cu = true
+                        break
+                    }
+                    _ => {}
+                }
+                la += 1u64
+            }
+            let can_cache = false
+            let pc = if !has_to && !hit_cu && la < pairs.len() && pairs[la].content.elem != .PagebreakElem {
+                let (rs, rt) = flw_page_run_trunk(pairs.view_of(), la, pairs[la].styles)
+                flw_cached_trunk_start = rs
+                flw_cached_trunk = rt.clone()
+                can_cache = true
+                flw_resolve_page_config_with_initial(rt, flw_run_initial)
+            } else {
+                flw_cached_cfg_idx = 0u32
+                resolve_page_config(pair_eff_styles)
+            }
+            let has_sep = match sv(pair_eff_styles, .ColumnsElem, "separator") {
+                .Some(sep_v) => {
+                    pc.styles = chain_prop(pc.styles, .ColumnsElem, "separator", sep_v)
+                    true
+                }
+                .None => false
+            }
+            let new_idx = {
+                flw_restore_page_cfg_slots(mut pc, mc.marg_slots)
+                flw_pool_push_cfg(mut page_cfg_pool, move pc)
+            }
+            if can_cache && !has_sep {
+                flw_cached_cfg_idx = new_idx
+            } else {
+                flw_cached_cfg_idx = 0u32
+            }
+            flw_cur_run_start = pi + 1u64
+            new_idx
+        } else if has_page_props(pair_eff_styles) {
+            let run_start = flw_cur_run_start
+            let sep_opt = sv(pair_eff_styles, .ColumnsElem, "separator")
+            let res_idx = if run_start == flw_cached_trunk_start && flw_cached_cfg_idx > 0u32 && sep_opt is .None {
+                flw_cached_cfg_idx
+            } else {
+                let rt = if run_start == flw_cached_trunk_start {
+                    flw_cached_trunk.clone()
+                } else {
+                    let (rs, tr) = flw_page_run_trunk(pairs.view_of(), pi, pair_eff_styles)
+                    flw_cached_trunk_start = rs
+                    flw_cached_trunk = tr.clone()
+                    flw_cached_cfg_idx = 0u32
+                    tr
+                }
+                let pc = flw_resolve_page_config_with_initial(rt, flw_run_initial)
+                let has_sep = match sep_opt {
+                    .Some(sep_v) => {
+                        pc.styles = chain_prop(pc.styles, .ColumnsElem, "separator", sep_v)
+                        true
+                    }
+                    .None => false
+                }
+                let new_idx = {
+                    flw_restore_page_cfg_slots(mut pc, mc.marg_slots)
+                    flw_pool_push_cfg(mut page_cfg_pool, move pc)
+                }
+                if !has_sep {
+                    flw_cached_cfg_idx = new_idx
+                }
+                new_idx
+            }
+            if pair_elem == .PagebreakElem || pair_elem == .ColumnsElem {
+                flw_cur_run_start = pi + 1u64
+            }
+            res_idx
+        } else {
+            if pair_elem == .PagebreakElem || pair_elem == .ColumnsElem {
+                flw_cur_run_start = pi + 1u64
+            }
+            0u32
+        }
+        let width = if pair_cfg_idx > 0u32 {
+            page_cfg_pool[(pair_cfg_idx - 1u32).to_u64()].width
+        } else {
+            initial_cfg.width
+        }
+        let margin_h = if pair_cfg_idx > 0u32 {
+            page_cfg_pool[(pair_cfg_idx - 1u32).to_u64()].margin.horizontal()
+        } else {
+            initial_cfg.margin.horizontal()
+        }
+        let area_w = abs_sub_clamp(width, margin_h)
+        let cols = if pair_cfg_idx > 0u32 {
+            let cc = page_cfg_pool[(pair_cfg_idx - 1u32).to_u64()].columns
+            if cc < 1u64 { 1u64 } else { cc }
+        } else {
+            1u64
+        }
+        let gutter_use = if pair_cfg_idx > 0u32 && cols > 1u64 {
+            page_cfg_pool[(pair_cfg_idx - 1u32).to_u64()].gutter
+        } else {
+            library.Abs.zero()
+        }
+        let is_w_auto = if pair_cfg_idx > 0u32 {
+            page_cfg_pool[(pair_cfg_idx - 1u32).to_u64()].width_auto
+        } else {
+            initial_cfg.width_auto
+        }
+        let col_w = match width_override {
+            .Some(wo) => wo.clone(),
+            .None => if is_w_auto {
+                library.Abs.pt(1.0e9)
+            } else if cols > 1u64 {
+                let total_gut = gutter_use.mul((cols - 1u64).to_f64())
+                library.Abs.from_raw(abs_sub_clamp(area_w, total_gut).raw / cols.to_f64())
+            } else {
+                area_w
+            }
+        }
+        let area_h_hint = if pair_cfg_idx > 0u32 {
+            let ch_c = page_cfg_pool[(pair_cfg_idx - 1u32).to_u64()]
+            if ch_c.height_auto { library.Abs.pt(1.0e9) } else { abs_sub_clamp(ch_c.height, ch_c.margin.vertical()) }
+        } else {
+            if initial_cfg.height_auto { library.Abs.pt(1.0e9) } else { abs_sub_clamp(initial_cfg.height, initial_cfg.margin.vertical()) }
+        }
+        if inline_group is .None && pair_is_top_cols {
+            flw_last_stripped = .None
+            flw_last_strip_ids = []
+            let eff_area_w = match width_override {
+                .Some(wo) => wo
+                .None => if is_w_auto { library.Abs.pt(1.0e9) } else { area_w }
+            }
+            let count_i = resolve_int_field(pairs[pi].content, pair_eff_styles, "count", 2)
+            let n_cols = if count_i < 1 { 1u64 } else { count_i.to_u64() }
+            let fs_c = resolve_font_size(pair_eff_styles)
+            let gutter_c = match cv(pairs[pi].content, pair_eff_styles, "gutter") {
+                .Some(v) => val_abs(v, eff_area_w, fs_c) ?? library.Abs.pt(eff_area_w.to_pt() * 0.04)
+                .None => library.Abs.pt(eff_area_w.to_pt() * 0.04)
+            }
+            let bal_c = resolve_bool_field(pairs[pi].content, pair_eff_styles, "balanced", false)
+            let sep_c: Option<library.Content> = match cv(pairs[pi].content, pair_eff_styles, "separator") {
+                .Some(.Content(sep)) => .Some(sep)
+                _ => .None
+            }
+            let rtl_c = is_rtl_styles(pair_eff_styles)
+            let inner_col_w = if is_w_auto {
+                library.Abs.pt(1.0e9)
+            } else if n_cols > 1u64 {
+                library.Abs.from_raw(abs_sub_clamp(eff_area_w, gutter_c.mul((n_cols - 1u64).to_f64())).raw / n_cols.to_f64())
+            } else {
+                eff_area_w
+            }
+            let body_field_idx: Option<u64> = {
+                let bi: u64 = 0u64
+                let found_b: Option<u64> = .None
+                while bi < pairs[pi].content.fields.len() {
+                    if pairs[pi].content.fields[bi].0 == "body" {
+                        if pairs[pi].content.fields[bi].1 is .Content(_) {
+                            found_b = .Some(bi)
+                        }
+                        break
+                    }
+                    bi += 1u64
+                }
+                found_b
+            }
+            let inner_pairs: Vec<realize.Pair> = match body_field_idx {
+                .Some(bi) => match pairs[pi].content.fields[bi].1 {
+                    .Content(bc) => flw_realize_cols_body(bc, pair_eff_styles, book, mut kc, mut mc)?
+                    _ => []
+                }
+                .None => {
+                    let body_fb = resolve_opt_content(pairs[pi].content, pair_eff_styles, "body") ?? library.Content.empty()
+                    flw_realize_cols_body(body_fb, pair_eff_styles, book, mut kc, mut mc)?
+                }
+            }
+            if consume_pairs {
+                pairs[pi].content = library.Content.empty()
+            }
+            let enter_fp = FlowPiece.new(frame.Frame.zero(), library.Abs.zero())
+            enter_fp.flw_cols_enter = .Some(Box.new(FlwColsSpec {
+                count: n_cols
+                gutter: gutter_c
+                balanced: bal_c
+                separator: sep_c
+                rtl: rtl_c
+            }))
+            enter_fp.page_cfg_idx = pair_cfg_idx
+            enter_fp.page_cfg_depth = pair_eff_styles.depth()
+            enter_fp.flw_balanced = bal_c
+            actions.push(.Columns { enter_fp: move enter_fp, inner_pairs: move inner_pairs, inner_col_w, bal_c })
+            pi += 1u64
+            continue
+        }
+
+        let pm_key: Option<utils.Hash128> = if !skip_memo && inline_group is .None {
+            flw_pair_memo_key(pairs[pi].content, pair_eff_styles, col_w, area_h_hint, is_w_auto, cols_depth > 0u64, flw_col_prev_was_par, kc.expand, kc.in_natural_h, book, mut mc)
+        } else {
+            .None
+        }
+        match pm_key {
+            .Some(pk) => {
+                let entry_opt: Option<FlwPairMemoEntry> = flw_pair_memo_lookup(mut mc, pk)
+                match entry_opt {
+                    .Some(ev) => {
+                        flw_col_prev_was_par = ev.next_prev_was_par
+                        let hit_content = if pair_elem == .GridElem || pair_elem == .TableElem {
+                            if consume_pairs {
+                                std.mem.replace(mut pairs[pi].content, library.Content.empty())
+                            } else {
+                                pairs[pi].content.clone()
+                            }
+                        } else {
+                            library.Content.empty()
+                        }
+                        let hit_pair = realize.Pair { content: move hit_content, styles: pair_eff_styles }
+                        actions.push(.MemoHit {
+                            pieces: move ev.pieces
+                            pair: move hit_pair
+                            inline_group_is_none: inline_group is .None
+                            pair_cfg_idx
+                            col_w
+                            area_h_hint
+                            cols_depth
+                        })
+                        pi += 1u64
+                        continue
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        let next_is_outline_row = false
+        let exiting_heading_below = false
+        let pair_content = if inline_group is .None {
+            if pair_elem == .BlockElem && pairs[pi].content.field("__outline_row") is .Some(.Bool(true)) {
+                let next_p = pi + 1u64
+                while next_p < pairs.len() && pairs[next_p].content.elem == .TagElem {
+                    next_p += 1u64
+                }
+                next_is_outline_row = next_p < pairs.len()
+                    && pairs[next_p].content.elem == .BlockElem
+                    && pairs[next_p].content.field("__outline_row") is .Some(.Bool(true))
+            }
+            if pair_elem == .VElem
+                && !resolve_bool_field(pairs[pi].content, pair_eff_styles, "weak", false)
+                && pair_eff_styles.has_prop(.BlockElem, "below")
+                && pair_eff_styles.has_prop(.BlockElem, "sticky")
+            {
+                let next_p_v = pi + 1u64
+                while next_p_v < pairs.len() && pairs[next_p_v].content.elem == .TagElem {
+                    next_p_v += 1u64
+                }
+                exiting_heading_below = next_p_v >= pairs.len()
+                    || pairs[next_p_v].styles.depth() < pair_eff_styles.depth()
+                    || !pairs[next_p_v].styles.has_prop(.BlockElem, "below")
+                    || !pairs[next_p_v].styles.has_prop(.BlockElem, "sticky")
+            }
+            if consume_pairs {
+                std.mem.replace(mut pairs[pi].content, library.Content.empty())
+            } else {
+                pairs[pi].content.clone()
+            }
+        } else {
+            // `inline_group` already consumed up to the next non-grouped pair.
+            pi -= 1u64
+            library.Content.empty()
+        }
+        let pair = realize.Pair { content: move pair_content, styles: pair_eff_styles }
+        let is_top_grid = inline_group is .None && (pair.content.elem == .GridElem || pair.content.elem == .TableElem)
+        let task = ParPairTask {
+            pair
+            inline_group
+            fn_group_styles
+            pair_cfg_idx
+            col_w
+            area_h_hint
+            is_w_auto
+            cols_depth
+            prev_was_par: flw_col_prev_was_par
+            next_is_outline_row
+            exiting_heading_below
+            pm_key
+            is_top_grid
+        }
+        flw_col_prev_was_par = par_predict_next_prev_was_par(task)
+        if !par_task_is_cheap_seq(task) && !par_task_needs_world(task) {
+            if par_is_heavy_grid_task(task) {
+                let hslot = heavy_tasks.len()
+                heavy_tasks.push(move task)
+                actions.push(.HeavySlot(hslot))
+            } else {
+                let slot = par_tasks.len()
+                par_tasks.push(move task)
+                actions.push(.ParSlot(slot))
+            }
+        } else {
+            actions.push(.SeqTask(move task))
+        }
+        pi += 1u64
+    }
+
+    if consume_pairs {
+        pairs = []
+    }
+
+    // Phase 2A: Execute pure memo-missed non-heavy tasks in parallel using persistent warm worker slots.
+    // LPT 3-bucket schedule starts heavy blocks/code/figures at t=0 to minimize tail latency while
+    // storing results by original index for exact document-order Phase 3 assembly.
+    let n_par = par_tasks.len()
+    let par_results: Vec<Option<Result<(Vec<FlowPiece>, bool), library.SourceError>>> = Vec.with_capacity(n_par)
+    for _ in 0..n_par {
+        par_results.push(.None)
+    }
+    let empty_par_map: Map<utils.Hash128, Vec<frame.Frame>> = Map.new()
+    if n_par >= 2u64 {
+        let task_order: Vec<u64> = Vec.with_capacity(n_par)
+        let b1: Vec<u64> = []
+        let b2: Vec<u64> = []
+        for ti in 0..n_par {
+            let bk = par_task_lpt_bucket(par_tasks[ti])
+            if bk == 0u8 {
+                task_order.push(ti)
+            } else if bk == 1u8 {
+                b1.push(ti)
+            } else {
+                b2.push(ti)
+            }
+        }
+        for ti in b1 { task_order.push(ti) }
+        for ti in b2 { task_order.push(ti) }
+        let order_v = task_order.view_of()
+
+        let w = if n_par < eff_jobs { n_par } else { eff_jobs }
+        par_ensure_worker_slots(mut worker_slots, w)
+        let tasks_v = par_tasks.view_of()
+        let base_expand = kc.expand
+        let base_natural_h = kc.in_natural_h
+        let next_idx = std.sync.Atomic.new<u64>(0u64)
+        let prev_par_box = std.mem.replace(mut kc.par_cache_prev, .None)
+        let prev_par_map_ref: Map<utils.Hash128, Vec<frame.Frame>> = match move prev_par_box {
+            .Some(b) => b.take()
+            .None => Map.new()
+        }
+        std.tasks.par_for_chunks_mut(mut worker_slots[0..w], 1u64, { _cid, mut slice =>
+            slice[0u64].kc.expand = base_expand
+            slice[0u64].kc.in_natural_h = base_natural_h
+            slice[0u64].kc.grid_introspected = false
+            slice[0u64].pair_results = []
+            loop {
+                let k = next_idx.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                if k >= n_par {
+                    break
+                }
+                let idx = order_v[k]
+                let r = par_execute_pair_task_kc(tasks_v[idx], book, prev_par_map_ref, mut slice[0u64].kc)
+                slice[0u64].pair_results.push((idx, move r))
+            }
+        })
+        if !prev_par_map_ref.is_empty() {
+            kc.par_cache_prev = .Some(Box.new(move prev_par_map_ref))
+        }
+        for wi in 0..w {
+            let wres = std.mem.replace(mut worker_slots[wi].pair_results, [])
+            for item in move wres {
+                par_results[item.0] = .Some(move item.1)
+            }
+            par_drain_slot_caches(mut kc, mut worker_slots[wi])
+        }
+    } else if n_par == 1u64 {
+        par_results[0u64] = .Some(par_execute_pair_task_kc(par_tasks[0u64], book, empty_par_map, mut kc))
+    }
+
+    // Phase 2B: Execute heavy tables & table-figures using ALL warm worker slots (zero nesting!).
+    let n_heavy = heavy_tasks.len()
+    let heavy_results: Vec<Option<Result<(Vec<FlowPiece>, bool), library.SourceError>>> = Vec.with_capacity(n_heavy)
+    if n_heavy > 0u64 {
+        for hi in 0..n_heavy {
+            let hr = par_execute_heavy_grid_task_kc(heavy_tasks[hi], book, mut kc, mut worker_slots, eff_jobs)
+            heavy_results.push(.Some(move hr))
+        }
+    }
+
+    // Phase 3: Sequential assembly in exact original document order (tags, memo save, columns).
+    let open_tags: Map<str, TagItem> = Map.new<str, TagItem>()
+    let pending_starts: Vec<TagItem> = []
+    for act in move actions {
+        match move act {
+            .TagStart(info) => {
+                let loc_key = "${info.loc}"
+                open_tags.insert(loc_key, info.clone())
+                pending_starts.push(move info)
+            }
+            .TagEnd(loc) => {
+                let loc_key = "$loc"
+                match open_tags.remove(loc_key) {
+                    .Some(info) => {
+                        let in_pending = false
+                        for ps in pending_starts {
+                            if ps.loc == loc {
+                                in_pending = true
+                                break
+                            }
+                        }
+                        if in_pending {
+                            let old_starts = std.mem.replace(mut pending_starts, [])
+                            pieces.push(flw_tag_only_piece(move old_starts, [info]))
+                        } else {
+                            let already_ended = false
+                            if !pieces.is_empty() && info.elem_name == "heading" {
+                                let pk = pieces.len()
+                                while pk > 0u64 {
+                                    pk -= 1u64
+                                    for ex in pieces[pk].tags_end {
+                                        if ex.loc == info.loc && ex.elem_name == info.elem_name {
+                                            already_ended = true
+                                            break
+                                        }
+                                    }
+                                    if already_ended || (!pieces[pk].spacing && !pieces[pk].break_before && !pieces[pk].flw_tag_only) {
+                                        break
+                                    }
+                                }
+                            }
+                            if !already_ended {
+                                pieces.push(flw_tag_only_piece([], [info]))
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .Metadata => {
+                if !pending_starts.is_empty() {
+                    let old_starts = std.mem.replace(mut pending_starts, [])
+                    pieces.push(flw_tag_only_piece(move old_starts, []))
+                }
+            }
+            .CounterUpdate(fp_u) => {
+                pieces.push(move fp_u)
+            }
+            .Columns { enter_fp, inner_pairs, inner_col_w, bal_c } => {
+                let before_len = pieces.len()
+                pieces.push(move enter_fp)
+                let cols_start_idx = pieces.len()
+                let ip = inner_pairs
+                par_collect_document_pieces_inner_into(
+                    library.Content.empty(),
+                    mut ip,
+                    true,
+                    initial_cfg,
+                    root,
+                    book,
+                    .Some(inner_col_w),
+                    cols_depth + 1u64,
+                    mut kc,
+                    mut mc,
+                    mut page_cfg_pool,
+                    mut pieces,
+                    mut worker_slots,
+                    eff_jobs,
+                    skip_memo,
+                )?
+                ip = []
+                let cbi = cols_start_idx
+                while cbi < pieces.len() {
+                    pieces[cbi].flw_balanced = bal_c
+                    cbi += 1u64
+                }
+                let exit_fp = FlowPiece.new(frame.Frame.zero(), library.Abs.zero())
+                exit_fp.flw_cols_exit = true
+                pieces.push(move exit_fp)
+                par_attach_pending_starts(mut pieces, before_len, mut pending_starts)
+            }
+            .MemoHit { pieces: hit_ps, pair, inline_group_is_none, pair_cfg_idx, col_w, area_h_hint, cols_depth: cd } => {
+                let before_len = pieces.len()
+                for ep in move hit_ps {
+                    pieces.push(move ep)
+                }
+                par_finalize_pair_pieces(mut pieces, before_len, pair, inline_group_is_none, pair_cfg_idx, col_w, area_h_hint, cd)
+                par_attach_pending_starts(mut pieces, before_len, mut pending_starts)
+            }
+            .ParSlot(slot) => {
+                let before_len = pieces.len()
+                let res_opt = std.mem.replace(mut par_results[slot], .None)
+                let (gen_ps, next_pwp) = match move res_opt {
+                    .Some(.Ok(pair_res)) => pair_res
+                    .Some(.Err(e)) => return .Err(e)
+                    .None => return .Err(library.SourceError.empty())
+                }
+                for gp in move gen_ps {
+                    pieces.push(move gp)
+                }
+                let t = par_tasks[slot]
+                if !skip_memo {
+                    par_save_pair_memo(mut mc, t.pm_key, t.is_top_grid, next_pwp, pieces.view_of(), before_len)
+                }
+                par_finalize_pair_pieces(mut pieces, before_len, t.pair, t.inline_group is .None, t.pair_cfg_idx, t.col_w, t.area_h_hint, t.cols_depth)
+                par_attach_pending_starts(mut pieces, before_len, mut pending_starts)
+            }
+            .HeavySlot(hslot) => {
+                let before_len = pieces.len()
+                let res_opt = std.mem.replace(mut heavy_results[hslot], .None)
+                let (gen_ps, next_pwp) = match move res_opt {
+                    .Some(.Ok(pair_res)) => pair_res
+                    .Some(.Err(e)) => return .Err(e)
+                    .None => return .Err(library.SourceError.empty())
+                }
+                for gp in move gen_ps {
+                    pieces.push(move gp)
+                }
+                let t = heavy_tasks[hslot]
+                if !skip_memo {
+                    par_save_pair_memo(mut mc, t.pm_key, t.is_top_grid, next_pwp, pieces.view_of(), before_len)
+                }
+                par_finalize_pair_pieces(mut pieces, before_len, t.pair, t.inline_group is .None, t.pair_cfg_idx, t.col_w, t.area_h_hint, t.cols_depth)
+                par_attach_pending_starts(mut pieces, before_len, mut pending_starts)
+            }
+            .SeqTask(task) => {
+                let before_len = pieces.len()
+                let (gen_ps, next_pwp) = par_execute_pair_task_kc(task, book, empty_par_map, mut kc)?
+                for gp in move gen_ps {
+                    pieces.push(move gp)
+                }
+                if !skip_memo {
+                    par_save_pair_memo(mut mc, task.pm_key, task.is_top_grid, next_pwp, pieces.view_of(), before_len)
+                }
+                par_finalize_pair_pieces(mut pieces, before_len, task.pair, task.inline_group is .None, task.pair_cfg_idx, task.col_w, task.area_h_hint, task.cols_depth)
+                par_attach_pending_starts(mut pieces, before_len, mut pending_starts)
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn par_prepare_doc_pieces_pairs_kc(
+    content: library.Content,
+    move pairs: Vec<realize.Pair>,
+    book: FontBook,
+    mut kc: InlKernCache,
+    mut mc: FlwMargCache,
+    mut worker_slots: Vec<ParWorkerSlot>,
+    eff_jobs: u64,
+    skip_memo: bool,
+) -> Result<(Vec<FlowPiece>, Vec<PageConfig>, PageConfig, u64, Option<str>, Option<frame.Frame>, Option<frame.Frame>), library.SourceError> needs { std.tasks.Tasks } {
+    let root = default_root_chain()
+    let flw_doc_locale_lang: Option<str> = .None
+    for lp in pairs {
+        if lp.content.elem != .TagElem && lp.content.elem != .PagebreakElem {
+            flw_doc_locale_lang = match lp.styles.resolve_prop(.TextElem, "lang") {
+                .Some(.Str(l)) => .Some(l.clone())
+                _ => .None
+            }
+            break
+        }
+    }
+    let initial_styles = if !pairs.is_empty() {
+        let found = match mc.root_chain_override {
+            .Some(rc) => rc.clone()
+            .None => root_chain_from_content(content, root)
+        }
+        if has_page_props(found) {
+            found
+        } else {
+            let best = pairs[0].styles.clone()
+            let best_depth = 0u64
+            for pair in pairs {
+                if has_page_props(pair.styles) && pair.styles.depth() >= best_depth {
+                    best = pair.styles.clone()
+                    best_depth = pair.styles.depth()
+                }
+            }
+            best
+        }
+    } else {
+        match mc.root_chain_override {
+            .Some(rc) => rc.clone()
+            .None => root_chain_from_content(content, root)
+        }
+    }
+    let initial_cfg = resolve_page_config(initial_styles)
+    flw_restore_page_cfg_slots(mut initial_cfg, mc.marg_slots)
+    let need_auto_w = initial_cfg.width_auto || {
+        let found = false
+        let last_ids: Vec<u64> = []
+        let has_last = false
+        for pair in pairs {
+            if has_last && flw_link_ids_eq(last_ids, pair.styles.link_ids) {
+                continue
+            }
+            last_ids = pair.styles.link_ids.clone()
+            has_last = true
+            if pair.styles.has_prop(.PageElem, "width") && resolve_page_config(pair.styles).width_auto {
+                found = true
+                break
+            }
+        }
+        found
+    }
+    let page_cfg_pool: Vec<PageConfig> = []
+    let pieces: Vec<FlowPiece> = []
+    par_collect_document_pieces_inner_into(
+        library.Content.empty(),
+        mut pairs,
+        !need_auto_w,
+        initial_cfg,
+        root,
+        book,
+        if need_auto_w { Option.Some(library.Abs.pt(1.0e9)) } else { Option.None },
+        0u64,
+        mut kc,
+        mut mc,
+        mut page_cfg_pool,
+        mut pieces,
+        mut worker_slots,
+        eff_jobs,
+        skip_memo,
+    )?
+    if need_auto_w {
+        let max_w = library.Abs.zero()
+        let has_float = false
+        for pp in pieces {
+            if pp.flw_float is .Some(_) { has_float = true }
+            if pp.frame.size.x.to_pt() > max_w.to_pt() { max_w = pp.frame.size.x }
+        }
+        if !has_float && max_w.to_pt() > 0.0 {
+            page_cfg_pool = []
+            pieces = []
+            par_collect_document_pieces_inner_into(
+                library.Content.empty(),
+                mut pairs,
+                true,
+                initial_cfg,
+                root,
+                book,
+                Option.Some(max_w),
+                0u64,
+                mut kc,
+                mut mc,
+                mut page_cfg_pool,
+                mut pieces,
+                mut worker_slots,
+                eff_jobs,
+                skip_memo,
+            )?
+        }
+    }
+    pairs = []
+    let first_cfg = initial_cfg.clone()
+    let cfg0_depth = 0u64
+    for fp0 in pieces {
+        if fp0.page_cfg_idx > 0u32 {
+            first_cfg = page_cfg_pool[(fp0.page_cfg_idx - 1u32).to_u64()].clone()
+            cfg0_depth = fp0.page_cfg_depth
+            break
+        }
+    }
+    let cfg0 = first_cfg
+    let bg_frame: Option<frame.Frame> = .None
+    let fg_frame: Option<frame.Frame> = .None
+    .Ok((move pieces, move page_cfg_pool, move cfg0, cfg0_depth, flw_doc_locale_lang, bg_frame, fg_frame))
+}
+
+priv fn par_layout_document_from_realized_book_kc_mc(
+    content: library.Content,
+    move realized: realize.RealizeOutput,
+    book: FontBook,
+    mut kc: InlKernCache,
+    mut mc: FlwMargCache,
+    mut worker_slots: Vec<ParWorkerSlot>,
+    eff_jobs: u64,
+) -> Result<frame.PagedDocument, library.SourceError> needs { std.tasks.Tasks } {
+    let r = realized
+    flw_migrate_unterminated_tags(mut r.pairs)
+    let title = r.info.title.clone()
+    let (pieces, page_cfg_pool, cfg0, cfg0_depth, flw_doc_locale_lang, bg_frame, fg_frame) =
+        par_prepare_doc_pieces_pairs_kc(content, std.mem.replace(mut r.pairs, []), book, mut kc, mut mc, mut worker_slots, eff_jobs, false)?
+    r = flw_empty_realize_output()
+    let _ = r
+    mc.pair_memo_prev = .None
+    kc.par_cache_prev = .None
+    let pg_res = flw_paginate_doc_pieces_kc_mc_ex(
+        move pieces, move page_cfg_pool, cfg0, cfg0_depth, title, flw_doc_locale_lang, bg_frame, fg_frame, book, mut kc, mut mc,
+        { gs, fh, nh, bk, mut k, mut m => par_grid_split_cached(gs, fh, nh, bk, mut k, mut m, mut worker_slots, eff_jobs) },
+    )
+    mc.grid_split_memo_prev = .None
+    kc.grid_cache_prev = .None
+    mc.marg_frame_memo_prev = .None
+    mc.marg_vm_memo_prev = .None
+    mc.float_memo_prev = .None
+    mc.fn_entry_memo_prev = .None
+    pg_res
+}
+
+priv fn par_layout_document_pure_iter0_kc_mc(
+    content: library.Content,
+    move realized: realize.RealizeOutput,
+    book: FontBook,
+    mut kc: InlKernCache,
+    mut mc: FlwMargCache,
+    mut worker_slots: Vec<ParWorkerSlot>,
+    eff_jobs: u64,
+) -> (Result<frame.PagedDocument, library.SourceError>, bool) needs { std.tasks.Tasks } {
+    let r = realized
+    flw_migrate_unterminated_tags(mut r.pairs)
+    let title = r.info.title.clone()
+    let skip_memo = !mc.pure_strict_body_intro
+    let (pieces, page_cfg_pool, cfg0, cfg0_depth, flw_doc_locale_lang, bg_frame, fg_frame) =
+        match par_prepare_doc_pieces_pairs_kc(content, std.mem.replace(mut r.pairs, []), book, mut kc, mut mc, mut worker_slots, eff_jobs, skip_memo) {
+            .Ok(t) => t
+            .Err(e) => return (.Err(e), false)
+        }
+    r = flw_empty_realize_output()
+    let _ = r
+    mc.pair_memo_prev = .None
+    kc.par_cache_prev = .None
+    let collect_introspected = kc.grid_introspected
+    if !mc.pure_strict_body_intro {
+        mc.pair_memo = .None
+        mc.pm_cur_items = 0u64
+        mc.pm_cur_tag_nodes = 0u64
+        mc.record_pure_pages = true
+        mc.pure_pages_ok = true
+        mc.pure_marg_introspected = false
+        mc.pure_final_total_num = 1u64
+        mc.pure_pages = []
+    }
+    let pg_res = flw_paginate_doc_pieces_kc_mc_ex(
+        move pieces, move page_cfg_pool, cfg0, cfg0_depth, title, flw_doc_locale_lang, bg_frame, fg_frame, book, mut kc, mut mc,
+        { gs, fh, nh, bk, mut k, mut m => par_grid_split_cached(gs, fh, nh, bk, mut k, mut m, mut worker_slots, eff_jobs) },
+    )
+    mc.record_pure_pages = false
+    let body_introspected = kc.grid_introspected
+    if collect_introspected || body_introspected || mc.pure_marg_introspected {
+        kc.grid_introspected = true
+    }
+    let ready = false
+    match pg_res {
+        .Ok(doc) => {
+            if !mc.pure_strict_body_intro && mc.pure_pages_ok && doc.pages.len() == mc.pure_pages.len() {
+                let all_match = true
+                let pi: u64 = 0u64
+                while pi < doc.pages.len() {
+                    let cur_il = doc.pages[pi].frame.items.len()
+                    let cur_tl = doc.pages[pi].frame.tag_entries.len()
+                    if cur_il < mc.pure_pages[pi].orig_items_len || cur_tl < mc.pure_pages[pi].orig_tags_len {
+                        all_match = false
+                        break
+                    }
+                    let di = cur_il - mc.pure_pages[pi].orig_items_len
+                    let dt = cur_tl - mc.pure_pages[pi].orig_tags_len
+                    if di > 0u64 || dt > 0u64 {
+                        mc.pure_pages[pi].bg_items_end += di
+                        mc.pure_pages[pi].hdr_items_end += di
+                        mc.pure_pages[pi].body_items_end += di
+                        mc.pure_pages[pi].ftr_items_end += di
+                        mc.pure_pages[pi].orig_items_len = cur_il
+                        mc.pure_pages[pi].bg_tags_end += dt
+                        mc.pure_pages[pi].hdr_tags_end += dt
+                        mc.pure_pages[pi].body_tags_end += dt
+                        mc.pure_pages[pi].ftr_tags_end += dt
+                        mc.pure_pages[pi].orig_tags_len = cur_tl
+                    }
+                    pi += 1u64
+                }
+                ready = all_match
+            }
+            if ready {
+                mc.grid_split_memo = .None
+                mc.grid_split_memo_prev = .None
+                kc.par_cache = .None
+                kc.par_cache_prev = .None
+                kc.grid_cache = .None
+                kc.grid_cache_prev = .None
+                kc.grid_cache_items = 0u64
+                kc.grid_cache_last_len = 0u64
+                kc.mth_cache = .None
+                mc.float_memo = .None
+                mc.float_memo_prev = .None
+                mc.fn_entry_memo = .None
+                mc.fn_entry_memo_prev = .None
+            } else {
+                mc.pure_pages = []
+                mc.grid_split_memo_prev = .None
+                kc.grid_cache_prev = .None
+                mc.marg_frame_memo_prev = .None
+                mc.marg_vm_memo_prev = .None
+                mc.float_memo_prev = .None
+                mc.fn_entry_memo_prev = .None
+            }
+            (.Ok(doc), ready)
+        }
+        .Err(e) => {
+            mc.pure_pages = []
+            mc.grid_split_memo_prev = .None
+            kc.grid_cache_prev = .None
+            mc.marg_frame_memo_prev = .None
+            mc.marg_vm_memo_prev = .None
+            mc.float_memo_prev = .None
+            mc.fn_entry_memo_prev = .None
+            (.Err(e), false)
+        }
+    }
+}
+
+/// Parallel multi-core variant of `layout_document_with_world` using `std.tasks.Tasks`.
+/// Pass `jobs == 0` for all pool threads, `jobs == 1` for single-threaded fallback.
+pub fn layout_document_with_world_par(
+    world: eval.EvalWorld,
+    content: library.Content,
+    fonts: [otf.Face],
+    jobs: u64,
+) -> Result<frame.PagedDocument, library.SourceError> needs { std.tasks.Tasks } {
+    let eff = if jobs == 0u64 { std.tasks.Tasks.width() } else { jobs }
+    if eff <= 1u64 {
+        return layout_document_with_world(world, content, fonts)
+    }
+    layout_document_with_world_full_par(world, content, fonts, eff).0
+}
+
+pub fn layout_document_with_world_full_par(
+    world: eval.EvalWorld,
+    content: library.Content,
+    fonts: [otf.Face],
+    jobs: u64,
+) -> (
+    Result<frame.PagedDocument, library.SourceError>,
+    Vec<library.SourceDiagnostic>,
+    Vec<library.SourceDiagnostic>,
+    realize.DocumentInfo,
+) needs { std.tasks.Tasks } {
+    let eff_jobs = if jobs == 0u64 { std.tasks.Tasks.width() } else { jobs }
+    if eff_jobs <= 1u64 {
+        return layout_document_with_world_full(world, content, fonts)
+    }
+    let book = FontBook.from_faces(fonts)
+    let root = default_root_chain()
+    let measure_cache: Map<str, library.MeasureResult> = Map.new()
+    let measure_delayed_by_key: Map<str, Vec<library.SourceDiagnostic>> = Map.new()
+    let prev_fp = library.Introspector.empty().fingerprint()
+    let kc = inl_kern_cache_new()
+    let worker_slots: Vec<ParWorkerSlot> = []
+    let sess = realize.RealizeSession.new(world.clone(), library.Introspector.empty(), .None)
+    let final_doc: Result<frame.PagedDocument, library.SourceError> = .Err(library.SourceError.empty())
+    let final_warnings: Vec<library.SourceDiagnostic> = []
+    let final_delayed: Vec<library.SourceDiagnostic> = []
+    let final_info = realize.DocumentInfo.new()
+    let converged = false
+
+    let flw_marg_cache = flw_marg_cache_new()
+    let rz_marg_slots: Vec<library.Content> = []
+    let rz_root_override: Option<library.Content> = if flw_content_has_page_marg_slot(content, 0u64) && !flw_content_reads_page_marg(content, 0u64) {
+        let sc = flw_extract_marg_slots_content(content.clone(), mut rz_marg_slots, 0u64)
+        if !rz_marg_slots.is_empty() && !sess.world.files.is_empty() {
+            let si: u64 = 0u64
+            while si < rz_marg_slots.len() {
+                flw_hydrate_content_in_place(sess.world, mut rz_marg_slots[si])
+                si += 1u64
+            }
+        }
+        .Some(move sc)
+    } else {
+        .None
+    }
+    let hydrated_root_chain = match rz_root_override {
+        .Some(rc) => root_chain_from_content(rc, root)
+        .None => root_chain_from_content(content, root)
+    }
+    if !sess.world.files.is_empty() {
+        flw_hydrate_style_chain_in_place(sess.world, mut hydrated_root_chain)
+    }
+    let intro_pure_nodes: u64 = 0u64
+    let intro_pure = match rz_root_override {
+        .Some(rc) => flw_content_intro_pure(rc, 0u64, mut intro_pure_nodes, false)
+        .None => flw_content_intro_pure(content, 0u64, mut intro_pure_nodes, false)
+    }
+    let pure_pages_ready = false
+    flw_marg_cache.root_chain_override = .Some(move hydrated_root_chain)
+    flw_marg_cache.marg_slots = rz_marg_slots
+    let iter: u64 = 0u64
+    while iter < library.MAX_INTROSPECT_ITERS {
+        let prev_pure_doc_opt: Option<frame.PagedDocument> = if iter > 0u64 && pure_pages_ready {
+            match std.mem.replace(mut final_doc, .Err(library.SourceError.empty())) {
+                .Ok(pd) => .Some(move pd)
+                .Err(_) => .None
+            }
+        } else {
+            if iter > 0u64 {
+                final_doc = .Err(library.SourceError.empty())
+            }
+            .None
+        }
+        let doc_res: Result<frame.PagedDocument, library.SourceError> = match move prev_pure_doc_opt {
+            .Some(prev_doc) => {
+                worker_slots = []
+                kc.world = .Some(std.mem.replace(mut sess.world, eval.EvalWorld.from_text("")))
+                kc.prev_intro = .Some(Box.new(std.mem.replace(mut sess.introspector, library.Introspector.empty())))
+                kc.measure_cache = std.mem.replace(mut sess.measure_cache, .None)
+                kc.std_scope = std.mem.replace(mut sess.std_scope, .None)
+                kc.math_scope = std.mem.replace(mut sess.math_scope, .None)
+                kc.cit_works_cache = std.mem.replace(mut sess.cit_works_cache, .None)
+                kc.grid_introspected = false
+                let refreshed = flw_refresh_pure_pages_kc_mc(move prev_doc, book, mut kc, mut flw_marg_cache)
+                match std.mem.replace(mut kc.world, .None) { .Some(wb) => sess.world = move wb, .None => {} }
+                match std.mem.replace(mut kc.prev_intro, .None) { .Some(ib) => sess.introspector = ib.take(), .None => {} }
+                sess.measure_cache = std.mem.replace(mut kc.measure_cache, .None)
+                sess.std_scope = std.mem.replace(mut kc.std_scope, .None)
+                sess.math_scope = std.mem.replace(mut kc.math_scope, .None)
+                sess.cit_works_cache = std.mem.replace(mut kc.cit_works_cache, .None)
+                measure_cache = match std.mem.replace(mut sess.measure_cache, .None) { .Some(b) => b.take(), .None => Map.new() }
+                .Ok(move refreshed)
+            }
+            .None => {
+                let warnings: Vec<library.SourceDiagnostic> = []
+                let delayed: Vec<library.SourceDiagnostic> = []
+                let info = realize.DocumentInfo.new()
+                let introspected = false
+                let retry_keys: Vec<str> = []
+                measure_delayed_by_key.for_each { k, _ => retry_keys.push(k.clone()) }
+                for rk in retry_keys { let _ = measure_cache.remove(rk) }
+                measure_delayed_by_key = Map.new()
+                let realized_opt: Option<realize.RealizeOutput> = .None
+                let fatal_err: Option<library.SourceError> = .None
+
+                let mtry: u64 = 0u64
+                sess.measure_cache = .Some(Box.new(std.mem.replace(mut measure_cache, Map.new())))
+                while mtry < 256u64 {
+                    let (res, ws, ds) = match rz_root_override {
+                        .Some(rc) => realize.realize_with_session(.LayoutDocument, rc, root, mut sess)
+                        .None => realize.realize_with_session(.LayoutDocument, content, root, mut sess)
+                    }
+                    warnings = ws
+                    delayed = ds
+                    match res {
+                        .Err(e) => { fatal_err = .Some(e); break }
+                        .Ok(realized) => {
+                            if realized.measure_misses.is_empty() {
+                                realized_opt = .Some(realized)
+                                break
+                            }
+                            let added_new = false
+                            let mc_map = match std.mem.replace(mut sess.measure_cache, .None) {
+                                .Some(b) => b.take()
+                                .None => Map.new()
+                            }
+                            for req in realized.measure_misses {
+                                if !mc_map.contains(req.key) {
+                                    sess.measure_cache = .Some(Box.new(move mc_map))
+                                    let (mr, m_ds) = flw_eval_measure_request_diag_sess(req, mut sess, book, mut kc)
+                                    mc_map = match std.mem.replace(mut sess.measure_cache, .None) {
+                                        .Some(b) => b.take()
+                                        .None => Map.new()
+                                    }
+                                    mc_map.insert(req.key.clone(), mr)
+                                    if !m_ds.is_empty() { measure_delayed_by_key.insert(req.key.clone(), m_ds) }
+                                    added_new = true
+                                }
+                            }
+                            sess.measure_cache = .Some(Box.new(move mc_map))
+                            if !added_new {
+                                realized_opt = .Some(realized)
+                                break
+                            }
+                        }
+                    }
+                    mtry += 1u64
+                }
+                match fatal_err {
+                    .Some(e) => return (.Err(e), warnings, delayed, realize.DocumentInfo.new())
+                    .None => {}
+                }
+                let .Some(realized) = realized_opt else {
+                    let err = library.SourceError.single(library.err_at(syntax.Span.detached(), "maximum measurement retries exceeded"))
+                    return (.Err(err), warnings, delayed, realize.DocumentInfo.new())
+                }
+                info = realized.info.clone()
+                introspected = realized.introspected
+                let h0 = flw_hydrate_realized(sess.world, move realized)
+                let h1 = flw_number_footnotes_realized(move h0)
+                let h2 = flw_eval_fn_markers_realized(mut sess, move h1)
+                let hydrated = match flw_resolve_layout_in_realized_sess(mut sess, move h2, root) {
+                    .Ok(h) => h
+                    .Err(e) => return (.Err(e), warnings, delayed, info)
+                }
+                kc.world = .Some(std.mem.replace(mut sess.world, eval.EvalWorld.from_text("")))
+                kc.prev_intro = .Some(Box.new(std.mem.replace(mut sess.introspector, library.Introspector.empty())))
+                kc.measure_cache = std.mem.replace(mut sess.measure_cache, .None)
+                kc.std_scope = std.mem.replace(mut sess.std_scope, .None)
+                kc.math_scope = std.mem.replace(mut sess.math_scope, .None)
+                kc.cit_works_cache = std.mem.replace(mut sess.cit_works_cache, .None)
+                kc.grid_introspected = false
+                let dr = if iter == 0u64 && intro_pure && measure_delayed_by_key.is_empty() {
+                    let (pdr, ready) = par_layout_document_pure_iter0_kc_mc(library.Content.empty(), move hydrated, book, mut kc, mut flw_marg_cache, mut worker_slots, eff_jobs)
+                    pure_pages_ready = ready
+                    pdr
+                } else {
+                    par_layout_document_from_realized_book_kc_mc(library.Content.empty(), move hydrated, book, mut kc, mut flw_marg_cache, mut worker_slots, eff_jobs)
+                }
+                if introspected { kc.grid_introspected = true }
+                match std.mem.replace(mut kc.world, .None) { .Some(wb) => sess.world = move wb, .None => {} }
+                match std.mem.replace(mut kc.prev_intro, .None) { .Some(ib) => sess.introspector = ib.take(), .None => {} }
+                sess.measure_cache = std.mem.replace(mut kc.measure_cache, .None)
+                sess.std_scope = std.mem.replace(mut kc.std_scope, .None)
+                sess.math_scope = std.mem.replace(mut kc.math_scope, .None)
+                sess.cit_works_cache = std.mem.replace(mut kc.cit_works_cache, .None)
+                measure_cache = match std.mem.replace(mut sess.measure_cache, .None) { .Some(b) => b.take(), .None => Map.new() }
+                final_warnings = warnings
+                measure_delayed_by_key.for_each { _, mds =>
+                    for md in mds { delayed.push(md.clone()) }
+                }
+                final_delayed = delayed
+                final_info = info
+                dr
+            }
+        }
+        match doc_res {
+            .Err(e) => { final_doc = .Err(e); converged = true; break }
+            .Ok(doc) => {
+                sess.introspector = library.Introspector.empty()
+                flw_marg_cache.cached_marg_hdr_intro = .None
+                flw_marg_cache.cached_marg_ftr_intro = .None
+                flw_marg_cache.pair_memo_prev = .None
+                flw_marg_cache.grid_split_memo_prev = .None
+                flw_marg_cache.marg_frame_memo_prev = .None
+                flw_marg_cache.marg_vm_memo_prev = .None
+                flw_marg_cache.float_memo_prev = .None
+                flw_marg_cache.fn_entry_memo_prev = .None
+                kc.par_cache_prev = .None
+                kc.grid_cache_prev = .None
+                let next_intro = build_introspector_from_doc(doc)
+                let next_fp = next_intro.fingerprint()
+                final_doc = .Ok(doc)
+                if iter == 0u64 && !kc.grid_introspected && !flw_has_implicit_introspect_elem(next_intro) {
+                    converged = true
+                    break
+                }
+                if iter > 0u64 && next_fp == prev_fp {
+                    converged = true
+                    break
+                }
+                sess.set_introspector(move next_intro)
+                prev_fp = next_fp
+            }
+        }
+        flw_marg_cache.pair_memo_prev = std.mem.replace(mut flw_marg_cache.pair_memo, .None)
+        flw_marg_cache.pm_cur_items = 0u64
+        flw_marg_cache.pm_cur_tag_nodes = 0u64
+        flw_marg_cache.grid_split_memo_prev = std.mem.replace(mut flw_marg_cache.grid_split_memo, .None)
+        flw_marg_cache.marg_frame_memo_prev = std.mem.replace(mut flw_marg_cache.marg_frame_memo, .None)
+        flw_marg_cache.marg_vm_memo_prev = std.mem.replace(mut flw_marg_cache.marg_vm_memo, .None)
+        flw_marg_cache.float_memo_prev = std.mem.replace(mut flw_marg_cache.float_memo, .None)
+        flw_marg_cache.fn_entry_memo_prev = std.mem.replace(mut flw_marg_cache.fn_entry_memo, .None)
+        kc.par_cache_prev = std.mem.replace(mut kc.par_cache, .None)
+        kc.grid_cache_prev = std.mem.replace(mut kc.grid_cache, .None)
+        kc.grid_cache_items = 0u64
+        kc.grid_cache_last_len = 0u64
+        iter += 1u64
+    }
+    flw_marg_cache.pure_pages = []
+    kc.par_cache = .None
+    kc.par_cache_prev = .None
+    kc.grid_cache = .None
+    kc.grid_cache_prev = .None
+    kc.grid_cache_items = 0u64
+    kc.grid_cache_last_len = 0u64
+    kc.mth_cache = .None
+    kc.cit_works_cache = .None
+    kc.img_info_cache = .None
+    kc.hyph_word_cache = .None
+    kc.canon_fam_cache = .None
+    kc.fam_var_cache = .None
+    kc.var_face_cache = .None
+    kc.cp_fb_cache = .None
+    kc.face_metrics_cache = .None
+    kc.std_scope = .None
+    kc.math_scope = .None
+    kc.measure_cache = .None
+    kc.prev_intro = .None
+    kc.world = .None
+    flw_marg_cache.pair_memo = .None
+    flw_marg_cache.pair_memo_prev = .None
+    flw_marg_cache.pm_cur_items = 0u64
+    flw_marg_cache.pm_cur_tag_nodes = 0u64
+    flw_marg_cache.grid_split_memo = .None
+    flw_marg_cache.grid_split_memo_prev = .None
+    flw_marg_cache.marg_frame_memo = .None
+    flw_marg_cache.marg_frame_memo_prev = .None
+    flw_marg_cache.marg_vm_memo = .None
+    flw_marg_cache.marg_vm_memo_prev = .None
+    flw_marg_cache.cached_marg_hdr_spec = .None
+    flw_marg_cache.cached_marg_ftr_spec = .None
+    flw_marg_cache.cached_marg_hdr_st_hash = .None
+    flw_marg_cache.cached_marg_ftr_st_hash = .None
+    flw_marg_cache.float_memo = .None
+    flw_marg_cache.float_memo_prev = .None
+    flw_marg_cache.fn_entry_memo = .None
+    flw_marg_cache.fn_entry_memo_prev = .None
+    flw_marg_cache.cached_marg_hdr_intro = .None
+    flw_marg_cache.cached_marg_ftr_intro = .None
+    flw_marg_cache.cached_marg_hdr_scopes = .None
+    flw_marg_cache.cached_marg_ftr_scopes = .None
+    flw_marg_cache.default_ctx_styles = .None
+    flw_marg_cache.marg_slots = []
+    flw_marg_cache.root_chain_override = .None
+    sess.introspector = library.Introspector.empty()
+    sess.std_scope = .None
+    sess.math_scope = .None
+    sess.cit_works_cache = .None
+    sess.measure_cache = .None
+    measure_cache = Map.new()
+
+    if !converged {
+        let conv_warn = library.warn_at(syntax.Span.detached(), "document did not converge within five attempts")
+            .with_hint("see https://typst.app/help/convergence for help")
+        final_warnings.push(move conv_warn)
+    }
+    (final_doc, final_warnings, final_delayed, final_info)
+}

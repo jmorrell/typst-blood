@@ -3224,6 +3224,317 @@ pub fn export_svg_merged_compact(
     export_svg_merged_inner(doc, padding, fonts, false)
 }
 
+priv struct SvgChunkOut {
+    body: str
+    glyphs: Vec<GlyphDef>
+    clips: Vec<ClipDef>
+    grads: Vec<GradDef>
+    grad_refs: Vec<GradRefDef>
+    tilings: Vec<TilingDef>
+    tiling_refs: Vec<TilingRefDef>
+}
+
+priv fn svg_collect_used_fonts_frame(f: frame.Frame, mut used: Vec<bool>) {
+    let i: u64 = 0u64
+    while i < f.items.len() {
+        match f.items[i].1 {
+            .Group(g) => svg_collect_used_fonts_frame(g.frame, mut used)
+            .Text(t) => {
+                let fi = t.font_index.to_u64()
+                if fi < used.len() {
+                    used[fi] = true
+                }
+            }
+            .Shape(sh) => {
+                if sh.tiling_fill is .Some(tf) {
+                    svg_collect_used_fonts_frame(tf.view().frame, mut used)
+                }
+                if sh.tiling_stroke is .Some(tf) {
+                    svg_collect_used_fonts_frame(tf.view().frame, mut used)
+                }
+            }
+            _ => {}
+        }
+        i += 1u64
+    }
+}
+
+priv fn svg_precompute_font_slot(face: otf.Face) -> (FontMeta, FastCff) {
+    let fm = FontMeta.new()
+    let fcf = fcff_invalid()
+    let has_outline = face.has_table(otf.TAG_GLYF)
+        || face.has_table(otf.TAG_CFF)
+        || face.has_table(otf.TAG_CFF2)
+    let has_color = face.has_table(otf.TAG_CBLC)
+        || face.has_table(otf.TAG_COLR)
+        || face.has_table(otf.TAG_SVG)
+    fm.units_per_em = face.units_per_em().to_f64()
+    fm.face_index = face.face_index
+    fm.has_outline = has_outline
+    fm.is_simple_outline = has_outline && !has_color
+    fm.init = true
+    fm.hash = font_data_hash(face)
+    fm.has_hash = true
+    if face.find_record(otf.TAG_CFF) is .Some(rec) {
+        let off = rec.offset.to_u64()
+        let len = rec.len.to_u64()
+        if otf.slice_at(face.data, off, len) is .Some(cff_data) {
+            if fast_cff_parse(off, len, cff_data) is .Some(parsed) {
+                fcf = parsed
+                fm.outline_kind = 5u8
+            }
+        }
+    }
+    (fm, fcf)
+}
+
+priv fn renderer_with_precomputed(
+    fonts: [otf.Face],
+    pre_meta: [FontMeta],
+    pre_cffs: [FastCff],
+) -> Renderer {
+    let fm: Vec<FontMeta> = Vec.with_capacity(pre_meta.len())
+    let fcf: Vec<FastCff> = Vec.with_capacity(pre_cffs.len())
+    for i in 0..pre_meta.len() {
+        fm.push(pre_meta[i])
+        fcf.push(pre_cffs[i])
+    }
+    Renderer {
+        fonts
+        font_meta: fm
+        font_outline_flags: Map.new<u64, bool>()
+        font_locas: Map.new<u32, Option<otf.Loca>>()
+        font_cffs: Map.new<u32, Option<otf.Cff>>()
+        font_fast_cffs: fcf
+        glyphs: Vec.with_capacity(0u64)
+        glyph_map: Map.new<GlyphKey, u64>()
+        glyphs_taken: false
+        clips: Vec.with_capacity(0u64)
+        clip_set: Set.new<str>()
+        grads: Vec.with_capacity(0u64)
+        grad_set: Set.new<str>()
+        grad_refs: Vec.with_capacity(0u64)
+        grad_ref_set: Set.new<str>()
+        conic_subs: Vec.with_capacity(0u64)
+        conic_sub_set: Set.new<str>()
+        tilings: Vec.with_capacity(0u64)
+        tiling_set: Set.new<str>()
+        tiling_refs: Vec.with_capacity(0u64)
+        tiling_ref_set: Set.new<str>()
+    }
+}
+
+priv fn export_svg_merged_inner_par(
+    doc: frame.PagedDocument,
+    padding: library.Abs,
+    fonts: [otf.Face],
+    pretty: bool,
+    jobs: u64,
+) -> str needs { std.tasks.Tasks } {
+    let n = doc.pages.len()
+    let eff_jobs = if jobs == 0u64 { std.tasks.Tasks.width() } else { jobs }
+    if eff_jobs <= 1u64 || n <= 1u64 {
+        return export_svg_merged_inner(doc, padding, fonts, pretty)
+    }
+
+    // Precompute page Y offsets and overall bounding box.
+    let gaps: f64 = (n - 1u64).to_f64()
+    let total_x: f64 = 0.0
+    let total_y: f64 = gaps * padding.to_pt()
+    let page_ys: Vec<f64> = Vec.with_capacity(n)
+    let cur_y: f64 = 0.0
+    let idx: u64 = 0u64
+    while idx < n {
+        let ps = doc.pages[idx].frame.size
+        if ps.x.to_pt() > total_x {
+            total_x = ps.x.to_pt()
+        }
+        total_y += ps.y.to_pt()
+        page_ys.push(cur_y)
+        cur_y += ps.y.to_pt() + padding.to_pt()
+        idx += 1u64
+    }
+
+    // Identify fonts referenced in the document and pre-hash + pre-parse FastCff once in parallel.
+    let used_flags: Vec<bool> = Vec.with_capacity(fonts.len())
+    for _ in 0..fonts.len() {
+        used_flags.push(false)
+    }
+    for pi in 0..n {
+        svg_collect_used_fonts_frame(doc.pages[pi].frame, mut used_flags)
+        if doc.pages[pi].tiling_fill is .Some(tf) {
+            svg_collect_used_fonts_frame(tf.view().frame, mut used_flags)
+        }
+    }
+    let used_indices: Vec<u64> = []
+    for fi in 0..fonts.len() {
+        if used_flags[fi] {
+            used_indices.push(fi)
+        }
+    }
+    let pre_meta: Vec<FontMeta> = Vec.with_capacity(fonts.len())
+    let pre_cffs: Vec<FastCff> = Vec.with_capacity(fonts.len())
+    for _ in 0..fonts.len() {
+        pre_meta.push(FontMeta.new())
+        pre_cffs.push(fcff_invalid())
+    }
+    if !used_indices.is_empty() {
+        let ui_slice = used_indices.view_of()
+        let computed = std.tasks.for_n_bounded(ui_slice.len(), eff_jobs, { k =>
+            svg_precompute_font_slot(fonts[ui_slice[k]])
+        })
+        for k in 0..ui_slice.len() {
+            let fi = ui_slice[k]
+            pre_meta[fi] = computed[k].0
+            pre_cffs[fi] = computed[k].1
+        }
+    }
+
+    // Partition pages into contiguous chunks (up to eff_jobs chunks) so every chunk
+    // emits pages in strict order with local glyph deduplication across its pages.
+    let n_chunks = if n < eff_jobs { n } else { eff_jobs }
+    let pages_v = doc.pages.view_of()
+    let ys_v = page_ys.view_of()
+    let pm_v = pre_meta.view_of()
+    let pc_v = pre_cffs.view_of()
+    let chunks = std.tasks.run_workers(n_chunks, { cid =>
+        let lo = (cid * n) / n_chunks
+        let hi = ((cid + 1u64) * n) / n_chunks
+        let est = SvgSizeEst { glyphs: 0u64, text_items: 0u64, groups: 0u64, shapes: 0u64, curve_items: 0u64, img_b64: 0u64 }
+        for pi in lo..hi {
+            svg_estimate_frame(pages_v[pi].frame, mut est)
+        }
+        let body_cap = est.glyphs * 106u64
+            + est.text_items * 64u64
+            + est.groups * 52u64
+            + est.shapes * 120u64
+            + est.curve_items * 18u64
+            + est.img_b64
+            + 1024u64
+        let d = if pretty {
+            let dp = Doc.new_with_capacity(body_cap)
+            dp.indent = 1u64
+            dp
+        } else {
+            Doc.new_compact_with_capacity(body_cap)
+        }
+        let r = renderer_with_precomputed(fonts, pm_v, pc_v)
+        for pi in lo..hi {
+            let ps = pages_v[pi].frame.size
+            let state = State.new(ps)
+            render_page_inner(mut r, mut d, state, frame.Transform.translate(library.Abs.zero(), library.Abs.pt(ys_v[pi])), pages_v[pi])
+        }
+        SvgChunkOut {
+            body: d.finish()
+            glyphs: r.glyphs
+            clips: r.clips
+            grads: r.grads
+            grad_refs: r.grad_refs
+            tilings: r.tilings
+            tiling_refs: r.tiling_refs
+        }
+    })
+
+    // Exact deterministic merge in chunk (page) order `0..n_chunks`.
+    let merged_r = renderer_with_precomputed(fonts, pm_v, pc_v)
+    let seen_glyph_ids: Set<str> = Set.new<str>()
+    let total_body_bytes: u64 = 0u64
+    let est_defs_bytes: u64 = 0u64
+    let bodies: Vec<str> = Vec.with_capacity(chunks.len())
+    for chunk in move chunks {
+        total_body_bytes += chunk.body.len()
+        bodies.push(move chunk.body)
+        for g in move chunk.glyphs {
+            if !seen_glyph_ids.contains(g.id) {
+                seen_glyph_ids.insert(g.id.clone())
+                est_defs_bytes += g.path.len() + 64u64
+                merged_r.glyphs.push(move g)
+            }
+        }
+        for c in move chunk.clips {
+            if !merged_r.clip_set.contains(c.id) {
+                merged_r.clip_set.insert(c.id.clone())
+                est_defs_bytes += c.path.len() + 64u64
+                merged_r.clips.push(move c)
+            }
+        }
+        for gr in move chunk.grads {
+            if !merged_r.grad_set.contains(gr.id) {
+                merged_r.grad_set.insert(gr.id.clone())
+                est_defs_bytes += 512u64
+                merged_r.grads.push(move gr)
+            }
+        }
+        for grr in move chunk.grad_refs {
+            if !merged_r.grad_ref_set.contains(grr.id) {
+                merged_r.grad_ref_set.insert(grr.id.clone())
+                est_defs_bytes += 128u64
+                merged_r.grad_refs.push(move grr)
+            }
+        }
+        for t in move chunk.tilings {
+            if !merged_r.tiling_set.contains(t.id) {
+                merged_r.tiling_set.insert(t.id.clone())
+                est_defs_bytes += 1024u64
+                merged_r.tilings.push(move t)
+            }
+        }
+        for tr in move chunk.tiling_refs {
+            if !merged_r.tiling_ref_set.contains(tr.id) {
+                merged_r.tiling_ref_set.insert(tr.id.clone())
+                est_defs_bytes += 128u64
+                merged_r.tiling_refs.push(move tr)
+            }
+        }
+    }
+
+    let size = header_size(frame.Size.new(library.Abs.pt(total_x), library.Abs.pt(total_y)))
+    let final_cap = total_body_bytes + est_defs_bytes + 4096u64
+    let d = if pretty { Doc.new_with_capacity(final_cap) } else { Doc.new_compact_with_capacity(final_cap) }
+    d.open("svg")
+    d.attr("viewBox", make_viewbox(size))
+    d.attr("width", make_pt(size.x.to_pt()))
+    d.attr("height", make_pt(size.y.to_pt()))
+    d.attr("xmlns", "http://www.w3.org/2000/svg")
+    d.attr("xmlns:xlink", "http://www.w3.org/1999/xlink")
+    d.attr("xmlns:h5", "http://www.w3.org/1999/xhtml")
+    d.end_open()
+    for body in move bodies {
+        if pretty && !body.is_empty() {
+            d.out.push_byte('\n')
+        }
+        d.out.push_str(body)
+    }
+    write_defs(mut merged_r, mut d)
+    d.close("svg")
+    if pretty {
+        d.out.push_byte('\n')
+    }
+    d.finish()
+}
+
+/// Parallel multi-core variant of `export_svg_merged` using `std.tasks.Tasks`.
+/// Pass `jobs == 0` for all pool threads, `jobs == 1` for single-threaded fallback.
+pub fn export_svg_merged_par(
+    doc: frame.PagedDocument,
+    padding: library.Abs,
+    fonts: [otf.Face],
+    jobs: u64,
+) -> str needs { std.tasks.Tasks } {
+    export_svg_merged_inner_par(doc, padding, fonts, true, jobs)
+}
+
+/// Parallel multi-core variant of `export_svg_merged_compact` using `std.tasks.Tasks`.
+/// Pass `jobs == 0` for all pool threads, `jobs == 1` for single-threaded fallback.
+pub fn export_svg_merged_compact_par(
+    doc: frame.PagedDocument,
+    padding: library.Abs,
+    fonts: [otf.Face],
+    jobs: u64,
+) -> str needs { std.tasks.Tasks } {
+    export_svg_merged_inner_par(doc, padding, fonts, false, jobs)
+}
+
 /// Export a multi-page document to a compact merged SVG directly into `out`,
 /// streaming output in 32 KiB chunks and releasing each page after rendering.
 /// Returns written bytes, `-1` if output exceeds `i32::MAX`, or `-needed` when `out` is too small.
