@@ -2,26 +2,30 @@ namespace eval
 
 /// Evaluate a `Code` AST node into a `library.Value`.
 pub fn eval_code(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Value, library.SourceError> {
-    let exprs = syntax.code_exprs(node)
-    eval_code_slice(mut vm, node, exprs.view_of(), 0)
+    if node.children_opt() is .Some(children) {
+        return eval_code_children(mut vm, children, 0u64)
+    }
+    .Ok(.None)
 }
 
-/// Evaluate a slice of code expressions starting at `start_idx`, propagating `set` and `show`
-/// rules over all remaining expressions in the block.
-priv fn eval_code_slice(
+/// Evaluate a borrowed slice of `Code` children directly in O(N) with zero `SyntaxNode` cloning.
+priv fn eval_code_children(
     mut vm: Vm,
-    parent: syntax.SyntaxNode,
-    exprs: [syntax.NodeLoc],
+    children: [syntax.SyntaxNode],
     start_idx: u64,
 ) -> Result<library.Value, library.SourceError> {
     let outer_flow = std.mem.replace(mut vm.flow, .None)
     let output = library.Value.None
     let i = start_idx
+    let n = children.len()
 
-    while i < exprs.len() {
-        let loc = exprs[i]
-        let child = ast_child(parent, loc)
+    while i < n {
+        let child = children[i]
         let k = child.kind()
+        if !syntax.is_expr_kind(k) {
+            i += 1u64
+            continue
+        }
         let span = child.span()
 
         let val: library.Value = if k == .SetRule {
@@ -32,12 +36,12 @@ priv fn eval_code_slice(
             if vm.flow is .Some(_) {
                 break
             }
-            let tail_val = match eval_code_slice(mut vm, parent, exprs, i + 1) {
+            let tail_val = match eval_code_children(mut vm, children, i + 1u64) {
                 .Ok(v) => v
                 .Err(e) => return .Err(e)
             }
             let tail = tail_val.display()
-            output = match library.op_join(move output, .Content(library.Content.styled(move tail, move styles))) {
+            output = match eval_join(move output, .Content(library.Content.styled(move tail, move styles))) {
                 .Ok(v) => v
                 .Err(e) => return .Err(hinted_err_at(span, move e))
             }
@@ -50,7 +54,7 @@ priv fn eval_code_slice(
             if vm.flow is .Some(_) {
                 break
             }
-            let tail_val = match eval_code_slice(mut vm, parent, exprs, i + 1) {
+            let tail_val = match eval_code_children(mut vm, children, i + 1u64) {
                 .Ok(v) => v
                 .Err(e) => return .Err(e)
             }
@@ -59,7 +63,7 @@ priv fn eval_code_slice(
                 .Ok(c) => c
                 .Err(e) => return .Err(e)
             }
-            output = match library.op_join(move output, .Content(move applied)) {
+            output = match eval_join(move output, .Content(move applied)) {
                 .Ok(v) => v
                 .Err(e) => return .Err(hinted_err_at(span, move e))
             }
@@ -71,7 +75,7 @@ priv fn eval_code_slice(
             }
         }
 
-        output = match library.op_join(move output, move val) {
+        output = match eval_join(move output, move val) {
             .Ok(v) => v
             .Err(e) => return .Err(hinted_err_at(span, move e))
         }
@@ -80,7 +84,7 @@ priv fn eval_code_slice(
             warn_for_discarded_content(mut vm, output)
             break
         }
-        i += 1
+        i += 1u64
     }
 
     if outer_flow is .Some(_) {
@@ -223,101 +227,99 @@ pub fn eval_int(node: syntax.SyntaxNode) -> Result<library.Value, library.Source
 }
 
 pub fn eval_code_block(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Value, library.SourceError> {
-    let body_node = ast_child(node, syntax.code_block_body(node))
     vm.scopes.enter()
-    let out = eval_code(mut vm, body_node)
+    let out = if node.children_opt() is .Some(children) {
+        match ast_first_kind_idx(children, .Code) {
+            .Some(idx) => eval_code(mut vm, children[idx])
+            .None => .Ok(.None)
+        }
+    } else {
+        .Ok(.None)
+    }
     vm.scopes.exit()
     out
 }
 
 pub fn eval_content_block(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Content, library.SourceError> {
-    let body_node = ast_child(node, syntax.content_block_body(node))
     vm.scopes.enter()
-    let out = eval_markup(mut vm, body_node)
+    let out = ast_eval_first_kind_markup(mut vm, node, .Markup)
     vm.scopes.exit()
     out
 }
 
 pub fn eval_parenthesized(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Value, library.SourceError> {
-    let inner_node = ast_child(node, syntax.parenthesized_expr(node))
-    eval_expr(mut vm, inner_node)
+    ast_eval_first_expr(mut vm, node)
 }
 
 pub fn eval_array(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Value, library.SourceError> {
-    let items = syntax.array_items(node)
-    let out: Vec<library.Value> = Vec.with_capacity(items.len())
+    let out: Vec<library.Value> = []
+    let .Some(children) = node.children_opt() else {
+        return .Ok(.Array(out))
+    }
     let all_dict_spreads = true
-    let i: u64 = 0
+    let i: u64 = 0u64
+    let n = children.len()
 
-    while i < items.len() {
-        let item = items[i]
-        match item {
-            .Pos(loc) => {
-                all_dict_spreads = false
-                let expr = ast_child(node, loc)
-                let v = match eval_expr(mut vm, expr) {
-                    .Ok(val) => val
-                    .Err(e) => return .Err(e)
-                }
-                out.push(move v)
+    while i < n {
+        let child = children[i]
+        let ck = child.kind()
+        if ck == .Spread {
+            let v = match ast_eval_first_expr(mut vm, child) {
+                .Ok(val) => val
+                .Err(e) => return .Err(e)
             }
-            .Spread(loc) => {
-                let sp_node = ast_child(node, loc)
-                let sp_expr = ast_child(sp_node, syntax.spread_expr(sp_node))
-                let v = match eval_expr(mut vm, sp_expr) {
-                    .Ok(val) => val
-                    .Err(e) => return .Err(e)
-                }
-                match move v {
-                    .None => {}
-                    .Array(more) => {
-                        all_dict_spreads = false
-                        for m in move more {
-                            out.push(move m)
-                        }
+            match move v {
+                .None => {}
+                .Array(more) => {
+                    all_dict_spreads = false
+                    for m in move more {
+                        out.push(move m)
                     }
-                    .Dict(_) => {
-                        if all_dict_spreads {
-                            let rest_all_dicts = true
-                            let j = i + 1
-                            while j < items.len() {
-                                match items[j] {
-                                    .Spread(rloc) => {
-                                        let rn = ast_child(node, rloc)
-                                        let re = ast_child(rn, syntax.spread_expr(rn))
-                                        match eval_expr(mut vm, re) {
-                                            .Ok(.Dict(_)) => {}
-                                            _ => {
-                                                rest_all_dicts = false
-                                                break
-                                            }
-                                        }
-                                    }
-                                    .Pos(_) => {
+                }
+                .Dict(_) => {
+                    if all_dict_spreads {
+                        let rest_all_dicts = true
+                        let j = i + 1u64
+                        while j < n {
+                            let jk = children[j].kind()
+                            if jk == .Spread {
+                                match ast_eval_first_expr(mut vm, children[j]) {
+                                    .Ok(.Dict(_)) => {}
+                                    _ => {
                                         rest_all_dicts = false
                                         break
                                     }
                                 }
-                                j += 1
+                            } else if syntax.is_expr_kind(jk) {
+                                rest_all_dicts = false
+                                break
                             }
-                            if rest_all_dicts {
-                                let fixed = replace_first_str(node.full_text(), "(", "(: ")
-                                let d = library.err_at(sp_node.span(), "cannot spread dictionary into array")
-                                    .with_hint("add a colon to create a dictionary instead: `$fixed`")
-                                return .Err(single_diag_err(move d))
-                            }
-                            return .Err(Vm.error_at(sp_node.span(), "cannot spread dictionary into array"))
+                            j += 1u64
                         }
-                        return .Err(Vm.error_at(sp_node.span(), "cannot spread dictionary into array"))
+                        if rest_all_dicts {
+                            let fixed = replace_first_str(node.full_text(), "(", "(: ")
+                            let d = library.err_at(child.span(), "cannot spread dictionary into array")
+                                .with_hint("add a colon to create a dictionary instead: `$fixed`")
+                            return .Err(single_diag_err(move d))
+                        }
+                        return .Err(Vm.error_at(child.span(), "cannot spread dictionary into array"))
                     }
-                    other => {
-                        let ty_name = library.type_long_name(other.ty())
-                        return .Err(Vm.error_at(sp_node.span(), "cannot spread $ty_name into array"))
-                    }
+                    return .Err(Vm.error_at(child.span(), "cannot spread dictionary into array"))
+                }
+                other => {
+                    let ty_name = library.type_long_name(other.ty())
+                    return .Err(Vm.error_at(child.span(), "cannot spread $ty_name into array"))
                 }
             }
+        } else if syntax.is_expr_kind(ck) {
+            all_dict_spreads = false
+            let v = match eval_expr(mut vm, child) {
+                .Ok(val) => val
+                .Err(e) => return .Err(e)
+            }
+            out.push(move v)
         }
-        i += 1
+        i += 1u64
     }
     .Ok(.Array(out))
 }
@@ -334,62 +336,76 @@ priv fn replace_first_str(s: str, needle: str, rep: str) -> str {
 }
 
 pub fn eval_dict(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Value, library.SourceError> {
-    let items = syntax.dict_items(node)
     let dict = library.Dict.new()
+    let .Some(children) = node.children_opt() else {
+        return .Ok(.Dict(dict))
+    }
     let invalid_keys: Vec<library.SourceDiagnostic> = []
 
-    for item in items {
-        match item {
-            .Named(loc) => {
-                let nnode = ast_child(node, loc)
-                let name_node = ast_child(nnode, syntax.named_name(nnode))
-                let expr_node = ast_child(nnode, syntax.named_expr(nnode))
-                let val = match eval_expr(mut vm, expr_node) {
-                    .Ok(v) => v
-                    .Err(e) => return .Err(e)
+    for child in children {
+        let ck = child.kind()
+        if ck == .Named {
+            let name_str: str = ""
+            if child.children_opt() is .Some(nchs) {
+                if ast_first_kind_idx(nchs, .Ident) is .Some(ni) {
+                    name_str = syntax.ident_get(nchs[ni])
                 }
-                dict.insert(syntax.ident_get(name_node), move val)
             }
-            .Keyed(loc) => {
-                let knode = ast_child(node, loc)
-                let key_node = ast_child(knode, syntax.keyed_key(knode))
-                let expr_node = ast_child(knode, syntax.keyed_expr(knode))
-                let raw_key = match eval_expr(mut vm, key_node) {
-                    .Ok(v) => v
-                    .Err(e) => return .Err(e)
-                }
-                let key = match raw_key {
-                    .Str(s) => s
-                    other => {
-                        let got = library.type_long_name(other.ty())
-                        invalid_keys.push(library.err_at(key_node.span(), "expected string, found $got"))
-                        ""
-                    }
-                }
-                let val = match eval_expr(mut vm, expr_node) {
-                    .Ok(v) => v
-                    .Err(e) => return .Err(e)
-                }
-                dict.insert(move key, move val)
+            let val = match ast_eval_last_expr(mut vm, child) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
             }
-            .Spread(loc) => {
-                let snode = ast_child(node, loc)
-                let expr_node = ast_child(snode, syntax.spread_expr(snode))
-                let val = match eval_expr(mut vm, expr_node) {
-                    .Ok(v) => v
-                    .Err(e) => return .Err(e)
-                }
-                match move val {
-                    .None => {}
-                    .Dict(more) => {
-                        for pair in move more.entries {
-                            dict.insert(move pair.0, move pair.1)
+            dict.insert(move name_str, move val)
+        } else if ck == .Keyed {
+            let key_span = syntax.Span.detached()
+            let raw_key = if child.children_opt() is .Some(kchs) {
+                match ast_first_expr_idx(kchs) {
+                    .Some(ki) => {
+                        key_span = kchs[ki].span()
+                        match eval_expr(mut vm, kchs[ki]) {
+                            .Ok(v) => v
+                            .Err(e) => return .Err(e)
                         }
                     }
-                    other => {
-                        let got = library.type_long_name(other.ty())
-                        return .Err(Vm.error_at(snode.span(), "cannot spread $got into dictionary"))
+                    .None => match eval_expr(mut vm, syntax.SyntaxNode.placeholder(.None)) {
+                        .Ok(v) => v
+                        .Err(e) => return .Err(e)
                     }
+                }
+            } else {
+                match eval_expr(mut vm, syntax.SyntaxNode.placeholder(.None)) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+            }
+            let key = match raw_key {
+                .Str(s) => s
+                other => {
+                    let got = library.type_long_name(other.ty())
+                    invalid_keys.push(library.err_at(key_span, "expected string, found $got"))
+                    ""
+                }
+            }
+            let val = match ast_eval_last_expr(mut vm, child) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            dict.insert(move key, move val)
+        } else if ck == .Spread {
+            let val = match ast_eval_first_expr(mut vm, child) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            match move val {
+                .None => {}
+                .Dict(more) => {
+                    for pair in move more.entries {
+                        dict.insert(move pair.0, move pair.1)
+                    }
+                }
+                other => {
+                    let got = library.type_long_name(other.ty())
+                    return .Err(Vm.error_at(child.span(), "cannot spread $got into dictionary"))
                 }
             }
         }
@@ -401,7 +417,52 @@ pub fn eval_dict(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Value, l
     .Ok(.Dict(dict))
 }
 
+priv fn try_fast_dict_field_from_binding(
+    mut vm: Vm,
+    b: library.Binding,
+    field: str,
+) -> Option<library.Value> {
+    if !binding_is_enabled(b, vm.world.features.view_of()) || b.deprecation is .Some(_) {
+        return .None
+    }
+    if b.value is .Dict(d) {
+        if dict_find_idx(d, field) is .Some(fi) {
+            return .Some(d.entries[fi].1.clone())
+        }
+    }
+    .None
+}
+
 pub fn eval_field_access(mut vm: Vm, node: syntax.SyntaxNode) -> Result<library.Value, library.SourceError> {
+    if node.children_opt() is .Some(children) {
+        let (field, fspan) = match ast_last_kind_idx(children, .Ident) {
+            .Some(fi) => (syntax.ident_get(children[fi]), children[fi].span())
+            .None => ("", syntax.Span.detached())
+        }
+        if ast_first_expr_idx(children) is .Some(ti) {
+            if children[ti].kind() == .Ident {
+                let name = syntax.ident_get(children[ti])
+                let fast_val: Option<library.Value> = match scopes_find_binding(vm.scopes, name) {
+                    .Some((.Top, idx)) => try_fast_dict_field_from_binding(mut vm, vm.scopes.top.entries[idx].1, field)
+                    .Some((.Stack(si), idx)) => try_fast_dict_field_from_binding(mut vm, vm.scopes.scopes[si].entries[idx].1, field)
+                    _ => .None
+                }
+                if fast_val is .Some(v) {
+                    return .Ok(v)
+                }
+            }
+            let target = match eval_expr(mut vm, children[ti]) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            return access_field(mut vm, target, field, fspan)
+        }
+        let target = match eval_expr(mut vm, syntax.SyntaxNode.placeholder(.None)) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        return access_field(mut vm, target, field, fspan)
+    }
     let target_node = ast_child(node, syntax.field_access_target(node))
     let field_node = ast_child(node, syntax.field_access_field(node))
     let target = match eval_expr(mut vm, target_node) {
@@ -835,18 +896,35 @@ pub fn access_field(
 
 /// Evaluate a `context <expr>` block into a `ContextElem`.
 pub fn eval_contextual(vm: Vm, node: syntax.SyntaxNode) -> Result<library.Content, library.SourceError> {
+    if node.children_opt() is .Some(children) {
+        if ast_first_expr_idx(children) is .Some(bi) {
+            let captured = collect_captures(vm.scopes, children[bi], .Context)
+            let bspan = children[bi].span()
+            let cd = library.ClosureData {
+                node: children[bi].clone()
+                defaults: []
+                captured
+                num_pos_params: 0
+                name: .None
+                span: bspan
+            }
+            let func = library.Func.Closure(Box.new(move cd))
+            return .Ok(library.Content.elem(.ContextElem, [("func", .Func(move func))], bspan))
+        }
+    }
     let body_node = ast_child(node, syntax.contextual_body(node))
     let captured = collect_captures(vm.scopes, body_node, .Context)
+    let bspan = body_node.span()
     let cd = library.ClosureData {
-        node: body_node.clone()
+        node: move body_node
         defaults: []
         captured
         num_pos_params: 0
         name: .None
-        span: body_node.span()
+        span: bspan
     }
     let func = library.Func.Closure(Box.new(move cd))
-    .Ok(library.Content.elem(.ContextElem, [("func", .Func(move func))], body_node.span()))
+    .Ok(library.Content.elem(.ContextElem, [("func", .Func(move func))], bspan))
 }
 
 priv fn content_has_state_or_counter_update(c: library.Content) -> bool {
