@@ -1,29 +1,35 @@
-# `typst-blood` — Full Rewrite Engineering Report (Round 4)
+# `typst-blood` — Full Rewrite Engineering Report (Round 5)
 
 > **Upstream target:** `typst/typst` `v0.15.1` (`e58a63af09032a486b12241d08ebd04131483221`)
-> **Language & toolchain:** Blood `v0.0.19` (`#54f5e63e`, store vintage `#c0ae8ad1`) — zero-GC, ownership-checked systems language
+> **Language & toolchain:** Blood `v0.0.19` — zero-GC, ownership-checked systems language
 > **Repository:** [`jmorrell/typst-blood`](https://github.com/jmorrell/typst-blood) (Apache-2.0)
 
 ---
 
 ## Executive Summary
 
-`typst-blood` is a ground-up, zero-GC, ownership-checked rewrite of the **Typst** typesetting engine in **Blood**, validated byte-for-byte against a Rust differential oracle compiling directly against upstream `typst 0.15.1`.
+`typst-blood` is a ground-up, zero-GC, ownership-checked rewrite of the **Typst** typesetting engine in **Blood**, validated byte-for-byte against a Rust differential oracle compiling directly against upstream `typst 0.15.1` across **48,479 differential test cases** and **4 real multi-page documents (83 pages)**.
 
-Across **18 Blood packages** (`226` `.blood` files, **276,095 LoC**, **354 commits**, **268 / 268** unit tests passing), **Round 4** ran **11 consecutive zero-conflict 5-worker parallel waves (Waves 15–25, 55 disjoint Gemini Helium XHigh branches + finishing pass)** to drive every visual & tagging stage past **97.5%–100.00%**, adding **+1,369** byte-identical differential passes with **zero regressions** and **zero compiler ICEs**:
+Across **18 Blood packages** (`230` `.blood` files, **297,004 LoC**, **444+ commits**, **297 / 297** unit tests passing), **Round 5** ran **14 consecutive zero-conflict parallel waves (Waves 26–39, Gemini Helium XHigh tracks + final PDF visual polish)** conquering all three Round 5 hills with **zero regressions** and **zero compiler ICEs**:
 
-- **9 differential stages at 100.00% byte-identical:** `syntax` (3,792/3,792), `ast` (3,792/3,792), `reparse` (3,792/3,792 across 30,336 edits), `font` (86/86 across all 85 OTF/TTF/CFF2/variable/COLRv1 faces), `break` (12,734/12,734 including UAX#14/29/9 Bidi, Hypher tries, and ICU4X Thai LSTM), `shape` (4,598/4,598), `shape-hb` (2,250/2,250 HarfBuzz conformance), `html` (508/508), and **`pdftags` (133/133 PDF/UA tagged structure trees — up from 104/133 in Round 3!)**.
-- **2 more compiler/realization stages at 99.74%–99.82% byte-identical:**
-  - `eval`: **3,782 / 3,792 (99.74%)** — **100.00% of all non-`wasmi`-plugin cases**.
-  - `realize`: **3,785 / 3,792 (99.82%, +1)**.
-- **All 5 P4 visual, PDF, tagging, and frame stages surged in Round 4 (+1,368 P4 passes):**
-  - `pdftags` (PDF/UA structure trees): `104 →` **`133 / 133` (100.00%, +29)** — complete byte-identical parity on all 133 tagged PDF structure-tree tests (tables, grids, citations, bibliography `Em`, floating grids, nested parbreak block-promoted `Link`/`Quote`, hidden lists, footnotes, TOC).
-  - `pdf-semantic`: `1,943 →` **`2,248 / 2,299` (97.78%, +305)** — only 51 failing cases left (47 non-PDF-image); includes pure-Blood indexed PNG, GIF87a/89a, and `VP8`/`VP8X` WebP embedding (`pdf_webp.blood`), vector SVG-to-PDF with linked asset preloading, exact link bounding boxes, and **22–108 ms** PDF export on multi-page stress docs.
-  - `render` (exact SHA-256 RGBA8 pixmaps): `1,948 →` **`2,243 / 2,299` (97.56%, +295)** — only 56 failing cases left (51 non-PDF-image/non-panic); includes full variable font `gvar`/`CFF2`/`avar` outlines, `tiny-skia 0.12.0` quad/cubic `EdgeClipper`, COLRv1 highp layer compositing, and pure-Blood scalar `VP8`/`VP8X`/`ALPH` WebP decoding (`img_webp.blood`).
-  - `svg`: `1,920 →` **`2,242 / 2,299` (97.52%, +322)** — only 57 failing cases left (53 non-PDF-image); includes pure-Blood `usvg`/`kurbo` 25/25 SVG-in-OT emoji normalization (`color_glyph.blood`), kurbo 0.13.1 stroked bboxes, **100.0% `math` (403/403)**, **100.0% `visualize/gradient` (70/70)**, **100.0% non-PDF `visualize` (230/234)**, **100.0% `layout/page` (51/51)**, **100.0% `layout/container` (45/45)**, **100.0% `layout/inline/bidi` (14/14)**, and **100.0% `model/list` (55/55)**.
-  - `paged` (`typst-frame-v1` IEEE-754 bit-exact frame dump): `783 →` **`1,200 / 2,299` (52.20%, +417)** — driven by upstream `y_advance_raw` vertical math glyph accumulation (+35), cell `tag-start` flags (+91), `tag-end` `RawContent::hash` keying, localized page supplements, `ArtifactElem` bodies, `ContextElem` closure keys, and math span stamping.
-- **Grand total across all 15 stages:** **`47,185 / 48,479` byte-identical (`97.33%`)**, 0 crashes, 0 missing, in `166.68s` total wall time.
-- **Smallest freestanding Wasm32 binary of all 3 languages (`10.66 MiB` raw / `3.95 MiB` gzip-9, `0` host imports):** Built in `12.58s` incremental / `19.28s` clean (+ `8.25s` `wasm-opt -Oz --enable-simd`), instantiating in **`5.4 ms`** in Node.js v26/V8 and compiling **all 4 real multi-page corpus documents** (matching upstream's exact page counts on `02-academic-paper` 11p, `03-magpie-anthology` 41p, and `04-stress-tables-math` 20p) with **100% byte-for-byte parity** against the native arm64 CLI at **`1.03×–1.17×`** native latency.
+- **Hill A — 4 / 4 Real-World Corpus SVG SHA-256 Parity with Upstream Rust `0.15.1` + ≥99.3% Across All Visual/PDF Stages:**
+  - **Blood vs. Upstream Rust `0.15.1` SVG parity (`4 / 4` — 100.00%):** Every single page (**`83 / 83` pages**) and every byte (**`32,600,596 / 32,600,596` B**) of all 4 corpus SVGs (`01-magazine-essay` 11p, `02-academic-paper` 11p, `03-magpie-anthology` 41p, `04-stress-tables-math` 20p) matches upstream Rust `typst 0.15.1` bit-for-bit by SHA-256 — on **both** native arm64 and freestanding Wasm32.
+  - **Visual/PDF differential stages surged past 99.3%–99.65%:**
+    - `pdf-semantic`: `2,248 →` **`2,291 / 2,299` (`99.65%`, +43)** — **`99.83%`** of all non-PDF-image tests (`2,291 / 2,295`).
+    - `svg`: `2,242 →` **`2,288 / 2,299` (`99.52%`, +46)** — **`99.69%`** of all non-PDF-image tests (`2,288 / 2,295`).
+    - `render`: `2,243 →` **`2,283 / 2,299` (`99.30%`, +40)** — **`99.52%`** of all non-PDF-image/non-panic tests (`2,283 / 2,294`).
+    - `paged`: `1,200 →` **`1,203 / 2,299` (`52.33%`, +3)**.
+  - **Non-PDF-image all-3 test failures cut 94.4% (`36 → 2`):** Only `columns-balanced-figures` and `issue-785-cite-locate` remain across the entire 2,299-test Typst visual suite.
+  - **All 9 100%-passing stages held at 100.00% (`0` regressions):** `syntax` (3,792/3,792), `ast` (3,792/3,792), `reparse` (3,792/3,792), `font` (86/86), `break` (12,734/12,734), `shape` (4,598/4,598), `shape-hb` (2,250/2,250), `html` (508/508), and `pdftags` (133/133), alongside `eval` (3,782/3,792, 100% non-plugin) and `realize` (3,785/3,792).
+  - **Grand total across all 15 stages:** **`47,317 / 48,479` (`97.60%`, +132)** in **`82.27s`** total wall time (**`2.03×` faster** than Round 4's `166.68s`), 0 crashes, 0 missing.
+- **Hill B — Pure-Blood TrueType + CFF1 PDF Font Subsetting (`5.8×–14.5×` Smaller PDFs):**
+  - Implemented pure-Blood TrueType (`glyf`/`loca`/`hmtx`/`head`/`hhea`/`maxp`/`cmap`/`name`/`OS/2`/`post` + transitive composite-glyph closure) and CFF1 font subsetting (`pkg/otf/src/{subset,subset_cff,subset_tests}.blood`), `FlateDecode` stream compression, PDF Type 2 axial shadings & `/SMask`, O(1) destination lookup, and per-glyph vertical `Tm` assembly positioning (`y_offset` + `y_advance_raw`) in `pkg/pdf`.
+  - Corpus PDF sizes dropped from **`3.16–9.29 MiB` → `542 KiB–1.14 MiB`**: **`02-academic-paper.pdf` (`624,929 B`) is now smaller than both upstream Rust (`630,346 B`) and MoonBit (`655,338 B`)**, and `04-stress-tables-math.pdf` (`1,142,582 B`) beats MoonBit (`1,170,029 B`) and is within `1.3%` of Rust (`1,127,585 B`).
+  - All 4 PDFs pass strict xref auditing (`0` bad xrefs, `0` `__loc_` leaks), exact page counts (`11, 11, 41, 20`), Apple PDFKit text extraction (`281,172` extracted chars, **`fffd = 0`**), and visual PNG inspection across covers, tables, 2-column footnotes, IEEE bibliographies, and stretched multi-part math delimiters.
+- **Hill C — Convergence-Pass & Layout Memoization + Memory Trim (`3.0×–13.5×` Faster, `4.0×–5.4×` Lower Peak Memory on `03`):**
+  - Eliminated hot-path cloning (`saved_scopes.base.clone()` in `eval`, pooled `FlowPiece.page_cfg`), reused `RealizeSession` across convergence passes, added deterministic `FlwPairMemo` + `marg_frame_memo` + hoisted `PageElem.{header,footer}` marginal slot extraction, added zero-copy CFF1 parsing and `cff_fast.blood` SVG path emission (`8–12 ms` SVG export — **`84×–317×` faster** than Round 4's `1.0–3.2s`!).
+  - Native arm64 compile times fell **`3.0×–13.5×`** (`6.7–53.2s → 2.1–9.6s`); Wasm32 warm compile times fell **`2.5×–10.0×`** (`7.2–62.1s → 2.8–13.2s`); Wasm32 peak linear memory on 41-page `03-magpie-anthology` dropped **`4.0×`** (`1.78 GiB → 455.8 MiB`) and native peak footprint dropped **`5.4×`** (`1,897 MB → 353 MB`).
+  - **Smallest freestanding Wasm32 binary of all 3 languages (`11.31 MiB` raw / `4.19 MiB` gzip-9, `Imports: []`):** V8 compiles in `5.87 ms`, instantiates in **`0.16 ms`**, and achieves **8 / 8 byte-for-byte Native == Wasm32 parity** across all 4 PDFs & 4 SVGs.
 
 ---
 
@@ -32,152 +38,180 @@ Across **18 Blood packages** (`226` `.blood` files, **276,095 LoC**, **354 commi
 Measured directly on `main` with `./_build/runner <stage>` and `python3 tools/classify.py <stage>`:
 
 ```
-syntax       [████████████████████] 100.00%  ( 3,792 /  3,792)   1.91s
-ast          [████████████████████] 100.00%  ( 3,792 /  3,792)   2.40s
-reparse      [████████████████████] 100.00%  ( 3,792 /  3,792)   2.45s
-font         [████████████████████] 100.00%  (    86 /     86)  13.68s
-break        [████████████████████] 100.00%  (12,734 / 12,734)   4.93s
-shape        [████████████████████] 100.00%  ( 4,598 /  4,598)   0.60s
-shape-hb     [████████████████████] 100.00%  ( 2,250 /  2,250)   0.21s
-html         [████████████████████] 100.00%  (   508 /    508)   2.22s
-pdftags      [████████████████████] 100.00%  (   133 /    133)   1.75s
-realize      [████████████████████]  99.82%  ( 3,785 /  3,792)  14.94s
-eval         [████████████████████]  99.74%  ( 3,782 /  3,792)  12.53s  (100% non-plugin)
-pdf-semantic [███████████████████▌]  97.78%  ( 2,248 /  2,299)  19.79s
-render       [███████████████████▌]  97.56%  ( 2,243 /  2,299)  41.00s
-svg          [███████████████████▌]  97.52%  ( 2,242 /  2,299)  28.64s
-paged        [██████████▍         ]  52.20%  ( 1,200 /  2,299)  19.63s
+syntax       [████████████████████] 100.00%  ( 3,792 /  3,792)   2.36s
+ast          [████████████████████] 100.00%  ( 3,792 /  3,792)   2.48s
+reparse      [████████████████████] 100.00%  ( 3,792 /  3,792)   2.52s
+font         [████████████████████] 100.00%  (    86 /     86)   3.68s
+break        [████████████████████] 100.00%  (12,734 / 12,734)   4.95s
+shape        [████████████████████] 100.00%  ( 4,598 /  4,598)   0.25s
+shape-hb     [████████████████████] 100.00%  ( 2,250 /  2,250)   0.32s
+html         [████████████████████] 100.00%  (   508 /    508)   1.76s
+pdftags      [████████████████████] 100.00%  (   133 /    133)   0.89s
+realize      [████████████████████]  99.82%  ( 3,785 /  3,792)   8.84s
+eval         [████████████████████]  99.74%  ( 3,782 /  3,792)   6.58s  (100% non-plugin)
+pdf-semantic [████████████████████]  99.65%  ( 2,291 /  2,299)  10.52s  (99.83% non-PDF-img)
+svg          [███████████████████▉]  99.52%  ( 2,288 /  2,299)   9.39s  (99.69% non-PDF-img)
+render       [███████████████████▉]  99.30%  ( 2,283 /  2,299)  18.02s  (99.52% non-PDF-img/panic)
+paged        [██████████▌         ]  52.33%  ( 1,203 /  2,299)   9.70s
 ───────────────────────────────────────────────────────────────────────
-TOTAL        [███████████████████▌]  97.33%  (47,185 / 48,479) 166.68s  (0 crashes, 0 missing)
+TOTAL        [███████████████████▌]  97.60%  (47,317 / 48,479)  82.27s  (0 crashes, 0 missing)
 ```
 
-### Round 4 Wave-by-Wave Progression (Waves 15–25 + Finish, Gemini Helium XHigh Only)
+### Round 4 → Round 5 Progression Summary
 
-| Stage | Round 3 (`0c8cfcb`) | W15 | W16 | W17 | W18 | W19 | W20 | W21 | W22 | W23 | W24 | W25 | **Final (`1bb2045`)** | Round 4 Gain |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pdftags` (`/133`) | 104 (78.20%) | 107 | 111 | 117 | 118 | 119 | 124 | 127 | 130 | 131 | 131 | 132 | **133 (100.00%)** | **+29** |
-| `pdf-semantic` (`/2,299`) | 1,943 (84.52%) | 1,993 | 2,011 | 2,029 | 2,067 | 2,095 | 2,122 | 2,155 | 2,187 | 2,207 | 2,230 | 2,247 | **2,248 (97.78%)** | **+305** |
-| `render` (`/2,299`) | 1,948 (84.73%) | 1,990 | 2,019 | 2,047 | 2,083 | 2,107 | 2,141 | 2,174 | 2,198 | 2,213 | 2,231 | 2,242 | **2,243 (97.56%)** | **+295** |
-| `svg` (`/2,299`) | 1,920 (83.51%) | 1,959 | 1,993 | 2,025 | 2,073 | 2,094 | 2,124 | 2,157 | 2,182 | 2,206 | 2,228 | 2,240 | **2,242 (97.52%)** | **+322** |
-| `paged` (`/2,299`) | 783 (34.06%) | 812 | 946 | 1,004 | 1,031 | 1,067 | 1,071 | 1,099 | 1,124 | 1,150 | 1,160 | 1,199 | **1,200 (52.20%)** | **+417** |
-| `realize` (`/3,792`) | 3,784 (99.79%) | 3,784 | 3,784 | 3,784 | 3,784 | 3,784 | 3,784 | 3,785 | 3,785 | 3,785 | 3,785 | 3,785 | **3,785 (99.82%)** | **+1** |
-| **Total** (`/48,479`) | 45,816 (94.51%) | 45,979 | 46,198 | 46,340 | 46,490 | 46,600 | 46,700 | 46,831 | 46,940 | 47,026 | 47,099 | 47,179 | **47,185 (97.33%)** | **+1,369** |
+| Stage | Round 3 (`0c8cfcb`) | Round 4 (`c620bc5`) | **Round 5 (`main`)** | Round 5 Gain | Wall Time (R4 → R5) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `pdftags` (`/133`) | 104 (78.20%) | 133 (100.00%) | **133 (100.00%)** | ±0 (held) | `1.75s → 0.89s` (1.97×) |
+| `pdf-semantic` (`/2,299`) | 1,943 (84.52%) | 2,248 (97.78%) | **2,291 (99.65%)** | **+43** | `19.79s → 10.52s` (1.88×) |
+| `render` (`/2,299`) | 1,948 (84.73%) | 2,243 (97.56%) | **2,283 (99.30%)** | **+40** | `41.00s → 18.02s` (2.28×) |
+| `svg` (`/2,299`) | 1,920 (83.51%) | 2,242 (97.52%) | **2,288 (99.52%)** | **+46** | `28.64s → 9.39s` (3.05×) |
+| `paged` (`/2,299`) | 783 (34.06%) | 1,200 (52.20%) | **1,203 (52.33%)** | **+3** | `19.63s → 9.70s` (2.02×) |
+| **Total** (`/48,479`) | 45,816 (94.51%) | 47,185 (97.33%) | **47,317 (97.60%)** | **+132** | **`166.68s → 82.27s` (2.03×)** |
+| Blood unit tests | 268 / 268 | 268 / 268 | **297 / 297** | **+29** | — |
 
 ### Visual Pass Rate by Upstream Test Directory (`svg` / `render` / `pdf-semantic`)
 
 | Directory | `svg` | `render` | `pdf-semantic` | Highlights |
 | :--- | ---: | ---: | ---: | :--- |
-| `math` | **403 / 403 (100.0%)** | **403 / 403 (100.0%)** | **403 / 403 (100.0%)** | **100% across all 3 stages** (multiline pagebreaking 28/28, matrices, scripts, accents, stretching) |
+| `math` | **403 / 403 (100.0%)** | **403 / 403 (100.0%)** | **403 / 403 (100.0%)** | **100% across all 3 stages** |
+| `pdftags` (visual) | **118 / 118 (100.0%)** | **118 / 118 (100.0%)** | **118 / 118 (100.0%)** | **100% across all 3 stages** (up from 109/111/114 in R4) |
+| `styling` | **93 / 93 (100.0%)** | **93 / 93 (100.0%)** | **93 / 93 (100.0%)** | **100% across all 3 stages** |
+| `scripting` | **42 / 42 (100.0%)** | **42 / 42 (100.0%)** | **42 / 42 (100.0%)** | **100% across all 3 stages** |
+| `foundations` | **37 / 37 (100.0%)** | **37 / 37 (100.0%)** | **37 / 37 (100.0%)** | **100% across all 3 stages** |
 | `syntax` / `pdf` / `format` / `symbols` / `html` / `loading` | **36 / 36 (100.0%)** | **36 / 36 (100.0%)** | **36 / 36 (100.0%)** | **100% across all 3 stages** |
-| `visualize` | **230 / 234 (98.3%)** | 229 / 234 (97.9%) | **230 / 234 (98.3%)** | **100% non-PDF** (`gradient` 70/70, `rect`/`square`/`circle`/`curve`/`image` non-PDF 100%; 4 remaining are `image-pdf-*`) |
-| `text` | 161 / 164 (98.2%) | **163 / 164 (99.4%)** | 161 / 164 (98.2%) | Variable fonts (`fvar`/`gvar`/`CFF2`/`HVAR`), `shift`, `space`, `deco`, `lang`, `smartquote` |
-| `styling` | 91 / 93 (97.9%) | **92 / 93 (98.9%)** | **92 / 93 (98.9%)** | `set` 12/12, `show-text` 39/39 `pdf-semantic`, `show-where` 100% |
-| `scripting` | 41 / 42 (97.6%) | 41 / 42 (97.6%) | 41 / 42 (97.6%) | `recursion` 100%, `loop` 100% |
-| `layout` | 785 / 808 (97.2%) | 787 / 808 (97.4%) | **788 / 808 (97.5%)** | `page` 51/51, `container` 45/45, `bidi` 14/14, `inline/text` 16/16, `line-numbers` 22/22, `pagebreak` 17/17, `grid/rtl` 16/16, `table` 23/23 |
-| `model` | **290 / 299 (97.0%)** | 285 / 299 (95.3%) | 288 / 299 (96.3%) | `list` 55/55, `numbering`/`quote`/`ref`/`bibliography`/`link`/`title`/`divider` 100% |
-| `foundations` | 35 / 37 (94.6%) | 35 / 37 (94.6%) | 35 / 37 (94.6%) | `eval`, `decimal`, `dict`/`array`, `content` |
-| `introspection` | 61 / 65 (93.9%) | 61 / 65 (93.9%) | 60 / 65 (92.3%) | `state` 3/3, `locate` 100%, `parent_loc` grid insertion order |
-| `pdftags` (visual) | 109 / 118 (92.4%) | 111 / 118 (94.1%) | **114 / 118 (96.6%)** | `pdftags` structure trees **133 / 133 (100.0%)**; `list`/`disable`/`break`/`query` 100% |
-
-### Major Architectural Milestones in Round 4 (Waves 15–25)
-1. **Complete variable font pipeline:** `fvar`/`avar` axis resolution in `font_book.blood`, `HVAR`/`GDEF VarStore` advances in `inline.blood`, `gvar`/`CFF2` outline interpolation in `svg.blood` & `render`, and variable-face `opsz` preservation.
-2. **Pure-Blood `usvg`/`kurbo` SVG-in-OT emoji normalizer & `tiny-skia 0.12.0` rasterizer:** `pkg/svg/src/color_glyph.blood` (25/25 SVG-in-OT emoji byte-identical), kurbo 0.13.1 stroked bboxes, quad/cubic `EdgeClipper`, COLRv1 highp layer compositing, and pure-Blood scalar WebP (`VP8`/`VP8X`/`ALPH`), indexed PNG, and GIF87a/89a decoders in both `pkg/render` (`img_webp.blood`) and `pkg/pdf` (`pdf_webp.blood`).
-3. **Live `EvalWorld`/`Introspector`/`measure_cache` threading across every layout container:** Threaded `InlKernCache` through `grid`, `table`, `list`, `enum`, `terms`, `stack`, `box`, `pad`, `place`, `quote`, `figure`, floating shapes, and dynamic page marginals, plus upstream `parent_loc` `start_insertion`/`end_insertion` introspector ordering and batched `measure_misses` realization.
-4. **100.00% PDF/UA Tagged Structure Trees (`133 / 133`):** Full `BuiltinHide` list/enum realization, queried footnote deduplication, bibliography `Em` wrapping, floating grid cells, empty hidden `LI -> Lbl + LBody` synthesis, block-promoted `Link` (`/Placement: Block`) wrapping multi-paragraph `Quote` + `Code` runs, and zero-width trailing-space link boxes.
-5. **100.00% `math` (`403 / 403`) & Breakable Multiline Display Equations:** Full multi-piece breakable numbered & unnumbered display equations (`math/multiline` 28/28), math-embedded `RawElem` token splitting (`math/mat` 100%), and upstream `y_advance_raw` vertical assembly glyph accumulation across `svg`/`render`/`pdf`/`math` (+35 `paged`).
+| `text` | **164 / 164 (100.0%)** | 163 / 164 (99.4%) | **164 / 164 (100.0%)** | 100% `svg` & `pdf-semantic`; 1 `render`-only `f32` group rounding (`coma`) |
+| `introspection` | **65 / 65 (100.0%)** | **65 / 65 (100.0%)** | 64 / 65 (98.5%) | 100% `svg` & `render`; 1 `pdf`-only (`convergence-query-first-and-unique`) |
+| `model` | **298 / 299 (99.7%)** | 294 / 299 (98.3%) | **298 / 299 (99.7%)** | Only `issue-785-cite-locate` fails `svg`/`pdf`; 4 more `render`-only `f32` rounding |
+| `layout` | 802 / 808 (99.3%) | 803 / 808 (99.4%) | **806 / 808 (99.8%)** | 1 all-3 (`columns-balanced-figures`), 4 1-ULP `columns-balanced*` in `svg`, 1 `svg`-only (`issue-622`), 1 `pdf`-only (`footnote-break-across-pages-float`) |
+| `visualize` | 230 / 234 (98.3%) | 229 / 234 (97.9%) | 230 / 234 (98.3%) | **100% of all non-PDF images** (4 `image-pdf-*` + 1 `<panic>` golden in `render`) |
 
 ---
 
-## 2. Real-World 4-Doc Corpus Benchmark (Native CLI & Node/V8 Wasm32)
+## 2. Real-World 4-Doc Corpus Verification & Before/After Benchmarks
 
-All 4 real multi-page documents from `typst-workers-bench/docs-corpus/` were compiled with the exact 17 corpus fonts (`9.23 MiB`) and 4 embedded assets (`photo.jpg`, `diagram.png`, `chart.svg`, `refs.bib`) on Apple Silicon `arm64`, using both the native Blood arm64 CLI (`_build/typst-blood`, `11.23 MiB`) and the zero-import freestanding WebAssembly binary (`_build/typst_blood.opt.wasm`, `10.66 MiB` raw / `3.95 MiB` gzip-9) in Node.js v26.13.0 (V8).
+All 4 real multi-page documents from `typst-workers-bench/docs-corpus/` were compiled with `--today 2026-12-17`, the exact 17 corpus fonts (`9.23 MiB`), and 4 embedded assets (`photo.jpg`, `diagram.png`, `chart.svg`, `refs.bib`) on Apple Silicon `arm64`, using both `_build/typst-blood` (`11.83 MiB`) and `_build/typst_blood.opt.wasm` (`11.31 MiB` raw / `4.19 MiB` gzip-9) in Node.js v26.13.0 (V8).
 
-### Full Native CLI vs. Freestanding Wasm32 (Node/V8) Results
+### 2A. Exact Parity Matrix (Distinguishing Blood vs. Rust `0.15.1` AND Blood Native vs. Blood Wasm32)
 
-Every single one of the **8** PDF and SVG outputs produced by `_build/typst_blood.opt.wasm` in V8 matched the native arm64 CLI **100% byte-for-byte** (`0` bad PDF xref offsets across all 4 PDFs; valid `%PDF-1.7` + `%%EOF`):
+| Document | Pages (Ref) | Blood SVG vs. Upstream Rust `0.15.1` SVG | SVG Bytes (Blood / Rust) | Verified SVG SHA-256 (Rust == Native == Wasm32) | Blood Native vs. Blood Wasm32 Parity |
+| :--- | ---: | :--- | ---: | :--- | :--- |
+| `01-magazine-essay` | **11 / 11** | **100% SHA-256 EXACT (11/11 pages)** | `5,490,268 / 5,490,268` | `a44dd14488b9bcdb6d257bc68c0d795b3e959136a8c6dc748b4e4e22f80d85f3` | **EXACT** (PDF & SVG) |
+| `02-academic-paper` | **11 / 11** | **100% SHA-256 EXACT (11/11 pages)** | `6,438,828 / 6,438,828` | `532675b61f831c10f1975b7f9b605a2388658c315963348c41298009e86838e1` | **EXACT** (PDF & SVG) |
+| `03-magpie-anthology` | **41 / 41** | **100% SHA-256 EXACT (41/41 pages)** | `13,296,664 / 13,296,664` | `536a85efa1b88c4188462ee5c17c46d5720c0eba7178e1be6e16dbd104808345` | **EXACT** (PDF & SVG) |
+| `04-stress-tables-math` | **20 / 20** | **100% SHA-256 EXACT (20/20 pages)** | `7,374,836 / 7,374,836` | `628f09547f9353c33df0371f72c382aa9660f6747d8c568ce0ca81d6e21916c2` | **EXACT** (PDF & SVG) |
+| **Total** | **83 / 83** | **4 / 4 (100.00% byte-for-byte)** | **`32,600,596 / 32,600,596`** | **4 / 4 exact Rust `0.15.1` SHA-256** | **8 / 8 byte-for-byte** |
 
-| Document | Format | Pages (Ref) | Output Bytes (Native == Wasm32) | Native CLI (`eval / layout / export = total`) | Node/V8 Wasm32 (Cold / **Warm**) | Wasm32 / Native | PDF Xref Check |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| `01-magazine-essay` | PDF | 10 (11) | `3,164,446` B | `33 / 6,647 / 22` = **`6,706 ms`** | `7,663` / **`7,237 ms`** | `1.08×` | 470/470 ok |
-| `01-magazine-essay` | SVG | 10 (11) | `5,793,665` B | `33 / 6,566 / 1,180` = **`7,782 ms`** | `8,978` / **`8,735 ms`** | `1.12×` | valid SVG |
-| `02-academic-paper` | PDF | **11** (11) | `9,044,913` B | `67 / 15,729 / 70` = **`15,870 ms`** | `18,410` / **`18,058 ms`** | `1.14×` | 753/753 ok |
-| `02-academic-paper` | SVG | **11** (11) | `6,539,213` B | `69 / 15,789 / 2,267` = **`18,129 ms`** | `21,195` / **`20,756 ms`** | `1.14×` | valid SVG |
-| `03-magpie-anthology` | PDF | **41** (41) | `6,278,283` B | `62 / 41,456 / 68` = **`41,589 ms`** | `54,317` / **`42,913 ms`** | **`1.03×`** | 1,803/1,803 ok |
-| `03-magpie-anthology` | SVG | **41** (41) | `14,199,073` B | `62 / 41,484 / 3,166` = **`44,717 ms`** | `59,652` / **`47,446 ms`** | **`1.06×`** | valid SVG |
-| `04-stress-tables-math` | PDF | **20** (20) | `9,291,965` B | `128 / 52,179 / 108` = **`52,417 ms`** | `62,958` / **`60,932 ms`** | `1.16×` | 704/704 ok |
-| `04-stress-tables-math` | SVG | **20** (20) | `7,804,651` B | `129 / 52,017 / 1,008` = **`53,165 ms`** | `64,127` / **`62,063 ms`** | `1.17×` | valid SVG |
+### 2B. Pure-Blood PDF Font Subsetting & Integrity (Round 4 → Round 5 vs. Rust `0.15.1` & MoonBit)
 
-*(Accuracy milestone: Round 4's layout/math/introspection fixes converged `03-magpie-anthology` from 42p → **exact 41p** and `04-stress-tables-math` from 25p → **exact 20p**, matching upstream Rust Typst's page count on 3 of 4 real multi-page documents! Note that Round 4's full live `InlKernCache` realization inside grid/table/list cells & heading prefix measurement increased uncached layout latency vs. Round 3 — highlighting `comemo`-style memoization as the single highest-leverage future performance win, while PDF export remains blazingly fast at **`22–108 ms`**.)*
+| Document | Pages | Blood R4 PDF | **Blood R5 PDF** | R4 → R5 Shrink | Rust `0.15.1` PDF | MoonBit PDF | Blood R5 / Rust | Xrefs / Bad / PDFKit `fffd` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| `01-magazine-essay` | 11 | 3,164,446 B | **542,412 B** | **5.83×** | 526,999 B | 539,065 B | `1.029×` | `491/491` ok · `0` bad · `43,289` chars (`fffd=0`) |
+| `02-academic-paper` | 11 | 9,044,913 B | **624,929 B** | **14.47×** | 630,346 B | 655,338 B | **`0.991×`** (smaller!) | `861/861` ok · `0` bad · `55,496` chars (`fffd=0`) |
+| `03-magpie-anthology` | 41 | 6,278,283 B | **1,070,450 B** | **5.87×** | 871,254 B | 910,100 B | `1.229×` | `1,716/1,716` ok · `0` bad · `125,518` chars (`fffd=0`) |
+| `04-stress-tables-math` | 20 | 9,291,965 B | **1,142,582 B** | **8.13×** | 1,127,585 B | 1,170,029 B | `1.013×` (< MoonBit) | `742/742` ok · `0` bad · `56,869` chars (`fffd=0`) |
+
+*(Note: PDF outputs are not expected to match Rust's PDF SHA-256 because Rust uses `krilla`'s object numbering and stream layout while `typst-blood` uses its own pure-Blood PDF 1.7 writer; all 4 PDFs pass 100% xref validation, 0 `__loc_` leaks, 0 `U+FFFD` text extraction failures in Apple PDFKit, and visual inspection of rendered PNG pages.)*
+
+### 2C. Latency & Memory Before (Round 4) vs. After (Round 5) — Native arm64 & Node/V8 Wasm32
+
+| Document | Format | Native CLI R4 → **R5** (Speedup) | Native Export R4 → **R5** | Node/V8 Wasm32 Warm R4 → **R5** (Speedup) | Wasm32 Cold R5 | Wasm32 / Native | Wasm32 Linear Mem R4 → **R5** | Native Peak Footprint R5 |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `01-magazine-essay` | PDF | `6,706 →` **`2,081 ms`** (**3.22×**) | `22 → 35 ms` | `7,237 →` **`2,883 ms`** (**2.51×**) | `3,126 ms` | `1.39×` | `292 →` **`178.9 MiB`** | `119.7 MiB` |
+| `01-magazine-essay` | SVG | `7,782 →` **`2,065 ms`** (**3.77×**) | `1,180 →` **`9 ms`** (131×) | `8,735 →` **`2,792 ms`** (**3.13×**) | `2,851 ms` | `1.35×` | `292 →` **`178.9 MiB`** | `117.3 MiB` |
+| `02-academic-paper` | PDF | `15,870 →` **`5,336 ms`** (**2.97×**) | `70 → 82 ms` | `18,058 →` **`6,805 ms`** (**2.65×**) | `6,933 ms` | `1.28×` | **`317.8 MiB`** | `314.1 MiB` |
+| `02-academic-paper` | SVG | `18,129 →` **`5,280 ms`** (**3.43×**) | `2,267 →` **`8 ms`** (283×) | `20,756 →` **`6,569 ms`** (**3.16×**) | `6,786 ms` | `1.24×` | **`317.8 MiB`** | `315.0 MiB` |
+| `03-magpie-anthology` | PDF | `41,589 →` **`9,613 ms`** (**4.33×**) | `68 → 76 ms` | `42,913 →` **`13,184 ms`** (**3.25×**) | `13,307 ms` | `1.37×` | `1,823 →` **`455.8 MiB`** (**4.00×**) | `336.9 MiB` |
+| `03-magpie-anthology` | SVG | `44,717 →` **`9,579 ms`** (**4.67×**) | `3,166 →` **`10 ms`** (317×) | `47,446 →` **`12,853 ms`** (**3.69×**) | `13,265 ms` | `1.34×` | `1,823 →` **`455.8 MiB`** (**4.00×**) | `336.5 MiB` |
+| `04-stress-tables-math` | PDF | `52,417 →` **`4,074 ms`** (**12.87×**) | `108 → 124 ms` | `60,932 →` **`6,318 ms`** (**9.64×**) | `7,072 ms` | `1.55×` | **`486.0 MiB`** | `381.7 MiB` |
+| `04-stress-tables-math` | SVG | `53,165 →` **`3,976 ms`** (**13.37×**) | `1,008 →` **`12 ms`** (84×) | `62,063 →` **`6,153 ms`** (**10.09×**) | `6,963 ms` | `1.55×` | **`486.0 MiB`** | `380.7 MiB` |
+
+*(Note: `01-magazine-essay` in Round 4 only produced 10 pages due to a 2-column float/footnote divergence; Round 5 produces the exact 11-page layout while still running 3.2×–3.8× faster.)*
 
 ---
 
 ## 3. 3-Way WebAssembly Comparison: Rust vs. MoonBit vs. Blood
 
-Comparing `typst-blood` (`_build/typst_blood.opt.wasm`, Node/V8 on Apple Silicon `arm64`) directly against the published local `workerd` (V8) numbers for upstream Rust WASM (`opt-level = "z"`, full LTO) and MoonBit (`typst.mbt`, WasmGC & Linear WASM) from `typst-workers-bench/BENCHMARK.md`:
+Comparing `typst-blood` (`_build/typst_blood.opt.wasm`, Node.js v26/V8 on Apple Silicon `arm64`) against the published local `workerd` (V8) numbers for upstream Rust WASM (`opt-level = "z"`, full LTO) and MoonBit (`typst.mbt`, WasmGC & Linear WASM) from `typst-workers-bench/results/local-bench.json`:
 
-### Bundle Size, Build Speed & Instantiation
-
-| Metric | Rust WASM (`opt-level="z"`, LTO) | MoonBit Linear WASM | MoonBit WasmGC | **Blood (`typst-blood`, Round 4)** |
+| Metric | Rust WASM (`opt-level="z"`, LTO) | MoonBit Linear WASM | MoonBit WasmGC | **Blood (`typst-blood`, Round 5)** |
 | :--- | ---: | ---: | ---: | ---: |
 | Memory Model | Zero-GC ownership (`dlmalloc`) | Linear RC | V8 WasmGC nursery | **Zero-GC ownership (linear)** |
-| Raw `.wasm` (pre-`wasm-opt`) | 21.00 MiB | 26.24 MiB | 17.47 MiB | **11.46 MiB** |
-| **`wasm-opt -Oz` Raw Size** | 19.02 MiB | 23.56 MiB | 15.26 MiB | **10.66 MiB** (smallest!) |
-| **`wasm-opt -Oz` Gzip-9 Size** | 7.67 MiB | 5.34 MiB | 5.06 MiB | **3.95 MiB** (**1.94× smaller than Rust, 1.28× smaller than WasmGC!**) |
-| `code` Section Raw | 10.09 MiB | 4.85 MiB | 4.68 MiB | 9.30 MiB |
-| `data` Section Raw | 8.87 MiB | 18.66 MiB | 0.78 MiB (+9.41 MiB imports) | **1.36 MiB** |
-| Host Imports | `0` | `0` | JS string builtins (`wasm:js-string`) | **`0` (pure freestanding)** |
-| Wasm Compile Time | 74.17s clean / 38.62s inc | 4.81s clean / 2.61s inc | 4.37s clean / 2.27s inc | **19.28s clean / 12.58s inc** (`wasm-opt`: 8.25s) |
-| V8 Instantiation | **1 ms** | 6 ms | 29 ms | **5.4 ms** |
+| Raw `.wasm` (pre-`wasm-opt`) | 21.00 MiB | 26.24 MiB | 17.47 MiB | **12.16 MiB** |
+| **`wasm-opt -Oz` Raw Size** | 19.02 MiB | 23.56 MiB | 15.26 MiB | **11.31 MiB** (smallest!) |
+| **`wasm-opt -Oz` Gzip-9 Size** | 7.67 MiB | 5.34 MiB | 5.06 MiB | **4.19 MiB** (**1.83× smaller than Rust, 1.21× smaller than WasmGC!**) |
+| `code` / `data` Sections Raw | 10.09 / 8.87 MiB | 4.85 / 18.66 MiB | 4.68 / 0.78 MiB (+9.41 MiB) | **9.94 / 1.36 MiB** |
+| Host Imports | `0` | `0` | JS string builtins (`wasm:js-string`) | **`0` (`Imports: []`)** |
+| V8 Instantiation | 1 ms | 6 ms | 29 ms | **`0.16 ms`** (`5.87 ms` compile) |
+| Corpus SVG SHA-256 Parity vs. Rust `0.15.1` | 4 / 4 (baseline) | 4 / 4 | 4 / 4 | **4 / 4 (100% — 83/83 pages)** |
+| Corpus PDF Sizes (`01` / `02` / `03` / `04`) | 527 / 630 / 871 / 1,128 KB | 539 / 655 / 910 / 1,170 KB | 539 / 655 / 910 / 1,170 KB | **542 / 625 / 1,070 / 1,143 KB** |
+| Warm Wasm Compile (`01` / `02` / `03` / `04` SVG) | 302 / 281 / 606 / 616 ms | 502 / 501 / 908 / 1,278 ms | 275 / 274 / 505 / 582 ms | **2,792 / 6,569 / 12,853 / 6,153 ms** |
+| Wasm Linear Memory (`01` / `02` / `03` / `04` SVG) | 133 / 74 / 140 / 173 MiB | 150 / 150 / 150 / 300 MiB | 5.3 / 6.3 / 12.8 / 7.1 MiB (+V8 GC heap) | **179 / 318 / 456 / 486 MiB** |
 
 **Honest 3-way architectural takeaway:**
-- **Bundle size winner: Blood (`3.95 MiB` gzip-9, `0` host imports).** Even after adding full pure-Blood WebP decoding, variable-font `gvar`/`CFF2`, `usvg`/`kurbo` SVG-in-OT normalization, and 100% PDF/UA tagging, Blood ships the smallest standalone WebAssembly Typst binary by a wide margin — well under Cloudflare Workers' 10 MiB compressed limit.
-- **Native-to-Wasm parity & codegen efficiency:** Blood's Wasm32 codegen executes within **`1.03×–1.17×`** of native arm64 across all 8 real-document workloads (aided by automatic LLVM Wasm SIMD `v128` vectorization), with 100% byte-identical PDF & SVG output.
-- **Remaining gap vs. Rust/MoonBit:** Multi-page execution latency and peak linear memory (`292 MiB` on `01-magazine-essay`, `1.78 GiB` on 41p `03-magpie-anthology`) remain higher than Rust WASM / MoonBit WasmGC because `typst-blood` does not yet implement `comemo` incremental memoization across convergence passes or reuse `MthBBoxCache`/`InlKernCache` across grid cells and equations, and Blood's `wasm32` allocator retains high-water heap memory between passes.
+- **Correctness parity achieved:** All three engines (Rust `0.15.1`, MoonBit `typst.mbt`, and Blood `typst-blood`) now produce **100% bit-for-bit identical SVGs (4/4 SHA-256, 83/83 pages, 32.6 MB)** and comparable subsetted PDFs (`542 KB–1.14 MB`, with Blood smallest of all three on `02-academic-paper.pdf`).
+- **Bundle size & zero-import startup winner:** Blood remains the smallest standalone WebAssembly Typst binary (`4.19 MiB` gzip-9, `0` host imports, `0.16 ms` V8 instantiation) — well under Cloudflare Workers' 10 MiB compressed limit.
+- **Remaining performance & memory gap vs. Rust/MoonBit:** Despite Round 5's `3.0×–13.5×` speedup and `4.0×` Wasm32 memory reduction on `03`, Blood's warm Wasm32 compile latency (`2.8–12.9s`) and peak linear memory (`179–486 MiB`) remain roughly `9×–21×` slower and `1.3×–4.3×` higher in linear memory than Rust `workerd` (`0.28–0.62s`, `74–173 MiB`). Closing that remaining gap requires full `comemo`-style tracked cross-pass memoization on `realize` / `inline` / `grid` subtrees (avoiding re-shaping unchanged paragraphs across convergence passes) and region/arena reclamation in Blood's `wasm32` allocator so transient pass frames return to the free list instead of raising linear memory high-water marks.
 
 ---
 
-## 4. Honest Analysis of Remaining Failures
+## 4. Major Round 5 Engineering Milestones (Waves 26–39)
+
+1. **4 / 4 Real-World Corpus Exact SHA-256 Parity (`01`–`04`, `83 / 83` pages):**
+   - `01-magazine-essay` (`10p → 11p`, exact `5,490,268 B`): Fixed multi-column `ColumnsElem` parent-scoped bottom float anchoring, footnote origin migration prohibition inside `ColumnsElem` (`in_cols_elem`), `rz_wrap_layout_fragment_pairs` common `StyleChain` trunk preservation (`trunk_from_pairs`), `grd_layout_figure_elem_kc` natural-width centering + hyphen overhang accounting, raw TS-in-JS brace-space tokenization (`raw_langs.blood`), and show-raw/footnote realization.
+   - `02-academic-paper` (exact `6,438,828 B`): Achieved 25/25 IEEE bibliography entry parity (`cite.blood` + `Breakpoint::Normal.trim` trailing-space trimming in `inline.blood`), unsplit breakable auto grid-row splitting (`grd_pager_layout_row`), and `eq:plancherel` math sizing.
+   - `03-magpie-anthology` (exact `13,296,664 B`): Fixed URL line breaking, footnote/link realization, and raw-in-strong/footnote styling across all 41 pages.
+   - `04-stress-tables-math` (exact `7,374,836 B`): Fixed inner-to-outer `Length` folding (`raw.blood`) and `Em(0.85)` relative font scaling in `flow.blood` to eliminate the final 1-ULP `<symbol id>` hash mismatch.
+2. **Pure-Blood OpenType Font Subsetter & Modern PDF Export (`pkg/otf`, `pkg/pdf`):**
+   - Added pure-Blood TrueType (`pkg/otf/src/subset.blood`) and CFF1 (`pkg/otf/src/subset_cff.blood`) subsetters with transitive composite-glyph closure and 29 new unit tests (`subset_tests.blood`).
+   - Added `FlateDecode` stream compression, PDF Type 2 axial shadings & `/SMask` transparency, O(1) destination maps, `PagedPosition::ORIGIN` fallback, and multi-glyph vertical `Tm` emission for stretched math delimiters (`y_offset` + `y_advance_raw`).
+3. **Convergence-Pass Memoization, Zero-Copy CFF1 & Fast SVG Export (`pkg/layout`, `pkg/otf`, `pkg/svg`, `pkg/eval`, `pkg/realize`):**
+   - Added `FlwPairMemo`, `marg_frame_memo`, hoisted `PageElem.{header,footer}` marginal slot extraction (`flw_extract_marg_slots_content`), `RealizeSession` reuse across convergence passes, pooled `FlowPiece.page_cfg`, eliminated `saved_scopes.base.clone()` in `pkg/eval/src/call.blood`, and implemented zero-copy CFF1 parsing + `pkg/svg/src/cff_fast.blood` (`8–12 ms` SVG export across 11–41 pages).
+4. **Closing 34 of 36 Non-PDF-Image All-3 Failures (`36 → 2`) & Unmasking Delayed Assertions:**
+   - Fixed `query-within` heading-body tracking and `parent_loc` footnote grouping, unmasking `"Assertion failed"` delayed-error checking in `tools/runner/src/{svg,render,pdf}_stage.blood`, while resolving balanced-column, footnote, grid-header/footer, outline, and introspection edge cases to lift `svg` to `99.52%`, `render` to `99.30%`, and `pdf-semantic` to `99.65%`.
+
+---
+
+## 5. Honest Analysis of Remaining Failures
 
 ### `eval` (`3,782 / 3,792`, 99.74%) & `realize` (`3,785 / 3,792`, 99.82%)
-- **10/10** remaining `eval` failures are `foundations/plugin.txt` (requires an embedded `wasmi` WebAssembly plugin VM).
-- **7** remaining `realize` failures: `4` plugin cases, `2` `tiling-relative-polygon`/`tiling-relative-stack` validation cases, `1` `measure-counter-width`.
+- **10 / 10** remaining `eval` failures are `foundations/plugin.txt` (requires an embedded `wasmi` WebAssembly plugin VM).
+- **7** remaining `realize` failures: 4 plugin cases, 2 `tiling-relative-*` validation cases, 1 `measure-counter-width`.
 
-### `svg` (`2,242 / 2,299`), `render` (`2,243 / 2,299`), `pdf-semantic` (`2,248 / 2,299`)
-Only **`40`** cases fail across all three stages simultaneously (and **4** of those are `visualize/image.txt::image-pdf-*`, requiring a `hayro` PDF-as-image rasterizer — leaving only **36 non-PDF-image all-3 failures** across the entire 2,299-test Typst suite!):
-1. **PDF-as-image (`visualize/image.txt`, 4 cases) & `<panic>` golden (`visualize/tiling.txt::tiling-negative-area`, 1 `render`-only):** Irreducible without embedding a PDF rasterizer (`hayro`) or deliberately crashing on 0×0 pixmaps.
-2. **Complex multi-page footnotes, balanced columns & grid header/footer overflow (~12 all-3 cases):** `footnote-{break-across-pages-float,duplicate,in-table}`, `issue-5496-footnote-never-fits-multiple`, `columns-balanced-{figures,footnotes}`, `grid-header-lack-of-space`, `grid-header-too-large-repeating-orphan-with-footer`, `grid-header-and-footer-lack-of-space`, `grid-rowspan-split-15`, `place-float-{clearance-empty,counter}`.
-3. **Remaining introspection / figure / outline / par / delayed-error edges (~16 all-3 cases):** `issue-4966-figure-float-counter`, `figure-theorem`, `counter-display-matching-numbering-{full,wrong}`, `issue-3726-query-show-set`, `tags-grouping`, `issue-7188-grid-counter-order`, `measure-citation-deeply-nested`, `issue-6822-layout-multiple`, `transform-rotate-relative-sizing`, `baseline-breakable-display-math`, `par-{first-line-indent,semantic-align}`, `issue-785-cite-locate`, `issue-4476-outline-rtl-title-ending-in-ltr-text`, `heading-hanging-indent-auto-cj-punct`, `terms-rtl`, `coma`, plus `context-in-show-rule-query` & `get-rule-assertion-failure` (detached span on delayed assertion failures).
-4. **Single-stage residual diffs (`9` `svg`-only, `7` `pdf`-only, `12` `render`-only):**
-   - `svg`-only (`9`): 4 sub-ULP `columns-balanced*` `translate(x 0)` diffs, `issue-5024-spill-backlog`, `show-bare-basic` (1-ULP `text.size` hash), and 3 outer-vs-inner translate splits (`figure-and-caption-show`, `figure-tags-block-equation-with-caption`, `figure-tags-additional-caption-inside-table`).
-   - `render`-only (`12`): 10 stem from `paged` frame-group flattening (`f32` per-group `pre_translate` rounding), 1 is `<panic>` (`tiling-negative-area`), and 1 is SVG-in-OT anti-aliasing (`show-in-show`).
-   - `pdf`-only (`7`): 3 missing nested heading outline tags (`issue-5719-{enum,list}-nested`, `heading-syntax-at-start`), `issue-5723-grid-heading-numbering` bookmark order, `convergence-query-first-and-unique`, `issue-5496-footnote-in-float-never-fits`, and `logical-children-tags-hide-around-footnote`.
+### `svg` (`2,288 / 2,299`), `render` (`2,283 / 2,299`), `pdf-semantic` (`2,291 / 2,299`)
+Across the entire 2,299-test Typst visual suite, **only 2 non-PDF-image tests fail all three stages simultaneously** (`layout/columns.txt::columns-balanced-figures` and `model/cite.txt::issue-785-cite-locate`):
+1. **PDF-as-image (`visualize/image.txt::image-pdf-*`, 4 cases across all 3 stages) & `<panic>` golden (`visualize/tiling.txt::tiling-negative-area`, 1 `render`-only):** Requires an embedded PDF-as-image rasterizer (`hayro`) or deliberately panicking on negative-area tilings.
+2. **Remaining non-PDF-image all-3 failures (2 cases):** `layout/columns.txt::columns-balanced-figures` (balanced-column figure placement) and `model/cite.txt::issue-785-cite-locate` (citation location height).
+3. **Single-stage residual diffs (`5` `svg`-only, `2` `pdf`-only, `9` `render`-only):**
+   - `svg`-only (`5`): 4 sub-ULP `columns-balanced*` `translate(x 0)` rounding diffs + `layout/hide.txt::issue-622-hide-meta-cite`.
+   - `pdf`-only (`2`): `introspection/convergence.txt::convergence-query-first-and-unique` and `layout/flow/footnote.txt::footnote-break-across-pages-float` (link destination coordinates).
+   - `render`-only (`9`): `f32` per-group `pre_translate` rounding from frame-group nesting (`linebreak-link`, `linebreak-link-ip-host`, `footnote-nested`, `footnote-in-list`, `list-mix`, `issue-5719-terms-nested`, `terms-built-in-loop`, `outline-indent-auto`, `coma`) — all 9 already pass `svg` AND `pdf-semantic` byte-identically.
 
-### `paged` (`1,200 / 2,299`, 52.20%)
-`paged` enforces strict IEEE-754 64-bit hex equality (`f64:...`) on every coordinate, exact source spans, and exact frame item counts (`TagStart`/`TagEnd` nesting). Of the `1,042` cases that already pass `svg` byte-for-byte yet fail `paged`, the remaining gaps are primarily `frame:nitems` (~520, missing internal `pdf-marker-tag` / cell/list/block soft-group nesting), `frame:size` 1-ULP rounding (~165), `content:par` repr normalization (~38), and `diagnostics` warning hints (~50).
+### `paged` (`1,203 / 2,299`, 52.33%)
+`paged` enforces strict IEEE-754 64-bit hex equality (`f64:...`), exact source spans, and exact internal `Frame`/`Group` item counts (`TagStart`/`TagEnd` and soft-group nesting). Of the `1,085` cases that already pass `svg` byte-for-byte yet fail `paged`, the remaining gaps are primarily internal soft-group / `pdf-marker-tag` item counts, 1-ULP `frame:size` hex differences, `content:par` repr formatting, and diagnostic hint lines.
 
 ---
 
-## 5. Package Inventory (`276,095 LoC`, `226` Files)
+## 6. Package Inventory (`297,004 LoC`, `230` Files)
 
 | Package | Files | Blood LoC | Role |
 | :--- | ---: | ---: | :--- |
-| `pkg/layout` | 10 | 55,920 | Flow, balanced columns, floats, footnotes, grids/tables, inline shaping/wrapping, font book, OpenType `MATH` (403/403), shapes/gradients/transforms |
-| `pkg/library` | 25 | 42,291 | 144 elements, 301 functions, 39 types, codex symbols, CMYK ICC A2B0 LUT, 15 colormaps, 114 HTML tags, JSON/TOML/YAML/CSV/XML/CBOR |
-| `pkg/shape` | 32 | 28,216 | 100% HarfBuzz-conformant OpenType GDEF/GSUB/GPOS shaper across all major scripts |
-| `pkg/render` | 21 | 23,750 | Exact RGBA8 Bezier/hairline/gradient/tiling/glyph rasterizer, PNG/JPEG/GIF/WebP/SVG/COLR/SVGinOT decoders, PNG encoder |
-| `pkg/pdf` | 6 | 20,682 | Fast PDF 1.7 exporter, **100% PDF/UA tagged structure trees (133/133)**, indexed PNG/GIF/WebP & vector SVG-to-PDF renderer, outlines/links |
-| `pkg/realize` | 13 | 16,584 | Show/set realization, regex show rules, grid validation, outlines, citations, footnotes, cross-wrapper space collapse, raw highlight |
+| `pkg/layout` | 10 | 65,947 | Flow, balanced columns, floats, footnotes, grids/tables, inline shaping/wrapping, convergence-pass memoization, OpenType `MATH` (403/403) |
+| `pkg/library` | 25 | 42,512 | 144 elements, 301 functions, 39 types, codex symbols, CMYK ICC A2B0 LUT, 15 colormaps, 114 HTML tags, JSON/TOML/YAML/CSV/XML/CBOR |
+| `pkg/shape` | 32 | 29,029 | 100% HarfBuzz-conformant OpenType GDEF/GSUB/GPOS shaper across all major scripts |
+| `pkg/render` | 21 | 23,762 | Exact RGBA8 Bezier/hairline/gradient/tiling/glyph rasterizer, PNG/JPEG/GIF/WebP/SVG/COLR/SVGinOT decoders, PNG encoder |
+| `pkg/pdf` | 6 | 22,249 | PDF 1.7 exporter with pure-Blood TTF/CFF1 subsetting, `FlateDecode`, Type 2 shadings & `/SMask`, multi-glyph vertical `Tm`, **100% PDF/UA tags (133/133)** |
+| `pkg/realize` | 13 | 19,552 | Show/set realization with `RealizeSession` reuse, regex show rules, grid validation, outlines, citations, footnotes, syntax highlighting |
+| `pkg/otf` | 23 | 16,048 | 100% byte-identical SFNT, `cmap`, `glyf`, zero-copy `CFF`/`CFF2`, variable font tables, `COLR` v0/v1, `MATH`, `SVG `, + pure-Blood TTF & CFF1 subsetters |
 | `pkg/html` | 12 | 14,967 | 100% byte-identical HTML5 DOM/encoder, MathML IR, BibTeX/CSL, base64 images, inline SVG frames |
-| `tools/runner` | 16 | 13,622 | 15-stage native Blood differential test runner + test prelude |
+| `tools/runner` | 16 | 13,618 | 15-stage native Blood differential test runner + test prelude |
 | `pkg/textbreak` | 14 | 12,828 | 100% byte-identical UAX#14/29/9 Bidi, Hypher tries, ICU4X Thai LSTM |
 | `pkg/syntax` | 17 | 12,792 | 100% byte-identical lexer, parser, red/green tree, spans, `Lines`, typed AST, incremental reparser |
-| `pkg/otf` | 20 | 12,487 | 100% byte-identical SFNT, `cmap`, `glyf`, `CFF`, `CFF2`, variable font tables, `COLR` v0/v1, `MATH`, `SVG ` |
-| `pkg/eval` | 16 | 9,091 | 100% non-plugin VM, scopes, closures, modules/imports, rules, context/introspection builtins |
-| `pkg/svg` | 7 | 7,457 | Byte-identical SVG exporter, pure-Blood `usvg`/`kurbo` SVG-in-OT normalizer, O(1) `<defs>` dedup, fast integer coordinate formatting |
+| `pkg/eval` | 16 | 9,295 | 100% non-plugin VM, scopes, closures, modules/imports, rules, context/introspection builtins |
+| `pkg/svg` | 8 | 8,788 | Byte-identical SVG exporter, fast CFF1 outline emitter (`cff_fast.blood`), pure-Blood `usvg`/`kurbo` SVG-in-OT normalizer, O(1) `<defs>` dedup |
 | `pkg/unicode` | 4 | 2,452 | Generated Unicode property tables & UAX#29 grapheme clusters |
 | `pkg/utils` | 6 | 1,213 | Scalar math, rounding, SipHash-1-3, bitsets |
-| `cli` | 2 | 742 | `typst-blood` CLI (`compile`, `parse`, `eval`, `--root`, `--font-path`, `--ppi`) |
+| `cli` | 2 | 852 | `typst-blood` CLI (`compile`, `parse`, `eval`, `--root`, `--font-path`, `--today`, `--ppi`) |
 | `pkg/frame` | 2 | 642 | `Frame`, `FrameItem`, `PagedDocument`, `Transform`, `Curve`, `Shape`, `TextItem` |
-| `pkg/wasm` | 2 | 356 | Zero-import freestanding `wasm32-unknown-unknown` `@export` entrypoints |
+| `pkg/wasm` | 2 | 455 | Zero-import freestanding `wasm32-unknown-unknown` `@export` entrypoints |
 | `workspace.blood` | 1 | 3 | Workspace manifest |
-| **Total** | **226** | **276,095** | **268 / 268 Blood unit tests passing · 354+ commits · 0 compiler ICEs** |
+| **Total** | **230** | **297,004** | **297 / 297 Blood unit tests passing · 444+ commits · 0 compiler ICEs** |
