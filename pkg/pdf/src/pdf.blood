@@ -2751,221 +2751,274 @@ priv fn build_tounicode(font: UsedFont) -> Vec<u8> {
     b.into_vec()
 }
 
+priv struct PreparedFontData {
+    base_font_name: str
+    is_cff_out: bool
+    use_font_file3: bool
+    file_stream: Vec<u8>
+    cid_to_gid_stream: Option<Vec<u8>>
+    tounicode_stream: Vec<u8>
+}
+
+priv fn pdf_prepare_font_data(uf: UsedFont, faces: [otf.Face], embed: bool) -> PreparedFontData {
+    let face_idx_u = uf.index.to_u64()
+    let has_face = face_idx_u < faces.len()
+    let is_cff_out = false
+    let use_font_file3 = false
+    let cid_to_gid_stream: Option<Vec<u8>> = .None
+    let base_font_name = uf.ps_name.clone()
+    let file_stream: Vec<u8> = if embed && has_face {
+        let sub_opt: Option<otf.SubsetResult> = if uf.can_subset {
+            otf.subset_font(faces[face_idx_u].data, faces[face_idx_u].face_index, uf.remapper)
+        } else {
+            .None
+        }
+        match sub_opt {
+            .Some(sub) => {
+                let gids_vec = sub.remapper.remapped_gids()
+                let tag = pdf_subset_tag(uf.ps_name, gids_vec.view_of())
+                let nb = std.text.Builder.with_capacity(tag.len() + uf.ps_name.len())
+                nb.push_str(tag)
+                nb.push_str(uf.ps_name)
+                base_font_name = nb.finish()
+                is_cff_out = sub.is_cff
+                use_font_file3 = sub.is_cff
+                let raw = sub.data.view_of()
+                let compressed = std.compress.deflate.deflate_zlib(raw)
+                let use_flate = compressed.len() < raw.len()
+                let payload = if use_flate { compressed.view_of() } else { raw }
+                let sd = std.bytes.Bytes.with_capacity(payload.len() + 128u64)
+                sd.push_str("<< /Length ")
+                sd.push_u64(payload.len())
+                if !sub.is_cff {
+                    sd.push_str(" /Length1 ")
+                    sd.push_u64(raw.len())
+                }
+                if use_flate {
+                    sd.push_str(" /Filter /FlateDecode")
+                }
+                if sub.is_cff {
+                    sd.push_str(" /Subtype /CIDFontType0C")
+                }
+                sd.push_str(" >>\nstream\n")
+                sd.push_bytes(payload)
+                sd.push_str("\nendstream")
+                sd.into_vec()
+            }
+            .None => {
+                let has_cff = faces[face_idx_u].has_table(0x43464620u32)
+                is_cff_out = has_cff
+                use_font_file3 = has_cff
+                let raw = faces[face_idx_u].data
+                let compressed = std.compress.deflate.deflate_zlib(raw)
+                let use_flate = compressed.len() < raw.len()
+                let payload = if use_flate { compressed.view_of() } else { raw }
+                let sd = std.bytes.Bytes.with_capacity(payload.len() + 128u64)
+                sd.push_str("<< /Length ")
+                sd.push_u64(payload.len())
+                if !has_cff {
+                    sd.push_str(" /Length1 ")
+                    sd.push_u64(raw.len())
+                }
+                if use_flate {
+                    sd.push_str(" /Filter /FlateDecode")
+                }
+                if has_cff {
+                    sd.push_str(" /Subtype /OpenType")
+                }
+                sd.push_str(" >>\nstream\n")
+                sd.push_bytes(payload)
+                sd.push_str("\nendstream")
+                if uf.can_subset && !has_cff {
+                    let orig_gids = uf.remapper.remapped_gids()
+                    let map_raw = std.bytes.Bytes.with_capacity(orig_gids.len() * 2u64)
+                    for og in orig_gids {
+                        map_raw.push_byte((og >> 8u16).to_u8())
+                        map_raw.push_byte((og & 0xFFu16).to_u8())
+                    }
+                    let map_vec = map_raw.into_vec()
+                    cid_to_gid_stream = .Some(push_stream_body_compressed("<<", map_vec.view_of()))
+                }
+                sd.into_vec()
+            }
+        }
+    } else {
+        let dummy: [u8] = []
+        if has_face {
+            let has_cff = faces[face_idx_u].has_table(0x43464620u32)
+            is_cff_out = has_cff
+            use_font_file3 = has_cff
+        }
+        push_stream_body("<<", dummy)
+    }
+    let cmap = build_tounicode(uf)
+    let tounicode_stream = push_stream_body_compressed("<<", cmap.view_of())
+    PreparedFontData {
+        base_font_name
+        is_cff_out
+        use_font_file3
+        file_stream
+        cid_to_gid_stream
+        tounicode_stream
+    }
+}
+
+priv fn pdf_emit_prepared_font(
+    mut o: PdfObjects,
+    uf: UsedFont,
+    move prep: PreparedFontData,
+    faces: [otf.Face],
+    embed: bool,
+) -> u64 {
+    let face_idx_u = uf.index.to_u64()
+    let has_face = face_idx_u < faces.len()
+    let font_obj = o.reserve()
+    let cid_obj = o.reserve()
+    let desc_obj = o.reserve()
+    let tounicode_obj = o.reserve()
+    let file_obj = o.reserve()
+    o.set(file_obj, move prep.file_stream)
+    let cid_to_gid_obj: u64 = match move prep.cid_to_gid_stream {
+        .Some(ms) => {
+            let id = o.reserve()
+            o.set(id, move ms)
+            id
+        }
+        .None => 0u64
+    }
+    o.set(tounicode_obj, move prep.tounicode_stream)
+
+    // Descriptor.
+    let bb_x0: i64 = 0i64
+    let bb_y0: i64 = -250i64
+    let bb_x1: i64 = 1000i64
+    let bb_y1: i64 = 1000i64
+    let mut_asc: i64 = 800i64
+    let mut_desc: i64 = -200i64
+    let mut_cap: i64 = 700i64
+    let mut_italic: f64 = 0.0
+    if has_face {
+        let upem = faces[face_idx_u].units_per_em().to_f64()
+        if upem > 0.0 {
+            let scale = 1000.0 / upem
+            let r = faces[face_idx_u].global_bounding_box()
+            bb_x0 = (r.x_min.to_f64() * scale).round().to_i64()
+            bb_y0 = (r.y_min.to_f64() * scale).round().to_i64()
+            bb_x1 = (r.x_max.to_f64() * scale).round().to_i64()
+            bb_y1 = (r.y_max.to_f64() * scale).round().to_i64()
+            mut_asc = (faces[face_idx_u].ascender().to_f64() * scale).round().to_i64()
+            mut_desc = (faces[face_idx_u].descender().to_f64() * scale).round().to_i64()
+            match faces[face_idx_u].capital_height() {
+                .Some(ch) => { mut_cap = (ch.to_f64() * scale).round().to_i64() }
+                .None => {}
+            }
+            mut_italic = faces[face_idx_u].italic_angle().to_f64()
+        }
+    }
+    let db = std.bytes.Bytes.with_capacity(256u64)
+    db.push_str("<< /Type /FontDescriptor /FontName ")
+    push_pdf_name_escaped(mut db, prep.base_font_name)
+    db.push_str(" /Flags 4 /FontBBox [")
+    db.push_i64(bb_x0)
+    db.push_byte(' ')
+    db.push_i64(bb_y0)
+    db.push_byte(' ')
+    db.push_i64(bb_x1)
+    db.push_byte(' ')
+    db.push_i64(bb_y1)
+    db.push_str("] /ItalicAngle ")
+    push_num(mut db, mut_italic)
+    db.push_str(" /Ascent ")
+    db.push_i64(mut_asc)
+    db.push_str(" /Descent ")
+    db.push_i64(mut_desc)
+    db.push_str(" /CapHeight ")
+    db.push_i64(mut_cap)
+    db.push_str(" /StemV 80")
+    if embed {
+        if prep.use_font_file3 {
+            db.push_str(" /FontFile3 ")
+        } else {
+            db.push_str(" /FontFile2 ")
+        }
+        db.push_u64(file_obj)
+        db.push_str(" 0 R")
+    }
+    db.push_str(" >>")
+    o.set(desc_obj, db.into_vec())
+
+    // CIDFont.
+    let cb = std.bytes.Bytes.new()
+    if prep.is_cff_out {
+        cb.push_str("<< /Type /Font /Subtype /CIDFontType0 /BaseFont ")
+    } else {
+        cb.push_str("<< /Type /Font /Subtype /CIDFontType2 /BaseFont ")
+    }
+    push_pdf_name_escaped(mut cb, prep.base_font_name.clone())
+    cb.push_str(" /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor ")
+    cb.push_u64(desc_obj)
+    cb.push_str(" 0 R")
+    if !prep.is_cff_out {
+        if cid_to_gid_obj > 0u64 {
+            cb.push_str(" /CIDToGIDMap ")
+            cb.push_u64(cid_to_gid_obj)
+            cb.push_str(" 0 R")
+        } else {
+            cb.push_str(" /CIDToGIDMap /Identity")
+        }
+    }
+    cb.push_str(" /DW 1000 /W [")
+    for g in uf.glyphs {
+        cb.push_byte(' ')
+        cb.push_u64(g.gid.to_u64())
+        cb.push_str(" [")
+        let w = std.f64.round(g.width * 1000.0)
+        cb.push_i64(w.to_i64())
+        cb.push_str("]")
+    }
+    cb.push_byte(' ')
+    cb.push_str("] >>")
+    o.set(cid_obj, cb.into_vec())
+
+    // Type0 font.
+    let fb = std.bytes.Bytes.with_capacity(prep.base_font_name.len() + 144u64)
+    fb.push_str("<< /Type /Font /Subtype /Type0 /BaseFont ")
+    let ps0_b = std.text.Builder.with_capacity(prep.base_font_name.len() + 11u64)
+    ps0_b.push_str(prep.base_font_name)
+    ps0_b.push_str("-Identity-H")
+    push_pdf_name_escaped(mut fb, ps0_b.finish())
+    fb.push_str(" /Encoding /Identity-H /DescendantFonts [")
+    fb.push_u64(cid_obj)
+    fb.push_str(" 0 R] /ToUnicode ")
+    fb.push_u64(tounicode_obj)
+    fb.push_str(" 0 R >>")
+    o.set(font_obj, fb.into_vec())
+    font_obj
+}
+
 priv fn build_font_objects(mut o: PdfObjects, mut fs: FontStore, faces: [otf.Face], embed: bool) -> Vec<u64> {
-    // Returns the Type0 font object number for each used font index.
     let refs: Vec<u64> = Vec.with_capacity(fs.fonts.len())
     let n = fs.fonts.len()
     let i: u64 = 0u64
     while i < n {
-        let face_idx_u = fs.fonts[i].index.to_u64()
-        let has_face = face_idx_u < faces.len()
-        let font_obj = o.reserve()
-        let cid_obj = o.reserve()
-        let desc_obj = o.reserve()
-        let tounicode_obj = o.reserve()
-        let file_obj = o.reserve()
+        let prep = pdf_prepare_font_data(fs.fonts[i], faces, embed)
+        refs.push(pdf_emit_prepared_font(mut o, fs.fonts[i], move prep, faces, embed))
+        i += 1u64
+    }
+    refs
+}
 
-        // Font file.
-        let is_cff_out = false
-        let use_font_file3 = false
-        let cid_to_gid_obj: u64 = 0u64
-        let base_font_name = fs.fonts[i].ps_name.clone()
-        if embed && has_face {
-            let sub_opt: Option<otf.SubsetResult> = if fs.fonts[i].can_subset {
-                otf.subset_font(faces[face_idx_u].data, faces[face_idx_u].face_index, fs.fonts[i].remapper)
-            } else {
-                .None
-            }
-            match sub_opt {
-                .Some(sub) => {
-                    let gids_vec = sub.remapper.remapped_gids()
-                    let tag = pdf_subset_tag(fs.fonts[i].ps_name, gids_vec.view_of())
-                    let nb = std.text.Builder.with_capacity(tag.len() + fs.fonts[i].ps_name.len())
-                    nb.push_str(tag)
-                    nb.push_str(fs.fonts[i].ps_name)
-                    base_font_name = nb.finish()
-                    is_cff_out = sub.is_cff
-                    use_font_file3 = sub.is_cff
-                    let raw = sub.data.view_of()
-                    let compressed = std.compress.deflate.deflate_zlib(raw)
-                    let use_flate = compressed.len() < raw.len()
-                    let payload = if use_flate { compressed.view_of() } else { raw }
-                    let sd = std.bytes.Bytes.with_capacity(payload.len() + 128u64)
-                    sd.push_str("<< /Length ")
-                    sd.push_u64(payload.len())
-                    if !sub.is_cff {
-                        sd.push_str(" /Length1 ")
-                        sd.push_u64(raw.len())
-                    }
-                    if use_flate {
-                        sd.push_str(" /Filter /FlateDecode")
-                    }
-                    if sub.is_cff {
-                        sd.push_str(" /Subtype /CIDFontType0C")
-                    }
-                    sd.push_str(" >>\nstream\n")
-                    sd.push_bytes(payload)
-                    sd.push_str("\nendstream")
-                    o.set(file_obj, sd.into_vec())
-                }
-                .None => {
-                    let has_cff = faces[face_idx_u].has_table(0x43464620u32)
-                    is_cff_out = has_cff
-                    use_font_file3 = has_cff
-                    let raw = faces[face_idx_u].data
-                    let compressed = std.compress.deflate.deflate_zlib(raw)
-                    let use_flate = compressed.len() < raw.len()
-                    let payload = if use_flate { compressed.view_of() } else { raw }
-                    let sd = std.bytes.Bytes.with_capacity(payload.len() + 128u64)
-                    sd.push_str("<< /Length ")
-                    sd.push_u64(payload.len())
-                    if !has_cff {
-                        sd.push_str(" /Length1 ")
-                        sd.push_u64(raw.len())
-                    }
-                    if use_flate {
-                        sd.push_str(" /Filter /FlateDecode")
-                    }
-                    if has_cff {
-                        sd.push_str(" /Subtype /OpenType")
-                    }
-                    sd.push_str(" >>\nstream\n")
-                    sd.push_bytes(payload)
-                    sd.push_str("\nendstream")
-                    o.set(file_obj, sd.into_vec())
-                    if fs.fonts[i].can_subset && !has_cff {
-                        let orig_gids = fs.fonts[i].remapper.remapped_gids()
-                        let map_raw = std.bytes.Bytes.with_capacity(orig_gids.len() * 2u64)
-                        for og in orig_gids {
-                            map_raw.push_byte((og >> 8u16).to_u8())
-                            map_raw.push_byte((og & 0xFFu16).to_u8())
-                        }
-                        let map_vec = map_raw.into_vec()
-                        cid_to_gid_obj = o.reserve()
-                        o.set(cid_to_gid_obj, push_stream_body_compressed("<<", map_vec.view_of()))
-                    }
-                }
-            }
-        } else {
-            let dummy: [u8] = []
-            o.set(file_obj, push_stream_body("<<", dummy))
-            if has_face {
-                let has_cff = faces[face_idx_u].has_table(0x43464620u32)
-                is_cff_out = has_cff
-                use_font_file3 = has_cff
-            }
-        }
-
-        // ToUnicode.
-        let cmap = build_tounicode(fs.fonts[i])
-        o.set(tounicode_obj, push_stream_body_compressed("<<", cmap.view_of()))
-
-        // Descriptor.
-        let bb_x0: i64 = 0i64
-        let bb_y0: i64 = -250i64
-        let bb_x1: i64 = 1000i64
-        let bb_y1: i64 = 1000i64
-        let mut_asc: i64 = 800i64
-        let mut_desc: i64 = -200i64
-        let mut_cap: i64 = 700i64
-        let mut_italic: f64 = 0.0
-        if has_face {
-            let upem = faces[face_idx_u].units_per_em().to_f64()
-            if upem > 0.0 {
-                let scale = 1000.0 / upem
-                let r = faces[face_idx_u].global_bounding_box()
-                bb_x0 = (r.x_min.to_f64() * scale).round().to_i64()
-                bb_y0 = (r.y_min.to_f64() * scale).round().to_i64()
-                bb_x1 = (r.x_max.to_f64() * scale).round().to_i64()
-                bb_y1 = (r.y_max.to_f64() * scale).round().to_i64()
-                mut_asc = (faces[face_idx_u].ascender().to_f64() * scale).round().to_i64()
-                mut_desc = (faces[face_idx_u].descender().to_f64() * scale).round().to_i64()
-                match faces[face_idx_u].capital_height() {
-                    .Some(ch) => { mut_cap = (ch.to_f64() * scale).round().to_i64() }
-                    .None => {}
-                }
-                mut_italic = faces[face_idx_u].italic_angle().to_f64()
-            }
-        }
-        let db = std.bytes.Bytes.with_capacity(256u64)
-        db.push_str("<< /Type /FontDescriptor /FontName ")
-        push_pdf_name_escaped(mut db, base_font_name)
-        db.push_str(" /Flags 4 /FontBBox [")
-        db.push_i64(bb_x0)
-        db.push_byte(' ')
-        db.push_i64(bb_y0)
-        db.push_byte(' ')
-        db.push_i64(bb_x1)
-        db.push_byte(' ')
-        db.push_i64(bb_y1)
-        db.push_str("] /ItalicAngle ")
-        push_num(mut db, mut_italic)
-        db.push_str(" /Ascent ")
-        db.push_i64(mut_asc)
-        db.push_str(" /Descent ")
-        db.push_i64(mut_desc)
-        db.push_str(" /CapHeight ")
-        db.push_i64(mut_cap)
-        db.push_str(" /StemV 80")
-        if embed {
-            if use_font_file3 {
-                db.push_str(" /FontFile3 ")
-            } else {
-                db.push_str(" /FontFile2 ")
-            }
-            db.push_u64(file_obj)
-            db.push_str(" 0 R")
-        }
-        db.push_str(" >>")
-        o.set(desc_obj, db.into_vec())
-
-        // CIDFont.
-        let cb = std.bytes.Bytes.new()
-        if is_cff_out {
-            cb.push_str("<< /Type /Font /Subtype /CIDFontType0 /BaseFont ")
-        } else {
-            cb.push_str("<< /Type /Font /Subtype /CIDFontType2 /BaseFont ")
-        }
-        push_pdf_name_escaped(mut cb, base_font_name.clone())
-        cb.push_str(" /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor ")
-        cb.push_u64(desc_obj)
-        cb.push_str(" 0 R")
-        if !is_cff_out {
-            if cid_to_gid_obj > 0u64 {
-                cb.push_str(" /CIDToGIDMap ")
-                cb.push_u64(cid_to_gid_obj)
-                cb.push_str(" 0 R")
-            } else {
-                cb.push_str(" /CIDToGIDMap /Identity")
-            }
-        }
-        cb.push_str(" /DW 1000 /W [")
-        for g in fs.fonts[i].glyphs {
-            cb.push_byte(' ')
-            cb.push_u64(g.gid.to_u64())
-            cb.push_str(" [")
-            let w = std.f64.round(g.width * 1000.0)
-            cb.push_i64(w.to_i64())
-            cb.push_str("]")
-        }
-        cb.push_byte(' ')
-        cb.push_str("] >>")
-        o.set(cid_obj, cb.into_vec())
-
-        // Type0 font.
-        let fb = std.bytes.Bytes.with_capacity(base_font_name.len() + 144u64)
-        fb.push_str("<< /Type /Font /Subtype /Type0 /BaseFont ")
-        let ps0_b = std.text.Builder.with_capacity(base_font_name.len() + 11u64)
-        ps0_b.push_str(base_font_name)
-        ps0_b.push_str("-Identity-H")
-        push_pdf_name_escaped(mut fb, ps0_b.finish())
-        fb.push_str(" /Encoding /Identity-H /DescendantFonts [")
-        fb.push_u64(cid_obj)
-        fb.push_str(" 0 R] /ToUnicode ")
-        fb.push_u64(tounicode_obj)
-        fb.push_str(" 0 R >>")
-        o.set(font_obj, fb.into_vec())
-        refs.push(font_obj)
+priv fn build_font_objects_from_prepped(
+    mut o: PdfObjects,
+    fs: FontStore,
+    move preps: Vec<PreparedFontData>,
+    faces: [otf.Face],
+    embed: bool,
+) -> Vec<u64> {
+    let refs: Vec<u64> = Vec.with_capacity(fs.fonts.len())
+    let i: u64 = 0u64
+    for prep in move preps {
+        refs.push(pdf_emit_prepared_font(mut o, fs.fonts[i], move prep, faces, embed))
         i += 1u64
     }
     refs
@@ -14192,14 +14245,27 @@ priv fn export_pdf_analyzed_inner(
     export_pdf_core(mut owned_doc, fonts, opts, want_analysis, mut empty_out, false).0
 }
 
-priv fn export_pdf_core(
+priv struct PdfPagesStage {
+    structure: DocStructure
+    dests_map: Map<str, NamedDest>
+    all_dests_map: Map<str, NamedDest>
+    tb: TagBuilder
+    lbl_nums: std.bytes.Bytes
+    lbl_count: u64
+    sem: SemBuilder
+    page_hs: Vec<f64>
+    fs: FontStore
+    pool: PdfResourcePool
+    contents: Vec<PageContent>
+}
+
+priv fn pdf_run_pages_stage(
     mut doc: frame.PagedDocument,
     fonts: [otf.Face],
     opts: PdfExportOptions,
     want_analysis: bool,
-    mut out_slice: [u8],
-    stream_out: bool,
-) -> (PdfExportResult, i32) {
+    compress_inline: bool,
+) -> PdfPagesStage {
     let n = doc.pages.len()
     let (structure, tag_content_pool, tag_contents, tag_contents_by_key, tag_pages) = scan_document_structure_take(mut doc, opts.lang)
     let dests_map: Map<str, NamedDest> = Map.new<str, NamedDest>()
@@ -14699,13 +14765,54 @@ priv fn export_pdf_core(
                 lj += 1u64
             }
         }
-        pc_new.data = push_stream_body_compressed("<<", pc_new.data.view_of())
+        if compress_inline {
+            pc_new.data = push_stream_body_compressed("<<", pc_new.data.view_of())
+        }
         contents.push(pc_new)
         // Release emitted page frame payloads immediately (only frame.size and bleed are read below).
         let _ = std.mem.replace(mut doc.pages[p].frame.items, [])
         let _ = std.mem.replace(mut doc.pages[p].frame.tag_entries, [])
         p += 1u64
     }
+    PdfPagesStage {
+        structure
+        dests_map
+        all_dests_map
+        tb
+        lbl_nums
+        lbl_count
+        sem
+        page_hs
+        fs
+        pool
+        contents
+    }
+}
+
+priv fn pdf_assemble_from_stage(
+    doc: frame.PagedDocument,
+    fonts: [otf.Face],
+    opts: PdfExportOptions,
+    want_analysis: bool,
+    move stage: PdfPagesStage,
+    move prepped_fonts_opt: Option<Vec<PreparedFontData>>,
+    tags_already_normalized: bool,
+    mut out_slice: [u8],
+    stream_out: bool,
+) -> (PdfExportResult, i32) {
+    let n = doc.pages.len()
+    let structure = stage.structure
+    let dests_map = stage.dests_map
+    let all_dests_map = stage.all_dests_map
+    let tb = stage.tb
+    let lbl_nums = stage.lbl_nums
+    let lbl_count = stage.lbl_count
+    let sem = stage.sem
+    let page_hs = stage.page_hs
+    let fs = stage.fs
+    let pool = stage.pool
+    let contents = stage.contents
+
     // Build objects in a second pass: we need page content states first.
     let o = PdfObjects.new()
     let catalog_obj = o.reserve()
@@ -14715,7 +14822,10 @@ priv fn export_pdf_core(
     let struct_root_obj = o.reserve()
     let struct_doc_obj = o.reserve()
 
-    let font_objs = build_font_objects(mut o, mut fs, fonts, opts.embed_font_files)
+    let font_objs = match move prepped_fonts_opt {
+        .Some(preps) => build_font_objects_from_prepped(mut o, fs, move preps, fonts, opts.embed_font_files)
+        .None => build_font_objects(mut o, mut fs, fonts, opts.embed_font_files)
+    }
     let img_refs = pimg_build_xobjects(mut o, mut pool)
     let pat_refs = pimg_build_pattern_objects(mut o, mut pool, font_objs.view_of(), img_refs.view_of())
     let (sh_refs, sm_refs) = pimg_build_shading_objects(mut o, mut pool)
@@ -14994,7 +15104,9 @@ priv fn export_pdf_core(
     let xmp = push_xmp_stream(opts.lang, opts)
     o.set(metadata_obj, push_stream_body("<< /Type /Metadata /Subtype /XML", xmp.view_of()))
 
-    tag_normalize(mut tb)
+    if !tags_already_normalized {
+        tag_normalize(mut tb)
+    }
     let tags_yaml = if want_analysis { build_tags_yaml(tb, opts.lang) } else { "" }
     // Release pooled Content trees & index maps before struct-tree serialization and final PDF assembly.
     tb.content_pool = []
@@ -15212,6 +15324,120 @@ priv fn export_pdf_core(
         semantic: if want_analysis { sem.out.finish() } else { "" }
         tags_yaml
     }, 0i32)
+}
+
+priv fn export_pdf_core(
+    mut doc: frame.PagedDocument,
+    fonts: [otf.Face],
+    opts: PdfExportOptions,
+    want_analysis: bool,
+    mut out_slice: [u8],
+    stream_out: bool,
+) -> (PdfExportResult, i32) {
+    let stage = pdf_run_pages_stage(mut doc, fonts, opts, want_analysis, true)
+    pdf_assemble_from_stage(doc, fonts, opts, want_analysis, move stage, .None, false, mut out_slice, stream_out)
+}
+
+/// Owned parallel multi-core variant of `export_pdf_with_options` using `std.tasks.Tasks`.
+/// Consumes `doc` without cloning it, releasing page frames and tag content pools early,
+/// while running per-page FlateDecode compression, per-font OpenType subsetting + FlateDecode +
+/// ToUnicode generation, and structure-tree normalization concurrently.
+pub fn export_pdf_with_options_par_owned(
+    move doc: frame.PagedDocument,
+    fonts: [otf.Face],
+    opts: PdfExportOptions,
+    jobs: u64,
+) -> Vec<u8> needs { std.tasks.Tasks } {
+    let eff = if jobs == 0u64 { std.tasks.Tasks.width() } else { jobs }
+    if eff <= 1u64 {
+        let empty_out: [u8; 0] = []
+        return export_pdf_core(mut doc, fonts, opts, false, mut empty_out, false).0.bytes
+    }
+    let stage = pdf_run_pages_stage(mut doc, fonts, opts, false, false)
+    let n = stage.contents.len()
+    let nf = stage.fs.fonts.len()
+    let raw_pages: Vec<Vec<u8>> = Vec.with_capacity(n)
+    for pi in 0..n {
+        raw_pages.push(std.mem.replace(mut stage.contents[pi].data, Vec.with_capacity(0u64)))
+    }
+    let raw_v = raw_pages.view_of()
+    let fs_v = stage.fs.fonts.view_of()
+    let embed = opts.embed_font_files
+
+    // Run per-page FlateDecode, per-font subsetting + FlateDecode + ToUnicode, and
+    // tag tree normalization concurrently across the thread pool!
+    let (comp_pages, prepped_fonts) = scope {
+        let pages_task = fork {
+            if n == 0u64 {
+                Vec.with_capacity(0u64)
+            } else {
+                std.tasks.for_n_bounded(n, eff, { p =>
+                    push_stream_body_compressed("<<", raw_v[p].view_of())
+                })
+            }
+        }
+        let fonts_task = fork {
+            if nf == 0u64 {
+                Vec.with_capacity(0u64)
+            } else {
+                std.tasks.for_n_bounded(nf, eff, { fi =>
+                    pdf_prepare_font_data(fs_v[fi], fonts, embed)
+                })
+            }
+        }
+        tag_normalize(mut stage.tb)
+        let cp = std.tasks.Task.join_ok(move pages_task)
+        let pf = std.tasks.Task.join_ok(move fonts_task)
+        (cp, pf)
+    }
+
+    let pi: u64 = 0u64
+    for cd in move comp_pages {
+        stage.contents[pi].data = move cd
+        pi += 1u64
+    }
+    raw_pages = Vec.with_capacity(0u64)
+    let empty_out: [u8; 0] = []
+    pdf_assemble_from_stage(doc, fonts, opts, false, move stage, .Some(move prepped_fonts), true, mut empty_out, false).0.bytes
+}
+
+/// Parallel multi-core variant of `export_pdf_with_options` using `std.tasks.Tasks`.
+pub fn export_pdf_with_options_par(
+    doc: frame.PagedDocument,
+    fonts: [otf.Face],
+    opts: PdfExportOptions,
+    jobs: u64,
+) -> Vec<u8> needs { std.tasks.Tasks } {
+    export_pdf_with_options_par_owned(doc.clone(), fonts, opts, jobs)
+}
+
+/// Owned parallel multi-core variant of `export_pdf` using `std.tasks.Tasks`.
+/// Pass `jobs == 0` for all pool threads, `jobs == 1` for single-threaded fallback.
+pub fn export_pdf_par_owned(move doc: frame.PagedDocument, fonts: [otf.Face], jobs: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let opts = PdfExportOptions {
+        title: doc.title.clone()
+        creator: .Some("typst-blood 0.15.1")
+        authors: Vec.with_capacity(0u64)
+        description: .None
+        keywords: Vec.with_capacity(0u64)
+        creation_date: .None
+        lang: "en"
+        tagged: true
+        display_doc_title: false
+        pdfa_part: .None
+        pdfa_conformance: .None
+        pdfua_part: .None
+        embed_font_files: true
+        pdf_version: "1.7"
+        attachments: []
+    }
+    export_pdf_with_options_par_owned(move doc, fonts, opts, jobs)
+}
+
+/// Parallel multi-core variant of `export_pdf` using `std.tasks.Tasks`.
+/// Pass `jobs == 0` for all pool threads, `jobs == 1` for single-threaded fallback.
+pub fn export_pdf_par(doc: frame.PagedDocument, fonts: [otf.Face], jobs: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    export_pdf_par_owned(doc.clone(), fonts, jobs)
 }
 
 priv fn pdf_u64_len(v: u64) -> u64 {

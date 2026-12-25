@@ -106,10 +106,23 @@ priv fn parse_today_ymd(val: str) -> Option<(i32, u8, u8)> {
     }
 }
 
+priv fn parse_jobs(val: str) -> Option<u64> {
+    try {
+        let v = std.num.parse_u64(val)?
+        if v >= 1u64 && v <= 256u64 {
+            .Some(v)
+        } else {
+            .None
+        }
+    } catch {
+        _ => .None
+    }
+}
+
 priv fn print_help() needs { std.sys.Stdio } {
     emit_out(std.text.concat(syntax.version(), "\n\n"))
     emit_out(
-        "Usage:\n  typst-blood <command> [options]\n\nCommands:\n  compile <input.typ> [output.{svg,html,pdf,png}] [options]\n  parse <input.typ>\n  eval <input.typ> [--root DIR]\n  --version, -V\n  --help, -h\n\nOptions:\n  --format FORMAT     Output format (inferred from output extension by default; svg default)\n  --root DIR          Project root directory for relative file/asset resolution\n                      (defaults to the input file's parent directory)\n  --font-path DIR     Additional font directory, searched recursively (repeatable)\n  --ppi N             Pixels per inch for PNG rasterization (default: 144)\n  --today YYYY-MM-DD  Override datetime.today() date (default: 1970-01-01)\n  --pretty            Pretty-print SVG output with newlines and indentation\n  --svg-padding N     Vertical gap between pages in merged SVG in pt (default: 12)\n"
+        "Usage:\n  typst-blood <command> [options]\n\nCommands:\n  compile <input.typ> [output.{svg,html,pdf,png}] [options]\n  parse <input.typ>\n  eval <input.typ> [--root DIR]\n  --version, -V\n  --help, -h\n\nOptions:\n  --format FORMAT     Output format (inferred from output extension by default; svg default)\n  --root DIR          Project root directory for relative file/asset resolution\n                      (defaults to the input file's parent directory)\n  --font-path DIR     Additional font directory, searched recursively (repeatable)\n  --ppi N             Pixels per inch for PNG rasterization (default: 144)\n  --today YYYY-MM-DD  Override datetime.today() date (default: 1970-01-01)\n  --pretty            Pretty-print SVG output with newlines and indentation\n  --svg-padding N     Vertical gap between pages in merged SVG in pt (default: 12)\n  --jobs N, -j N      Worker thread count (`--jobs 1` forces single-threaded; default: multi-core)\n"
     )
 }
 
@@ -367,6 +380,95 @@ priv fn run_eval(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     0
 }
 
+priv fn collect_font_paths_rec(dir: str, depth: u64, mut paths: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if depth > 8u64 {
+        return
+    }
+    let entries = std.sys.Fs.list(dir)?
+    for entry in entries {
+        let name = entry.name.clone()
+        let full = std.path.join(dir, name.clone())
+        if entry.kind is std.sys.FileKind.Dir {
+            collect_font_paths_rec(full, depth + 1u64, mut paths)?
+        } else if entry.kind is std.sys.FileKind.File && is_font_file(name) {
+            paths.push(move full)
+        }
+    }
+}
+
+priv fn collect_font_paths(font_dirs: [str]) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    if font_dirs.is_empty() {
+        let default_dir = ".upstream/typst-assets/files/fonts"
+        let exists = try {
+            std.sys.Fs.exists(default_dir)?
+        } catch {
+            _ => false
+        }
+        if exists {
+            let ok: bool = try {
+                collect_font_paths_rec(default_dir, 0u64, mut paths)?
+                true
+            } catch {
+                _ => false
+            }
+            if !ok {
+                return .Err("error: cannot read font directory `$default_dir`\n")
+            }
+        }
+    } else {
+        for dir in font_dirs {
+            let ok: bool = try {
+                collect_font_paths_rec(dir, 0u64, mut paths)?
+                true
+            } catch {
+                _ => false
+            }
+            if !ok {
+                return .Err("error: cannot read font directory `$dir`\n")
+            }
+        }
+    }
+    .Ok(move paths)
+}
+
+priv fn load_font_blobs_seq(paths: [str]) -> Result<Vec<Vec<u8>>, str> needs { std.sys.Fs } {
+    let blobs: Vec<Vec<u8>> = Vec.with_capacity(paths.len())
+    for p in paths {
+        match (try std.sys.Fs.read(p)) {
+            .Ok(bytes) => blobs.push(move bytes)
+            .Err(_) => return .Err("error: cannot read font file `$p`\n")
+        }
+    }
+    .Ok(move blobs)
+}
+
+priv fn load_font_blobs_par(paths: [str], jobs: u64) -> Result<Vec<Vec<u8>>, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let n = paths.len()
+    if n == 0u64 {
+        return .Ok([])
+    }
+    let eff = if jobs == 0u64 { std.tasks.Tasks.width() } else { jobs }
+    if eff <= 1u64 || n <= 1u64 {
+        return load_font_blobs_seq(paths)
+    }
+    let results = std.tasks.for_n_bounded(n, eff, { i =>
+        let r: Result<Vec<u8>, str> = match (try std.sys.Fs.read(paths[i])) {
+            .Ok(bytes) => Result.Ok(move bytes)
+            .Err(_) => Result.Err(paths[i].clone())
+        }
+        r
+    })
+    let blobs: Vec<Vec<u8>> = Vec.with_capacity(n)
+    for r in move results {
+        match move r {
+            .Ok(b) => blobs.push(move b)
+            .Err(p) => return .Err("error: cannot read font file `$p`\n")
+        }
+    }
+    .Ok(move blobs)
+}
+
 priv fn load_font_dir_rec(dir: str, depth: u64, mut blobs: Vec<Vec<u8>>) needs { std.sys.Fs } fails { std.sys.IoError } {
     if depth > 8u64 {
         return
@@ -418,7 +520,7 @@ priv fn write_result(
     0
 }
 
-priv fn run_compile(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+priv fn run_compile(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     let total_timer = std.time.Timer.start()
     let input: Option<str> = .None
     let output: Option<str> = .None
@@ -429,6 +531,7 @@ priv fn run_compile(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
     let today_ymd: Option<(i32, u8, u8)> = .None
     let svg_pretty: bool = false
     let svg_padding: f64 = 12.0
+    let jobs: u64 = 0u64
     let i: u64 = 0
     while i < args.len() {
         let a = args[i].clone()
@@ -552,6 +655,30 @@ priv fn run_compile(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
                     return 2
                 }
             }
+        } else if a == "--jobs" || a == "-j" {
+            if i + 1u64 >= args.len() {
+                emit_err("error: --jobs requires a positive integer\n")
+                return 2
+            }
+            i += 1u64
+            let val = args[i].clone()
+            match parse_jobs(val) {
+                .Some(jv) => jobs = jv
+                .None => {
+                    emit_err("error: invalid --jobs value `$val` (expected 1..256)\n")
+                    return 2
+                }
+            }
+        } else if a.starts_with("--jobs=") {
+            let v: view str = a[7u64..a.len()]
+            let val = v.to_owned()
+            match parse_jobs(val) {
+                .Some(jv) => jobs = jv
+                .None => {
+                    emit_err("error: invalid --jobs value `$val` (expected 1..256)\n")
+                    return 2
+                }
+            }
         } else if a == "--help" || a == "-h" {
             print_help()
             return 0
@@ -611,19 +738,19 @@ priv fn run_compile(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
     }
     let (source, world) = init_world(input_path, root_opt, output_path, text)
     world.today_ymd = today_ymd
-    let eval_timer = std.time.Timer.start()
-    let (module, warnings) = match eval.eval_source(mut world, source.clone()) {
-        .Ok(pair) => pair,
-        .Err(e) => {
-            print_diags(source, e.diags)
-            return 1
-        }
-    }
-    let eval_ms = eval_timer.elapsed_ms()
-    print_diags(source, warnings)
-    let content = module.content
 
     if fmt is .Html {
+        let eval_timer = std.time.Timer.start()
+        let (module, warnings) = match eval.eval_source(mut world, source.clone()) {
+            .Ok(pair) => pair,
+            .Err(e) => {
+                print_diags(source, e.diags)
+                return 1
+            }
+        }
+        let eval_ms = eval_timer.elapsed_ms()
+        print_diags(source, warnings)
+        let content = module.content
         let export_timer = std.time.Timer.start()
         let (doc_res, hwarnings) = html.convert_document_with_warnings_files(content, .None, world.files.clone())
         print_diags(source, hwarnings)
@@ -646,38 +773,55 @@ priv fn run_compile(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
         return write_result(input_path, output_path, fmt, .None, eval_ms, 0u64, export_ms, total_ms, std.bytes.of_str(encoded))
     }
 
-    let font_blobs: Vec<Vec<u8>> = []
-    if font_dirs.is_empty() {
-        let default_dir = ".upstream/typst-assets/files/fonts"
-        let exists = try {
-            std.sys.Fs.exists(default_dir)?
-        } catch {
-            _ => false
+    if jobs == 1u64 {
+        return run_compile_seq(
+            input_path, output_path, fmt, ppi, svg_pretty, svg_padding, font_dirs,
+            source, move world, total_timer,
+        )
+    }
+
+    run_compile_par(
+        input_path, output_path, fmt, ppi, svg_pretty, svg_padding, jobs, font_dirs,
+        source, move world, total_timer,
+    )
+}
+
+priv fn run_compile_seq(
+    input_path: str,
+    output_path: str,
+    fmt: Format,
+    ppi: f64,
+    svg_pretty: bool,
+    svg_padding: f64,
+    font_dirs: Vec<str>,
+    source: syntax.Source,
+    move world: eval.EvalWorld,
+    total_timer: std.time.Timer,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let eval_timer = std.time.Timer.start()
+    let (module, warnings) = match eval.eval_source(mut world, source.clone()) {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            print_diags(source, e.diags)
+            return 1
         }
-        if exists {
-            let loaded: bool = try {
-                load_font_dir(default_dir, mut font_blobs)?
-                true
-            } catch {
-                _ => false
-            }
-            if !loaded {
-                emit_err("error: cannot read font directory `$default_dir`\n")
-                return 1
-            }
+    }
+    let eval_ms = eval_timer.elapsed_ms()
+    print_diags(source, warnings)
+    let content = module.content
+
+    let font_paths = match collect_font_paths(font_dirs.view_of()) {
+        .Ok(ps) => ps
+        .Err(msg) => {
+            emit_err(msg)
+            return 1
         }
-    } else {
-        for dir in font_dirs {
-            let loaded: bool = try {
-                load_font_dir(dir, mut font_blobs)?
-                true
-            } catch {
-                _ => false
-            }
-            if !loaded {
-                emit_err("error: cannot read font directory `$dir`\n")
-                return 1
-            }
+    }
+    let font_blobs = match load_font_blobs_seq(font_paths.view_of()) {
+        .Ok(bs) => bs
+        .Err(msg) => {
+            emit_err(msg)
+            return 1
         }
     }
 
@@ -744,7 +888,121 @@ priv fn run_compile(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
     }
 }
 
-priv fn run_main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+priv fn run_compile_par(
+    input_path: str,
+    output_path: str,
+    fmt: Format,
+    ppi: f64,
+    svg_pretty: bool,
+    svg_padding: f64,
+    jobs: u64,
+    font_dirs: Vec<str>,
+    source: syntax.Source,
+    move world: eval.EvalWorld,
+    total_timer: std.time.Timer,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let font_paths = match collect_font_paths(font_dirs.view_of()) {
+        .Ok(ps) => ps
+        .Err(msg) => {
+            emit_err(msg)
+            return 1
+        }
+    }
+    let fp_v = font_paths.view_of()
+
+    // Overlap parallel font loading with sequential source evaluation!
+    let eval_timer = std.time.Timer.start()
+    let (blobs_res, eval_res) = scope {
+        let font_task = fork {
+            load_font_blobs_par(fp_v, jobs)
+        }
+        let er = eval.eval_source(mut world, source.clone())
+        let br = std.tasks.Task.join_ok(move font_task)
+        (br, er)
+    }
+    let eval_ms = eval_timer.elapsed_ms()
+    let (module, warnings) = match eval_res {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            print_diags(source, e.diags)
+            return 1
+        }
+    }
+    print_diags(source, warnings)
+    let content = module.content
+
+    let font_blobs = match blobs_res {
+        .Ok(bs) => bs
+        .Err(msg) => {
+            emit_err(msg)
+            return 1
+        }
+    }
+
+    // Use a raw `buf` rather than `Vec`: Blood's lowerer currently rejects
+    // `Vec.push` for `otf.Face` values that carry a borrowed byte view.
+    let faces_buf: buf<otf.Face> = std.buf.new<otf.Face>()
+    for i in 0..font_blobs.len() {
+        let count = otf.face_count(font_blobs[i].view_of())
+        let j: u32 = 0u32
+        while j < count {
+            if otf.Face.parse(font_blobs[i].view_of(), j) is .Some(face) {
+                std.buf.push(mut faces_buf, move face)
+            }
+            j += 1u32
+        }
+    }
+    let faces: [otf.Face] = std.buf.slice(faces_buf, 0u64, std.buf.len(faces_buf))
+
+    let layout_timer = std.time.Timer.start()
+    let doc_res = match fmt {
+        .Svg | .Png => layout.layout_document_with_world_for_svg_par_owned(move world, move content, faces, jobs)
+        _ => layout.layout_document_with_world_par_owned(move world, move content, faces, jobs)
+    }
+    let doc = match doc_res {
+        .Ok(d) => d,
+        .Err(e) => {
+            print_diags(source, e.diags)
+            return 1
+        }
+    }
+    let layout_ms = layout_timer.elapsed_ms()
+    let page_count = doc.pages.len()
+
+    let export_timer = std.time.Timer.start()
+    match fmt {
+        .Svg => {
+            let out_svg = if svg_pretty {
+                svg.export_svg_merged_par(doc, library.Abs.pt(svg_padding), faces, jobs)
+            } else {
+                svg.export_svg_merged_compact_par(doc, library.Abs.pt(svg_padding), faces, jobs)
+            }
+            let export_ms = export_timer.elapsed_ms()
+            let total_ms = total_timer.elapsed_ms()
+            write_result(input_path, output_path, fmt, .Some(page_count), eval_ms, layout_ms, export_ms, total_ms, std.bytes.of_str(out_svg))
+        }
+        .Pdf => {
+            let bytes = pdf.export_pdf_par_owned(move doc, faces, jobs)
+            let export_ms = export_timer.elapsed_ms()
+            let total_ms = total_timer.elapsed_ms()
+            write_result(input_path, output_path, fmt, .Some(page_count), eval_ms, layout_ms, export_ms, total_ms, bytes)
+        }
+        .Png => {
+            if doc.pages.is_empty() {
+                emit_err("error: cannot render an empty document\n")
+                return 1
+            }
+            let pm = render.render_document(doc, ppi, faces)
+            let bytes = render.encode_png(pm)
+            let export_ms = export_timer.elapsed_ms()
+            let total_ms = total_timer.elapsed_ms()
+            write_result(input_path, output_path, fmt, .Some(page_count), eval_ms, layout_ms, export_ms, total_ms, bytes)
+        }
+        .Html => 1
+    }
+}
+
+priv fn run_main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     let args = std.os.args()
     if args.is_empty() {
         emit_err("usage: typst-blood <compile|parse|eval|--version> ...\n")
@@ -785,7 +1043,7 @@ priv fn run_main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         run_main()
     }
 }
@@ -837,4 +1095,51 @@ test "cli font extension and root path helpers" {
     assert should_skip_root_dir(".git")
     assert should_skip_root_dir("_build")
     assert !should_skip_root_dir("assets")
+}
+
+test "cli jobs parsing" {
+    assert parse_jobs("1") is .Some(1u64)
+    assert parse_jobs("4") is .Some(4u64)
+    assert parse_jobs("256") is .Some(256u64)
+    assert parse_jobs("0") is .None
+    assert parse_jobs("257") is .None
+    assert parse_jobs("-2") is .None
+    assert parse_jobs("abc") is .None
+}
+
+test "cli parallel layout, svg, and pdf match sequential under PoolTasks" {
+    let src_text = "= Parallel Parity Test\n\n#for i in range(1, 12) [\n  Paragraph #i verifying deterministic parallel layout and export parity.\n]\n\n#table(\n  columns: (1fr, 1fr, 1fr),\n  ..range(1, 10).map(r => (str(r), [Cell #r], [Value #str(r * 2)])).flatten(),\n)\n"
+    let world = eval.EvalWorld.from_text(src_text)
+    let source = syntax.Source.detached(src_text)
+    let content = match eval.eval_source(mut world, source) {
+        .Ok(pair) => pair.0.content
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let fonts: [otf.Face] = []
+    let doc_seq = match layout.layout_document_with_world(world, content, fonts) {
+        .Ok(d) => d
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let svg_seq = svg.export_svg_merged_compact(doc_seq, library.Abs.pt(12.0), fonts)
+    let pdf_seq = pdf.export_pdf(doc_seq, fonts)
+    provide { std.tasks.PoolTasks } {
+        let doc_par = match layout.layout_document_with_world_par(world, content, fonts, 4u64) {
+            .Ok(d) => d
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert doc_par.pages.len() == doc_seq.pages.len()
+        let svg_par = svg.export_svg_merged_compact_par(doc_par, library.Abs.pt(12.0), fonts, 4u64)
+        let pdf_par = pdf.export_pdf_par(doc_par, fonts, 4u64)
+        assert svg_par == svg_seq
+        assert pdf_par == pdf_seq
+    }
 }
