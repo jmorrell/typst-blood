@@ -14,42 +14,43 @@ priv fn read_le_u32(data: [u8], off: u64) -> Option<u32> {
     .Some(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
 }
 
-/// Populate `world.files` from a packed linear-memory asset bundle:
+/// Decode a packed linear-memory asset bundle into a `Map<str, Vec<u8>>`:
 /// `[u32 count]` followed by `count` entries of:
 /// `[u32 path_len][path UTF-8 bytes][u32 data_len][data bytes]`.
-priv fn load_assets_pack(assets_pack: [u8], mut world: eval.EvalWorld) -> bool {
+priv fn decode_assets_pack(assets_pack: [u8]) -> Option<Map<str, Vec<u8>>> {
+    let files: Map<str, Vec<u8>> = Map.new()
     if assets_pack.is_empty() {
-        return true
+        return .Some(move files)
     }
     let count = match read_le_u32(assets_pack, 0u64) {
         .Some(c) => c.to_u64()
-        .None => return false
+        .None => return .None
     }
     let pos: u64 = 4u64
     let i: u64 = 0u64
     while i < count {
         let path_len = match read_le_u32(assets_pack, pos) {
             .Some(n) => n.to_u64()
-            .None => return false
+            .None => return .None
         }
         pos += 4u64
         if pos + path_len > assets_pack.len() {
-            return false
+            return .None
         }
         let path_slice: [u8] = assets_pack[pos..pos + path_len]
         let path: str = try {
             std.text.from_utf8_slice(path_slice)?
         } catch {
-            _ => return false
+            _ => return .None
         }
         pos += path_len
         let data_len = match read_le_u32(assets_pack, pos) {
             .Some(n) => n.to_u64()
-            .None => return false
+            .None => return .None
         }
         pos += 4u64
         if pos + data_len > assets_pack.len() {
-            return false
+            return .None
         }
         let data: Vec<u8> = Vec.with_capacity(data_len)
         let j: u64 = 0u64
@@ -58,10 +59,18 @@ priv fn load_assets_pack(assets_pack: [u8], mut world: eval.EvalWorld) -> bool {
             j += 1u64
         }
         pos += data_len
-        world.add_file(path, move data)
+        let key = if path.starts_with("/") || path.starts_with("@") {
+            path
+        } else {
+            "/$path"
+        }
+        files.insert(key, move data)
         i += 1u64
     }
-    pos == assets_pack.len()
+    if pos != assets_pack.len() {
+        return .None
+    }
+    .Some(move files)
 }
 
 priv fn unpack_today_ymd(packed: u32) -> Option<(i32, u8, u8)> {
@@ -77,25 +86,27 @@ priv fn unpack_today_ymd(packed: u32) -> Option<(i32, u8, u8)> {
     .Some((y, m, d))
 }
 
-/// Evaluate a UTF-8 Typst source slice and optional packed assets into
-/// `(world, content)`.
-priv fn eval_world_and_content(src: [u8], assets_pack: [u8], today_ymd_packed: u32) -> Option<(eval.EvalWorld, library.Content)> {
+priv fn build_world_data(assets_pack: [u8], today_ymd_packed: u32) -> Option<library.WorldData> {
+    let files = decode_assets_pack(assets_pack)?
+    .Some(library.WorldData {
+        files: move files
+        fonts: []
+        today_ymd: unpack_today_ymd(today_ymd_packed)
+    })
+}
+
+/// Evaluate a UTF-8 Typst source slice against the ambient `library.World`.
+priv fn eval_world_and_content_in_world(src: [u8]) -> (eval.EvalWorld, library.Content) needs { library.World } fails { library.SourceError } {
     let text: str = try {
         std.text.from_utf8_slice(src)?
     } catch {
-        _ => return .None
+        _ => fail library.SourceError.single(library.err_at(syntax.Span.detached(), "invalid UTF-8 source"))
     }
     let id = syntax.FileId.main_default()
     let source = syntax.Source.new(id, move text)
     let world = eval.EvalWorld.from_main(source.clone())
-    world.today_ymd = unpack_today_ymd(today_ymd_packed)
-    if !load_assets_pack(assets_pack, mut world) {
-        return .None
-    }
-    match eval.eval_source(mut world, source) {
-        .Ok((module, _warnings)) => .Some((world, module.content)),
-        .Err(_) => .None,
-    }
+    let (module, _warnings) = eval.eval_source_in_world(mut world, source)?
+    (world, module.content)
 }
 
 /// Parse zero or more SFNT/TTC font blobs from a packed linear-memory bundle:
@@ -161,28 +172,11 @@ priv fn write_str(mut out: [u8], s: str) -> i32 {
     n.to_i32()
 }
 
-/// Copy a raw byte buffer into the caller's output buffer.
-priv fn write_bytes(mut out: [u8], data: [u8]) -> i32 {
-    let n = data.len()
-    if n > out.len() {
-        if n > 2147483647u64 {
-            return -1
-        }
-        if n == 1u64 {
-            return -2
-        }
-        return -(n.to_i32())
-    }
-    let i: u64 = 0u64
-    while i < n {
-        out[i] = data[i]
-        i += 1u64
-    }
-    n.to_i32()
-}
-
 /// Parse, evaluate, lay out, and export compact SVG (`Abs::pt(12.0)` page gap) into `out`
 /// using packed fonts, assets, and optional packed date `(year << 16) | (month << 8) | day` (0 = default).
+///
+/// `World.Memory` is scoped strictly around eval+layout so asset maps are dropped
+/// before streaming SVG export; `fonts_pack` stays zero-copy in caller memory.
 @export("typst_render_svg_full")
 pub fn typst_render_svg_full(
     src: [u8],
@@ -196,15 +190,19 @@ pub fn typst_render_svg_full(
         .None => return -1
     }
     let fonts: [otf.Face] = std.buf.slice(faces_buf, 0u64, std.buf.len(faces_buf))
-    let doc = {
-        let (world, content) = match eval_world_and_content(src, assets_pack, today_ymd_packed) {
-            .Some(pair) => pair,
-            .None => return -1
+    let data = match build_world_data(assets_pack, today_ymd_packed) {
+        .Some(d) => d
+        .None => return -1
+    }
+    let doc_res: Result<frame.PagedDocument, library.SourceError> = provide { library.World.Memory(move data) } {
+        try {
+            let (world, content) = eval_world_and_content_in_world(src)?
+            layout.layout_document_in_world_owned(move world, move content, fonts, true)?
         }
-        match layout.layout_document_with_world_for_svg_owned(move world, move content, fonts) {
-            .Ok(d) => d,
-            .Err(_) => return -1
-        }
+    }
+    let doc = match doc_res {
+        .Ok(d) => d
+        .Err(_) => return -1
     }
     svg.export_svg_merged_compact_into(move doc, library.Abs.pt(12.0), fonts, mut out)
 }
@@ -230,22 +228,21 @@ pub fn typst_render_svg(src: [u8], mut out: [u8]) -> i32 {
 /// Parse, evaluate, convert to HTML, and encode HTML into `out` (using packed assets).
 @export("typst_render_html_with_assets")
 pub fn typst_render_html_with_assets(src: [u8], assets_pack: [u8], mut out: [u8]) -> i32 {
-    let encoded = {
-        let doc = {
-            let (world, content) = match eval_world_and_content(src, assets_pack, 0u32) {
-                .Some(pair) => pair,
-                .None => return -1
-            }
-            let (doc_res, _warnings) = html.convert_document_with_warnings_files(content, .None, world.files)
-            match doc_res {
-                .Ok(d) => d,
-                .Err(_) => return -1
-            }
+    let data = match build_world_data(assets_pack, 0u32) {
+        .Some(d) => d
+        .None => return -1
+    }
+    let enc_res: Result<str, library.SourceError> = provide { library.World.Memory(move data) } {
+        try {
+            let (world, content) = eval_world_and_content_in_world(src)?
+            let warnings: Vec<library.SourceDiagnostic> = []
+            let doc = html.convert_document_with_world_files(content, .None, move world.files, mut warnings)?
+            html.encode_html(doc, true)?
         }
-        match html.encode_html(doc, true) {
-            .Ok(s) => s,
-            .Err(_) => return -1
-        }
+    }
+    let encoded = match enc_res {
+        .Ok(s) => s
+        .Err(_) => return -1
     }
     write_str(mut out, encoded)
 }
@@ -259,6 +256,9 @@ pub fn typst_render_html(src: [u8], mut out: [u8]) -> i32 {
 
 /// Parse, evaluate, lay out, and export PDF 1.7 into `out`
 /// using packed fonts, assets, and optional packed date `(year << 16) | (month << 8) | day` (0 = default).
+///
+/// `World.Memory` is scoped strictly around eval+layout so asset maps are dropped
+/// before streaming PDF export; `fonts_pack` stays zero-copy in caller memory.
 @export("typst_render_pdf_full")
 pub fn typst_render_pdf_full(
     src: [u8],
@@ -272,15 +272,19 @@ pub fn typst_render_pdf_full(
         .None => return -1
     }
     let fonts: [otf.Face] = std.buf.slice(faces_buf, 0u64, std.buf.len(faces_buf))
-    let doc = {
-        let (world, content) = match eval_world_and_content(src, assets_pack, today_ymd_packed) {
-            .Some(pair) => pair,
-            .None => return -1
+    let data = match build_world_data(assets_pack, today_ymd_packed) {
+        .Some(d) => d
+        .None => return -1
+    }
+    let doc_res: Result<frame.PagedDocument, library.SourceError> = provide { library.World.Memory(move data) } {
+        try {
+            let (world, content) = eval_world_and_content_in_world(src)?
+            layout.layout_document_in_world_owned(move world, move content, fonts, false)?
         }
-        match layout.layout_document_with_world_owned(move world, move content, fonts) {
-            .Ok(d) => d,
-            .Err(_) => return -1
-        }
+    }
+    let doc = match doc_res {
+        .Ok(d) => d
+        .Err(_) => return -1
     }
     pdf.export_pdf_into(move doc, fonts, mut out)
 }
@@ -306,10 +310,15 @@ pub fn typst_render_pdf(src: [u8], mut out: [u8]) -> i32 {
 /// Parse, evaluate, and write `content.repr()` into `out`.
 @export("typst_eval_repr")
 pub fn typst_eval_repr(src: [u8], mut out: [u8]) -> i32 {
-    let empty: [u8; 0] = []
-    let (_world, content) = match eval_world_and_content(src, empty, 0u32) {
-        .Some(pair) => pair,
-        .None => return -1
+    let res: Result<library.Content, library.SourceError> = provide { library.World.Empty } {
+        try {
+            let (_world, content) = eval_world_and_content_in_world(src)?
+            content
+        }
+    }
+    let content = match res {
+        .Ok(c) => c
+        .Err(_) => return -1
     }
     let rendered = library.Content.repr(content)
     write_str(mut out, rendered)
@@ -346,22 +355,19 @@ test "wasm root magic" {
 test "wasm pack decoders reject malformed input" {
     let bad: [u8; 2] = [1u8, 0u8]
     assert parse_fonts_pack(bad) is .None
-    let world = eval.EvalWorld.from_text("")
-    assert !load_assets_pack(bad, mut world)
+    assert decode_assets_pack(bad) is .None
     let empty: [u8; 0] = []
-    assert load_assets_pack(empty, mut world)
+    assert decode_assets_pack(empty) is .Some(_)
     assert parse_fonts_pack(empty) is .Some(_)
 }
 
-test "wasm render with packed asset" {
+test "wasm render with packed asset via World.Memory" {
     // Packed asset: {"note.txt": "hi!"}
     let pack: Vec<u8> = []
-    // count = 1
     pack.push(1u8)
     pack.push(0u8)
     pack.push(0u8)
     pack.push(0u8)
-    // path_len = 8 ("note.txt")
     pack.push(8u8)
     pack.push(0u8)
     pack.push(0u8)
@@ -369,7 +375,6 @@ test "wasm render with packed asset" {
     for i in 0..8u64 {
         pack.push("note.txt".byte(i))
     }
-    // data_len = 3 ("hi!")
     pack.push(3u8)
     pack.push(0u8)
     pack.push(0u8)
@@ -385,6 +390,22 @@ test "wasm render with packed asset" {
     let out: [u8; 256] = [0u8; 256]
     let n = typst_render_html_with_assets(src.view_of(), pack.view_of(), mut out)
     assert n > 0
+    let slice: [u8] = out[0u64..n.to_u64()]
+    let rendered = std.text.from_utf8_slice(slice)?
+    assert rendered.contains("hi!")
+}
+
+test "wasm eval error returns -1 cleanly" {
+    let bad_code = "#let = 1"
+    let src: Vec<u8> = []
+    for i in 0..bad_code.len() {
+        src.push(bad_code.byte(i))
+    }
+    let out: [u8; 128] = [0u8; 128]
+    assert typst_eval_repr(src.view_of(), mut out) == -1
+    assert typst_render_html(src.view_of(), mut out) == -1
+    assert typst_render_svg(src.view_of(), mut out) == -1
+    assert typst_render_pdf(src.view_of(), mut out) == -1
 }
 
 test "wasm full svg and pdf entrypoints" {
