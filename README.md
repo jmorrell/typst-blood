@@ -134,7 +134,9 @@ blood build runner.main -o _build/runner
 
 ## License & Attribution
 
-Licensed under the **Apache License, Version 2.0** ([LICENSE](LICENSE)).
+Licensed under the **Apache License, Version 2.0** ([LICENSE](LICENSE)). See **[NOTICE](NOTICE)** for full upstream and third-party copyright and license notices (including the verbatim upstream Typst `NOTICE`, `tiny-skia` BSD-3-Clause, `rustybuzz`/HarfBuzz MIT, `kurbo`, `ICU4X`/Unicode-3.0, `typst/hypher` + TeX `hyph-utf8`, and `anomalyco/blood` MIT).
 
-- Ported directly from [typst/typst](https://github.com/typst/typst) (Apache-2.0, `v0.15.1`, commit `e58a63af09032a486b12241d08ebd04131483221`).
-- Staged differential oracle architecture inspired by [moonbitlang/typst.mbt](https://github.com/moonbitlang/typst.mbt) (Apache-2.0).
+- Ported from [typst/typst](https://github.com/typst/typst) (Apache-2.0, `v0.15.1`, commit `e58a63af09032a486b12241d08ebd04131483221`).
+- Differential oracle harness, stage plan, and select generated shaping/linebreak/stroker tables ported from [moonbitlang/typst.mbt](https://github.com/moonbitlang/typst.mbt) (Apache-2.0).
+- Benchmarks & 3-way comparison suite: [jmorrell/typst-workers-bench](https://github.com/jmorrell/typst-workers-bench).
+- **Disclaimer:** `typst-blood` is an unofficial experimental community port and is not affiliated with or endorsed by Typst GmbH.
