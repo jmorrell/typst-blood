@@ -1,5 +1,15 @@
 # typst-blood
 
+Author's note:
+
+This is a purely vibe-coded, hill-climbed port of [the Rust typst library](https://github.com/typst/typst/) to compare like for like [on a benchmark](https://github.com/jmorrell/typst-workers-bench) running typst both locally and on Cloudflare workers.
+
+The library seems to work well, and largely produces byte-identical output to both the Rust and Moonbit versions of typst. However there is still more hill-climbing to do if you want perfect parity.
+
+The rest is agent-written description. I recommend not reading it with your limited precious human attention.
+
+-------
+
 A full, ownership-checked, zero-GC rewrite of the **[Typst](https://github.com/typst/typst)** typesetting engine (`v0.15.1`, pinned at [`e58a63af0`](UPSTREAM_PIN.txt)) in the **[Blood](https://github.com/anomalyco/blood)** programming language (`v0.0.19`), validated against a Rust differential oracle across **15 compiler, font, shaping, text-breaking, HTML/MathML, layout, SVG, raster render, PDF, PDF/UA tags, and frame stages** (**48,479** test cases) plus a **4-document, 83-page real-world typesetting corpus**.
 
 > **312,940 LoC of pure Blood (`230` files)** · **18 workspace packages** · **297 / 297 unit tests passing** · **9 differential stages at 100.00%** · **`pdf-semantic` 99.65% / `svg` 99.52% / `render` 99.30%** (only **2** non-PDF-image all-3 failures left across 2,299 tests) · **4 / 4 real-world corpus SVGs (`83 / 83` pages, `32,600,596` bytes) 100% byte-for-byte SHA-256 identical to upstream Rust `typst 0.15.1`** · **`237–571 ms` native arm64 (`--lto full`) / `304–833 ms` Wasm32** (Round 7: `1.41×–2.20×` faster than R6; beats MoonBit Linear WASM 4/4 and beats Rust WASM on `04-stress-tables-math`! Both `01` `90.5/82.4 MiB` and `02` `112.0/100.0 MiB` fit under Cloudflare Workers' `128 MiB` limit!) · **Zero-import freestanding `wasm32-unknown-unknown` binary (`11.32 MiB` raw / `4.19 MiB` gzip-9 — 1.83× smaller gzip than Rust WASM)** · See **[REPORT.md](REPORT.md)** for full Round 7 engineering report and 3-way benchmarks.
