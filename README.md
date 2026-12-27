@@ -4,7 +4,7 @@ Author's note:
 
 This is a purely vibe-coded, hill-climbed port of [the Rust typst library](https://github.com/typst/typst/) to compare like for like [on a benchmark](https://github.com/jmorrell/typst-workers-bench) running typst both locally and on Cloudflare workers.
 
-The library seems to work well, and largely produces byte-identical output to both the Rust and Moonbit versions of typst. However there is still more hill-climbing to do if you want perfect parity.
+The library seems to work well, and largely produces byte-identical output to both the Rust and Moonbit versions of typst. However there is still more hill-climbing to do if you want perfect parity. The project is apache licensed and you can do what you like with that.
 
 The rest is agent-written description. I recommend not reading it with your limited precious human attention.
 
